@@ -86,6 +86,7 @@ import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -126,6 +127,7 @@ function startWithMissingWorktree(
   const runId = RunId.make("run_provider_turn_start_projection_failure");
   const attemptId = RunAttemptId.make("attempt_provider_turn_start_projection_failure");
   const rootNodeId = NodeId.make("node_provider_turn_start_projection_failure");
+  const providerInstanceId = ProviderInstanceId.make("codex-fixture");
   const providerThreadId = ProviderThreadId.make(
     "provider_thread_provider_turn_start_projection_failure",
   );
@@ -151,6 +153,8 @@ function startWithMissingWorktree(
         rootNodeId,
         activeAttemptId: attemptId,
         providerThreadId,
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "model-latest" },
         userMessageId: messageId,
         ordinal: 2,
       },
@@ -3662,6 +3666,47 @@ effectIt.effect("fails a starting run when its recovery state cannot be read", (
     expect(projection.attempts[0]).toMatchObject({ status: "failed", startedAt: null });
     expect(projection.nodes[0]).toMatchObject({ status: "failed", startedAt: null });
     expect(projection.turnItems).toMatchObject([{ type: "error", status: "failed" }]);
+  }),
+);
+
+effectIt.effect.each([
+  { createdBy: undefined, lane: "interactive" },
+  { createdBy: "agent" as const, lane: "batch" },
+])("blocks a limited $lane resume before opening the provider session", ({ createdBy, lane }) =>
+  Effect.gen(function* () {
+    const resetAt = "2026-09-04T14:00:00.000Z";
+    using admission = vi
+      .spyOn(ProviderPoolAdmission, "checkProviderPoolAdmission")
+      .mockReturnValue(Effect.succeed({ message: "Account limited", resetAt }));
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      manualContinuation: true,
+      previousNativeSession: true,
+      ...(createdBy === undefined ? {} : { createdBy }),
+    });
+    const before = harness.projection();
+
+    yield* harness.start;
+
+    expect(admission).toHaveBeenCalledWith("codex-personal", lane);
+    expect(harness.open).not.toHaveBeenCalled();
+    expect(harness.startRootRun).not.toHaveBeenCalled();
+    const after = harness.projection();
+    expect(after.thread).toMatchObject({
+      id: before.thread.id,
+      worktreePath: before.thread.worktreePath,
+    });
+    expect(after.runs.at(-1)).toMatchObject({
+      status: "failed",
+      startedAt: null,
+      modelSelection: before.runs.at(-1)!.modelSelection,
+    });
+    expect(after.turnItems).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        failure: expect.objectContaining({ class: "usage_limit", resetAt }),
+      }),
+    );
   }),
 );
 
