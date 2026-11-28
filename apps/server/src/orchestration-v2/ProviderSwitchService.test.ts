@@ -5,8 +5,10 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { vi } from "vite-plus/test";
 
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import * as ProviderSwitch from "./ProviderSwitchService.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -80,6 +82,37 @@ function layerTest(
     Layer.provide(ProviderAdapterRegistry.layerFromAdapters(adapters, { continuationKeys })),
   );
 }
+
+it.effect("rejects a limited account before planning a thread handoff", () =>
+  Effect.gen(function* () {
+    const limited = ProviderInstanceId.make("codex_limited");
+    using admission = vi
+      .spyOn(ProviderPoolAdmission, "checkProviderPoolAdmission")
+      .mockImplementation((instanceId) =>
+        Effect.succeed(
+          instanceId === limited ? { message: "Account limited", resetAt: null } : null,
+        ),
+      );
+    const service = yield* ProviderSwitch.ProviderSwitchServiceV2;
+    const thread = projection();
+    const target = { ...thread.thread.modelSelection, instanceId: limited };
+    const error = yield* service
+      .plan({ projection: thread, targetModelSelection: target })
+      .pipe(Effect.flip);
+    assert.instanceOf(error, ProviderSwitch.ProviderSwitchPlanError);
+    assert.equal(error.targetProviderInstanceId, limited);
+    assert.deepEqual(admission.mock.calls, [[limited, "interactive"]]);
+    assert.instanceOf(error.cause, ProviderSwitch.ProviderSwitchPlanError);
+    assert.equal((error.cause as ProviderSwitch.ProviderSwitchPlanError).cause, "Account limited");
+  }).pipe(
+    Effect.provide(
+      layerTest({
+        [currentInstanceId]: { continuationKey: "codex:account:primary" },
+        codex_limited: { continuationKey: "codex:account:limited" },
+      }),
+    ),
+  ),
+);
 
 it.effect("releases the newest live session, not the newest record overall", () =>
   Effect.gen(function* () {

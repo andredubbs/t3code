@@ -109,6 +109,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { checkProviderPoolAdmission } from "./ProviderPoolAdmission.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -1405,6 +1406,30 @@ export const layer: Layer.Layer<
           });
           return;
         }
+      }
+      const lane =
+        message.createdBy === "agent" || message.scheduledTaskId !== undefined
+          ? "batch"
+          : "interactive";
+      const blocked = yield* checkProviderPoolAdmission(run.modelSelection.instanceId, lane);
+      if (blocked !== null) {
+        yield* settleRunBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "provider-pool-usage-limit",
+          status: "failed",
+          now: yield* DateTime.now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          item: {
+            type: "error",
+            title: "Usage limit reached",
+            failure: makeProviderFailure({ ...blocked, class: "usage_limit" }),
+          },
+        });
+        return;
       }
       // Compacting only rewrites the conversation. A worktree removed after its work landed stays
       // removed; the next message recreates it. Automatic compactions restore it as before, so
