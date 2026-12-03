@@ -13,7 +13,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { checkProviderPoolAdmission } from "./ProviderPoolAdmission.ts";
 import {
   decideProviderSessionTransition,
   type ProviderSessionTransition,
@@ -66,19 +65,6 @@ export const layer: Layer.Layer<
         function* ({ projection, targetModelSelection }) {
           const current = projection.thread.modelSelection;
           const instanceChanged = current.instanceId !== targetModelSelection.instanceId;
-          if (!modelSelectionsEqual(current, targetModelSelection)) {
-            const blocked = yield* checkProviderPoolAdmission(
-              targetModelSelection.instanceId,
-              "interactive",
-            );
-            if (blocked !== null) {
-              return yield* new ProviderSwitchPlanError({
-                threadId: projection.thread.id,
-                targetProviderInstanceId: targetModelSelection.instanceId,
-                cause: blocked.message,
-              });
-            }
-          }
           const getMetadata = (instanceId: typeof current.instanceId) =>
             adapters.getMetadata !== undefined
               ? adapters.getMetadata(instanceId)
