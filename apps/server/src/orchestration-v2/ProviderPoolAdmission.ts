@@ -1,4 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  type OrchestratorMcpTaskRole,
+  type ProviderOptionSelection,
+  ProviderOptionSelections,
+} from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -52,6 +57,36 @@ const decodeDenial = Schema.decodeUnknownOption(
   }),
 );
 
+const decodeRecommendations = Schema.decodeUnknownOption(
+  Schema.Struct({ recommendations: Schema.Array(Schema.Unknown) }),
+);
+const decodeRecommendation = Schema.decodeUnknownOption(
+  Schema.Struct({
+    rank: Schema.optional(Schema.Number),
+    seatId: Schema.optional(Schema.NonEmptyString),
+    target: Schema.Struct({
+      providerInstanceId: Schema.optional(Schema.NonEmptyString),
+      model: Schema.NonEmptyString,
+      options: Schema.optional(Schema.Unknown),
+    }),
+  }),
+);
+const decodeOptions = Schema.decodeUnknownOption(ProviderOptionSelections);
+const poolRoleByTaskRole = {
+  implementation: "bulk_code_research",
+  research: "bulk_code_research",
+  review: "mid_review",
+  design: "frontier_lead",
+  test: "bulk_code_research",
+  general: "bulk_code_research",
+} as const satisfies Record<OrchestratorMcpTaskRole, string>;
+
+type ProviderRecommendation = {
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly options: ReadonlyArray<ProviderOptionSelection>;
+};
+
 type AcquireAttemptLease = {
   readonly attemptId: string;
   readonly runId: string;
@@ -97,6 +132,11 @@ export class ProviderPoolDeniedError extends Schema.TaggedError<
 export class ProviderPoolLeaseService extends Context.Service<
   ProviderPoolLeaseService,
   {
+    readonly recommendProviderTarget: (request: {
+      readonly role: OrchestratorMcpTaskRole;
+      readonly lane: AcquireAttemptLease["lane"];
+      readonly excludeInstanceIds?: ReadonlyArray<string>;
+    }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
     readonly acquireAttemptLease: (
       request: AcquireAttemptLease,
     ) => Effect.Effect<AttemptLeaseAdmission>;
@@ -183,7 +223,7 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => undefined),
         );
 
-  const post = (key: string, endpoint: "acquire" | "release", body: object) =>
+  const post = (key: string, endpoint: "acquire" | "release" | "recommend", body: object) =>
     HttpClientRequest.post(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
     }).pipe(
@@ -191,6 +231,42 @@ const make = Effect.gen(function* () {
       http.execute,
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
     );
+
+  const recommendProviderTarget = Effect.fn("ProviderPoolLeaseService.recommendProviderTarget")(
+    function* (
+      request: Parameters<ProviderPoolLeaseService["Service"]["recommendProviderTarget"]>[0],
+    ) {
+      const key = yield* readKey;
+      if (key === undefined) return null;
+      const response = yield* post(key, "recommend", {
+        role: poolRoleByTaskRole[request.role],
+        surface: "t3",
+        lane: request.lane,
+        count: 3,
+        exclude: request.excludeInstanceIds ?? [],
+      });
+      if (response.status !== 200) return null;
+      const result = Option.getOrUndefined(decodeRecommendations(yield* response.json));
+      if (result === undefined) return null;
+      return result.recommendations
+        .flatMap((value, index) => {
+          const candidate = Option.getOrUndefined(decodeRecommendation(value));
+          const providerInstanceId = candidate?.target.providerInstanceId ?? candidate?.seatId;
+          if (candidate === undefined || providerInstanceId === undefined) return [];
+          return [
+            {
+              rank: candidate.rank ?? index + 1,
+              providerInstanceId,
+              model: candidate.target.model,
+              options: Option.getOrElse(decodeOptions(candidate.target.options), () => []),
+            },
+          ];
+        })
+        .toSorted((left, right) => left.rank - right.rank);
+    },
+    Effect.timeout("750 millis"),
+    Effect.orElseSucceed(() => null),
+  );
 
   const release = Effect.fnUntraced(function* (
     lease: PersistedAttemptLease,
@@ -351,6 +427,7 @@ const make = Effect.gen(function* () {
 
   yield* reconcileOrphanedLeases();
   return ProviderPoolLeaseService.of({
+    recommendProviderTarget,
     acquireAttemptLease,
     releaseAttemptLease: finalizeAttemptLease,
     reconcileOrphanedLeases,
