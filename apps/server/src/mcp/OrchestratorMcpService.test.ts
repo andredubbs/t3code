@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- A loopback HTTP server stands in for the quota bridge.
+import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -8,9 +10,11 @@ import {
   GitCommandError,
   isLiveSubagentShell,
   MessageId,
+  type ModelSelection,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type Project,
   OrchestratorMcpTarget,
@@ -32,6 +36,7 @@ import {
 } from "@t3tools/contracts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -1676,6 +1681,248 @@ describe("OrchestratorMcpService provider resolution", () => {
     runtimeRequests: [],
     turnItems: [],
   } as unknown as OrchestrationV2ThreadProjection;
+
+  const routedInstanceId = ProviderInstanceId.make("pool-routed");
+  const skippedInstanceId = ProviderInstanceId.make("pool-skipped");
+  const routedSelection = {
+    instanceId: routedInstanceId,
+    model: "routed-model",
+    options: [{ id: "fastMode", value: true }],
+  };
+  const routedRecommendation = {
+    rank: 1,
+    seatId: "quota-seat",
+    target: {
+      providerInstanceId: routedInstanceId,
+      model: "routed-alias",
+      options: { fastMode: true, unsupported: "discard", otherBoolean: "invalid" },
+    },
+  };
+  const routingCases: ReadonlyArray<{
+    readonly label: string;
+    readonly role?: OrchestratorMcpDelegateTaskInput["role"];
+    readonly expectedRole?: string;
+    readonly target?: OrchestratorMcpTarget;
+    readonly skipped?: "project-disabled" | "unadvertised" | "missing-adapter";
+    readonly bridge?: "outage" | "503" | "timeout" | "missing-key";
+    readonly retry?: boolean;
+  }> = [
+    { label: "routes an omitted target and replays the accepted selection", retry: true },
+    {
+      label: "skips a project-disabled seat",
+      role: "review",
+      expectedRole: "mid_review",
+      skipped: "project-disabled",
+    },
+    {
+      label: "skips an unadvertised model",
+      role: "design",
+      expectedRole: "frontier_lead",
+      skipped: "unadvertised",
+    },
+    { label: "skips a seat without a child adapter", role: "research", skipped: "missing-adapter" },
+    {
+      label: "bypasses routing for an explicit instance",
+      target: { providerInstanceId: codexInstanceId },
+    },
+    {
+      label: "bypasses routing for an explicit driver",
+      target: { driverKind: ProviderDriverKind.make("codex") },
+    },
+    { label: "bypasses routing for an explicit model", target: { model: "gpt-5.4" } },
+    { label: "inherits the parent when the bridge is offline", bridge: "outage" },
+    { label: "inherits the parent on a bridge 503", bridge: "503" },
+    { label: "inherits the parent when a recommendation times out", bridge: "timeout" },
+    { label: "inherits the parent when the key file is missing", bridge: "missing-key" },
+  ];
+  it.live.each(routingCases)("$label", (testCase) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const keyDir = yield* fs.makeTempDirectoryScoped();
+      const keyFile = `${keyDir}/pool-key`;
+      if (testCase.bridge !== "missing-key") yield* fs.writeFileString(keyFile, "fixture-key");
+      const otherRecommendation = {
+        seatId: skippedInstanceId,
+        target: { model: testCase.skipped === "unadvertised" ? "absent" : "skipped-model" },
+      };
+      const recommendations =
+        testCase.skipped === undefined
+          ? [{ ...otherRecommendation, rank: 2 }, routedRecommendation]
+          : [
+              { ...otherRecommendation, rank: 1 },
+              { ...routedRecommendation, rank: 2 },
+            ];
+      const requests: unknown[] = [];
+      const server = NodeHttp.createServer((request, response) => {
+        if (
+          request.method !== "POST" ||
+          request.url !== "/pool/recommend" ||
+          request.headers.authorization !== "Bearer fixture-key"
+        ) {
+          response.writeHead(401).end();
+          return;
+        }
+        let body = "";
+        request.setEncoding("utf8").on("data", (chunk: string) => {
+          body += chunk;
+        });
+        request.on("end", () => {
+          requests.push(JSON.parse(body));
+          if (testCase.bridge === "timeout") return;
+          response
+            .writeHead(testCase.bridge === "503" ? 503 : 200, {
+              "Content-Type": "application/json",
+            })
+            .end(JSON.stringify({ schemaVersion: 2, recommendations }));
+        });
+      });
+      const close = Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          }),
+      );
+      yield* Effect.acquireRelease(
+        Effect.callback<void>((resume) => {
+          server.once("error", (cause) => resume(Effect.die(cause)));
+          server.listen(0, "127.0.0.1", () => resume(Effect.void));
+        }),
+        () => close,
+      );
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        return yield* Effect.die("Expected TCP listener");
+      }
+      if (testCase.bridge === "outage") yield* close;
+      const driver = ProviderDriverKind.make("codex");
+      const routedProvider: ServerProvider = {
+        ...providerSnapshot({ instanceId: routedInstanceId, driver }),
+        models: [
+          {
+            slug: routedSelection.model,
+            name: "Routed model",
+            aliases: ["routed-alias"],
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                { id: "fastMode", type: "boolean", label: "Fast" },
+                { id: "otherBoolean", type: "boolean", label: "Other" },
+              ],
+            },
+          },
+        ],
+      };
+      const dispatched = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
+      const taskFor = (selection: ModelSelection) => ({
+        id: taskId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        origin: "app_owned",
+        childThreadId,
+        driver,
+        providerInstanceId: selection.instanceId,
+        model: selection.model,
+        status: "running",
+        result: null,
+      });
+      const layerDependencies = Layer.mergeAll(
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Ref.get(dispatched).pipe(Effect.map((items) => items.length > 0)),
+          getThreadShell: (threadId) =>
+            Effect.succeed({
+              ...liveThreadShell(threadId),
+              projectId,
+              providerInstanceId: routedInstanceId,
+              modelSelection: routedSelection,
+            }),
+          getThreadRecords: (threadId) =>
+            threadId === parentThreadId
+              ? Ref.get(dispatched).pipe(
+                  Effect.map((items) => parentProjection(items.slice(-1).map(taskFor))),
+                )
+              : Effect.succeed(childProjection),
+          isProviderInstanceEnabledForProject: ({ instanceId }) =>
+            Effect.succeed(
+              testCase.skipped !== "project-disabled" || instanceId !== skippedInstanceId,
+            ),
+          dispatch: (command) => {
+            assert.equal(command.type, "delegated_task.request");
+            if (command.type !== "delegated_task.request") return Effect.die("Unexpected command");
+            return Ref.update(dispatched, (items) => [...items, command.modelSelection]).pipe(
+              Effect.as({
+                sequence: 1,
+                storedEvents: [
+                  { event: { type: "subagent.updated", payload: taskFor(command.modelSelection) } },
+                ],
+              } as never),
+            );
+          },
+        }),
+        providerRegistryLayer([
+          providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+          providerSnapshot({ instanceId: skippedInstanceId, driver, model: "skipped-model" }),
+          routedProvider,
+        ]),
+        adapterRegistryLayer([
+          codexInstanceId,
+          routedInstanceId,
+          ...(testCase.skipped === "missing-adapter" ? [] : [skippedInstanceId]),
+        ]),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ServerSettings.layerTest(),
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            T3_QUOTA_POOL_KEY_FILE: keyFile,
+            T3_QUOTA_POOL_PORT: String(address.port),
+          }),
+        ),
+      );
+      const delegate = OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+        service.delegateTask(scope, {
+          task: "Summarize the fixture.",
+          clientRequestId: "bridge-routing-test",
+          ...(testCase.role === undefined ? {} : { role: testCase.role }),
+          ...(testCase.target === undefined ? {} : { target: testCase.target }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        assert.equal((yield* delegate).status, "running");
+        if (testCase.retry === true) assert.equal((yield* delegate).status, "running");
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      const expected =
+        testCase.target === undefined && testCase.bridge === undefined
+          ? routedSelection
+          : { instanceId: codexInstanceId, model: "gpt-5.4" };
+      assert.deepEqual(
+        yield* Ref.get(dispatched),
+        testCase.retry === true ? [expected, expected] : [expected],
+      );
+      const expectRequest =
+        testCase.target === undefined &&
+        testCase.bridge !== "outage" &&
+        testCase.bridge !== "missing-key";
+      assert.deepEqual(
+        requests,
+        expectRequest
+          ? [
+              {
+                role: testCase.expectedRole ?? "bulk_code_research",
+                surface: "t3",
+                lane: "batch",
+                count: 3,
+                exclude: [],
+              },
+            ]
+          : [],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it.effect.each([
     "parent completion",
