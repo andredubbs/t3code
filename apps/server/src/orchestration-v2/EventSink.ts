@@ -48,6 +48,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { ProviderPoolLeaseService, type ReleaseAttemptLease } from "./ProviderPoolAdmission.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -141,6 +142,7 @@ export interface EventSinkV2Shape {
     readonly replaceProviderSessionSequences?: ReadonlyArray<number>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
+    readonly attemptLeaseFinalization?: ReleaseAttemptLease;
     /**
      * Rebuilds each run.updated from the stored row with only its delegatedCompletion replaced.
      * The batch must not also change that run's lifecycle.
@@ -159,6 +161,7 @@ export interface EventSinkV2Shape {
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeIfRunCurrent: (input: {
+    readonly attemptLeaseFinalization?: ReleaseAttemptLease;
     readonly guardPendingRequestCancellations?: boolean;
     readonly commandId?: CommandId;
     readonly threadId: ThreadId;
@@ -346,6 +349,8 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const scope = yield* Effect.scope;
+    const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -418,15 +423,36 @@ const layerBase: Layer.Layer<
         .getThread(threadId)
         .pipe(Effect.map((thread) => thread.lineage.relationshipToParent === "subagent")),
     );
+    // Stop and steering can end an attempt without a native terminal event.
+    const finalizeAttemptLeases = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+      release: ReleaseAttemptLease | undefined,
+    ) {
+      if (pool === undefined) return;
+      for (const { event } of events) {
+        if (event.type !== "run-attempt.updated") continue;
+        const { id, status } = event.payload;
+        if (status === "pending" || status === "running") continue;
+        yield* pool
+          .releaseAttemptLease(
+            release?.attemptId === id
+              ? release
+              : { attemptId: id, outcome: status === "completed" ? "ok" : "cancelled" },
+          )
+          .pipe(Effect.forkIn(scope, { startImmediately: true }));
+      }
+    });
     // Recorded before publication, so an interrupted publish cannot lose a committed outcome.
     const publishStoredEvents = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
+      release?: ReleaseAttemptLease,
     ) =>
       runOutcomes
         .record(outcomes)
         .pipe(
           Effect.andThen(eventStore.publishCommitted(events)),
+          Effect.andThen(finalizeAttemptLeases(events, release)),
           Effect.andThen(publishLiveEvents(events)),
         );
 
@@ -993,7 +1019,7 @@ const layerBase: Layer.Layer<
                 input.effects.length,
               );
             }
-            yield* publishStoredEvents(committed, outcomes);
+            yield* publishStoredEvents(committed, outcomes, input.attemptLeaseFinalization);
           }),
       );
       return committed;
@@ -1095,7 +1121,11 @@ const layerBase: Layer.Layer<
                   input.effects.length,
                 );
               }
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              yield* publishStoredEvents(
+                result.storedEvents,
+                result.outcomes,
+                input.attemptLeaseFinalization,
+              );
             }),
         );
       },

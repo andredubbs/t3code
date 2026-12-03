@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -45,6 +47,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
@@ -107,9 +110,17 @@ const layerStores = Layer.mergeAll(
   TurnItemPositionStore.layer,
 );
 
+const layerProviderPool = Layer.unwrap(
+  Effect.map(Effect.serviceOption(ProviderPoolAdmission.ProviderPoolLeaseService), (pool) =>
+    Option.isSome(pool)
+      ? Layer.succeed(ProviderPoolAdmission.ProviderPoolLeaseService, pool.value)
+      : ProviderPoolAdmission.layer,
+  ),
+);
+
 // The server provides this same layer to thread subscriptions; memoized, they share one registry.
 export const layerEventSink = EventSink.layerFromStores.pipe(
-  Layer.provide(Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer)),
+  Layer.provide(Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer, layerProviderPool)),
 );
 const layerProjectionMaintenanceProvided = ProjectionMaintenance.layer.pipe(
   Layer.provide(layerStores),
@@ -191,6 +202,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       BackgroundCompactionService.layer,
       layerContextHandoffServiceProvided,
       layerEventSink,
+      layerProviderPool,
       IdAllocator.layer,
       ProjectStore.layer,
       layerProviderSessionManagerProvided,

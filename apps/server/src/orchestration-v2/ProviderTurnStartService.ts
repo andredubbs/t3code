@@ -109,7 +109,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { checkProviderPoolAdmission } from "./ProviderPoolAdmission.ts";
+import { ProviderPoolDeniedError, ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -489,6 +489,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const launches = yield* DelegateLaunches.DelegateLaunches;
     const eventSink = yield* EventSink.EventSinkV2;
+    const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1411,26 +1412,6 @@ export const layer: Layer.Layer<
         message.createdBy === "agent" || message.scheduledTaskId !== undefined
           ? "batch"
           : "interactive";
-      const blocked = yield* checkProviderPoolAdmission(run.modelSelection.instanceId, lane);
-      if (blocked !== null) {
-        yield* settleRunBeforeStart({
-          run,
-          rootNode,
-          attempt,
-          turnItems: projection.turnItems,
-          signal: "provider-pool-usage-limit",
-          status: "failed",
-          now: yield* DateTime.now,
-          providerInstanceId: run.providerInstanceId,
-          itemProviderThreadId: providerThread.id,
-          item: {
-            type: "error",
-            title: "Usage limit reached",
-            failure: makeProviderFailure({ ...blocked, class: "usage_limit" }),
-          },
-        });
-        return;
-      }
       // Compacting only rewrites the conversation. A worktree removed after its work landed stays
       // removed; the next message recreates it. Automatic compactions restore it as before, so
       // a finished thread never gets this error without anyone asking to compact.
@@ -3403,6 +3384,83 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
+      let providerRejectedStart = false;
+      const finalizeStartFailure = () =>
+        pool?.releaseAttemptLease({
+          attemptId: attempt.id,
+          outcome: providerRejectedStart ? "error" : "cancelled",
+        }) ?? Effect.void;
+      // Native-session recovery can dispatch again under the same orchestration attempt.
+      const acquireLease =
+        pool === undefined
+          ? undefined
+          : yield* Effect.cached(
+              pool.acquireAttemptLease({
+                attemptId: attempt.id,
+                runId: run.id,
+                threadId: run.threadId,
+                providerInstanceId: run.modelSelection.instanceId,
+                lane,
+                // The session and its model have already been bound to this account.
+                explicitTarget: true,
+              }),
+            );
+      const withAttemptLease = <A>(
+        dispatch: () => Effect.Effect<A, ProviderAdapter.ProviderAdapterV2Error>,
+      ) =>
+        acquireLease === undefined
+          ? Effect.suspend(dispatch)
+          : Effect.gen(function* () {
+              const admission = yield* acquireLease;
+              const startError = (cause: unknown) =>
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: session.driver,
+                  threadId: run.threadId,
+                  providerThreadId: providerThread.id,
+                  runId: run.id,
+                  cause,
+                  refusedBeforePrompt: true,
+                });
+              if (admission.kind === "denied") {
+                return yield* startError(new ProviderPoolDeniedError(admission));
+              }
+              if (admission.kind !== "bypassed" || admission.reason !== "bridge_unconfigured") {
+                const stillCurrent = yield* isCurrentAttemptInStatus("running").pipe(
+                  Effect.mapError(startError),
+                  Effect.onError(() => cancelAttemptLease),
+                );
+                if (!stillCurrent) {
+                  yield* cancelAttemptLease;
+                  return yield* startError("The attempt ended before provider dispatch.");
+                }
+              }
+              providerRejectedStart = false;
+              return yield* Effect.suspend(dispatch).pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    providerRejectedStart =
+                      !refusedBeforePrompt(error) &&
+                      !nativeSessionLoadFailed(error) &&
+                      !outcomeUnknown(error);
+                  }),
+                ),
+              );
+            });
+      const cancelAttemptLease =
+        pool?.releaseAttemptLease({ attemptId: attempt.id, outcome: "cancelled" }) ?? Effect.void;
+      const dispatchSession: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        ...session,
+        get providerSession() {
+          return session.providerSession;
+        },
+        startTurn: (input) => withAttemptLease(() => session.startTurn(input)),
+        ...(session.compactThread === undefined
+          ? {}
+          : { compactThread: (input) => withAttemptLease(() => session.compactThread!(input)) }),
+        ...(session.resumeTurn === undefined
+          ? {}
+          : { resumeTurn: (input) => withAttemptLease(() => session.resumeTurn!(input)) }),
+      };
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
@@ -3431,7 +3489,7 @@ export const layer: Layer.Layer<
               ),
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
-          const start = compact ? session.compactThread! : session.startTurn;
+          const start = compact ? dispatchSession.compactThread! : dispatchSession.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
             activeSideChatHandoff === undefined
@@ -3508,7 +3566,10 @@ export const layer: Layer.Layer<
           });
           const operation =
             turnInput.resume && !prompted
-              ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
+              ? (dispatchSession.resumeTurn?.({
+                  ...resumeInput,
+                  messageId: resumeMessage.messageId,
+                }) ??
                 Effect.fail(
                   new ProviderAdapter.ProviderResumeUnsupportedError({
                     driver: session.driver,
@@ -3719,9 +3780,9 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
-      return runExecution.startRootRun({
+        ? makeDeliverySession(dispatchSession, startWithHandoffs)
+        : dispatchSession;
+      const execution = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
@@ -3741,6 +3802,7 @@ export const layer: Layer.Layer<
           baseline,
         ),
         recoverLostNativeSession,
+        finalizeStartFailure,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         ...(!pendingBackgroundTasks?.length
           ? {}
@@ -3797,6 +3859,7 @@ export const layer: Layer.Layer<
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
       });
+      return execution.pipe(Effect.onInterrupt(() => cancelAttemptLease));
     });
 
     const sharedCheckoutRoots = Effect.fn("ProviderTurnStartService.sharedCheckoutRoots")(

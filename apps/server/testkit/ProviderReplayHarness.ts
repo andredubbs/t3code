@@ -207,6 +207,9 @@ export interface ProviderReplayLayerOptions {
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape;
   readonly managedPolicy?: ManagedPolicyDocument;
+  readonly providerPool?: Layer.Layer<
+    import("../src/orchestration-v2/ProviderPoolAdmission.ts").ProviderPoolLeaseService
+  >;
   readonly worktreeSetup?: {
     readonly pending: ThreadWorktreeRestore["Service"]["pendingSetup"];
     readonly run: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
@@ -417,6 +420,7 @@ export function layerWithRegistry<Error>(
     WorktreeSetupTracker.layer,
   ).pipe(
     Layer.provideMerge(layerLeaves),
+    Layer.provide(options.providerPool ?? Layer.empty),
     Layer.provide(
       CheckpointStore.layer.pipe(
         Layer.provide(VcsDriverRegistry.layer),
