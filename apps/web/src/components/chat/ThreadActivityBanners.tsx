@@ -2,6 +2,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderGoal,
+  OrchestrationV2Subagent,
   OrchestrationV2ProviderSession,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -35,6 +36,7 @@ import { Fragment } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 import { tickLiveDuration } from "~/lib/tickTextContent";
 import { isMacPlatform } from "~/lib/utils";
+import { SubagentCommandCenter } from "./SubagentCommandCenter";
 import { BackgroundWorkDetailsPanel, BackgroundWorkDetailsTrigger } from "./BackgroundWorkDetails";
 import { UserExclamationIcon } from "../UserExclamationIcon";
 import { Button, InlineButton } from "../ui/button";
@@ -259,6 +261,7 @@ interface BackgroundWorkNowInput {
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
   readonly locale: string | undefined;
+  readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
   readonly stopDisabled: boolean;
   readonly stopping: boolean;
   readonly onStop: () => Promise<void>;
@@ -310,6 +313,7 @@ function backgroundWorkNowItem(
     .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
   const isCommand = (row: (typeof rows)[number]) => row.task.kind !== "subagent";
   const startedAtMs = only?.startedAtMs ?? null;
+  const hasSubagents = !forUser && input.tasks.some((task) => task.kind === "subagent");
   return {
     id: `${forUser ? "user-action" : "background-work"}:${input.threadId}`,
     icon: forUser ? (
@@ -336,7 +340,17 @@ function backgroundWorkNowItem(
     ) : (
       presentation.title
     ),
-    description: forUser ? (
+    body: hasSubagents ? (
+      <SubagentCommandCenter
+        environmentId={input.environmentId}
+        threadId={input.threadId}
+        tasks={input.tasks}
+        turnItems={input.turnItems}
+        subagents={input.subagents}
+        onOpenThread={onOpenThread}
+      />
+    ) : undefined,
+    description: hasSubagents ? undefined : forUser ? (
       compactBackgroundWorkLabels(rows, resolve).map((row, index) => (
         <Fragment key={row.taskId}>
           {index > 0 ? ", " : null}

@@ -5,7 +5,13 @@ import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { AgentElapsed } from "./AgentElapsed";
 import { projectedSubagentsToRuntime } from "@t3tools/client-runtime/state/subagentRuntime";
 import { use, type ReactNode } from "react";
-import { useThreadShell, useProject } from "../../state/entities";
+import { deriveLiveSubagentActivity } from "@t3tools/client-runtime/state/subagent-activity";
+import {
+  useThreadProjection,
+  useQuietThreadShell,
+  useThreadShell,
+  useProject,
+} from "../../state/entities";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
@@ -558,14 +564,44 @@ function SubagentTimelineLink(props: {
   const panel = threadId !== null || remoteOpener?.mode === "linked";
   const liveStatus = agent?.status ?? props.status;
   const status = props.event ? props.event.status : liveStatus;
-  const requests = use(TimelineRowCtx)?.subagentRequests;
-  const request = !props.event && threadId ? requests?.get(threadId) : undefined;
-  const attention = request === "approval" ? gt`Needs approval` : request ? gt`Needs input` : null;
-  const statusLabel = props.event?.label ?? attention ?? m(subagentStatusVisual(liveStatus).label);
+  const childRef =
+    threadId !== null && props.origin === "app_owned"
+      ? scopeThreadRef(props.parentRef.environmentId, threadId)
+      : null;
+  const childProjection = useThreadProjection(childRef)?.projection ?? null;
+  const childShell = useQuietThreadShell(childRef);
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
+  const liveActivity =
+    props.origin === "app_owned" && childRef !== null
+      ? deriveLiveSubagentActivity(
+          {
+            status: liveStatus,
+            progress,
+            result,
+            startedAt: agent?.startedAt ?? props.startedAt,
+            completedAt: agent?.completedAt ?? props.completedAt,
+            updatedAt: agent?.updatedAt,
+            childProjection,
+            childShell,
+          },
+          m,
+        )
+      : null;
+  const needsInput = liveActivity?.workerState === "needs_input";
+  const requests = use(TimelineRowCtx)?.subagentRequests;
+  const request = !props.event && threadId ? requests?.get(threadId) : undefined;
+  const attention =
+    request === "approval"
+      ? gt`Needs approval`
+      : request || (needsInput && !props.event)
+        ? gt`Needs input`
+        : null;
+  const statusLabel = props.event?.label ?? attention ?? m(subagentStatusVisual(liveStatus).label);
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
-  const rawDetail = settled ? result || progress : progress || result;
+  const rawDetail = settled
+    ? result || progress || liveActivity?.activity
+    : progress || liveActivity?.activity || result;
   const detail = subagentCardDetail(rawDetail || props.background?.prompt.slice(0, 500));
   const failed = status === "failed";
   const timing = {
@@ -583,7 +619,7 @@ function SubagentTimelineLink(props: {
       modelSelection={agent?.modelSelection}
       status={liveStatus}
       result={agent?.result ?? props.result}
-      progress={agent?.progress ?? props.progress}
+      progress={agent?.progress ?? props.progress ?? liveActivity?.activity ?? undefined}
     />
   );
   if (props.background) {

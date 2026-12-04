@@ -39,6 +39,7 @@ export interface ThreadNowItem {
   readonly description?: ReactNode;
   readonly actions?: ReactNode;
   readonly details?: ReactNode;
+  readonly body?: ReactNode;
 }
 
 /** Matches ThreadStatusLine, so every line at the end of the timeline reads as one family. */
@@ -141,7 +142,16 @@ export function ThreadNow({
   return (
     <>
       {attention ? <ThreadNowLine item={attention} announce /> : null}
-      {work ? <ThreadNowLine item={work} /> : null}
+      {work ? (
+        <>
+          <ThreadNowLine item={work} />
+          {work.body ? (
+            <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) px-1 pb-2">
+              {work.body}
+            </div>
+          ) : null}
+        </>
+      ) : null}
       {goal ? <ThreadNowLine item={goal} /> : null}
     </>
   );
