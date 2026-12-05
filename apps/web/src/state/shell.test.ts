@@ -204,3 +204,36 @@ it.each([undefined, "", "Server update required"])(
     }
   },
 );
+
+it("waits for primary discovery when there is no remembered project on desktop", () => {
+  vi.stubGlobal("window", { desktopBridge: { getLocalEnvironmentEnabled: () => true } });
+  const check = (
+    initialValues: NonNullable<Parameters<typeof AtomRegistry.make>[0]>["initialValues"],
+  ) => {
+    const registry = AtomRegistry.make({ initialValues });
+    try {
+      return registry.get(defaultProjectFallbackReadyAtom(null));
+    } finally {
+      registry.dispose();
+    }
+  };
+  try {
+    expect(check([[environmentCatalog.catalogValueAtom, catalogState([REMOTE])]])).toBe(false);
+    expect(
+      check([
+        [environmentCatalog.catalogValueAtom, catalogState([LOCAL, REMOTE])],
+        [environmentShell.statusAtom(LOCAL), "empty"],
+        [environmentCatalog.stateAtom(LOCAL), AsyncResult.success(AVAILABLE_CONNECTION_STATE)],
+      ]),
+    ).toBe(false);
+    expect(
+      check([
+        [environmentCatalog.catalogValueAtom, catalogState([LOCAL, REMOTE])],
+        [environmentShell.statusAtom(LOCAL), "live"],
+        [environmentCatalog.stateAtom(LOCAL), AsyncResult.success(AVAILABLE_CONNECTION_STATE)],
+      ]),
+    ).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
