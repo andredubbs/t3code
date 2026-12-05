@@ -223,6 +223,7 @@ const makeSweep = Effect.gen(function* () {
     let acted = false;
     for (const thread of candidates) {
       let command: OrchestrationV2Command | null = null;
+      let isFallbackDispatch = false;
       if (
         autoFallback &&
         thread.latestRunId &&
@@ -248,6 +249,8 @@ const makeSweep = Effect.gen(function* () {
           });
           if (command === null) {
             noFallbackRunIds.add(thread.latestRunId);
+          } else {
+            isFallbackDispatch = true;
           }
         }
       }
@@ -273,10 +276,18 @@ const makeSweep = Effect.gen(function* () {
         }
       }).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
-            threadId: thread.id,
-            cause,
-          }),
+          Effect.sync(() => {
+            if (isFallbackDispatch && thread.latestRunId) {
+              noFallbackRunIds.add(thread.latestRunId);
+            }
+          }).pipe(
+            Effect.andThen(
+              Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+                threadId: thread.id,
+                cause,
+              }),
+            ),
+          ),
         ),
       );
     }

@@ -516,3 +516,60 @@ it("releases as cancelled when Stop commits while admission is in flight", async
     },
   ]);
 });
+
+it("decodes nested live t3-limits-bridge acquire payloads and releases the lease on completion", async () => {
+  await using bridge = await fakeBridge((body) => ({
+    status: 200,
+    body: {
+      ok: true,
+      leaseId: `live-lease:${String(body.attemptId)}`,
+      lease: {
+        leaseId: `live-lease:${String(body.attemptId)}`,
+        bucket: `${String(body.exactTarget)}:gemini`,
+        seatId: String(body.exactTarget),
+        target: {
+          providerInstanceId: String(body.exactTarget),
+          model: "gemini-4-neon",
+          options: {},
+        },
+        acquiredAt: "2026-12-05T15:28:20.339Z",
+        expiresAt: "2026-12-05T15:43:20.339Z",
+      },
+    },
+  }));
+  const admission = await Effect.runPromise(
+    Effect.gen(function* () {
+      const pool = yield* ProviderPoolAdmission.ProviderPoolLeaseService;
+      const result = yield* pool.acquireAttemptLease({
+        attemptId: "attempt:nested-live-shape",
+        runId: "run:1",
+        threadId: "thread:1",
+        providerInstanceId: "antigravity-stunkcandy",
+        lane: "interactive",
+        explicitTarget: true,
+      });
+      yield* pool.releaseAttemptLease({
+        attemptId: "attempt:nested-live-shape",
+        outcome: "ok",
+      });
+      return result;
+    }).pipe(Effect.provide(bridge.layer())),
+  );
+  expect(admission).toEqual({
+    kind: "acquired",
+    lease: expect.objectContaining({
+      attemptId: "attempt:nested-live-shape",
+      leaseId: "live-lease:attempt:nested-live-shape",
+      bucket: "antigravity-stunkcandy:gemini",
+      seatId: "antigravity-stunkcandy",
+      target: "antigravity-stunkcandy",
+    }),
+  });
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: "live-lease:attempt:nested-live-shape",
+      attemptId: "attempt:nested-live-shape",
+      outcome: "ok",
+    },
+  ]);
+});
