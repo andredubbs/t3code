@@ -268,7 +268,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
 > & {
   /** Set when the latest run is a continuation the provider refused with no later reset. */
   readonly refusedContinuationOfRunId?: RunId;
-};
+} & Partial<Pick<OrchestrationV2AppThread, "projectId" | "modelSelection">>;
 
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
 
@@ -1082,6 +1082,7 @@ export interface ProjectionStoreV2Shape {
     readonly now: DateTime.Utc;
     readonly autoResume: boolean;
     readonly snooze: boolean;
+    readonly autoFallback?: boolean;
   }) => Effect.Effect<ReadonlyArray<LimitRecoveryRow>, ProjectionStoreV2Error>;
   /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
   readonly getLimitRecoveryWakeAt: (
@@ -7541,7 +7542,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
             item.payload_json AS failure_payload_json,
             json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') AS continuation_of_run_id,
-            CASE WHEN ${refusedContinuation}
+            CASE WHEN ${refusedContinuation} AND c3.run_id IS NULL
               THEN 1 + (c1.run_id IS NOT NULL) + (c2.run_id IS NOT NULL)
               ELSE 0
             END AS refusals,
@@ -7603,7 +7604,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ? sql`(julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
                   OR (json_extract(item.payload_json, '$.failure.resetAt') IS NULL
                       AND julianday(r.completed_at) > julianday(${DateTime.formatIso(options.now)}, '-7 days')))`
-                : sql`(${laterReset} OR (${refusedContinuation} AND c3.run_id IS NULL))
+                : sql`(
+              ${laterReset}
+              OR (${refusedContinuation} AND c3.run_id IS NULL)
+              OR (
+                ${booleanInt(options.autoFallback ?? false)}
+                AND json_extract(t.payload_json, '$.limitRecovery.runId') IS NOT r.run_id
+                AND json_extract(item.payload_json, '$.failure.resetAt') IS NULL
+              )
+            )
             AND t.archived_at IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed'
@@ -7636,6 +7645,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 )
                 AND (
                   ${booleanInt(options.autoResume)}
+                  OR ${booleanInt(options.autoFallback ?? false)}
                   OR (${booleanInt(options.snooze)} AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}))
                   -- A per-thread resume of the run a refused continuation retries carries over.
                   OR (
@@ -7678,6 +7688,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           candidates.push({
             id: thread.id,
             providerInstanceId: thread.providerInstanceId,
+            projectId: thread.projectId,
+            modelSelection: thread.modelSelection,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
             usageLimitResetAt:

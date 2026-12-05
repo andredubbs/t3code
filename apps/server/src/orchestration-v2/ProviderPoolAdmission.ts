@@ -5,6 +5,7 @@ import {
   ProviderOptionSelections,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -59,6 +60,37 @@ const decodeDenial = Schema.decodeUnknownOption(
 
 const decodeRecommendations = Schema.decodeUnknownOption(
   Schema.Struct({ recommendations: Schema.Array(Schema.Unknown) }),
+);
+const decodePoolStatus = Schema.decodeUnknownOption(
+  Schema.Struct({
+    buckets: Schema.Array(Schema.Unknown),
+  }),
+);
+const decodePoolBucket = Schema.decodeUnknownOption(
+  Schema.Struct({
+    id: Schema.String,
+    seat: Schema.String,
+    providerInstanceId: Schema.optional(Schema.NullOr(Schema.String)),
+    models: Schema.optional(Schema.Array(Schema.String)),
+    funding: Schema.optional(Schema.NullOr(Schema.String)),
+    chargeType: Schema.optional(Schema.NullOr(Schema.String)),
+    status: Schema.optional(Schema.NullOr(Schema.String)),
+    t3CooldownUntil: Schema.optional(Schema.NullOr(Schema.String)),
+    availability: Schema.optional(
+      Schema.Struct({
+        remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+        resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+        blockers: Schema.optional(
+          Schema.Array(
+            Schema.Struct({
+              gate: Schema.optional(Schema.NullOr(Schema.String)),
+              summary: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  }),
 );
 const decodeRecommendation = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -137,6 +169,12 @@ export class ProviderPoolLeaseService extends Context.Service<
       readonly lane: AcquireAttemptLease["lane"];
       readonly excludeInstanceIds?: ReadonlyArray<string>;
     }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
+    readonly getPoolStatus: () => Effect.Effect<ReadonlyArray<BridgePoolBucketStatus> | null>;
+    readonly reportUsageLimit: (request: {
+      readonly seatId: string;
+      readonly resetAt?: string | null;
+      readonly reason?: string;
+    }) => Effect.Effect<void>;
     readonly acquireAttemptLease: (
       request: AcquireAttemptLease,
     ) => Effect.Effect<AttemptLeaseAdmission>;
@@ -223,7 +261,11 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => undefined),
         );
 
-  const post = (key: string, endpoint: "acquire" | "release" | "recommend", body: object) =>
+  const post = (
+    key: string,
+    endpoint: "acquire" | "release" | "recommend" | "outcome",
+    body: object,
+  ) =>
     HttpClientRequest.post(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
     }).pipe(
@@ -231,6 +273,77 @@ const make = Effect.gen(function* () {
       http.execute,
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
     );
+
+  const get = (key: string, endpoint: "status") =>
+    HttpClientRequest.get(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    }).pipe(
+      http.execute,
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    );
+
+  const getPoolStatus = Effect.fn("ProviderPoolLeaseService.getPoolStatus")(
+    function* () {
+      const key = yield* readKey;
+      if (key === undefined) return null;
+      const response = yield* get(key, "status");
+      if (response.status !== 200) return null;
+      const parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
+      if (parsed === undefined) return null;
+      return parsed.buckets.flatMap((raw): ReadonlyArray<BridgePoolBucketStatus> => {
+        const bucket = Option.getOrUndefined(decodePoolBucket(raw));
+        if (bucket === undefined) return [];
+        return [
+          {
+            id: bucket.id,
+            seat: bucket.seat,
+            ...(bucket.providerInstanceId === undefined
+              ? {}
+              : { providerInstanceId: bucket.providerInstanceId }),
+            ...(bucket.models === undefined ? {} : { models: bucket.models }),
+            ...(bucket.funding === undefined ? {} : { funding: bucket.funding }),
+            ...(bucket.chargeType === undefined ? {} : { chargeType: bucket.chargeType }),
+            ...(bucket.status === undefined ? {} : { status: bucket.status }),
+            ...(bucket.t3CooldownUntil === undefined
+              ? {}
+              : { t3CooldownUntil: bucket.t3CooldownUntil }),
+            ...(bucket.availability?.remainingPercent === undefined
+              ? {}
+              : { remainingPercent: bucket.availability.remainingPercent }),
+            ...(bucket.availability?.resetAt === undefined
+              ? {}
+              : { resetAt: bucket.availability.resetAt }),
+            ...(bucket.availability?.blockers === undefined
+              ? {}
+              : { blockers: bucket.availability.blockers }),
+          },
+        ];
+      });
+    },
+    Effect.timeout("750 millis"),
+    Effect.orElseSucceed(() => null),
+  );
+
+  const reportUsageLimit = Effect.fn("ProviderPoolLeaseService.reportUsageLimit")(
+    function* (request: {
+      readonly seatId: string;
+      readonly resetAt?: string | null;
+      readonly reason?: string;
+    }) {
+      const key = yield* readKey;
+      if (key === undefined) return;
+      yield* post(key, "outcome", {
+        seatId: request.seatId,
+        outcome: "rate_limited",
+        statusCode: 429,
+        ...(request.resetAt ? { resetAt: request.resetAt } : {}),
+        ...(request.reason ? { reason: request.reason } : {}),
+      });
+    },
+    Effect.timeout("750 millis"),
+    Effect.asVoid,
+    Effect.orElseSucceed(() => undefined),
+  );
 
   const recommendProviderTarget = Effect.fn("ProviderPoolLeaseService.recommendProviderTarget")(
     function* (
@@ -428,6 +541,8 @@ const make = Effect.gen(function* () {
   yield* reconcileOrphanedLeases();
   return ProviderPoolLeaseService.of({
     recommendProviderTarget,
+    getPoolStatus,
+    reportUsageLimit,
     acquireAttemptLease,
     releaseAttemptLease: finalizeAttemptLease,
     reconcileOrphanedLeases,
