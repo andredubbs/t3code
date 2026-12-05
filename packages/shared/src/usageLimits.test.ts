@@ -26,6 +26,8 @@ import {
   paceRemainingPercent,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
+  resolveUsageLimitFallbackSelection,
+  type BridgePoolBucketStatus,
 } from "./usageLimits.ts";
 import { collectLimitNotices } from "./usageLimitsCopy.ts";
 
@@ -2082,5 +2084,275 @@ describe("ChatGPT sharing presentation", () => {
         auth: { status: "unauthenticated", subscriptionSharing: true },
       }),
     ).toBe(false);
+  });
+});
+
+describe("automatic usage-limit fallback selection", () => {
+  const agGmail = provider({
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "Gmail",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 100 }],
+    },
+  });
+  const agIcloud = provider({
+    instanceId: ProviderInstanceId.make("antigravity-icloud"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "iCloud",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 71 }],
+    },
+  });
+  const agStunkcandy = provider({
+    instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "stunkcandy",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 44 }],
+    },
+  });
+  const codexCornell = provider({
+    instanceId: ProviderInstanceId.make("codex-cornell"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex — cornell",
+    models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "primary", usedPercent: 100 }],
+    },
+  });
+  const codexGmail = provider({
+    instanceId: ProviderInstanceId.make("codex-gmail"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex — gmail",
+    models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "primary", usedPercent: 30 }],
+    },
+  });
+  const opencodePaid = provider({
+    instanceId: ProviderInstanceId.make("opencode"),
+    driver: ProviderDriverKind.make("opencode"),
+    models: [
+      {
+        slug: "openrouter/anthropic/claude-opus-5.5",
+        name: "OpenRouter Opus",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+  });
+
+  const providers = [agGmail, agIcloud, agStunkcandy, codexCornell, codexGmail, opencodePaid];
+  const enabledProviderInstances = {
+    [agGmail.instanceId]: { driver: agGmail.driver, enabled: true, config: {} },
+    [agIcloud.instanceId]: { driver: agIcloud.driver, enabled: true, config: {} },
+    [agStunkcandy.instanceId]: { driver: agStunkcandy.driver, enabled: true, config: {} },
+    [codexCornell.instanceId]: { driver: codexCornell.driver, enabled: true, config: {} },
+    [codexGmail.instanceId]: { driver: codexGmail.driver, enabled: true, config: {} },
+    [opencodePaid.instanceId]: { driver: opencodePaid.driver, enabled: true, config: {} },
+  };
+
+  it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options", () => {
+    const current = {
+      instanceId: agGmail.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    };
+    const resolved = resolveUsageLimitFallbackSelection({
+      current,
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      now,
+    });
+    expect(resolved?.tier).toBe("sibling");
+    expect(resolved?.selection).toEqual({
+      instanceId: agStunkcandy.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+  });
+
+  it("falls through to the configured cross-provider chain when all sibling seats are exhausted or excluded", () => {
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "codex-cornell",
+        seat: "codex-cornell",
+        providerInstanceId: "codex-cornell",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "codex-gmail",
+        seat: "codex-gmail",
+        providerInstanceId: "codex-gmail",
+        funding: "F2",
+        remainingPercent: 70,
+        blockers: [],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+          {
+            instanceId: codexGmail.instanceId,
+            model: "gpt-6.2-sol",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          },
+        ],
+      },
+      bridgeBuckets,
+      now,
+    });
+    expect(resolved?.tier).toBe("configured");
+    expect(resolved?.selection).toEqual({
+      instanceId: codexGmail.instanceId,
+      model: "gpt-6.2-sol",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+  });
+
+  it("never falls back to paid F3 bridge buckets or metered OpenRouter models", () => {
+    const paidOnlyBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "codex-gmail",
+        seat: "codex-gmail",
+        providerInstanceId: "codex-gmail",
+        funding: "F3",
+        chargeType: "metered",
+        remainingPercent: 100,
+        blockers: [],
+      },
+      {
+        id: "openrouter",
+        seat: "openrouter",
+        providerInstanceId: "opencode",
+        funding: "F3",
+        chargeType: "metered",
+        remainingPercent: 100,
+        blockers: [],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: opencodePaid.instanceId, model: "openrouter/anthropic/claude-opus-5.5" },
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+        ],
+      },
+      bridgeBuckets: paidOnlyBuckets,
+      now,
+    });
+    expect(resolved).toBeNull();
+  });
+
+  it("uses sibling seats and ordered fallback chains for new threads when default is exhausted", () => {
+    const resolved = resolveNewThreadModelSelection({
+      defaultSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      fallbackSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      providers: [
+        codexCornell,
+        { ...codexGmail, usageLimits: codexCornell.usageLimits },
+        agStunkcandy,
+        agIcloud,
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+          {
+            instanceId: agStunkcandy.instanceId,
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+        ],
+      },
+      now,
+    });
+    expect(resolved.selection).toEqual({
+      instanceId: agStunkcandy.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+    expect(resolved.fallback?.provider.instanceId).toBe(codexCornell.instanceId);
   });
 });

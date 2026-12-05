@@ -1,19 +1,36 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type ServerProvider,
+  type ServerSettings as ServerSettingsShape,
+} from "@t3tools/contracts";
+import {
+  type BridgePoolBucketStatus,
+  resolveUsageLimitFallbackSelection,
+} from "@t3tools/shared/usageLimits";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { routineSpan } from "@t3tools/shared/observability";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
+export const MAX_AUTO_FALLBACK_AGE_MS = 15 * 60 * 1000;
+export const MAX_AUTO_FALLBACK_HOPS = 4;
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -79,6 +96,122 @@ export function limitRecoveryCommand(
   };
 }
 
+function failoverChainState(
+  latestRunId: NonNullable<ProjectionStore.ProjectionLimitRecoveryCandidate["latestRunId"]>,
+  runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
+  >,
+) {
+  const byId = new Map(runs.map((run) => [run.id, run]));
+  const excludedInstanceIds = new Set<string>();
+  const visited = new Set<string>();
+  let hops = 0;
+  let cursor = byId.get(latestRunId);
+  while (cursor !== undefined && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    excludedInstanceIds.add(cursor.providerInstanceId);
+    if (cursor.manualContinuationOfRunId === undefined) break;
+    hops += 1;
+    cursor = byId.get(cursor.manualContinuationOfRunId);
+  }
+  return { excludedInstanceIds, hops };
+}
+
+function providerLabel(
+  providers: readonly ServerProvider[],
+  instanceId: string,
+): string {
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  return provider?.displayName?.trim() || instanceId;
+}
+
+export function limitFallbackCommand(input: {
+  readonly thread: ProjectionStore.ProjectionLimitRecoveryCandidate;
+  readonly nowMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly settings: ServerSettingsShape;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+  readonly runs?: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
+  >;
+}): OrchestrationV2Command | null {
+  const { thread, nowMs, providers, settings } = input;
+  if (
+    !settings.autoFallbackLimitedThreads ||
+    thread.status !== "failed" ||
+    thread.lastErrorClass !== "usage_limit" ||
+    !thread.latestRunId ||
+    !thread.modelSelection ||
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    thread.pendingRuntimeRequest !== null
+  ) {
+    return null;
+  }
+  if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
+    return null;
+  }
+  // Never override an already-armed or explicitly cancelled limit recovery for this run.
+  if (thread.limitRecovery?.runId === thread.latestRunId) {
+    return null;
+  }
+  // Only auto-fallback fresh failures so a server restart cannot ambush old failed threads.
+  const failedAtMs = DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
+  if (nowMs - failedAtMs > MAX_AUTO_FALLBACK_AGE_MS) {
+    return null;
+  }
+  if (thread.usageLimitResetAt != null) {
+    const resetMs = Date.parse(thread.usageLimitResetAt);
+    if (Number.isFinite(resetMs) && resetMs <= failedAtMs) {
+      return null;
+    }
+  }
+
+  const chain = failoverChainState(thread.latestRunId, input.runs ?? []);
+  if (chain.hops >= MAX_AUTO_FALLBACK_HOPS) {
+    return null;
+  }
+  chain.excludedInstanceIds.add(thread.modelSelection.instanceId);
+
+  const fallback = resolveUsageLimitFallbackSelection({
+    current: thread.modelSelection,
+    providers,
+    settings,
+    fallbackSelection: settings.fallbackModelSelection,
+    projectId: thread.projectId ?? null,
+    now: nowMs,
+    excludedInstanceIds: chain.excludedInstanceIds,
+    ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
+    allowSiblingSeats: true,
+    allowBridgeDiscovery: true,
+  });
+  if (fallback === null) {
+    return null;
+  }
+
+  const identity = `${thread.id}:${thread.latestRunId}:${fallback.selection.instanceId}`;
+  const sourceLabel = providerLabel(providers, thread.modelSelection.instanceId);
+  const targetLabel = providerLabel(providers, fallback.selection.instanceId);
+  return {
+    type: "message.dispatch",
+    commandId: CommandId.make(`limit-fallback:${identity}`),
+    messageId: MessageId.make(`limit-fallback:${identity}`),
+    threadId: thread.id,
+    manualContinuationOfRunId: thread.latestRunId,
+    modelSelection: fallback.selection,
+    text: "",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "agent",
+    creationSource: "server",
+    notification: {
+      source: { kind: "system" },
+      outcome: "updated",
+      summary: `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
+    },
+  };
+}
+
 // Events that can make a thread a candidate or change its command; streaming items cannot.
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
@@ -93,32 +226,108 @@ const makeSweep = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const providerRegistry = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+  );
+  const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
   const due = DueHint.make();
+  // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
+  const noFallbackRunIds = new Set<string>();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
     ),
   );
-  yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  yield* forkParked(
+    Stream.runForEach(settings.streamChanges, () =>
+      Effect.sync(() => noFallbackRunIds.clear()).pipe(Effect.andThen(due.invalidate)),
+    ),
+  );
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
+    const autoFallback = preferences.autoFallbackLimitedThreads === true;
     const candidates = yield* projections.getLimitRecoveryCandidates({
       now,
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
+      ...(autoFallback ? { autoFallback: true } : {}),
     });
+    let providersCache: readonly ServerProvider[] | undefined;
+    let bridgeBucketsCache: readonly BridgePoolBucketStatus[] | null | undefined;
+    const loadProviders = () =>
+      providersCache !== undefined
+        ? Effect.succeed(providersCache)
+        : providerRegistry === undefined
+          ? Effect.succeed<readonly ServerProvider[]>([])
+          : providerRegistry.getProviders.pipe(
+              Effect.tap((loaded) =>
+                Effect.sync(() => {
+                  providersCache = loaded;
+                }),
+              ),
+              Effect.orElseSucceed(() => [] as readonly ServerProvider[]),
+            );
+    const loadBridgeBuckets = () =>
+      bridgeBucketsCache !== undefined
+        ? Effect.succeed(bridgeBucketsCache)
+        : pool === undefined
+          ? Effect.succeed<readonly BridgePoolBucketStatus[] | null>(null)
+          : pool.getPoolStatus().pipe(
+              Effect.tap((loaded) =>
+                Effect.sync(() => {
+                  bridgeBucketsCache = loaded;
+                }),
+              ),
+            );
+
     let acted = false;
     for (const thread of candidates) {
-      const command = limitRecoveryCommand(
-        thread,
-        preferences.autoResumeLimitedThreads,
-        nowMs,
-        preferences.snoozeLimitedThreads,
-      );
+      let command: OrchestrationV2Command | null = null;
+      if (
+        autoFallback &&
+        thread.latestRunId &&
+        thread.modelSelection &&
+        thread.limitRecovery?.runId !== thread.latestRunId &&
+        !noFallbackRunIds.has(thread.latestRunId)
+      ) {
+        const providers = yield* loadProviders();
+        if (providers.length > 0) {
+          if (pool !== undefined) {
+            yield* pool.reportUsageLimit({
+              seatId: thread.modelSelection.instanceId,
+              resetAt: thread.usageLimitResetAt,
+              reason: "usage_limit",
+            });
+          }
+          const bridgeBuckets = yield* loadBridgeBuckets();
+          const recoveryProjection = yield* projections
+            .getRuntimeRecoveryProjection(thread.id)
+            .pipe(Effect.orElseSucceed(() => null));
+          command = limitFallbackCommand({
+            thread,
+            nowMs,
+            providers,
+            settings: preferences,
+            ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
+            ...(recoveryProjection === null ? {} : { runs: recoveryProjection.runs }),
+          });
+          if (command === null) {
+            noFallbackRunIds.add(thread.latestRunId);
+          }
+        }
+      }
+      if (command === null) {
+        command = limitRecoveryCommand(
+          thread,
+          preferences.autoResumeLimitedThreads,
+          nowMs,
+          preferences.snoozeLimitedThreads,
+        );
+      }
       if (command === null) continue;
       acted = true;
       yield* Effect.gen(function* () {

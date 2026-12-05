@@ -32,6 +32,7 @@ import * as Repositories from "../../../sourceControl/SourceControlRepositorySer
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { ProviderPoolLeaseService } from "../../../orchestration-v2/ProviderPoolAdmission.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
@@ -442,6 +443,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // project's effective defaults, as the composer does. Its mode stays
         // within the ceiling it was approved with.
         const projectDefaults = caller === undefined ? projectSettings : undefined;
+        const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
+        const bridgeBuckets =
+          projectDefaults && pool ? yield* pool.getPoolStatus() : null;
         const modelSelection =
           launchedModel ??
           validatedModelSelection ??
@@ -456,6 +460,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 settings: projectDefaults,
                 projectId,
                 now: DateTime.toEpochMillis(yield* DateTime.now),
+                ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
               }).selection
             : null) ??
           undefined;

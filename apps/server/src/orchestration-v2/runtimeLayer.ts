@@ -462,6 +462,7 @@ export const layerProduction = Layer.mergeAll(
         ProjectionStore.layer,
         layerThreadManagementProvided,
         layerOrchestratorProvided,
+        ProviderPoolAdmission.layer,
       ),
     ),
   ),
