@@ -263,11 +263,10 @@ describe("limitFallbackCommand automatic failover", () => {
     assert.isNull(limitFallbackCommand({ thread: cancelled, nowMs, providers, settings }));
   });
 
-  it.effect("worker sweep reports cooldown to bridge and dispatches automatic fallback", () =>
+  it.effect("worker sweep dispatches automatic fallback to a seat the pool has open", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
       const dispatched = yield* Queue.unbounded<OrchestrationV2Command>();
-      const reportedLimits: Array<{ seatId: string; resetAt?: string | null }> = [];
       const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
         ...failedThread(5_000, -48 * HOUR_MS),
         modelSelection: {
@@ -319,10 +318,6 @@ describe("limitFallbackCommand automatic failover", () => {
                     blockers: [],
                   },
                 ]),
-              reportUsageLimit: (req) =>
-                Effect.sync(() => {
-                  reportedLimits.push({ seatId: req.seatId, resetAt: req.resetAt });
-                }),
             }),
           ),
         ),
@@ -337,8 +332,6 @@ describe("limitFallbackCommand automatic failover", () => {
           );
           assert.equal(cmd.manualContinuationOfRunId, candidate.latestRunId);
         }
-        assert.equal(reportedLimits.length, 1);
-        assert.equal(reportedLimits[0]?.seatId, "antigravity");
       }).pipe(Effect.provide(layer));
     }),
   );

@@ -296,13 +296,8 @@ const makeSweep = Effect.gen(function* () {
       ) {
         const providers = yield* loadProviders();
         if (providers.length > 0) {
-          if (pool !== undefined) {
-            yield* pool.reportUsageLimit({
-              seatId: thread.modelSelection.instanceId,
-              resetAt: thread.usageLimitResetAt,
-              reason: "usage_limit",
-            });
-          }
+          // A provider limit reaches the pool when its lease is released. Reporting one here
+          // would also count the pool's own refusals and keep a healthy seat cooling down.
           const bridgeBuckets = yield* loadBridgeBuckets();
           const recoveryProjection = yield* projections
             .getRuntimeRecoveryProjection(thread.id)

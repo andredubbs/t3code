@@ -170,11 +170,6 @@ export class ProviderPoolLeaseService extends Context.Service<
       readonly excludeInstanceIds?: ReadonlyArray<string>;
     }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
     readonly getPoolStatus: () => Effect.Effect<ReadonlyArray<BridgePoolBucketStatus> | null>;
-    readonly reportUsageLimit: (request: {
-      readonly seatId: string;
-      readonly resetAt?: string | null;
-      readonly reason?: string;
-    }) => Effect.Effect<void>;
     readonly acquireAttemptLease: (
       request: AcquireAttemptLease,
     ) => Effect.Effect<AttemptLeaseAdmission>;
@@ -263,7 +258,7 @@ const make = Effect.gen(function* () {
 
   const post = (
     key: string,
-    endpoint: "acquire" | "release" | "recommend" | "outcome",
+    endpoint: "acquire" | "release" | "recommend",
     body: object,
   ) =>
     HttpClientRequest.post(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
@@ -322,27 +317,6 @@ const make = Effect.gen(function* () {
     },
     Effect.timeout("750 millis"),
     Effect.orElseSucceed(() => null),
-  );
-
-  const reportUsageLimit = Effect.fn("ProviderPoolLeaseService.reportUsageLimit")(
-    function* (request: {
-      readonly seatId: string;
-      readonly resetAt?: string | null;
-      readonly reason?: string;
-    }) {
-      const key = yield* readKey;
-      if (key === undefined) return;
-      yield* post(key, "outcome", {
-        seatId: request.seatId,
-        outcome: "rate_limited",
-        statusCode: 429,
-        ...(request.resetAt ? { resetAt: request.resetAt } : {}),
-        ...(request.reason ? { reason: request.reason } : {}),
-      });
-    },
-    Effect.timeout("750 millis"),
-    Effect.asVoid,
-    Effect.orElseSucceed(() => undefined),
   );
 
   const recommendProviderTarget = Effect.fn("ProviderPoolLeaseService.recommendProviderTarget")(
@@ -542,7 +516,6 @@ const make = Effect.gen(function* () {
   return ProviderPoolLeaseService.of({
     recommendProviderTarget,
     getPoolStatus,
-    reportUsageLimit,
     acquireAttemptLease,
     releaseAttemptLease: finalizeAttemptLease,
     reconcileOrphanedLeases,
