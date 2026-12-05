@@ -573,3 +573,33 @@ it("decodes nested live t3-limits-bridge acquire payloads and releases the lease
     },
   ]);
 });
+
+it("classifies bridge concurrency_saturated 503 denials distinctly from usage limits", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      rejected: [
+        {
+          bucket: "antigravity-stunkcandy:gemini",
+          gate: "G8",
+          summary: "concurrency_saturated",
+          evidence: { active: 40, max: 40 },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "concurrency_saturated",
+    message: "This account is temporarily at its concurrent turn limit (40/40). Retry in a moment.",
+    resetAt: null,
+  });
+});

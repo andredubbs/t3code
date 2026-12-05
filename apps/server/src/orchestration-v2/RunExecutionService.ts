@@ -2874,7 +2874,12 @@ export const layer: Layer.Layer<
                     message: denial.message,
                     code: denial.reason,
                     resetAt: denial.resetAt,
-                    class: "usage_limit",
+                    class:
+                      denial.reason === "concurrency_saturated" ||
+                      denial.reason === "exact_target_mismatch"
+                        ? "provider_error"
+                        : "usage_limit",
+                    ...(denial.reason === "concurrency_saturated" ? { retryable: true } : {}),
                   });
             const logFailure =
               denial === undefined
