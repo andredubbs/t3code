@@ -71,11 +71,25 @@ const decodeRawLeaseId = Schema.decodeUnknownOption(
     ),
   }),
 );
+const BridgeDenialRejection = Schema.Struct({
+  gate: Schema.optional(Schema.NullOr(Schema.String)),
+  summary: Schema.optional(Schema.NullOr(Schema.String)),
+  reason: Schema.optional(Schema.NullOr(Schema.String)),
+  evidence: Schema.optional(
+    Schema.Struct({
+      active: Schema.optional(Schema.NullOr(Schema.Number)),
+      max: Schema.optional(Schema.NullOr(Schema.Number)),
+      until: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+    }),
+  ),
+});
 const decodeDenial = Schema.decodeUnknownOption(
   Schema.Struct({
     reason: Schema.optional(Schema.String),
     message: Schema.optional(Schema.String),
     resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+    rejected: Schema.optional(Schema.Array(BridgeDenialRejection)),
+    rejectedAlternatives: Schema.optional(Schema.Array(BridgeDenialRejection)),
   }),
 );
 
@@ -424,11 +438,39 @@ const make = Effect.gen(function* () {
     const body = response._tag === "Success" ? response.success : undefined;
     if (status === 503) {
       const denial = Option.getOrUndefined(decodeDenial(body));
+      const rejections = denial?.rejected ?? denial?.rejectedAlternatives ?? [];
+      const concurrencyRejection = rejections.find(
+        (entry) =>
+          entry.summary === "concurrency_saturated" || entry.reason === "concurrency_saturated",
+      );
+      if (concurrencyRejection !== undefined) {
+        const activeCount = concurrencyRejection.evidence?.active;
+        const maxCount = concurrencyRejection.evidence?.max;
+        const slots =
+          typeof activeCount === "number" && typeof maxCount === "number"
+            ? ` (${activeCount}/${maxCount})`
+            : "";
+        return {
+          kind: "denied",
+          reason: "concurrency_saturated",
+          message:
+            denial?.message ??
+            `This account is temporarily at its concurrent turn limit${slots}. Retry in a moment.`,
+          resetAt: null,
+        };
+      }
+      const cooldownUntil = rejections.find((entry) => entry.evidence?.until != null)?.evidence
+        ?.until;
+      const derivedResetAt =
+        denial?.resetAt ??
+        (cooldownUntil !== undefined && cooldownUntil !== null
+          ? isoTime(cooldownUntil, Date.now())
+          : null);
       return {
         kind: "denied",
         reason: denial?.reason ?? "pool_unavailable",
         message: denial?.message ?? "The provider pool has no eligible capacity for this turn.",
-        resetAt: denial?.resetAt ?? null,
+        resetAt: derivedResetAt,
       };
     }
     if (response._tag === "Failure") {
