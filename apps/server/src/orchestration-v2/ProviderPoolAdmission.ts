@@ -37,17 +37,38 @@ type PersistedAttemptLease = typeof PersistedAttemptLease.Type;
 const LeaseState = Schema.fromJsonString(Schema.Array(PersistedAttemptLease));
 const decodeState = Schema.decodeUnknownOption(LeaseState);
 const encodeState = Schema.encodeEffect(LeaseState);
+const BridgeLeaseTarget = Schema.Union([
+  Schema.String,
+  Schema.Struct({
+    providerInstanceId: Schema.optional(Schema.String),
+  }),
+]);
 const decodeAcquisition = Schema.decodeUnknownOption(
   Schema.Struct({
-    bucket: Schema.String,
-    seatId: Schema.String,
-    target: Schema.String,
+    bucket: Schema.optional(Schema.String),
+    seatId: Schema.optional(Schema.String),
+    target: Schema.optional(BridgeLeaseTarget),
+    leaseId: Schema.optional(Schema.String),
     lease: Schema.Struct({
       id: Schema.optional(Schema.String),
       leaseId: Schema.optional(Schema.String),
+      bucket: Schema.optional(Schema.String),
+      seatId: Schema.optional(Schema.String),
+      target: Schema.optional(BridgeLeaseTarget),
       acquiredAt: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
       expiresAt: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
     }),
+  }),
+);
+const decodeRawLeaseId = Schema.decodeUnknownOption(
+  Schema.Struct({
+    leaseId: Schema.optional(Schema.String),
+    lease: Schema.optional(
+      Schema.Struct({
+        id: Schema.optional(Schema.String),
+        leaseId: Schema.optional(Schema.String),
+      }),
+    ),
   }),
 );
 const decodeDenial = Schema.decodeUnknownOption(
@@ -315,7 +336,7 @@ const make = Effect.gen(function* () {
         ];
       });
     },
-    Effect.timeout("750 millis"),
+    Effect.timeout("1500 millis"),
     Effect.orElseSucceed(() => null),
   );
 
@@ -419,17 +440,38 @@ const make = Effect.gen(function* () {
     if (status === undefined) return { kind: "bypassed", reason: "bridge_key_unavailable" };
     if (status !== 200) return { kind: "bypassed", reason: "bridge_http_error" };
     const result = Option.getOrUndefined(decodeAcquisition(body));
-    const leaseId = result?.lease.id ?? result?.lease.leaseId;
-    if (result === undefined || !leaseId)
+    const leaseId = result?.lease.id ?? result?.lease.leaseId ?? result?.leaseId;
+    const bucket = result?.bucket ?? result?.lease.bucket;
+    const seatId = result?.seatId ?? result?.lease.seatId;
+    const rawTarget = result?.target ?? result?.lease.target;
+    const target =
+      typeof rawTarget === "string"
+        ? rawTarget
+        : (rawTarget?.providerInstanceId ?? seatId);
+    if (result === undefined || !leaseId || !bucket || !seatId || !target) {
+      // Never leak an acquired bridge lease if the response schema mismatches.
+      const leaked = Option.getOrUndefined(decodeRawLeaseId(body));
+      const leakedLeaseId = leaked?.lease?.id ?? leaked?.lease?.leaseId ?? leaked?.leaseId;
+      if (leakedLeaseId) {
+        const key = yield* readKey;
+        if (key !== undefined) {
+          yield* post(key, "release", {
+            leaseId: leakedLeaseId,
+            attemptId: request.attemptId,
+            outcome: "cancelled",
+          }).pipe(Effect.timeout("750 millis"), Effect.ignore);
+        }
+      }
       return { kind: "bypassed", reason: "bridge_invalid_lease" };
+    }
 
     const nowMs = request.nowMs ?? (yield* Clock.currentTimeMillis);
     const lease = {
       attemptId: request.attemptId,
       leaseId,
-      bucket: result.bucket,
-      seatId: result.seatId,
-      target: result.target,
+      bucket,
+      seatId,
+      target,
       runId: request.runId,
       threadId: request.threadId,
       acquiredAt: isoTime(result.lease.acquiredAt, nowMs),
