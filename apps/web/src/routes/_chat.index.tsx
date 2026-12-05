@@ -16,7 +16,12 @@ import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { pickHomeProject } from "../homeDraft";
 import { useDeadlinePassed } from "../hooks/useDeadline";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import {
+  LAST_USED_PROJECT_STORAGE_KEY,
+  lastUsedProjectKeySchema,
+  useNewThreadHandler,
+} from "../hooks/useHandleNewThread";
+import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
   readProject,
   useAllEnvironmentShellsBootstrapped,
@@ -49,8 +54,14 @@ function IndexDraftLanding() {
   const threads = useVisibleThreadShells();
   const bootstrapped = useAllEnvironmentShellsBootstrapped();
   const primary = usePrimaryEnvironment();
-  const primaryHasSnapshot = useEnvironmentShellHasSnapshot(primary?.environmentId ?? null);
+  const primaryEnvironmentId = primary?.environmentId ?? null;
   const connected = useConnectedEnvironmentIds();
+  const primaryHasSnapshot = useEnvironmentShellHasSnapshot(primaryEnvironmentId);
+  const [lastUsedProjectKey] = useLocalStorage(
+    LAST_USED_PROJECT_STORAGE_KEY,
+    null,
+    lastUsedProjectKeySchema,
+  );
   const handleNewThread = useNewThreadHandler();
   const router = useRouter();
   // Read at effect time; this page can stay mounted while the router is already navigating away.
@@ -70,13 +81,16 @@ function IndexDraftLanding() {
     expectsPrimaryEnvironment();
   const timedOut = useDeadlinePassed(waitingForPrimary ? deadline : null);
 
-  const homeProject = pickHomeProject({
+  const mostRecentProject = pickHomeProject({
     projects,
     threads,
     connectedEnvironmentIds: connected,
     primary,
+    expectsPrimary: expectsPrimaryEnvironment() && !timedOut && (starting || phase === "connected"),
+    primaryHasSnapshot,
+    bootstrapped: bootstrapped || timedOut,
+    lastUsedProjectKey,
   });
-  const mostRecentProject = waitingForPrimary && !timedOut ? null : homeProject;
   const attempt = startState.retryRequest;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts a draft thread in the most recent project and navigates to it while still on the index

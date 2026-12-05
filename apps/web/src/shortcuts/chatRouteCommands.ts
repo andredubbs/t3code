@@ -103,6 +103,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         lastUsedProjectKey,
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
         selectProjectGroupingSettings(getClientSettings()),
+        appAtomRegistry.get(primaryEnvironmentIdAtom),
       ),
       handleNewThread: (ref: ScopedProjectRef) => handleNewThread(readNewThreadProjectRef(ref)),
     };
