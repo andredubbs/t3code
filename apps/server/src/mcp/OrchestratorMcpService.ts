@@ -68,6 +68,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -92,6 +93,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderPoolAdmission from "../orchestration-v2/ProviderPoolAdmission.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
@@ -140,6 +142,7 @@ import {
   resolveRuntimeMode,
   runtimeModeRank,
   taskPrompt,
+  withoutAgentModePicks,
 } from "./delegatedTaskModes.ts";
 import {
   assertTargetWithinLimits,
@@ -431,6 +434,11 @@ const advertisedModel = (provider: ServerProvider, model: string) =>
   provider.models.find((candidate) =>
     candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
   );
+
+const hasPinnedTarget = (target: OrchestratorMcpTarget | undefined) =>
+  target?.providerInstanceId !== undefined ||
+  target?.driverKind !== undefined ||
+  target?.model !== undefined;
 
 /** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
 function antigravitySuffixedModel(provider: ServerProvider, model: string) {
@@ -1464,6 +1472,7 @@ const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const pool = yield* ProviderPoolAdmission.ProviderPoolLeaseService;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
@@ -1784,8 +1793,11 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(threadManagementFailure));
 
   const resolveTargetRechecking = (
-    input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined },
+    input: Parameters<typeof resolveTarget>[0] & {
+      readonly cwd: string | undefined;
+    },
   ) => {
+    const { delegation: _delegation, ...targetInput } = input;
     const instanceId =
       input.target?.providerInstanceId ??
       (input.target?.driverKind === undefined
@@ -1807,7 +1819,10 @@ const make = Effect.gen(function* () {
                 .pipe(Effect.andThen(scanWorkspace(instanceId, input.cwd)))
           ).pipe(
             Effect.flatMap((providers) =>
-              resolveTarget({ ...input, providers: withWorkspaceModels(providers, input.cwd) }),
+              resolveTarget({
+                ...targetInput,
+                providers: withWorkspaceModels(providers, input.cwd),
+              }),
             ),
           ),
       ),
@@ -1818,6 +1833,7 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly delegation?: Pick<OrchestratorMcpDelegateTaskInput, "role" | "runtimeMode">;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
@@ -1826,6 +1842,65 @@ const make = Effect.gen(function* () {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+    if (input.delegation !== undefined && !hasPinnedTarget(input.target)) {
+      const recommendations = yield* pool.recommendProviderTarget({
+        role: input.delegation.role ?? "general",
+        lane: "batch",
+      });
+      for (const recommendation of recommendations ?? []) {
+        const provider = input.providers.find(
+          (candidate) => candidate.instanceId === recommendation.providerInstanceId,
+        );
+        if (
+          provider === undefined ||
+          providerConstraints(provider, orchestrationCapableInstanceIds.has(provider.instanceId))
+            .length > 0
+        )
+          continue;
+        const advertised = advertisedModel(provider, recommendation.model);
+        if (advertised === undefined) continue;
+        const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
+          projectId: input.parent.thread.projectId,
+          instanceId: provider.instanceId,
+        });
+        if (!enabled) continue;
+
+        const descriptors = advertised.capabilities?.optionDescriptors ?? [];
+        const recommendedOptions =
+          withoutAgentModePicks(recommendation.options, descriptors)?.filter(
+            (selection) => invalidOptionSelections([selection], descriptors).length === 0,
+          ) ?? [];
+        const callerOptions = input.target?.options;
+        const options =
+          callerOptions?.length === 0
+            ? callerOptions
+            : [
+                ...recommendedOptions.filter(
+                  (option) => !callerOptions?.some((callerOption) => callerOption.id === option.id),
+                ),
+                ...(callerOptions ?? []),
+              ];
+        const resolved = yield* resolveTarget({
+          parent: input.parent,
+          providers: input.providers,
+          target: {
+            providerInstanceId: provider.instanceId,
+            model: advertised.slug,
+            ...(options.length === 0 && callerOptions === undefined ? {} : { options }),
+          },
+        }).pipe(
+          Effect.tap((target) =>
+            resolveRuntimeMode(
+              input.parent.thread.runtimeMode,
+              input.delegation?.runtimeMode,
+              target,
+            ),
+          ),
+          Effect.option,
+        );
+        if (Option.isSome(resolved)) return resolved.value;
+      }
+    }
     let instanceId = requestedInstanceId;
 
     if (instanceId === undefined && requestedDriver !== undefined) {
@@ -3126,14 +3201,24 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const target = yield* resolveTargetRechecking({
-        parent,
-        target: input.target,
-        providers,
-        cwd: yield* parentWorkspaceCwd(parent),
-        skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-        skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-      });
+      const committedChild =
+        isRetryOfAcceptedDelegation && !hasPinnedTarget(input.target)
+          ? yield* threadManagement
+              .getThreadShell(IdAllocator.derive.delegatedTaskThread({ commandId }))
+              .pipe(Effect.mapError(threadManagementFailure))
+          : null;
+      const target: ResolvedTarget =
+        committedChild === null
+          ? yield* resolveTargetRechecking({
+              parent,
+              target: input.target,
+              providers,
+              cwd: yield* parentWorkspaceCwd(parent),
+              ...(isRetryOfAcceptedDelegation ? {} : { delegation: input }),
+              skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+              skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+            })
+          : { modelSelection: committedChild.modelSelection, supportedRuntimeModes: undefined };
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -4192,4 +4277,4 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
-> = Layer.effect(OrchestratorMcpService, make);
+> = Layer.effect(OrchestratorMcpService, make).pipe(Layer.provide(ProviderPoolAdmission.layer));

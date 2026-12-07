@@ -2956,6 +2956,7 @@ export const layerWithOptions = (
                             providerThreadId: input.providerThread.id,
                             runId: input.runId,
                             cause: "The provider session was released while the turn started.",
+                            refusedBeforePrompt: true,
                           }),
                         ),
                   ),

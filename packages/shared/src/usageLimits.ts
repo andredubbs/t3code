@@ -78,26 +78,457 @@ export function exhaustedUsageWindow(
   }
 }
 
+export interface BridgePoolBucketStatus {
+  readonly id: string;
+  readonly seat: string;
+  readonly providerInstanceId?: string | null | undefined;
+  readonly models?: readonly string[] | undefined;
+  readonly funding?: string | null | undefined;
+  readonly chargeType?: string | null | undefined;
+  readonly status?: string | null | undefined;
+  readonly t3CooldownUntil?: string | null | undefined;
+  readonly remainingPercent?: number | null | undefined;
+  readonly resetAt?: string | null | undefined;
+  readonly blockers?:
+    | readonly {
+        readonly gate?: string | null | undefined;
+        readonly summary?: string | null | undefined;
+      }[]
+    | undefined;
+}
+
+export type UsageLimitFallbackTier = "sibling" | "configured" | "bridge";
+
+export interface UsageLimitFallbackResolution {
+  readonly selection: ModelSelection;
+  readonly tier: UsageLimitFallbackTier;
+  readonly provider: ServerProvider;
+}
+
+const SUBSCRIPTION_FALLBACK_DRIVERS = new Set<string>([
+  "antigravity",
+  "codex",
+  "claudeAgent",
+  "muse",
+]);
+
+const NON_PAID_FUNDING_TIERS = new Set<string>(["F0", "F1", "F2"]);
+
+function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
+  if (bucket.funding === "F3") return true;
+  if (
+    bucket.chargeType != null &&
+    /metered|payg|api_credit|usage_based/i.test(bucket.chargeType)
+  ) {
+    return true;
+  }
+  return (bucket.blockers ?? []).some((blocker) => blocker.gate === "G3");
+}
+
+function isBridgeBucketUnavailable(bucket: BridgePoolBucketStatus, now: number): boolean {
+  if (isPaidBridgeBucket(bucket)) return true;
+  if ((bucket.blockers?.length ?? 0) > 0) return true;
+  if (bucket.status != null && bucket.status !== "available") return true;
+  if (bucket.t3CooldownUntil != null) {
+    const untilMs = Date.parse(bucket.t3CooldownUntil);
+    if (Number.isFinite(untilMs) && untilMs > now) return true;
+  }
+  if (
+    bucket.remainingPercent !== undefined &&
+    bucket.remainingPercent !== null &&
+    Number.isFinite(bucket.remainingPercent) &&
+    bucket.remainingPercent <= 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isMeteredModelForProvider(provider: ServerProvider, model: string): boolean {
+  if (provider.driver === "opencode") {
+    return model.startsWith("openrouter/") || model.startsWith("google/");
+  }
+  return false;
+}
+
+export function findMatchingBridgeBucket(
+  bridgeBuckets: readonly BridgePoolBucketStatus[] | undefined,
+  provider: ServerProvider,
+  model: string,
+): BridgePoolBucketStatus | undefined {
+  if (!bridgeBuckets || bridgeBuckets.length === 0) return undefined;
+  const matching = bridgeBuckets.filter(
+    (bucket) =>
+      bucket.providerInstanceId === provider.instanceId || bucket.seat === provider.instanceId,
+  );
+  if (matching.length === 0) return undefined;
+  if (matching.length === 1) return matching[0];
+  const exact = matching.find((bucket) => bucket.models?.includes(model));
+  if (exact) return exact;
+  switch (provider.driver) {
+    case "antigravity": {
+      const isGemini = /^gemini-/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isGemini ? bucket.id.endsWith(":gemini") : bucket.id.endsWith(":3p"),
+        ) ?? matching[0]
+      );
+    }
+    case "claudeAgent": {
+      const isFable = /^claude-fable-/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isFable ? bucket.id.endsWith(":fable") : !bucket.id.endsWith(":fable"),
+        ) ?? matching[0]
+      );
+    }
+    case "opencode": {
+      const isFree = /-free$/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isFree ? bucket.id.endsWith(":free") : !bucket.id.endsWith(":free"),
+        ) ?? matching[0]
+      );
+    }
+    default:
+      return matching[0];
+  }
+}
+
+function remainingHeadroomPercent(
+  provider: ServerProvider,
+  model: string,
+  now: number,
+  bucket: BridgePoolBucketStatus | undefined,
+): number {
+  if (
+    bucket?.remainingPercent !== undefined &&
+    bucket.remainingPercent !== null &&
+    Number.isFinite(bucket.remainingPercent)
+  ) {
+    return Math.max(0, Math.min(100, bucket.remainingPercent));
+  }
+  const windows = (provider.usageLimits?.windows ?? []).filter((window) => {
+    if (
+      window.resetsAt &&
+      Number.isFinite(Date.parse(window.resetsAt)) &&
+      Date.parse(window.resetsAt) <= now
+    ) {
+      return false;
+    }
+    if (window.modelIds !== undefined && !window.modelIds.includes(model)) return false;
+    if (
+      window.providerIds !== undefined &&
+      !window.providerIds.includes(model.split("/")[0] ?? "")
+    ) {
+      return false;
+    }
+    if (provider.driver === "antigravity") {
+      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
+      const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+      if (pool !== undefined && family !== undefined && (pool === "gemini") !== (family === "gemini")) {
+        return false;
+      }
+    }
+    if (provider.driver === "opencode" && window.id.startsWith("go_") && !model.startsWith("opencode-go/")) {
+      return false;
+    }
+    return true;
+  });
+  if (windows.length === 0) return 50;
+  return Math.min(...windows.map((window) => Math.max(0, 100 - (window.usedPercent ?? 0))));
+}
+
+function providerSupportsModel(provider: ServerProvider, model: string): boolean {
+  return provider.models.length === 0 || provider.models.some((entry) => entry.slug === model);
+}
+
+function isUsableFallbackCandidate(input: {
+  readonly provider: ServerProvider | undefined;
+  readonly model: string;
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly disallowMetered?: boolean | undefined;
+}): boolean {
+  const { provider, model, now, settings, projectId, bridgeBuckets } = input;
+  if (
+    !provider?.enabled ||
+    !provider.installed ||
+    provider.auth.status === "unauthenticated" ||
+    !isProviderAvailable(provider)
+  ) {
+    return false;
+  }
+  if (
+    settings &&
+    !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, provider.instanceId)
+  ) {
+    return false;
+  }
+  if (!providerSupportsModel(provider, model)) return false;
+  if (exhaustedUsageWindow(provider, now, model)) return false;
+  if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) return false;
+  const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
+  if (bucket && isBridgeBucketUnavailable(bucket, now)) return false;
+  if (
+    provider.driver === "antigravity" &&
+    remainingHeadroomPercent(provider, model, now, bucket) <= 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function concreteModelForBucket(
+  provider: ServerProvider,
+  bucket: BridgePoolBucketStatus,
+): string | null {
+  const availableSlugs = provider.models.map((entry) => entry.slug);
+  if (availableSlugs.length === 0) return null;
+  for (const raw of bucket.models ?? []) {
+    if (availableSlugs.includes(raw)) return raw;
+    // Resolve family aliases like `gpt-sol-latest`, `claude-opus-latest`, `gemini-neon-latest`.
+    const alias = raw.match(/^([a-z0-9]+)-([a-z0-9]+)-latest$/i);
+    if (alias) {
+      const [, vendor, family] = alias;
+      const match = availableSlugs.find((slug) => {
+        const lower = slug.toLowerCase();
+        return lower.startsWith(`${vendor!.toLowerCase()}-`) && lower.includes(family!.toLowerCase());
+      });
+      if (match) return match;
+    }
+  }
+  if (provider.driver === "antigravity") {
+    const isGemini = bucket.id.endsWith(":gemini");
+    const match = availableSlugs.find((slug) =>
+      isGemini ? slug.startsWith("gemini-") : !slug.startsWith("gemini-"),
+    );
+    if (match) return match;
+  }
+  return availableSlugs[0] ?? null;
+}
+
+function fundingRank(funding: string | null | undefined): number {
+  switch (funding) {
+    case "F0":
+      return 0;
+    case "F1":
+      return 1;
+    case "F2":
+      return 2;
+    default:
+      return 9;
+  }
+}
+
+export function resolveUsageLimitFallbackSelection(input: {
+  readonly current: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly settings?: ServerSettings | undefined;
+  readonly fallbackSelection?: ModelSelection | null | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly now: number;
+  readonly excludedInstanceIds?: ReadonlySet<string> | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly allowSiblingSeats?: boolean | undefined;
+  readonly allowBridgeDiscovery?: boolean | undefined;
+}): UsageLimitFallbackResolution | null {
+  const excluded = new Set<string>(input.excludedInstanceIds);
+  excluded.add(input.current.instanceId);
+  const currentProvider = input.providers.find(
+    (entry) => entry.instanceId === input.current.instanceId,
+  );
+
+  // Tier 1: Healthy sibling seats for the same driver & model, ranked by highest headroom.
+  if (input.allowSiblingSeats !== false && currentProvider !== undefined) {
+    const siblings = input.providers
+      .filter(
+        (candidate) =>
+          !excluded.has(candidate.instanceId) &&
+          candidate.driver === currentProvider.driver &&
+          isUsableFallbackCandidate({
+            provider: candidate,
+            model: input.current.model,
+            now: input.now,
+            settings: input.settings,
+            projectId: input.projectId,
+            bridgeBuckets: input.bridgeBuckets,
+          }),
+      )
+      .map((provider) => ({
+        provider,
+        remaining: remainingHeadroomPercent(
+          provider,
+          input.current.model,
+          input.now,
+          findMatchingBridgeBucket(input.bridgeBuckets, provider, input.current.model),
+        ),
+      }))
+      .sort(
+        (left, right) =>
+          right.remaining - left.remaining ||
+          left.provider.instanceId.localeCompare(right.provider.instanceId),
+      );
+    const bestSibling = siblings[0];
+    if (bestSibling !== undefined) {
+      return {
+        selection: {
+          instanceId: bestSibling.provider.instanceId,
+          model: input.current.model,
+          ...(input.current.options === undefined ? {} : { options: input.current.options }),
+        },
+        tier: "sibling",
+        provider: bestSibling.provider,
+      };
+    }
+  }
+
+  // Tier 2: Ordered cross-provider fallback chain from settings.
+  const configuredCandidates: ModelSelection[] = [];
+  const seenKeys = new Set<string>();
+  for (const candidate of [
+    ...(input.settings?.fallbackModelSelections ?? []),
+    ...(input.fallbackSelection ? [input.fallbackSelection] : []),
+    ...(input.settings?.fallbackModelSelection ? [input.settings.fallbackModelSelection] : []),
+  ]) {
+    const key = `${candidate.instanceId}\u0000${candidate.model}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    configuredCandidates.push(candidate);
+  }
+  for (const candidate of configuredCandidates) {
+    if (excluded.has(candidate.instanceId)) continue;
+    const provider = input.providers.find((entry) => entry.instanceId === candidate.instanceId);
+    if (
+      provider === undefined ||
+      !isUsableFallbackCandidate({
+        provider,
+        model: candidate.model,
+        now: input.now,
+        settings: input.settings,
+        projectId: input.projectId,
+        bridgeBuckets: input.bridgeBuckets,
+      })
+    ) {
+      continue;
+    }
+    return {
+      selection: candidate,
+      tier: "configured",
+      provider,
+    };
+  }
+
+  // Tier 3: Live bridge subscription-only backstop (F0/F1/F2 only, strictly zero F3 paid APIs).
+  if (input.allowBridgeDiscovery !== false && input.bridgeBuckets && input.bridgeBuckets.length > 0) {
+    const discovered = input.bridgeBuckets
+      .flatMap((bucket) => {
+        if (!bucket.providerInstanceId || excluded.has(bucket.providerInstanceId)) return [];
+        if (bucket.funding == null || !NON_PAID_FUNDING_TIERS.has(bucket.funding)) return [];
+        if (isBridgeBucketUnavailable(bucket, input.now)) return [];
+        const provider = input.providers.find(
+          (entry) => entry.instanceId === bucket.providerInstanceId,
+        );
+        if (!provider || !SUBSCRIPTION_FALLBACK_DRIVERS.has(provider.driver)) return [];
+        const model = concreteModelForBucket(provider, bucket);
+        if (model === null) return [];
+        if (
+          !isUsableFallbackCandidate({
+            provider,
+            model,
+            now: input.now,
+            settings: input.settings,
+            projectId: input.projectId,
+            bridgeBuckets: input.bridgeBuckets,
+          })
+        ) {
+          return [];
+        }
+        return [
+          {
+            provider,
+            selection: { instanceId: provider.instanceId, model } satisfies ModelSelection,
+            fundingOrder: fundingRank(bucket.funding),
+            remaining: remainingHeadroomPercent(provider, model, input.now, bucket),
+          },
+        ];
+      })
+      .sort(
+        (left, right) =>
+          left.fundingOrder - right.fundingOrder ||
+          right.remaining - left.remaining ||
+          left.provider.instanceId.localeCompare(right.provider.instanceId),
+      );
+    const bestDiscovered = discovered[0];
+    if (bestDiscovered !== undefined) {
+      return {
+        selection: bestDiscovered.selection,
+        tier: "bridge",
+        provider: bestDiscovered.provider,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
-  readonly explicitSelection?: ModelSelection | null;
+  readonly explicitSelection?: ModelSelection | null | undefined;
   readonly fallbackSelection: ModelSelection | null;
   readonly providers: readonly ServerProvider[];
   readonly now: number;
-  readonly settings?: ServerSettings;
-  readonly projectId?: ProjectId | null;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
+  if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
+  const bridgeBucket = provider
+    ? findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model)
+    : undefined;
+  const bridgeExhausted =
+    bridgeBucket !== undefined && isBridgeBucketUnavailable(bridgeBucket, input.now);
+  const antigravityNearEmpty =
+    input.settings?.autoFallbackLimitedThreads === true &&
+    provider?.driver === "antigravity" &&
+    remainingHeadroomPercent(provider, selection.model, input.now, bridgeBucket) <= 1;
+  if (!provider || (!window && !bridgeExhausted && !antigravityNearEmpty)) return unchanged;
+
+  const hasChainOrAutoFallback =
+    input.settings?.autoFallbackLimitedThreads === true ||
+    (input.settings?.fallbackModelSelections?.length ?? 0) > 0;
+  if (hasChainOrAutoFallback) {
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: selection,
+      providers: input.providers,
+      settings: input.settings,
+      fallbackSelection: input.fallbackSelection,
+      projectId: input.projectId,
+      now: input.now,
+      bridgeBuckets: input.bridgeBuckets,
+      allowSiblingSeats: true,
+      allowBridgeDiscovery: input.settings?.autoFallbackLimitedThreads === true,
+    });
+    if (resolved !== null) {
+      return {
+        selection: resolved.selection,
+        fallback: { provider, resetsAt: window?.resetsAt ?? bridgeBucket?.resetAt ?? null },
+      };
+    }
+    return unchanged;
+  }
+
+  if (!input.fallbackSelection) return unchanged;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
   if (
-    !provider ||
-    !window ||
     !fallback?.enabled ||
     !fallback.installed ||
     fallback.auth.status === "unauthenticated" ||
@@ -113,7 +544,7 @@ export function resolveNewThreadModelSelection(input: {
     return unchanged;
   return {
     selection: input.fallbackSelection,
-    fallback: { provider, resetsAt: window.resetsAt ?? null },
+    fallback: { provider, resetsAt: window?.resetsAt ?? bridgeBucket?.resetAt ?? null },
   };
 }
 

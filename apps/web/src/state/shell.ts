@@ -72,6 +72,9 @@ export const allEnvironmentShellsBootstrappedAtom = Atom.make((get) => {
   if (Option.isNone(catalog)) {
     return false;
   }
+  if (expectsPrimaryEnvironment() && !catalogIsComplete(catalog.value, true)) {
+    return false;
+  }
   for (const environmentId of enabledEnvironmentIds(catalog.value)) {
     if (Option.isSome(get(environmentShell.stateValueAtom(environmentId)).snapshot)) {
       continue;
