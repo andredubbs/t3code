@@ -50,6 +50,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import { ProviderPoolDeniedError, type ReleaseAttemptLease } from "./ProviderPoolAdmission.ts";
+import { classifyPoolDenialFailure } from "./PoolDenialFailure.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
@@ -2431,15 +2432,9 @@ export const layer: Layer.Layer<
                     class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
                   })
                 : makeProviderFailure({
-                    message: denial.message,
                     code: denial.reason,
                     resetAt: denial.resetAt,
-                    class:
-                      denial.reason === "concurrency_saturated" ||
-                      denial.reason === "exact_target_mismatch"
-                        ? "provider_error"
-                        : "usage_limit",
-                    ...(denial.reason === "concurrency_saturated" ? { retryable: true } : {}),
+                    ...classifyPoolDenialFailure(denial),
                   });
             const logFailure =
               denial === undefined

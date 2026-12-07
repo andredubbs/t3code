@@ -37,7 +37,9 @@ import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("pool-test-account");
-const resetAt = "2026-12-04T15:00:00.000Z";
+// A spent window still has a reset ahead of it; a past timestamp is not a window
+// the thread can wait for, so keep this in the future.
+const resetAt = "2099-01-01T00:00:00.000Z";
 
 const request = {
   attemptId: "attempt:one",
@@ -601,6 +603,37 @@ it("classifies bridge concurrency_saturated 503 denials distinctly from usage li
     kind: "denied",
     reason: "concurrency_saturated",
     message: "This account is temporarily at its concurrent turn limit (40/40). Retry in a moment.",
+    resetAt: null,
+  });
+});
+
+it("names an unconfigured pinned target instead of calling every refusal a usage limit", async () => {
+  // Captured live from the bridge: a pinned instance the router does not route.
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "claude-main:fable",
+      message:
+        "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
+      resetAt: null,
+      rejected: [
+        { bucket: null, target: "claude-main:fable", reason: "exact_target_not_configured" },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "exact_target_not_configured",
+    message:
+      "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
     resetAt: null,
   });
 });

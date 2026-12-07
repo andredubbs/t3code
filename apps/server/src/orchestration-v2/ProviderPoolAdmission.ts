@@ -468,12 +468,26 @@ const make = Effect.gen(function* () {
           resetAt: null,
         };
       }
+      // A pinned account the router has never heard of is a setup defect, not a
+      // spent window. Name it so the thread reports the real cause.
+      const unconfiguredRejection = rejections.find(
+        (entry) => entry.reason === "exact_target_not_configured",
+      );
+      if (unconfiguredRejection !== undefined) {
+        return {
+          kind: "denied",
+          reason: "exact_target_not_configured",
+          message: denial?.message ?? "The provider pool does not route this model's account.",
+          resetAt: null,
+        };
+      }
       const cooldownUntil = rejections.find((entry) => entry.evidence?.until != null)?.evidence
         ?.until;
+      const denialNowMs = yield* Clock.currentTimeMillis;
       const derivedResetAt =
         denial?.resetAt ??
         (cooldownUntil !== undefined && cooldownUntil !== null
-          ? isoTime(cooldownUntil, Date.now())
+          ? isoTime(cooldownUntil, denialNowMs)
           : null);
       return {
         kind: "denied",
