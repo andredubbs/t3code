@@ -1,23 +1,33 @@
 import {
   CommandId,
   MessageId,
+  ModelSelection,
+  ProjectId,
+  ThreadId,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type ServerProvider,
   type ServerSettings as ServerSettingsShape,
 } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
   type BridgePoolBucketStatus,
+  isPrimaryModelSelectionRecovered,
   resolveUsageLimitFallbackSelection,
 } from "@t3tools/shared/usageLimits";
 import { routineSpan } from "@t3tools/shared/observability";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../config.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -31,6 +41,96 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 export const MAX_AUTO_FALLBACK_AGE_MS = 15 * 60 * 1000;
 export const MAX_AUTO_FALLBACK_HOPS = 4;
+export const MIN_AUTO_FALLBACK_RETURN_MS = 60 * 1000;
+export const AUTO_FALLBACK_RETURN_POLL_MS = 5 * 60 * 1000;
+export const AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT = 5;
+
+const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+export const AutoFallbackOriginRecord = Schema.Struct({
+  threadId: ThreadId,
+  projectId: Schema.NullOr(ProjectId),
+  originSelection: ModelSelection,
+  fallbackSelection: ModelSelection,
+  switchedAtMs: Schema.Number,
+});
+export type AutoFallbackOriginRecord = typeof AutoFallbackOriginRecord.Type;
+
+const AutoFallbackOriginList = Schema.Array(AutoFallbackOriginRecord);
+const decodeOriginRecords = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(AutoFallbackOriginList),
+);
+const encodeOriginRecords = Schema.encodeEffect(Schema.fromJsonString(AutoFallbackOriginList));
+
+export type FallbackReturnDecision =
+  | { readonly action: "drop" }
+  | { readonly action: "keep" }
+  | { readonly action: "restore"; readonly command: OrchestrationV2Command };
+
+export function limitFallbackReturnDecision(input: {
+  readonly record: AutoFallbackOriginRecord;
+  readonly projection: Pick<ProjectionStore.ProjectionRuntimeRecoveryState, "thread" | "runs"> | null;
+  readonly nowMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly settings: ServerSettingsShape;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+}): FallbackReturnDecision {
+  const { record, projection, nowMs, providers, settings } = input;
+  if (projection === null || projection.thread === undefined) {
+    return { action: "drop" };
+  }
+  const { thread, runs } = projection;
+  if (thread.archivedAt !== null || thread.settledOverride === "settled") {
+    return { action: "drop" };
+  }
+  // If the thread is no longer on the auto-applied fallback selection, respect the manual override.
+  if (
+    thread.modelSelection.instanceId !== record.fallbackSelection.instanceId ||
+    thread.modelSelection.model !== record.fallbackSelection.model
+  ) {
+    return { action: "drop" };
+  }
+  if (!settings.autoFallbackLimitedThreads) {
+    return { action: "keep" };
+  }
+  // Never switch models out from under an active or queued run.
+  if (runs.some((run) => ACTIVE_RUN_STATUSES.has(run.status))) {
+    return { action: "keep" };
+  }
+  if (nowMs - record.switchedAtMs < MIN_AUTO_FALLBACK_RETURN_MS) {
+    return { action: "keep" };
+  }
+  const recovered = isPrimaryModelSelectionRecovered({
+    selection: record.originSelection,
+    providers,
+    now: nowMs,
+    settings,
+    projectId: record.projectId ?? thread.projectId,
+    ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
+    minHeadroomPercent: AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT,
+  });
+  if (!recovered) {
+    return { action: "keep" };
+  }
+  const type = modelSelectionCommandType(thread.providerInstanceId, record.originSelection);
+  return {
+    action: "restore",
+    command: {
+      type,
+      threadId: thread.id,
+      commandId: CommandId.make(
+        `limit-fallback-return:${thread.id}:${record.switchedAtMs}:${record.originSelection.instanceId}`,
+      ),
+      modelSelection: record.originSelection,
+    },
+  };
+}
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -232,6 +332,39 @@ const makeSweep = Effect.gen(function* () {
     yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
   );
   const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
+  const fs = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+  const path = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path));
+  const serverConfig = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+  const originStateFile =
+    fs !== undefined && path !== undefined && serverConfig !== undefined
+      ? path.join(serverConfig.baseDir, "auto-fallback-origins.json")
+      : undefined;
+  const pendingFallbackReturns = new Map<ThreadId, AutoFallbackOriginRecord>();
+  if (fs !== undefined && originStateFile !== undefined) {
+    const loaded = yield* fs.readFileString(originStateFile).pipe(
+      Effect.flatMap(decodeOriginRecords),
+      Effect.orElseSucceed(() => [] as ReadonlyArray<AutoFallbackOriginRecord>),
+    );
+    for (const record of loaded) {
+      pendingFallbackReturns.set(record.threadId, record);
+    }
+  }
+  const persistFallbackReturns = () =>
+    fs === undefined || path === undefined || originStateFile === undefined
+      ? Effect.void
+      : encodeOriginRecords([...pendingFallbackReturns.values()]).pipe(
+          Effect.flatMap((contents) =>
+            writeFileStringAtomically({
+              filePath: originStateFile,
+              contents: `${contents}\n`,
+            }),
+          ),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.limit-recovery.origin-persist-failed", { cause }),
+          ),
+        );
   const due = DueHint.make();
   // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
   const noFallbackRunIds = new Set<string>();
@@ -330,6 +463,17 @@ const makeSweep = Effect.gen(function* () {
       }
       if (command === null) continue;
       acted = true;
+      const dispatchedFallback =
+        isFallbackDispatch &&
+        command.type === "message.dispatch" &&
+        command.modelSelection !== undefined &&
+        thread.modelSelection !== undefined
+          ? {
+              origin: pendingFallbackReturns.get(thread.id)?.originSelection ?? thread.modelSelection,
+              fallback: command.modelSelection,
+              projectId: thread.projectId ?? null,
+            }
+          : null;
       yield* Effect.gen(function* () {
         if (command.type === "thread.metadata.update" && command.limitRecovery != null) {
           yield* orchestrator.autoArmLimitRecovery({
@@ -339,6 +483,16 @@ const makeSweep = Effect.gen(function* () {
           });
         } else {
           yield* threads.dispatch(command);
+          if (dispatchedFallback !== null) {
+            pendingFallbackReturns.set(thread.id, {
+              threadId: thread.id,
+              projectId: dispatchedFallback.projectId,
+              originSelection: dispatchedFallback.origin,
+              fallbackSelection: dispatchedFallback.fallback,
+              switchedAtMs: nowMs,
+            });
+            yield* persistFallbackReturns();
+          }
         }
       }).pipe(
         Effect.catchCause((cause) =>
@@ -357,10 +511,61 @@ const makeSweep = Effect.gen(function* () {
         ),
       );
     }
+
+    if (autoFallback && pendingFallbackReturns.size > 0) {
+      const providers = yield* loadProviders();
+      if (providers.length > 0) {
+        const bridgeBuckets = yield* loadBridgeBuckets();
+        let originsDirty = false;
+        for (const [threadId, record] of [...pendingFallbackReturns.entries()]) {
+          const projection = yield* projections
+            .getRuntimeRecoveryProjection(threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          const decision = limitFallbackReturnDecision({
+            record,
+            projection,
+            nowMs,
+            providers,
+            settings: preferences,
+            ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
+          });
+          if (decision.action === "drop") {
+            pendingFallbackReturns.delete(threadId);
+            originsDirty = true;
+            continue;
+          }
+          if (decision.action === "restore") {
+            const restored = yield* threads.dispatch(decision.command).pipe(
+              Effect.as(true),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.limit-recovery.return-failed", {
+                  threadId,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            );
+            if (restored) {
+              pendingFallbackReturns.delete(threadId);
+              originsDirty = true;
+              acted = true;
+            }
+          }
+        }
+        if (originsDirty) {
+          yield* persistFallbackReturns();
+        }
+      }
+    }
+
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (acted) return;
-    const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
-    yield* due.record(readVersion, wakeAt ?? Infinity, nowMs);
+    const recoveryWakeAt = yield* projections.getLimitRecoveryWakeAt(now);
+    const returnWakeAt =
+      autoFallback && pendingFallbackReturns.size > 0
+        ? nowMs + AUTO_FALLBACK_RETURN_POLL_MS
+        : Infinity;
+    const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt);
+    yield* due.record(readVersion, wakeAt, nowMs);
   });
 });
 

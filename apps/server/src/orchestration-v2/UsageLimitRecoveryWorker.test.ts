@@ -25,7 +25,12 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
-import { limitFallbackCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import {
+  limitFallbackCommand,
+  limitFallbackReturnDecision,
+  limitRecoveryCommand,
+  MIN_AUTO_FALLBACK_RETURN_MS,
+} from "./UsageLimitRecoveryWorker.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -509,5 +514,151 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         model: "opencode-go/beam-contributor",
       });
     }
+  });
+});
+
+describe("auto-fallback primary model return", () => {
+  const originSelection = {
+    instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+    model: "gemini-4-neon",
+    options: [{ id: "thought_level", value: "high" }],
+  } as const;
+  const fallbackSelection = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-sonnet-5-5",
+    options: [{ id: "effort", value: "high" }],
+  } as const;
+  const record = {
+    threadId: ThreadId.make("thread:return-test"),
+    projectId: null,
+    originSelection,
+    fallbackSelection,
+    switchedAtMs: nowMs - MIN_AUTO_FALLBACK_RETURN_MS - 10_000,
+  };
+  const makeTestProvider = (
+    instanceId: string,
+    driver: ProviderDriverKind,
+    modelSlug: string,
+    remainingPct: number,
+  ): ServerProvider => ({
+    provider: driver,
+    driver,
+    instanceId: ProviderInstanceId.make(instanceId),
+    displayName: instanceId,
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+    models: [{ slug: modelSlug, name: modelSlug, isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      windows: [
+        {
+          id: driver === "antigravity" ? "gemini-weekly" : "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: Math.max(0, 100 - remainingPct),
+          resetsAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + HOUR_MS)),
+        },
+      ],
+    },
+  });
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    autoFallbackLimitedThreads: true,
+    providerInstances: {
+      [originSelection.instanceId]: { driver: "antigravity" as const, enabled: true, config: {} },
+      [fallbackSelection.instanceId]: { driver: "claudeAgent" as const, enabled: true, config: {} },
+    },
+  };
+  const makeProjection = (overrides?: {
+    modelSelection?: typeof fallbackSelection | typeof originSelection;
+    runStatus?: "completed" | "running";
+    archivedAt?: DateTime.Utc | null;
+  }) =>
+    ({
+      thread: {
+        id: record.threadId,
+        projectId: "proj:1",
+        providerInstanceId: (overrides?.modelSelection ?? fallbackSelection).instanceId,
+        modelSelection: overrides?.modelSelection ?? fallbackSelection,
+        archivedAt: overrides?.archivedAt ?? null,
+        settledOverride: null,
+      },
+      runs: [
+        {
+          id: RunId.make("run:1"),
+          status: overrides?.runStatus ?? "completed",
+        },
+      ],
+    }) as never;
+
+  it("restores origin selection once primary seat recovers >= 5% headroom and thread is idle", () => {
+    const decision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection(),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 24),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(decision.action, "restore");
+    if (decision.action === "restore") {
+      assert.equal(decision.command.type, "provider.switch");
+      assert.deepEqual(
+        (decision.command as { modelSelection?: unknown }).modelSelection,
+        originSelection,
+      );
+    }
+  });
+
+  it("keeps waiting while thread has an active run or primary headroom is below 5%", () => {
+    const activeDecision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection({ runStatus: "running" }),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 25),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(activeDecision.action, "keep");
+
+    const lowHeadroomDecision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection(),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 3),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(lowHeadroomDecision.action, "keep");
+  });
+
+  it("drops return tracking if the user manually switched the thread to another model", () => {
+    const manualOpus = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-5",
+    } as const;
+    const decision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection({ modelSelection: manualOpus as never }),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 50),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-opus-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(decision.action, "drop");
   });
 });

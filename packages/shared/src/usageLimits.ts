@@ -557,6 +557,34 @@ export function resolveUsageLimitFallbackSelection(input: {
   return null;
 }
 
+export function isPrimaryModelSelectionRecovered(input: {
+  readonly selection: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly minHeadroomPercent?: number | undefined;
+}): boolean {
+  const provider = input.providers.find((entry) => entry.instanceId === input.selection.instanceId);
+  if (
+    provider === undefined ||
+    !isUsableFallbackCandidate({
+      provider,
+      model: input.selection.model,
+      now: input.now,
+      settings: input.settings,
+      projectId: input.projectId,
+      bridgeBuckets: input.bridgeBuckets,
+    })
+  ) {
+    return false;
+  }
+  const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, input.selection.model);
+  const minHeadroom = input.minHeadroomPercent ?? 5;
+  return remainingHeadroomPercent(provider, input.selection.model, input.now, bucket) >= minHeadroom;
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null | undefined;
