@@ -1917,6 +1917,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 lane: "batch",
                 count: 3,
                 exclude: [],
+                threadId: parentThreadId,
               },
             ]
           : [],

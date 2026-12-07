@@ -167,6 +167,7 @@ it("coalesces repeated in-flight acquisition and allows independent concurrent a
       expect(bridge.acquisitions).toHaveLength(2);
       expect(bridge.acquisitions.find((body) => body.attemptId === request.attemptId)).toEqual({
         attemptId: request.attemptId,
+        threadId: request.threadId,
         exactTarget: instanceId,
         lane: "interactive",
         surface: "t3",

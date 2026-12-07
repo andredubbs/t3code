@@ -1833,6 +1833,7 @@ const make = Effect.gen(function* () {
       const recommendations = yield* pool.recommendProviderTarget({
         role: input.delegation.role ?? "general",
         lane: "batch",
+        threadId: input.parent.thread.id,
       });
       for (const recommendation of recommendations ?? []) {
         const provider = input.providers.find(
