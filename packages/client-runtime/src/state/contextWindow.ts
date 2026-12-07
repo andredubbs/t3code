@@ -276,22 +276,31 @@ export function hasDismissedResumeCompaction(
   });
 }
 
+const FOUNDRY_COLD_COMPACT_MIN_TOKENS = 350_000;
+const FOUNDRY_COLD_COMPACT_IDLE_MS = 60 * 60_000;
+const FOUNDRY_COLD_COMPACT_DRIVERS = new Set(["antigravity", "codex"]);
+
 export function resumeCompactionAvailableAtMs(input: {
   readonly provider: string | null | undefined;
   readonly usedTokens: number | null | undefined;
   readonly updatedAt: string | null | undefined;
   readonly promptCacheTtlMs?: number | undefined;
 }): number | null {
-  if (
-    input.provider !== "claudeAgent" ||
-    (input.usedTokens ?? 0) < COMPACTION_SUGGESTION_MIN_TOKENS
-  ) {
-    return null;
-  }
-
+  const usedTokens = input.usedTokens ?? 0;
   const updatedAt = Date.parse(input.updatedAt ?? "");
   if (!Number.isFinite(updatedAt)) return null;
-  return updatedAt + (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS);
+  if (input.provider === "claudeAgent" && usedTokens >= COMPACTION_SUGGESTION_MIN_TOKENS) {
+    return updatedAt + (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS);
+  }
+  // Large Codex and Antigravity threads are likely to have lost their prompt cache after an hour.
+  if (
+    input.provider != null &&
+    FOUNDRY_COLD_COMPACT_DRIVERS.has(input.provider) &&
+    usedTokens >= FOUNDRY_COLD_COMPACT_MIN_TOKENS
+  ) {
+    return updatedAt + (input.promptCacheTtlMs ?? FOUNDRY_COLD_COMPACT_IDLE_MS);
+  }
+  return null;
 }
 
 export function shouldOfferResumeCompaction(input: {
