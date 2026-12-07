@@ -1908,6 +1908,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 lane: "batch",
                 count: 3,
                 exclude: [],
+                threadId: parentThreadId,
               },
             ]
           : [],

@@ -202,6 +202,7 @@ export class ProviderPoolLeaseService extends Context.Service<
     readonly recommendProviderTarget: (request: {
       readonly role: OrchestratorMcpTaskRole;
       readonly lane: AcquireAttemptLease["lane"];
+      readonly threadId?: string;
       readonly excludeInstanceIds?: ReadonlyArray<string>;
     }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
     readonly getPoolStatus: () => Effect.Effect<ReadonlyArray<BridgePoolBucketStatus> | null>;
@@ -366,6 +367,7 @@ const make = Effect.gen(function* () {
         lane: request.lane,
         count: 3,
         exclude: request.excludeInstanceIds ?? [],
+        ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
       });
       if (response.status !== 200) return null;
       const result = Option.getOrUndefined(decodeRecommendations(yield* response.json));
@@ -423,6 +425,7 @@ const make = Effect.gen(function* () {
       if (key === undefined) return undefined;
       const response = yield* post(key, "acquire", {
         attemptId: request.attemptId,
+        threadId: request.threadId,
         exactTarget: request.explicitTarget ? request.providerInstanceId : undefined,
         lane: request.lane,
         role: request.role,
