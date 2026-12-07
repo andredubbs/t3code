@@ -73,9 +73,19 @@ export type FallbackReturnDecision =
   | { readonly action: "keep" }
   | { readonly action: "restore"; readonly command: OrchestrationV2Command };
 
+function isSameSeatSelection(
+  a: { readonly instanceId: string; readonly model: string },
+  b: { readonly instanceId: string; readonly model: string },
+): boolean {
+  return a.instanceId === b.instanceId && a.model === b.model;
+}
+
 export function limitFallbackReturnDecision(input: {
   readonly record: AutoFallbackOriginRecord;
-  readonly projection: Pick<ProjectionStore.ProjectionRuntimeRecoveryState, "thread" | "runs"> | null;
+  readonly projection: Pick<
+    ProjectionStore.ProjectionRuntimeRecoveryState,
+    "thread" | "runs"
+  > | null;
   readonly nowMs: number;
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
@@ -87,6 +97,10 @@ export function limitFallbackReturnDecision(input: {
   }
   const { thread, runs } = projection;
   if (thread.archivedAt !== null || thread.settledOverride === "settled") {
+    return { action: "drop" };
+  }
+  // A same-seat fallback (e.g. a limit resume on the origin model) has nothing to return to.
+  if (isSameSeatSelection(record.originSelection, record.fallbackSelection)) {
     return { action: "drop" };
   }
   // If the thread is no longer on the auto-applied fallback selection, respect the manual override.
@@ -469,7 +483,8 @@ const makeSweep = Effect.gen(function* () {
         command.modelSelection !== undefined &&
         thread.modelSelection !== undefined
           ? {
-              origin: pendingFallbackReturns.get(thread.id)?.originSelection ?? thread.modelSelection,
+              origin:
+                pendingFallbackReturns.get(thread.id)?.originSelection ?? thread.modelSelection,
               fallback: command.modelSelection,
               projectId: thread.projectId ?? null,
             }
@@ -483,7 +498,10 @@ const makeSweep = Effect.gen(function* () {
           });
         } else {
           yield* threads.dispatch(command);
-          if (dispatchedFallback !== null) {
+          if (
+            dispatchedFallback !== null &&
+            !isSameSeatSelection(dispatchedFallback.origin, dispatchedFallback.fallback)
+          ) {
             pendingFallbackReturns.set(thread.id, {
               threadId: thread.id,
               projectId: dispatchedFallback.projectId,

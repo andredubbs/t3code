@@ -644,6 +644,45 @@ describe("auto-fallback primary model return", () => {
     assert.equal(lowHeadroomDecision.action, "keep");
   });
 
+  it("keeps waiting while the primary seat sits under its reserve floor despite headroom", () => {
+    const decision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection(),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 10),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+      bridgeBuckets: [
+        {
+          id: "antigravity-stunkcandy:gemini",
+          seat: "antigravity-stunkcandy",
+          providerInstanceId: "antigravity-stunkcandy",
+          funding: "F2",
+          status: "reserve",
+          remainingPercent: 10,
+          blockers: [{ gate: "G10", summary: "reserve floor" }],
+        },
+      ],
+    });
+    assert.equal(decision.action, "keep");
+  });
+
+  it("drops a same-seat record so it never issues a no-op switch", () => {
+    const decision = limitFallbackReturnDecision({
+      record: { ...record, originSelection: fallbackSelection },
+      projection: makeProjection(),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 50),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(decision.action, "drop");
+  });
+
   it("drops return tracking if the user manually switched the thread to another model", () => {
     const manualOpus = {
       instanceId: ProviderInstanceId.make("claudeAgent"),
