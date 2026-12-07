@@ -136,6 +136,11 @@ const decodeRecommendation = Schema.decodeUnknownOption(
       model: Schema.NonEmptyString,
       options: Schema.optional(Schema.Unknown),
     }),
+    decisionTrace: Schema.optional(
+      Schema.Struct({
+        funding: Schema.optional(Schema.Struct({ class: Schema.optional(Schema.String) })),
+      }),
+    ),
   }),
 );
 const decodeOptions = Schema.decodeUnknownOption(ProviderOptionSelections);
@@ -148,10 +153,12 @@ const poolRoleByTaskRole = {
   general: "bulk_code_research",
 } as const satisfies Record<OrchestratorMcpTaskRole, string>;
 
-type ProviderRecommendation = {
+export type ProviderRecommendation = {
   readonly providerInstanceId: string;
   readonly model: string;
   readonly options: ReadonlyArray<ProviderOptionSelection>;
+  /** The bridge's funding class: F0 free, F1 subscription, F3 paid. */
+  readonly funding?: string;
 };
 
 type AcquireAttemptLease = {
@@ -204,6 +211,7 @@ export class ProviderPoolLeaseService extends Context.Service<
       readonly lane: AcquireAttemptLease["lane"];
       readonly threadId?: string;
       readonly excludeInstanceIds?: ReadonlyArray<string>;
+      readonly count?: number;
     }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
     readonly getPoolStatus: () => Effect.Effect<ReadonlyArray<BridgePoolBucketStatus> | null>;
     readonly acquireAttemptLease: (
@@ -292,11 +300,7 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => undefined),
         );
 
-  const post = (
-    key: string,
-    endpoint: "acquire" | "release" | "recommend",
-    body: object,
-  ) =>
+  const post = (key: string, endpoint: "acquire" | "release" | "recommend", body: object) =>
     HttpClientRequest.post(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
     }).pipe(
@@ -365,7 +369,7 @@ const make = Effect.gen(function* () {
         role: poolRoleByTaskRole[request.role],
         surface: "t3",
         lane: request.lane,
-        count: 3,
+        count: request.count ?? 3,
         exclude: request.excludeInstanceIds ?? [],
         ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
       });
@@ -377,12 +381,14 @@ const make = Effect.gen(function* () {
           const candidate = Option.getOrUndefined(decodeRecommendation(value));
           const providerInstanceId = candidate?.target.providerInstanceId ?? candidate?.seatId;
           if (candidate === undefined || providerInstanceId === undefined) return [];
+          const funding = candidate.decisionTrace?.funding?.class;
           return [
             {
               rank: candidate.rank ?? index + 1,
               providerInstanceId,
               model: candidate.target.model,
               options: Option.getOrElse(decodeOptions(candidate.target.options), () => []),
+              ...(funding === undefined ? {} : { funding }),
             },
           ];
         })
@@ -490,9 +496,7 @@ const make = Effect.gen(function* () {
     const seatId = result?.seatId ?? result?.lease.seatId;
     const rawTarget = result?.target ?? result?.lease.target;
     const target =
-      typeof rawTarget === "string"
-        ? rawTarget
-        : (rawTarget?.providerInstanceId ?? seatId);
+      typeof rawTarget === "string" ? rawTarget : (rawTarget?.providerInstanceId ?? seatId);
     if (result === undefined || !leaseId || !bucket || !seatId || !target) {
       // Never leak an acquired bridge lease if the response schema mismatches.
       const leaked = Option.getOrUndefined(decodeRawLeaseId(body));

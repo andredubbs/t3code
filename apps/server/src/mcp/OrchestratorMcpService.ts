@@ -192,6 +192,8 @@ function promptTitle(prompt: string): string {
 interface ResolvedTarget {
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  /** The caller's pin when the pool moved a paid model to a free one. */
+  readonly requestedModelSelection?: ModelSelection;
 }
 
 type TerminalTaskStatus = Extract<
@@ -433,6 +435,20 @@ const hasPinnedTarget = (target: OrchestratorMcpTarget | undefined) =>
   target?.providerInstanceId !== undefined ||
   target?.driverKind !== undefined ||
   target?.model !== undefined;
+
+/** OpenCode Go bills its own models against the paid allowance; its free and contributor models do not. */
+export const isPaidOpenCodeGoModel = (model: string | undefined) =>
+  model !== undefined && /^opencode-go\//i.test(model) && !/free|contributor/i.test(model);
+
+/** A pin the pool may move to a free model: a paid Go model, unless the caller keeps it. */
+const reroutablePaidPin = (
+  target: OrchestratorMcpTarget | undefined,
+  delegation: Pick<OrchestratorMcpDelegateTaskInput, "allowPaidModel"> | undefined,
+) =>
+  delegation !== undefined &&
+  delegation.allowPaidModel !== true &&
+  target?.environmentId === undefined &&
+  isPaidOpenCodeGoModel(target?.model);
 
 /** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
 function antigravitySuffixedModel(provider: ServerProvider, model: string) {
@@ -1820,7 +1836,10 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
-    readonly delegation?: Pick<OrchestratorMcpDelegateTaskInput, "role" | "runtimeMode">;
+    readonly delegation?: Pick<
+      OrchestratorMcpDelegateTaskInput,
+      "role" | "runtimeMode" | "allowPaidModel"
+    >;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
@@ -1888,6 +1907,53 @@ const make = Effect.gen(function* () {
         );
         if (Option.isSome(resolved)) return resolved.value;
       }
+    }
+    if (input.delegation !== undefined && reroutablePaidPin(input.target, input.delegation)) {
+      const { delegation: _delegation, ...pinnedInput } = input;
+      const pinned = yield* resolveTarget(pinnedInput);
+      const provider = input.providers.find(
+        (candidate) => candidate.instanceId === pinned.modelSelection.instanceId,
+      );
+      if (provider?.driver === "opencode") {
+        // The bridge files Go models under its own seat names, so match the model on the pinned instance.
+        const recommendations = yield* pool.recommendProviderTarget({
+          role: input.delegation.role ?? "general",
+          lane: "batch",
+          threadId: input.parent.thread.id,
+          count: 8,
+        });
+        for (const recommendation of recommendations ?? []) {
+          if (recommendation.funding !== "F0") continue;
+          const advertised = advertisedModel(provider, recommendation.model);
+          if (advertised === undefined || isPaidOpenCodeGoModel(advertised.slug)) continue;
+          const descriptors = advertised.capabilities?.optionDescriptors ?? [];
+          const callerOptions = input.target?.options?.filter(
+            (selection) => invalidOptionSelections([selection], descriptors).length === 0,
+          );
+          const resolved = yield* resolveTarget({
+            parent: input.parent,
+            providers: input.providers,
+            target: {
+              providerInstanceId: provider.instanceId,
+              model: advertised.slug,
+              ...(callerOptions === undefined ? {} : { options: callerOptions }),
+            },
+          }).pipe(
+            Effect.tap((target) =>
+              resolveRuntimeMode(
+                input.parent.thread.runtimeMode,
+                input.delegation?.runtimeMode,
+                target,
+              ),
+            ),
+            Effect.option,
+          );
+          if (Option.isSome(resolved)) {
+            return { ...resolved.value, requestedModelSelection: pinned.modelSelection };
+          }
+        }
+      }
+      return pinned;
     }
     let instanceId = requestedInstanceId;
 
@@ -3161,7 +3227,8 @@ const make = Effect.gen(function* () {
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const committedChild =
-        isRetryOfAcceptedDelegation && !hasPinnedTarget(input.target)
+        isRetryOfAcceptedDelegation &&
+        (!hasPinnedTarget(input.target) || reroutablePaidPin(input.target, input))
           ? yield* threadManagement
               .getThreadShell(IdAllocator.derive.delegatedTaskThread({ commandId }))
               .pipe(Effect.mapError(threadManagementFailure))
@@ -3277,6 +3344,9 @@ const make = Effect.gen(function* () {
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,
+              ...(target.requestedModelSelection === undefined
+                ? {}
+                : { requestedModelSelection: target.requestedModelSelection }),
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),

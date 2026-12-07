@@ -1925,6 +1925,185 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  const openCodeInstanceId = ProviderInstanceId.make("opencode");
+  const paidGoPin = { instanceId: openCodeInstanceId, model: "opencode-go/deepseek-v4-pro" };
+  const freeGoModel = "opencode-go/iceman-contributor-free";
+  const paidPinCases: ReadonlyArray<{
+    readonly label: string;
+    readonly allowPaidModel?: boolean;
+    readonly freeOffered: boolean;
+    readonly expected: ModelSelection;
+  }> = [
+    {
+      label: "runs a pinned paid Go model on the pool's free pick",
+      freeOffered: true,
+      expected: { instanceId: openCodeInstanceId, model: freeGoModel },
+    },
+    {
+      label: "keeps a pinned paid Go model when the caller opts out",
+      allowPaidModel: true,
+      freeOffered: true,
+      expected: paidGoPin,
+    },
+    {
+      label: "keeps a pinned paid Go model when the pool offers nothing free",
+      freeOffered: false,
+      expected: paidGoPin,
+    },
+  ];
+  it.live.each(paidPinCases)("$label", (testCase) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const keyDir = yield* fs.makeTempDirectoryScoped();
+      const keyFile = `${keyDir}/pool-key`;
+      yield* fs.writeFileString(keyFile, "fixture-key");
+      const recommendation = (model: string, funding: string, rank: number) => ({
+        rank,
+        seatId: "opencode-go",
+        target: { providerInstanceId: "opencode-go", model, options: {} },
+        decisionTrace: { funding: { class: funding } },
+      });
+      // The bridge ranks a paid seat first; only F0 picks may replace the pin.
+      const recommendations = [
+        recommendation("opencode-go/qwen4-max", "F3", 1),
+        ...(testCase.freeOffered ? [recommendation(freeGoModel, "F0", 2)] : []),
+      ];
+      const requests: unknown[] = [];
+      const server = NodeHttp.createServer((request, response) => {
+        let body = "";
+        request.setEncoding("utf8").on("data", (chunk: string) => {
+          body += chunk;
+        });
+        request.on("end", () => {
+          requests.push(JSON.parse(body));
+          response
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ schemaVersion: 2, recommendations }));
+        });
+      });
+      yield* Effect.acquireRelease(
+        Effect.callback<void>((resume) => {
+          server.once("error", (cause) => resume(Effect.die(cause)));
+          server.listen(0, "127.0.0.1", () => resume(Effect.void));
+        }),
+        () =>
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                server.close(() => resolve());
+                server.closeAllConnections();
+              }),
+          ),
+      );
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        return yield* Effect.die("Expected TCP listener");
+      }
+      const driver = ProviderDriverKind.make("opencode");
+      const openCodeProvider: ServerProvider = {
+        ...providerSnapshot({ instanceId: openCodeInstanceId, driver }),
+        models: ["opencode-go/deepseek-v4-pro", "opencode-go/qwen4-max", freeGoModel].map(
+          (slug) => ({ slug, name: slug, isCustom: false, capabilities: null }),
+        ),
+      };
+      const dispatched = yield* Ref.make<
+        ReadonlyArray<{ selection: ModelSelection; requested: ModelSelection | undefined }>
+      >([]);
+      const taskFor = (selection: ModelSelection) => ({
+        id: taskId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        origin: "app_owned",
+        childThreadId,
+        driver,
+        providerInstanceId: selection.instanceId,
+        model: selection.model,
+        status: "running",
+        result: null,
+      });
+      const layerDependencies = Layer.mergeAll(
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          getThreadRecords: (threadId) =>
+            threadId === parentThreadId
+              ? Ref.get(dispatched).pipe(
+                  Effect.map((items) =>
+                    parentProjection(items.slice(-1).map((item) => taskFor(item.selection))),
+                  ),
+                )
+              : Effect.succeed(childProjection),
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          dispatch: (command) => {
+            if (command.type !== "delegated_task.request") return Effect.die("Unexpected command");
+            return Ref.update(dispatched, (items) => [
+              ...items,
+              { selection: command.modelSelection, requested: command.requestedModelSelection },
+            ]).pipe(
+              Effect.as({
+                sequence: 1,
+                storedEvents: [
+                  { event: { type: "subagent.updated", payload: taskFor(command.modelSelection) } },
+                ],
+              } as never),
+            );
+          },
+        }),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+          openCodeProvider,
+        ]),
+        adapterRegistryLayer([codexInstanceId, openCodeInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ServerSettings.layerTest(),
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            T3_QUOTA_POOL_KEY_FILE: keyFile,
+            T3_QUOTA_POOL_PORT: String(address.port),
+          }),
+        ),
+      );
+      yield* OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+        service.delegateTask(scope, {
+          task: "Summarize the fixture.",
+          clientRequestId: "paid-pin-test",
+          role: "implementation",
+          target: { providerInstanceId: openCodeInstanceId, model: paidGoPin.model },
+          ...(testCase.allowPaidModel === undefined
+            ? {}
+            : { allowPaidModel: testCase.allowPaidModel }),
+        }),
+      ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      const rerouted = testCase.expected.model !== paidGoPin.model;
+      assert.deepEqual(yield* Ref.get(dispatched), [
+        { selection: testCase.expected, requested: rerouted ? paidGoPin : undefined },
+      ]);
+      assert.deepEqual(
+        requests,
+        testCase.allowPaidModel === true
+          ? []
+          : [
+              {
+                role: "bulk_code_research",
+                surface: "t3",
+                lane: "batch",
+                count: 8,
+                exclude: [],
+                threadId: parentThreadId,
+              },
+            ],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     "parent completion",
     "nested child completion",
