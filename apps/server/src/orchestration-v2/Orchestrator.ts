@@ -21136,6 +21136,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           runtimeRequestStatuses: ["pending"],
         },
       );
+      if (child.thread.stallState?.reroutePending === true) {
+        return true;
+      }
       if (taskId !== undefined) {
         const runs = delegatedTaskRuns(child, taskId);
         const run = delegatedTaskResultRun(runs, child.messages);
