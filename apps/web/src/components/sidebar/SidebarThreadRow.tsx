@@ -784,6 +784,12 @@ export function resolveThreadStatusPresentation(
                   icon: "request" as const,
                   className: "text-guest-foreground",
                 }
+               : input.status === "stalled"
+              ? {
+                    label: gt({ context: "thread status: stalled" })`Stalled`,
+                    icon: "failed" as const,
+                    className: "text-warning-foreground",
+                  }
               : input.status === "limited"
                 ? {
                     label: gt({ context: "thread status: usage limited" })`Limited`,

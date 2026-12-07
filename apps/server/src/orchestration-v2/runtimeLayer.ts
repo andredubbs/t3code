@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as StallWatchdogWorker from "./StallWatchdogWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -120,7 +121,9 @@ const layerProviderPool = Layer.unwrap(
 
 // The server provides this same layer to thread subscriptions; memoized, they share one registry.
 export const layerEventSink = EventSink.layerFromStores.pipe(
-  Layer.provide(Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer, layerProviderPool)),
+  Layer.provide(
+    Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer, layerProviderPool),
+  ),
 );
 const layerProjectionMaintenanceProvided = ProjectionMaintenance.layer.pipe(
   Layer.provide(layerStores),
@@ -472,11 +475,19 @@ export const layerProduction = Layer.mergeAll(
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
-    Layer.provide(Layer.mergeAll(
-      layerThreadManagementProvided,
-      layerOrchestratorProvided,
-      layerProviderPool,
-    )),
+    Layer.provide(
+      Layer.mergeAll(layerThreadManagementProvided, layerOrchestratorProvided, layerProviderPool),
+    ),
+  ),
+  StallWatchdogWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStore.layer,
+        layerThreadManagementProvided,
+        layerOrchestratorProvided,
+        ProviderPoolAdmission.layer,
+      ),
+    ),
   ),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,

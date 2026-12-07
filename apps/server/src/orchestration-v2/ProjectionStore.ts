@@ -17,6 +17,7 @@ import {
   ProjectId,
 } from "@t3tools/contracts/baseSchemas";
 import { pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
@@ -46,6 +47,7 @@ import {
   OrchestrationV2TurnItemJson as OrchestrationV2TurnItemJsonSchema,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   orchestrationV2RunWorkStartedAt,
+  type OrchestrationV2RunStatus,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
@@ -271,6 +273,26 @@ export type ProjectionLimitRecoveryCandidate = Pick<
 } & Partial<Pick<OrchestrationV2AppThread, "projectId" | "modelSelection">>;
 
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
+
+export interface ProjectionStallWatchdogCandidate {
+  readonly id: ThreadId;
+  readonly projectId: ProjectId | null;
+  readonly title: string;
+  readonly modelSelection: ModelSelection;
+  readonly stallState: OrchestrationV2ThreadShell["stallState"];
+  readonly runId: RunId;
+  readonly runStatus: OrchestrationV2RunStatus;
+  readonly runRequestedAt: DateTime.Utc;
+  readonly runStartedAt: DateTime.Utc | null;
+  readonly runCompletedAt: DateTime.Utc | null;
+  readonly progressItemCount: number;
+  readonly lastProgressAt: DateTime.Utc | null;
+  readonly isDelegatedTask: boolean;
+  readonly delegatedParentThreadId: ThreadId | null;
+  readonly delegatedTaskId: NodeId | null;
+  readonly delegatedTaskTitle: string | null;
+  readonly hasPendingRuntimeRequest: boolean;
+}
 
 export type ProjectionThreadPullRequests = Pick<
   OrchestrationV2AppThread,
@@ -1088,6 +1110,10 @@ export interface ProjectionStoreV2Shape {
   readonly getLimitRecoveryWakeAt: (
     now: DateTime.Utc,
   ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
+  readonly getStallWatchdogCandidates: () => Effect.Effect<
+    ReadonlyArray<ProjectionStallWatchdogCandidate>,
+    ProjectionStoreV2Error
+  >;
   readonly getSettlementCandidates: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
@@ -2782,6 +2808,7 @@ export function threadShellFromProjection(
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
+    stallState: projection.thread.stallState ?? null,
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -3065,6 +3092,7 @@ function shellFromState(input: {
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
+    stallState: input.state.thread.stallState ?? null,
     deletedAt: input.state.thread.deletedAt,
   };
 }
@@ -7715,6 +7743,163 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             pendingRuntimeRequest: null,
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
+          });
+        }
+        return candidates;
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getStallWatchdogCandidates = Effect.fn("ProjectionStore.getStallWatchdogCandidates")(
+      function* () {
+        const rows = yield* sql<{
+          readonly payload_json: string;
+          readonly run_id: string;
+          readonly run_status: string;
+          readonly run_requested_at: string;
+          readonly run_started_at: string | null;
+          readonly run_completed_at: string | null;
+          readonly progress_count: number;
+          readonly last_progress_at: string | null;
+          readonly delegated_task_id: string | null;
+          readonly delegated_task_title: string | null;
+          readonly has_pending_request: number;
+        }>`
+          SELECT t.payload_json,
+            r.run_id,
+            r.status AS run_status,
+            r.requested_at AS run_requested_at,
+            CASE WHEN json_valid(r.payload_json)
+              THEN json_extract(r.payload_json, '$.startedAt')
+              ELSE NULL END AS run_started_at,
+            r.completed_at AS run_completed_at,
+            (
+              SELECT COUNT(*) FROM orchestration_v2_projection_turn_items item
+              WHERE item.thread_id = t.thread_id
+                AND item.run_id = r.run_id
+                AND item.turn_item_id NOT LIKE '%workspace-preparation%'
+                AND item.type NOT IN (
+                  'user_message',
+                  'notification',
+                  'thread_created',
+                  'system_notice',
+                  'run_interrupt_request',
+                  'run_interrupt_result',
+                  'error'
+                )
+            ) AS progress_count,
+            (
+              SELECT MAX(item.updated_at) FROM orchestration_v2_projection_turn_items item
+              WHERE item.thread_id = t.thread_id
+                AND item.run_id = r.run_id
+                AND item.turn_item_id NOT LIKE '%workspace-preparation%'
+                AND item.type NOT IN (
+                  'user_message',
+                  'notification',
+                  'thread_created',
+                  'system_notice',
+                  'run_interrupt_request',
+                  'run_interrupt_result',
+                  'error'
+                )
+            ) AS last_progress_at,
+            (
+              SELECT sub.subagent_id FROM orchestration_v2_projection_subagents sub
+              WHERE sub.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+                AND sub.child_thread_id = t.thread_id
+                AND sub.origin = 'app_owned'
+              ORDER BY sub.updated_at DESC, sub.subagent_id DESC
+              LIMIT 1
+            ) AS delegated_task_id,
+            (
+              SELECT CASE WHEN json_valid(sub.payload_json)
+                THEN json_extract(sub.payload_json, '$.title')
+                ELSE NULL END
+              FROM orchestration_v2_projection_subagents sub
+              WHERE sub.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+                AND sub.child_thread_id = t.thread_id
+                AND sub.origin = 'app_owned'
+              ORDER BY sub.updated_at DESC, sub.subagent_id DESC
+              LIMIT 1
+            ) AS delegated_task_title,
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runtime_requests req
+              WHERE req.thread_id = t.thread_id AND req.status = 'pending'
+            ) AS has_pending_request
+          FROM orchestration_v2_projection_threads t
+          INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
+            SELECT latest.run_id FROM orchestration_v2_projection_runs latest
+            WHERE latest.thread_id = t.thread_id
+              AND latest.status <> 'queued'
+            ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
+              latest.ordinal DESC, latest.run_id DESC
+            LIMIT 1
+          )
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+            AND (
+              t.thread_id IN (
+                SELECT active.thread_id FROM orchestration_v2_projection_runs active
+                WHERE active.status IN ('preparing', 'starting', 'running', 'waiting')
+              )
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.stallState') IS NOT NULL
+              )
+            )
+            AND (
+              r.status IN ('preparing', 'starting', 'running', 'waiting')
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.stallState') IS NOT NULL
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads parent
+              WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                AND parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+                AND (
+                  json_extract(parent.payload_json, '$.settledOverride') = 'settled'
+                  OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
+                  OR parent.deleted_at IS NOT NULL
+                )
+            )
+          ORDER BY t.thread_id
+        `;
+        const candidates: Array<ProjectionStallWatchdogCandidate> = [];
+        for (const row of rows) {
+          const thread = yield* decodeThreadPayload(row.payload_json);
+          const parentThreadId =
+            thread.lineage.relationshipToParent === "subagent"
+              ? thread.lineage.parentThreadId
+              : null;
+          const isDelegatedTask =
+            parentThreadId !== null || thread.delegatedFrom !== undefined;
+          const forkedTaskId =
+            thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : null;
+          candidates.push({
+            id: thread.id,
+            projectId: thread.projectId,
+            title: thread.title,
+            modelSelection: thread.modelSelection,
+            stallState: thread.stallState ?? null,
+            runId: RunId.make(row.run_id),
+            runStatus: row.run_status as OrchestrationV2RunStatus,
+            runRequestedAt: DateTime.makeUnsafe(row.run_requested_at),
+            runStartedAt:
+              row.run_started_at === null ? null : DateTime.makeUnsafe(row.run_started_at),
+            runCompletedAt:
+              row.run_completed_at === null ? null : DateTime.makeUnsafe(row.run_completed_at),
+            progressItemCount: Number(row.progress_count) || 0,
+            lastProgressAt:
+              row.last_progress_at === null ? null : DateTime.makeUnsafe(row.last_progress_at),
+            isDelegatedTask,
+            delegatedParentThreadId: parentThreadId,
+            delegatedTaskId:
+              row.delegated_task_id !== null ? NodeId.make(row.delegated_task_id) : forkedTaskId,
+            delegatedTaskTitle: row.delegated_task_title,
+            hasPendingRuntimeRequest: row.has_pending_request !== 0,
           });
         }
         return candidates;
@@ -15145,6 +15330,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
+      getStallWatchdogCandidates: readOnReader(getStallWatchdogCandidates),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       endDeletedThreadProviderWork,
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
