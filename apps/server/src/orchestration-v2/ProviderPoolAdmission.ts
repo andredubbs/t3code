@@ -41,6 +41,7 @@ const BridgeLeaseTarget = Schema.Union([
   Schema.String,
   Schema.Struct({
     providerInstanceId: Schema.optional(Schema.String),
+    model: Schema.optional(Schema.String),
   }),
 ]);
 const decodeAcquisition = Schema.decodeUnknownOption(
@@ -159,6 +160,12 @@ type AcquireAttemptLease = {
   readonly runId: string;
   readonly threadId: string;
   readonly providerInstanceId: string;
+  // The exact model this attempt is bound to. Quota windows are per model family
+  // (e.g. Antigravity :3p Claude vs :gemini on one seat), so admission must lease
+  // the sub-bucket serving this model — a seat-level lease for a sibling model
+  // admits a turn the provider will refuse, and its rate_limited outcome then
+  // cooldowns the wrong bucket.
+  readonly model?: string;
   readonly lane: "interactive" | "batch";
   readonly explicitTarget: boolean;
   readonly role?: string;
@@ -427,6 +434,7 @@ const make = Effect.gen(function* () {
         attemptId: request.attemptId,
         threadId: request.threadId,
         exactTarget: request.explicitTarget ? request.providerInstanceId : undefined,
+        ...(request.model === undefined ? {} : { model: request.model }),
         lane: request.lane,
         role: request.role,
         surface: "t3",
@@ -493,6 +501,7 @@ const make = Effect.gen(function* () {
       typeof rawTarget === "string"
         ? rawTarget
         : (rawTarget?.providerInstanceId ?? seatId);
+    const leaseModel = typeof rawTarget === "string" ? undefined : rawTarget?.model;
     if (result === undefined || !leaseId || !bucket || !seatId || !target) {
       // Never leak an acquired bridge lease if the response schema mismatches.
       const leaked = Option.getOrUndefined(decodeRawLeaseId(body));
@@ -531,13 +540,20 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
     const mismatch = request.explicitTarget && lease.target !== request.providerInstanceId;
-    if (!saved || mismatch) {
+    const modelMismatch =
+      request.explicitTarget &&
+      request.model !== undefined &&
+      leaseModel !== undefined &&
+      leaseModel !== request.model;
+    if (!saved || mismatch || modelMismatch) {
       yield* release(lease, { attemptId: request.attemptId, outcome: "cancelled" });
-      return mismatch
+      return mismatch || modelMismatch
         ? {
             kind: "denied",
             reason: "exact_target_mismatch",
-            message: "The provider pool returned a different account than the one selected.",
+            message: modelMismatch
+              ? `The provider pool leased ${leaseModel} instead of the selected model ${request.model} on this account.`
+              : "The provider pool returned a different account than the one selected.",
             resetAt: null,
           }
         : { kind: "bypassed", reason: "lease_state_unavailable" };
