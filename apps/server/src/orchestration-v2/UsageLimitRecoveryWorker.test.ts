@@ -5,7 +5,7 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
-  type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2DomainEvent,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -266,7 +266,7 @@ describe("limitFallbackCommand automatic failover", () => {
   it.effect("worker sweep dispatches automatic fallback to a seat the pool has open", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
-      const dispatched = yield* Queue.unbounded<OrchestrationV2Command>();
+      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
       const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
         ...failedThread(5_000, -48 * HOUR_MS),
         modelSelection: {
@@ -285,8 +285,7 @@ describe("limitFallbackCommand automatic failover", () => {
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
             }),
             Layer.mock(ThreadManagement.ThreadManagementService)({
-              dispatch: (command) =>
-                Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
             }),
             Layer.mock(Orchestrator.OrchestratorV2)({
               streamDomainEvents: Stream.never,
@@ -335,4 +334,180 @@ describe("limitFallbackCommand automatic failover", () => {
       }).pipe(Effect.provide(layer));
     }),
   );
+});
+
+describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
+  const opencode: ServerProvider = {
+    instanceId: ProviderInstanceId.make("opencode"),
+    driver: ProviderDriverKind.make("opencode"),
+    displayName: "OpenCode",
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-19T11:55:00.000Z",
+    models: [
+      "opencode/deepseek-v4.1-flash-free",
+      "opencode/hy4-flash-free",
+      "opencode/big-pickle",
+      "opencode-go/iceman-contributor-free",
+      "opencode-go/beam-contributor",
+      "opencode-go/deepseek-v4-pro",
+    ].map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+    slashCommands: [],
+    skills: [],
+  };
+  const antigravity = makeProvider("antigravity-stunkcandy", "antigravity", "stunkcandy", 10);
+  const providers = [opencode, antigravity];
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      [opencode.instanceId]: { driver: opencode.driver, enabled: true, config: {} },
+      [antigravity.instanceId]: { driver: antigravity.driver, enabled: true, config: {} },
+    },
+    autoFallbackLimitedThreads: true,
+    // The configured chain leads with another provider; the free Go model must still win.
+    fallbackModelSelections: [
+      { instanceId: antigravity.instanceId, model: "gemini-4-neon" },
+      { instanceId: opencode.instanceId, model: "opencode/deepseek-v4.1-flash-free" },
+    ],
+  };
+  const zenCapped = { blockers: [{ gate: "G7", summary: "Zen free cap" }] };
+  // Pool status while Zen is capped, as the bridge reports it.
+  const bridgeBuckets = [
+    {
+      id: "opencode-go",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      models: ["opencode-go/deepseek-v4-pro"],
+      remainingPercent: 69,
+    },
+    {
+      id: "opencode-go:free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      funding: "F0",
+      models: ["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"],
+      ...zenCapped,
+    },
+    {
+      id: "trial:opencode-zen:big-pickle",
+      seat: "opencode-zen-free",
+      providerInstanceId: "opencode",
+      funding: "F0",
+      models: ["opencode/big-pickle"],
+      ...zenCapped,
+    },
+    {
+      id: "trial:opencode-go:iceman-contributor-free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      funding: "F0",
+      models: ["opencode-go/iceman-contributor-free"],
+      remainingPercent: 100,
+      blockers: [],
+    },
+    {
+      id: "trial:opencode-go:beam-contributor",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      funding: "F0",
+      models: ["opencode-go/beam-contributor"],
+      remainingPercent: 100,
+      blockers: [],
+    },
+  ];
+  // A provider.free-limit failure records usage_limit with no reset time.
+  const zenFailure = (
+    runId: RunId,
+    model: string,
+  ): ProjectionStore.ProjectionLimitRecoveryCandidate => ({
+    ...failedThread(5_000, 0),
+    usageLimitResetAt: null,
+    latestRunId: runId,
+    modelSelection: { instanceId: opencode.instanceId, model },
+  });
+
+  it.effect("worker sweep moves a Zen-capped run to a free Go model on the same instance", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+      const candidate = zenFailure(RunId.make("run:limited"), "opencode/deepseek-v4.1-flash-free");
+      const layer = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
+              getLimitRecoveryWakeAt: () => Effect.succeed(null),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(settings),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () => Effect.succeed(bridgeBuckets),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const cmd = yield* Queue.take(dispatched);
+        assert.equal(cmd.type, "message.dispatch");
+        if (cmd.type === "message.dispatch") {
+          assert.deepEqual(cmd.modelSelection, {
+            instanceId: opencode.instanceId,
+            model: "opencode-go/iceman-contributor-free",
+          });
+          assert.equal(cmd.manualContinuationOfRunId, candidate.latestRunId);
+        }
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it("never retries a Zen model and skips Go models already tried in the chain", () => {
+    const run1 = RunId.make("run:1");
+    const run2 = RunId.make("run:2");
+    const cmd = limitFallbackCommand({
+      thread: zenFailure(run2, "opencode-go/iceman-contributor-free"),
+      nowMs,
+      providers,
+      settings,
+      bridgeBuckets,
+      runs: [
+        {
+          id: run1,
+          providerInstanceId: opencode.instanceId,
+          modelSelection: { instanceId: opencode.instanceId, model: "opencode/hy4-flash-free" },
+        },
+        {
+          id: run2,
+          providerInstanceId: opencode.instanceId,
+          manualContinuationOfRunId: run1,
+          modelSelection: {
+            instanceId: opencode.instanceId,
+            model: "opencode-go/iceman-contributor-free",
+          },
+        },
+      ],
+    });
+    assert.equal(cmd?.type, "message.dispatch");
+    if (cmd?.type === "message.dispatch") {
+      assert.deepEqual(cmd.modelSelection, {
+        instanceId: opencode.instanceId,
+        model: "opencode-go/beam-contributor",
+      });
+    }
+  });
 });

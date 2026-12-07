@@ -114,10 +114,7 @@ const NON_PAID_FUNDING_TIERS = new Set<string>(["F0", "F1", "F2"]);
 
 function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
   if (bucket.funding === "F3") return true;
-  if (
-    bucket.chargeType != null &&
-    /metered|payg|api_credit|usage_based/i.test(bucket.chargeType)
-  ) {
+  if (bucket.chargeType != null && /metered|payg|api_credit|usage_based/i.test(bucket.chargeType)) {
     return true;
   }
   return (bucket.blockers ?? []).some((blocker) => blocker.gate === "G3");
@@ -224,11 +221,19 @@ function remainingHeadroomPercent(
     if (provider.driver === "antigravity") {
       const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
       const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-      if (pool !== undefined && family !== undefined && (pool === "gemini") !== (family === "gemini")) {
+      if (
+        pool !== undefined &&
+        family !== undefined &&
+        (pool === "gemini") !== (family === "gemini")
+      ) {
         return false;
       }
     }
-    if (provider.driver === "opencode" && window.id.startsWith("go_") && !model.startsWith("opencode-go/")) {
+    if (
+      provider.driver === "opencode" &&
+      window.id.startsWith("go_") &&
+      !model.startsWith("opencode-go/")
+    ) {
       return false;
     }
     return true;
@@ -293,7 +298,9 @@ function concreteModelForBucket(
       const [, vendor, family] = alias;
       const match = availableSlugs.find((slug) => {
         const lower = slug.toLowerCase();
-        return lower.startsWith(`${vendor!.toLowerCase()}-`) && lower.includes(family!.toLowerCase());
+        return (
+          lower.startsWith(`${vendor!.toLowerCase()}-`) && lower.includes(family!.toLowerCase())
+        );
       });
       if (match) return match;
     }
@@ -321,6 +328,58 @@ function fundingRank(funding: string | null | undefined): number {
   }
 }
 
+// Zen's `opencode/` free models share one account cap; Go contributor models are funded apart.
+const OPENCODE_FREE_FALLBACK_MODELS = [
+  "opencode-go/iceman-contributor-free",
+  "opencode-go/beam-contributor",
+] as const;
+
+function openCodeFreeModelFallback(input: {
+  readonly current: ModelSelection;
+  readonly provider: ServerProvider;
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly excludedModels?: ReadonlySet<string> | undefined;
+}): string | null {
+  const zenCapped = input.current.model.startsWith("opencode/");
+  const bridgeModels = (input.bridgeBuckets ?? []).flatMap((bucket) =>
+    (bucket.providerInstanceId === input.provider.instanceId ||
+      bucket.seat === input.provider.instanceId) &&
+    bucket.funding === "F0" &&
+    !isBridgeBucketUnavailable(bucket, input.now)
+      ? (bucket.models ?? [])
+      : [],
+  );
+  const preference = (model: string) => {
+    const index = (OPENCODE_FREE_FALLBACK_MODELS as readonly string[]).indexOf(model);
+    return index < 0 ? OPENCODE_FREE_FALLBACK_MODELS.length : index;
+  };
+  const candidates = [...new Set([...OPENCODE_FREE_FALLBACK_MODELS, ...bridgeModels])]
+    .filter(
+      (model) =>
+        model !== input.current.model &&
+        !input.excludedModels?.has(model) &&
+        !(zenCapped && model.startsWith("opencode/")) &&
+        isUsableFallbackCandidate({
+          provider: input.provider,
+          model,
+          now: input.now,
+          settings: input.settings,
+          projectId: input.projectId,
+          bridgeBuckets: input.bridgeBuckets,
+        }),
+    )
+    .sort(
+      (left, right) =>
+        Number(left.startsWith("opencode/")) - Number(right.startsWith("opencode/")) ||
+        preference(left) - preference(right) ||
+        left.localeCompare(right),
+    );
+  return candidates[0] ?? null;
+}
+
 export function resolveUsageLimitFallbackSelection(input: {
   readonly current: ModelSelection;
   readonly providers: readonly ServerProvider[];
@@ -329,6 +388,8 @@ export function resolveUsageLimitFallbackSelection(input: {
   readonly projectId?: ProjectId | null | undefined;
   readonly now: number;
   readonly excludedInstanceIds?: ReadonlySet<string> | undefined;
+  /** Models on the current instance already tried in this failover chain. */
+  readonly excludedModels?: ReadonlySet<string> | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly allowSiblingSeats?: boolean | undefined;
   readonly allowBridgeDiscovery?: boolean | undefined;
@@ -383,6 +444,26 @@ export function resolveUsageLimitFallbackSelection(input: {
     }
   }
 
+  // An OpenCode account cap leaves other free models on the same instance usable.
+  if (currentProvider?.driver === "opencode") {
+    const model = openCodeFreeModelFallback({
+      current: input.current,
+      provider: currentProvider,
+      now: input.now,
+      settings: input.settings,
+      projectId: input.projectId,
+      bridgeBuckets: input.bridgeBuckets,
+      excludedModels: input.excludedModels,
+    });
+    if (model !== null) {
+      return {
+        selection: { instanceId: currentProvider.instanceId, model },
+        tier: "sibling",
+        provider: currentProvider,
+      };
+    }
+  }
+
   // Tier 2: Ordered cross-provider fallback chain from settings.
   const configuredCandidates: ModelSelection[] = [];
   const seenKeys = new Set<string>();
@@ -420,7 +501,11 @@ export function resolveUsageLimitFallbackSelection(input: {
   }
 
   // Tier 3: Live bridge subscription-only backstop (F0/F1/F2 only, strictly zero F3 paid APIs).
-  if (input.allowBridgeDiscovery !== false && input.bridgeBuckets && input.bridgeBuckets.length > 0) {
+  if (
+    input.allowBridgeDiscovery !== false &&
+    input.bridgeBuckets &&
+    input.bridgeBuckets.length > 0
+  ) {
     const discovered = input.bridgeBuckets
       .flatMap((bucket) => {
         if (!bucket.providerInstanceId || excluded.has(bucket.providerInstanceId)) return [];

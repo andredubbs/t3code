@@ -96,31 +96,34 @@ export function limitRecoveryCommand(
   };
 }
 
+type FailoverChainRun = Pick<
+  OrchestrationV2Run,
+  "id" | "providerInstanceId" | "manualContinuationOfRunId"
+> &
+  Partial<Pick<OrchestrationV2Run, "modelSelection">>;
+
 function failoverChainState(
   latestRunId: NonNullable<ProjectionStore.ProjectionLimitRecoveryCandidate["latestRunId"]>,
-  runs: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
-  >,
+  runs: ReadonlyArray<FailoverChainRun>,
 ) {
   const byId = new Map(runs.map((run) => [run.id, run]));
   const excludedInstanceIds = new Set<string>();
+  const triedModels = new Set<string>();
   const visited = new Set<string>();
   let hops = 0;
   let cursor = byId.get(latestRunId);
   while (cursor !== undefined && !visited.has(cursor.id)) {
     visited.add(cursor.id);
     excludedInstanceIds.add(cursor.providerInstanceId);
+    if (cursor.modelSelection !== undefined) triedModels.add(cursor.modelSelection.model);
     if (cursor.manualContinuationOfRunId === undefined) break;
     hops += 1;
     cursor = byId.get(cursor.manualContinuationOfRunId);
   }
-  return { excludedInstanceIds, hops };
+  return { excludedInstanceIds, triedModels, hops };
 }
 
-function providerLabel(
-  providers: readonly ServerProvider[],
-  instanceId: string,
-): string {
+function providerLabel(providers: readonly ServerProvider[], instanceId: string): string {
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return provider?.displayName?.trim() || instanceId;
 }
@@ -131,9 +134,7 @@ export function limitFallbackCommand(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
-  readonly runs?: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
-  >;
+  readonly runs?: ReadonlyArray<FailoverChainRun>;
 }): OrchestrationV2Command | null {
   const { thread, nowMs, providers, settings } = input;
   if (
@@ -181,6 +182,7 @@ export function limitFallbackCommand(input: {
     projectId: thread.projectId ?? null,
     now: nowMs,
     excludedInstanceIds: chain.excludedInstanceIds,
+    excludedModels: chain.triedModels,
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
