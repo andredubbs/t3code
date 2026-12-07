@@ -2524,6 +2524,7 @@ export const layer: Layer.Layer<
                 runId: run.id,
                 threadId: run.threadId,
                 providerInstanceId: run.modelSelection.instanceId,
+                model: run.modelSelection.model,
                 lane,
                 // The session and its model have already been bound to this account.
                 explicitTarget: true,

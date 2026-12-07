@@ -216,6 +216,35 @@ it("cancels a substituted lease even if the bridge returns 200", async () => {
   ]);
 });
 
+it("denies a lease for a different model than the bound model on the same account", async () => {
+  // Antigravity-shaped reply: right account, wrong sub-bucket model. The turn is
+  // bound to a Claude model whose quota window is spent; leasing the healthy
+  // Gemini sibling would admit it to burn on the provider's 429.
+  await using bridge = await fakeBridge((body) => ({
+    status: 200,
+    body: {
+      bucket: "antigravity:gemini",
+      seatId: "test-seat",
+      target: { providerInstanceId: instanceId, model: "gemini-4-hydrogen" },
+      lease: { id: `lease-for:${String(body.attemptId)}` },
+    },
+  }));
+  const result = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.use((pool) =>
+      pool.acquireAttemptLease({ ...request, model: "claude-sonnet-latest" }),
+    ).pipe(Effect.provide(bridge.layer())),
+  );
+  expect(result).toMatchObject({ kind: "denied", reason: "exact_target_mismatch" });
+  expect(bridge.acquisitions[0]).toMatchObject({ model: "claude-sonnet-latest" });
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: `lease-for:${request.attemptId}`,
+      attemptId: request.attemptId,
+      outcome: "cancelled",
+    },
+  ]);
+});
+
 it("rehydrates a durable lease on startup and releases the orphan as cancelled", async () => {
   await using bridge = await fakeBridge();
   const layer = bridge.layer({ durable: true });
