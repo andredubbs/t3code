@@ -11,6 +11,7 @@ export type ThreadListStatus =
   | "preparing"
   | "working"
   | "waiting"
+  | "stalled"
   | "failed"
   | "limited"
   | "ready";
@@ -27,7 +28,31 @@ export type ThreadListStatusInput = Pick<
   | "remoteWorking"
 > & {
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
+  readonly stallState?: EnvironmentThreadShell["stallState"] | undefined;
+  readonly latestRun?: EnvironmentThreadShell["latestRun"] | undefined;
 };
+
+export function isThreadStalled(
+  thread: Pick<EnvironmentThreadShell, "runtime" | "remoteWorking"> & {
+    readonly stallState?: EnvironmentThreadShell["stallState"] | undefined;
+    readonly latestRun?: EnvironmentThreadShell["latestRun"] | undefined;
+  },
+): boolean {
+  const stall = thread.stallState;
+  if (stall == null) return false;
+  if (stall.reroutePending === true) return true;
+  if (
+    thread.remoteWorking ||
+    (thread.runtime !== null &&
+      ["preparing", "queued", "starting", "running", "waiting"].includes(thread.runtime.status))
+  ) {
+    return true;
+  }
+  if (thread.latestRun?.runId === stall.runId && thread.latestRun.status === "interrupted") {
+    return true;
+  }
+  return false;
+}
 
 export type ThreadUnseenCompletionInput = Pick<EnvironmentThreadShell, "latestRun"> & {
   readonly lastVisitedAt?: string | null | undefined;
@@ -62,6 +87,9 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
   }
   const connectionStatus = resolveThreadConnectionStatus(thread);
   if (connectionStatus !== null) return connectionStatus;
+  if (isThreadStalled(thread)) {
+    return "stalled";
+  }
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
     return "waiting";
   }

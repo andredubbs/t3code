@@ -173,8 +173,10 @@ export function startThreadNotifications(
         ? m(msg("Thread completed"))
         : status === "approval"
           ? m(msg("Approval needed"))
-          : status === "limited"
-            ? m(msg("Usage limit reached"))
+          : status === "stalled"
+            ? m(msg("Thread stalled"))
+            : status === "limited"
+              ? m(msg("Usage limit reached"))
             : status === "failed"
               ? m(msg("Thread failed"))
               : status === "request"
@@ -204,7 +206,7 @@ export function startThreadNotifications(
               <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
             ) : status === "approval" ? (
               <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
-            ) : status === "limited" ? (
+            ) : status === "limited" || status === "stalled" ? (
               <CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" />
             ) : status === "failed" ? (
               <CircleAlertIcon aria-hidden className="size-4 text-destructive-foreground" />
@@ -297,7 +299,8 @@ export function startThreadNotifications(
         status === "request" ||
         status === "approval" ||
         status === "failed" ||
-        status === "limited";
+        status === "limited" ||
+        status === "stalled";
       const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.

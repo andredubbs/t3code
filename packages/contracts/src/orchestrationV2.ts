@@ -517,6 +517,24 @@ export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
 );
 export type OrchestrationV2LimitRecoveryUpdate = typeof OrchestrationV2LimitRecoveryUpdate.Type;
 
+export const OrchestrationV2StallKind = Schema.Literals([
+  "delegated_no_first_progress",
+  "delegated_no_progress",
+  "run_idle",
+]);
+export type OrchestrationV2StallKind = typeof OrchestrationV2StallKind.Type;
+
+export const OrchestrationV2StallState = Schema.Struct({
+  runId: RunId,
+  kind: OrchestrationV2StallKind,
+  detectedAt: IsoDateTime,
+  reroutePending: Schema.optional(Schema.Boolean),
+  reroutedToInstanceId: Schema.optional(Schema.NullOr(ProviderInstanceId)),
+  reroutedToModel: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  nudgeCount: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2StallState = typeof OrchestrationV2StallState.Type;
+
 /**
  * `openedAt` is the latest open time for recency sorting.
  * `score` is an open count that halves every two weeks, as of `scoredAt ?? openedAt`.
@@ -610,6 +628,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  stallState: Schema.optional(Schema.NullOr(OrchestrationV2StallState)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2643,6 +2662,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  stallState: Schema.optional(Schema.NullOr(OrchestrationV2StallState)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -3821,6 +3841,7 @@ export const OrchestrationV2Command = Schema.Union([
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
+    stallState: Schema.optional(Schema.NullOr(OrchestrationV2StallState)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   }),

@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
+  isThreadStalled,
   resolveThreadListStatus,
   type ThreadListStatusInput,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -618,6 +619,7 @@ type ThreadStatusInput = Pick<
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   blockedOnThreadWait?: boolean | undefined;
+  stallState?: SidebarThreadSummary["stallState"] | undefined;
 };
 
 // Read at event time: subscribing Sidebar to terminal or modifier state re-renders every row.
@@ -872,6 +874,8 @@ export function resolveWindowTitleThreadStatus(
     case "preparing":
     case "working":
       return resolve(THREAD_STATUS_TEXT.working);
+    case "stalled":
+      return resolve(THREAD_STATUS_TEXT.stalled);
     case "waiting":
       // Waiting on a child thread is still this turn, so it must not read as finished.
       return thread.runtime?.status === "running" ? resolve(THREAD_STATUS_TEXT.working) : null;
@@ -937,6 +941,7 @@ export type SidebarV2TopStatusKind =
   | "done"
   | "failed"
   | "limited"
+  | "stalled"
   | "input"
   | "request"
   | "waiting"
@@ -1046,6 +1051,15 @@ export function resolveThreadStatusPill(input: {
             : msg("Offline"),
       colorClass: "text-sidebar-muted-foreground",
       dotClass: "bg-sidebar-muted-foreground",
+      pulse: false,
+    };
+  }
+
+  if (isThreadStalled(thread)) {
+    return {
+      label: msg("Stalled"),
+      colorClass: "text-amber-600 dark:text-amber-300/90",
+      dotClass: "bg-amber-500 dark:bg-amber-300/90",
       pulse: false,
     };
   }

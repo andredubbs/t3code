@@ -97,7 +97,7 @@ export interface BridgePoolBucketStatus {
     | undefined;
 }
 
-export type UsageLimitFallbackTier = "sibling" | "configured" | "bridge";
+export type UsageLimitFallbackTier = "free_opencode" | "sibling" | "configured" | "bridge";
 
 export interface UsageLimitFallbackResolution {
   readonly selection: ModelSelection;
@@ -110,7 +110,125 @@ const SUBSCRIPTION_FALLBACK_DRIVERS = new Set<string>([
   "codex",
   "claudeAgent",
   "muse",
+  "opencode",
 ]);
+
+const PREFERRED_FREE_OPENCODE_MODELS: readonly string[] = [
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode/hy4-flash-free",
+  "opencode/mimo-v2.6-flash-free",
+  "opencode-go/iceman-contributor-free",
+  "opencode/iceman-free",
+  "opencode/flint-40b-free",
+];
+
+function isFreeOpenCodeModel(model: string): boolean {
+  return (
+    (model.startsWith("opencode/") || model.startsWith("opencode-go/")) && /-free$/i.test(model)
+  );
+}
+
+function resolveFreeOpenCodeFallback(input: {
+  readonly providers: readonly ServerProvider[];
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly now: number;
+  readonly excluded: ReadonlySet<string>;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+}): UsageLimitFallbackResolution | null {
+  const openCodeProviders = input.providers
+    .filter((provider) => provider.driver === "opencode" && !input.excluded.has(provider.instanceId))
+    .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
+  if (openCodeProviders.length === 0) return null;
+
+  // Prefer live F0 bridge buckets first (non-trial buckets ahead of trial buckets).
+  if (input.bridgeBuckets && input.bridgeBuckets.length > 0) {
+    const providerByInstanceId = new Map<string, ServerProvider>(
+      openCodeProviders.map((provider) => [provider.instanceId, provider]),
+    );
+    const bridgeCandidates = input.bridgeBuckets
+      .flatMap((bucket) => {
+        if (!bucket.providerInstanceId || input.excluded.has(bucket.providerInstanceId)) return [];
+        if (bucket.funding !== "F0") return [];
+        if (isBridgeBucketUnavailable(bucket, input.now)) return [];
+        const provider = providerByInstanceId.get(bucket.providerInstanceId);
+        if (!provider) return [];
+        const model = concreteModelForBucket(provider, bucket);
+        if (model === null || !isFreeOpenCodeModel(model)) return [];
+        if (
+          !isUsableFallbackCandidate({
+            provider,
+            model,
+            now: input.now,
+            settings: input.settings,
+            projectId: input.projectId,
+            bridgeBuckets: input.bridgeBuckets,
+          })
+        ) {
+          return [];
+        }
+        const isTrial = bucket.id.startsWith("trial:");
+        const preferredIdx = PREFERRED_FREE_OPENCODE_MODELS.indexOf(model);
+        return [
+          {
+            provider,
+            selection: { instanceId: provider.instanceId, model } satisfies ModelSelection,
+            trialRank: isTrial ? 1 : 0,
+            preferredRank: preferredIdx === -1 ? 999 : preferredIdx,
+            remaining: remainingHeadroomPercent(provider, model, input.now, bucket),
+          },
+        ];
+      })
+      .sort(
+        (left, right) =>
+          left.trialRank - right.trialRank ||
+          left.preferredRank - right.preferredRank ||
+          right.remaining - left.remaining ||
+          left.provider.instanceId.localeCompare(right.provider.instanceId),
+      );
+    const bestBridge = bridgeCandidates[0];
+    if (bestBridge !== undefined) {
+      return {
+        selection: bestBridge.selection,
+        tier: "free_opencode",
+        provider: bestBridge.provider,
+      };
+    }
+  }
+
+  // Fallback to directly inspecting provider model catalog for free OpenCode slugs.
+  for (const provider of openCodeProviders) {
+    const catalogFreeSlugs = provider.models
+      .map((entry) => entry.slug)
+      .filter((slug) => isFreeOpenCodeModel(slug));
+    const orderedSlugs =
+      catalogFreeSlugs.length > 0
+        ? [
+            ...PREFERRED_FREE_OPENCODE_MODELS.filter((slug) => catalogFreeSlugs.includes(slug)),
+            ...catalogFreeSlugs.filter((slug) => !PREFERRED_FREE_OPENCODE_MODELS.includes(slug)),
+          ]
+        : PREFERRED_FREE_OPENCODE_MODELS;
+    for (const model of orderedSlugs) {
+      if (
+        isUsableFallbackCandidate({
+          provider,
+          model,
+          now: input.now,
+          settings: input.settings,
+          projectId: input.projectId,
+          bridgeBuckets: input.bridgeBuckets,
+        })
+      ) {
+        return {
+          selection: { instanceId: provider.instanceId, model },
+          tier: "free_opencode",
+          provider,
+        };
+      }
+    }
+  }
+  return null;
+}
 
 const NON_PAID_FUNDING_TIERS = new Set<string>(["F0", "F1", "F2"]);
 
@@ -334,12 +452,28 @@ export function resolveUsageLimitFallbackSelection(input: {
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly allowSiblingSeats?: boolean | undefined;
   readonly allowBridgeDiscovery?: boolean | undefined;
+  readonly preferFreeOpenCode?: boolean | undefined;
 }): UsageLimitFallbackResolution | null {
   const excluded = new Set<string>(input.excludedInstanceIds);
   excluded.add(input.current.instanceId);
   const currentProvider = input.providers.find(
     (entry) => entry.instanceId === input.current.instanceId,
   );
+
+  // Tier 0 (opt-in): Prefer free OpenCode lanes with capacity first (e.g. delegated stall reroutes).
+  if (input.preferFreeOpenCode === true) {
+    const freeOpenCode = resolveFreeOpenCodeFallback({
+      providers: input.providers,
+      settings: input.settings,
+      projectId: input.projectId,
+      now: input.now,
+      excluded,
+      bridgeBuckets: input.bridgeBuckets,
+    });
+    if (freeOpenCode !== null) {
+      return freeOpenCode;
+    }
+  }
 
   // Tier 1: Healthy sibling seats for the same driver & model, ranked by highest headroom.
   if (input.allowSiblingSeats !== false && currentProvider !== undefined) {

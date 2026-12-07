@@ -484,6 +484,16 @@ export interface OrchestratorV2Shape {
     readonly threadId: ThreadId;
     readonly limitRecovery: OrchestrationV2LimitRecoveryUpdate;
   }) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly appendSystemNotice: (input: {
+    readonly threadId: ThreadId;
+    readonly signal: string;
+    readonly title: string;
+    readonly message: string;
+    readonly level?: "info" | "warning" | "error";
+  }) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly finalizeDelegatedChild: (
+    childThreadId: ThreadId,
+  ) => Effect.Effect<void, OrchestratorV2Error>;
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
@@ -5573,6 +5583,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             ...(command.title === undefined ? {} : { title: command.title, titleRenamed: true }),
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
+            ...(command.stallState === undefined ? {} : { stallState: command.stallState }),
             ...(command.limitRecovery !== undefined &&
             limitRecovery?.snooze === true &&
             Date.parse(limitRecovery.resetAt) > DateTime.toEpochMillis(now)
@@ -8064,6 +8075,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command,
       )({
         type: "thread.unsnoozed",
+        threadId: command.threadId,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: now,
+        payload: thread,
+      });
+      projection = applyToProjection(projection, event);
+    }
+    if (projection.thread.stallState != null && !automaticWake) {
+      const now = yield* DateTime.now;
+      const thread: OrchestrationV2AppThread = {
+        ...projection.thread,
+        stallState: null,
+        updatedAt: now,
+      };
+      const event = yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
         threadId: command.threadId,
         providerInstanceId: thread.providerInstanceId,
         occurredAt: now,
@@ -16891,6 +16921,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       },
     );
+    // Hold parent subagent finalization while the stall watchdog is mid cancel->reroute handoff.
+    if (childControls.thread.stallState?.reroutePending === true) {
+      return;
+    }
     const cancelAwaitsWork = progress.state === "working" && !progress.onlyAwaitsUserRun;
     for (const task of openTasks) {
       // A cancelled task does not wait for the work its cancel is stopping.
@@ -18869,6 +18903,78 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : command,
           );
         }),
+      );
+    }),
+    appendSystemNotice: Effect.fn("OrchestratorV2.appendSystemNotice")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const projection = yield* projectionStore
+            .getThreadRecords(input.threadId, ["runs"])
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+              ),
+            );
+          if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null) return;
+          const latestRun = projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+          const runId = latestRun?.id ?? null;
+          const nodeId = latestRun?.rootNodeId ?? null;
+          const ordinal = yield* projectionStore
+            .getNextTurnItemOrdinal(input.threadId)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+              ),
+            );
+          const now = yield* DateTime.now;
+          const itemId =
+            runId !== null
+              ? idAllocator.derive.runSignalTurnItem({ runId, signal: input.signal })
+              : TurnItemId.make(`turn-item:${input.threadId}:${input.signal}`);
+          yield* writeSystemEvents([
+            {
+              type: "turn-item.updated",
+              threadId: input.threadId,
+              ...(runId === null ? {} : { runId }),
+              ...(nodeId === null ? {} : { nodeId }),
+              providerInstanceId: latestRun?.providerInstanceId ?? projection.thread.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: itemId,
+                threadId: input.threadId,
+                runId,
+                nodeId,
+                providerThreadId: latestRun?.providerThreadId ?? projection.thread.activeProviderThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal,
+                type: "system_notice" as const,
+                status: "completed" as const,
+                title: input.title,
+                message: input.message,
+                level: input.level ?? "warning",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          ]).pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+            ),
+          );
+        }),
+      );
+    }),
+    finalizeDelegatedChild: Effect.fn("OrchestratorV2.finalizeDelegatedChild")(function (
+      childThreadId,
+    ) {
+      return finalizeAppOwnedSubagent(childThreadId).pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+        ),
       );
     }),
     searchThreadStream: (input) =>
