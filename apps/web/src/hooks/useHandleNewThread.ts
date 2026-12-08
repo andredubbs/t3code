@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type EnvironmentId,
   type ScopedProjectRef,
   type T3ProjectFile,
   type ThreadGroup,
@@ -47,6 +48,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { trackPendingWorkspaceDefault } from "../lib/draftWorkspaceDefaults";
 import { peekT3ProjectFile, readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { usePrimaryEnvironmentId } from "../state/environments";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
 import { resolveThreadRouteTarget } from "../threadRoutes";
@@ -451,6 +453,7 @@ export function resolveDefaultProjectRef(
   lastUsedProjectKey: string | null,
   fallbackReady = true,
   groupingSettings?: ProjectGroupingSettings,
+  primaryEnvironmentId?: EnvironmentId | null,
 ): ScopedProjectRef | null {
   const lastUsed = projects.find(
     (project) =>
@@ -460,8 +463,13 @@ export function resolveDefaultProjectRef(
   if (lastUsed) return scopeProjectRef(lastUsed.environmentId, lastUsed.id);
   if (!fallbackReady) return null;
   const liveProjects = projects.filter((project) => project.archivedAt == null);
+  const primaryLiveProjects =
+    primaryEnvironmentId != null
+      ? liveProjects.filter((project) => project.environmentId === primaryEnvironmentId)
+      : [];
+  const candidateProjects = primaryLiveProjects.length > 0 ? primaryLiveProjects : liveProjects;
   const [firstProject] = orderItemsByPreferredIds({
-    items: liveProjects,
+    items: candidateProjects,
     preferredIds: projectOrder,
     getId: getProjectOrderKey,
     getPreferenceIds: (project) => [
@@ -501,12 +509,14 @@ export function useHandleNewThread() {
   const projects = useProjects();
   const handleNewThread = useNewThreadHandler();
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const defaultProjectRef = resolveDefaultProjectRef(
     projects,
     projectOrder,
     lastUsedProjectKey,
     defaultProjectFallbackReady,
     groupingSettings,
+    primaryEnvironmentId,
   );
 
   return {

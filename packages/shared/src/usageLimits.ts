@@ -78,26 +78,682 @@ export function exhaustedUsageWindow(
   }
 }
 
+/** One quota window the bridge reads for a bucket (session, weekly, monthly, ...). */
+export interface BridgePoolWindowStatus {
+  readonly id: string;
+  readonly kind?: string | null | undefined;
+  readonly remainingPercent?: number | null | undefined;
+  readonly usedPercent?: number | null | undefined;
+  readonly resetAt?: string | null | undefined;
+}
+
+export interface BridgePoolBucketStatus {
+  readonly id: string;
+  readonly seat: string;
+  readonly providerInstanceId?: string | null | undefined;
+  readonly models?: readonly string[] | undefined;
+  readonly funding?: string | null | undefined;
+  readonly chargeType?: string | null | undefined;
+  readonly status?: string | null | undefined;
+  readonly t3CooldownUntil?: string | null | undefined;
+  readonly remainingPercent?: number | null | undefined;
+  readonly resetAt?: string | null | undefined;
+  /** Every window the bridge gates this bucket on; the binding one is `remainingPercent`. */
+  readonly windows?: readonly BridgePoolWindowStatus[] | undefined;
+  /** Headroom the bridge keeps for typed turns; batch admissions at or below it are refused. */
+  readonly interactiveReservePct?: number | null | undefined;
+  readonly blockers?:
+    | readonly {
+        readonly gate?: string | null | undefined;
+        readonly summary?: string | null | undefined;
+      }[]
+    | undefined;
+}
+
+export type PoolLane = "interactive" | "batch";
+
+export type UsageLimitFallbackTier = "sibling" | "configured" | "bridge";
+
+export interface UsageLimitFallbackResolution {
+  readonly selection: ModelSelection;
+  readonly tier: UsageLimitFallbackTier;
+  readonly provider: ServerProvider;
+}
+
+const SUBSCRIPTION_FALLBACK_DRIVERS = new Set<string>([
+  "antigravity",
+  "codex",
+  "claudeAgent",
+  "muse",
+]);
+
+const NON_PAID_FUNDING_TIERS = new Set<string>(["F0", "F1", "F2"]);
+
+function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
+  if (bucket.funding === "F3") return true;
+  if (bucket.chargeType != null && /metered|payg|api_credit|usage_based/i.test(bucket.chargeType)) {
+    return true;
+  }
+  return (bucket.blockers ?? []).some((blocker) => blocker.gate === "G3");
+}
+
+function isBridgeBucketUnavailable(
+  bucket: BridgePoolBucketStatus,
+  now: number,
+  lane: PoolLane = "interactive",
+): boolean {
+  if (isPaidBridgeBucket(bucket)) return true;
+  if ((bucket.blockers?.length ?? 0) > 0) return true;
+  if (bucket.status != null && bucket.status !== "available") return true;
+  if (bucket.t3CooldownUntil != null) {
+    const untilMs = Date.parse(bucket.t3CooldownUntil);
+    if (Number.isFinite(untilMs) && untilMs > now) return true;
+  }
+  const remaining = bucket.remainingPercent;
+  if (remaining == null || !Number.isFinite(remaining)) return false;
+  if (remaining <= 0) return true;
+  // Mirrors the bridge's G9 gate (ai-usage-tracker route-engine), which refuses batch work here.
+  return (
+    lane === "batch" &&
+    bucket.chargeType !== "usage_metered" &&
+    bucket.interactiveReservePct != null &&
+    remaining <= bucket.interactiveReservePct
+  );
+}
+
+function isMeteredModelForProvider(provider: ServerProvider, model: string): boolean {
+  if (provider.driver === "opencode") {
+    return model.startsWith("openrouter/") || model.startsWith("google/");
+  }
+  return false;
+}
+
+// Lane-watch trial buckets carry the seat ("opencode-go"), not the T3 instance ("opencode").
+function seatBuckets(
+  bridgeBuckets: readonly BridgePoolBucketStatus[],
+  instanceId: string,
+): readonly BridgePoolBucketStatus[] {
+  const seats = new Set(
+    bridgeBuckets
+      .filter((bucket) => bucket.providerInstanceId === instanceId || bucket.seat === instanceId)
+      .map((bucket) => bucket.seat),
+  );
+  return bridgeBuckets.filter((bucket) => seats.has(bucket.seat));
+}
+
+export function findMatchingBridgeBucket(
+  bridgeBuckets: readonly BridgePoolBucketStatus[] | undefined,
+  provider: ServerProvider,
+  model: string,
+): BridgePoolBucketStatus | undefined {
+  if (!bridgeBuckets || bridgeBuckets.length === 0) return undefined;
+  const matching = bridgeBuckets.filter(
+    (bucket) =>
+      bucket.providerInstanceId === provider.instanceId || bucket.seat === provider.instanceId,
+  );
+  if (matching.length === 0) return undefined;
+  const exact = seatBuckets(bridgeBuckets, provider.instanceId).find((bucket) =>
+    bucket.models?.includes(model),
+  );
+  if (exact) return exact;
+  if (matching.length === 1) return matching[0];
+  switch (provider.driver) {
+    case "antigravity": {
+      const isGemini = /^gemini-/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isGemini ? bucket.id.endsWith(":gemini") : bucket.id.endsWith(":3p"),
+        ) ?? matching[0]
+      );
+    }
+    case "claudeAgent": {
+      const isFable = /^claude-fable-/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isFable ? bucket.id.endsWith(":fable") : !bucket.id.endsWith(":fable"),
+        ) ?? matching[0]
+      );
+    }
+    case "opencode": {
+      const isFree = /-free$/i.test(model);
+      return (
+        matching.find((bucket) =>
+          isFree ? bucket.id.endsWith(":free") : !bucket.id.endsWith(":free"),
+        ) ?? matching[0]
+      );
+    }
+    default:
+      return matching[0];
+  }
+}
+
+/**
+ * Headroom is the tightest applicable window, not the first one found: a seat with a free session
+ * window and an empty weekly window has no headroom (Muse Code, 2026-12-08: 0% session used, 100%
+ * weekly used). `known` is false when no window reading exists at all.
+ */
+function usageHeadroom(
+  provider: ServerProvider,
+  model: string,
+  now: number,
+  bucket: BridgePoolBucketStatus | undefined,
+): { readonly percent: number; readonly known: boolean } {
+  const readings: number[] = [];
+  const clamp = (value: number) => Math.max(0, Math.min(100, value));
+  if (
+    bucket?.remainingPercent !== undefined &&
+    bucket.remainingPercent !== null &&
+    Number.isFinite(bucket.remainingPercent)
+  ) {
+    readings.push(clamp(bucket.remainingPercent));
+  }
+  for (const window of bucket?.windows ?? []) {
+    // A sub-cap bounds one model family; the bucket's own remaining figure already carries it.
+    if (window.kind === "sub_cap") continue;
+    if (
+      window.resetAt &&
+      Number.isFinite(Date.parse(window.resetAt)) &&
+      Date.parse(window.resetAt) <= now
+    ) {
+      continue;
+    }
+    const remaining =
+      window.remainingPercent ??
+      (window.usedPercent === null || window.usedPercent === undefined
+        ? undefined
+        : 100 - window.usedPercent);
+    if (remaining !== undefined && Number.isFinite(remaining)) readings.push(clamp(remaining));
+  }
+  const windows = (provider.usageLimits?.windows ?? []).filter((window) => {
+    if (
+      window.resetsAt &&
+      Number.isFinite(Date.parse(window.resetsAt)) &&
+      Date.parse(window.resetsAt) <= now
+    ) {
+      return false;
+    }
+    if (window.modelIds !== undefined && !window.modelIds.includes(model)) return false;
+    if (
+      window.providerIds !== undefined &&
+      !window.providerIds.includes(model.split("/")[0] ?? "")
+    ) {
+      return false;
+    }
+    if (provider.driver === "antigravity") {
+      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
+      const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+      if (
+        pool !== undefined &&
+        family !== undefined &&
+        (pool === "gemini") !== (family === "gemini")
+      ) {
+        return false;
+      }
+    }
+    if (
+      provider.driver === "opencode" &&
+      window.id.startsWith("go_") &&
+      !model.startsWith("opencode-go/")
+    ) {
+      return false;
+    }
+    return true;
+  });
+  for (const window of windows) readings.push(clamp(100 - (window.usedPercent ?? 0)));
+  return readings.length === 0
+    ? { percent: 50, known: false }
+    : { percent: Math.min(...readings), known: true };
+}
+
+function remainingHeadroomPercent(
+  provider: ServerProvider,
+  model: string,
+  now: number,
+  bucket: BridgePoolBucketStatus | undefined,
+): number {
+  return usageHeadroom(provider, model, now, bucket).percent;
+}
+
+function providerSupportsModel(provider: ServerProvider, model: string): boolean {
+  return provider.models.length === 0 || provider.models.some((entry) => entry.slug === model);
+}
+
+function isUsableFallbackCandidate(input: {
+  readonly provider: ServerProvider | undefined;
+  readonly model: string;
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly disallowMetered?: boolean | undefined;
+  readonly lane?: PoolLane | undefined;
+}): boolean {
+  const { provider, model, now, settings, projectId, bridgeBuckets } = input;
+  if (
+    !provider?.enabled ||
+    !provider.installed ||
+    provider.auth.status === "unauthenticated" ||
+    !isProviderAvailable(provider)
+  ) {
+    return false;
+  }
+  if (
+    settings &&
+    !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, provider.instanceId)
+  ) {
+    return false;
+  }
+  if (!providerSupportsModel(provider, model)) return false;
+  if (exhaustedUsageWindow(provider, now, model)) return false;
+  if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) return false;
+  const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
+  if (bucket && isBridgeBucketUnavailable(bucket, now, input.lane)) return false;
+  if (
+    provider.driver === "antigravity" &&
+    remainingHeadroomPercent(provider, model, now, bucket) <= 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function concreteModelForBucket(
+  provider: ServerProvider,
+  bucket: BridgePoolBucketStatus,
+): string | null {
+  const availableSlugs = provider.models.map((entry) => entry.slug);
+  if (availableSlugs.length === 0) return null;
+  for (const raw of bucket.models ?? []) {
+    if (availableSlugs.includes(raw)) return raw;
+    // Resolve family aliases like `gpt-sol-latest`, `claude-opus-latest`, `gemini-neon-latest`.
+    const alias = raw.match(/^([a-z0-9]+)-([a-z0-9]+)-latest$/i);
+    if (alias) {
+      const [, vendor, family] = alias;
+      const match = availableSlugs.find((slug) => {
+        const lower = slug.toLowerCase();
+        return (
+          lower.startsWith(`${vendor!.toLowerCase()}-`) && lower.includes(family!.toLowerCase())
+        );
+      });
+      if (match) return match;
+    }
+  }
+  if (provider.driver === "antigravity") {
+    const isGemini = bucket.id.endsWith(":gemini");
+    const match = availableSlugs.find((slug) =>
+      isGemini ? slug.startsWith("gemini-") : !slug.startsWith("gemini-"),
+    );
+    if (match) return match;
+  }
+  return availableSlugs[0] ?? null;
+}
+
+function fundingRank(funding: string | null | undefined): number {
+  switch (funding) {
+    case "F0":
+      return 0;
+    case "F1":
+      return 1;
+    case "F2":
+      return 2;
+    default:
+      return 9;
+  }
+}
+
+// Zen's `opencode/` free models share one account cap; Go contributor models are funded apart.
+const OPENCODE_FREE_FALLBACK_MODELS = [
+  "opencode-go/iceman-contributor-free",
+  "opencode-go/beam-contributor",
+] as const;
+
+function openCodeFreeModelFallback(input: {
+  readonly current: ModelSelection;
+  readonly provider: ServerProvider;
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly excludedModels?: ReadonlySet<string> | undefined;
+  readonly lane?: PoolLane | undefined;
+}): string | null {
+  const zenCapped = input.current.model.startsWith("opencode/");
+  const bridgeModels = seatBuckets(input.bridgeBuckets ?? [], input.provider.instanceId).flatMap(
+    (bucket) =>
+      bucket.funding === "F0" && !isBridgeBucketUnavailable(bucket, input.now, input.lane)
+        ? (bucket.models ?? [])
+        : [],
+  );
+  const preference = (model: string) => {
+    const index = (OPENCODE_FREE_FALLBACK_MODELS as readonly string[]).indexOf(model);
+    return index < 0 ? OPENCODE_FREE_FALLBACK_MODELS.length : index;
+  };
+  const candidates = [...new Set([...OPENCODE_FREE_FALLBACK_MODELS, ...bridgeModels])]
+    .filter(
+      (model) =>
+        model !== input.current.model &&
+        !input.excludedModels?.has(model) &&
+        !(zenCapped && model.startsWith("opencode/")) &&
+        isUsableFallbackCandidate({
+          provider: input.provider,
+          model,
+          now: input.now,
+          settings: input.settings,
+          projectId: input.projectId,
+          bridgeBuckets: input.bridgeBuckets,
+          lane: input.lane,
+        }),
+    )
+    .sort(
+      (left, right) =>
+        Number(left.startsWith("opencode/")) - Number(right.startsWith("opencode/")) ||
+        preference(left) - preference(right) ||
+        left.localeCompare(right),
+    );
+  return candidates[0] ?? null;
+}
+
+export function resolveUsageLimitFallbackSelection(input: {
+  readonly current: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly settings?: ServerSettings | undefined;
+  readonly fallbackSelection?: ModelSelection | null | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly now: number;
+  readonly excludedInstanceIds?: ReadonlySet<string> | undefined;
+  /** Models on the current instance already tried in this failover chain. */
+  readonly excludedModels?: ReadonlySet<string> | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  /** Lane the fallback dispatch will be admitted on; server-created switches run as batch. */
+  readonly lane?: PoolLane | undefined;
+  readonly allowSiblingSeats?: boolean | undefined;
+  readonly allowBridgeDiscovery?: boolean | undefined;
+}): UsageLimitFallbackResolution | null {
+  const excluded = new Set<string>(input.excludedInstanceIds);
+  excluded.add(input.current.instanceId);
+  // The Zen free-model cap is shared by every `opencode/` model, so once one tripped (now or earlier
+  // in this chain) the rest of that family is out and only the Go models remain worth trying.
+  const zenCapped =
+    input.current.model.startsWith("opencode/") ||
+    [...(input.excludedModels ?? [])].some((model) => model.startsWith("opencode/"));
+  const currentProvider = input.providers.find(
+    (entry) => entry.instanceId === input.current.instanceId,
+  );
+
+  // Ordered cross-provider fallback chain from settings.
+  const configuredCandidates: ModelSelection[] = [];
+  const seenKeys = new Set<string>();
+  for (const candidate of [
+    ...(input.settings?.fallbackModelSelections ?? []),
+    ...(input.fallbackSelection ? [input.fallbackSelection] : []),
+    ...(input.settings?.fallbackModelSelection ? [input.settings.fallbackModelSelection] : []),
+  ]) {
+    const key = `${candidate.instanceId}\u0000${candidate.model}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    configuredCandidates.push(candidate);
+  }
+  const pickConfigured = (): UsageLimitFallbackResolution | null => {
+    for (const candidate of configuredCandidates) {
+      const provider = input.providers.find((entry) => entry.instanceId === candidate.instanceId);
+      if (provider === undefined) continue;
+      if (excluded.has(candidate.instanceId)) {
+        // A Zen cap is model-scoped: the Go models on the capped instance stay eligible, each once.
+        // Any other refusal took the whole instance out for this incident.
+        const goModelStillUntried =
+          zenCapped &&
+          provider.driver === "opencode" &&
+          !candidate.model.startsWith("opencode/") &&
+          candidate.model !== input.current.model &&
+          input.excludedModels?.has(candidate.model) !== true;
+        if (!goModelStillUntried) continue;
+      }
+      if (
+        !isUsableFallbackCandidate({
+          provider,
+          model: candidate.model,
+          now: input.now,
+          settings: input.settings,
+          projectId: input.projectId,
+          bridgeBuckets: input.bridgeBuckets,
+          lane: input.lane,
+        })
+      ) {
+        continue;
+      }
+      return { selection: candidate, tier: "configured", provider };
+    }
+    return null;
+  };
+
+  // An explicit ordered chain is the user's priority list: walk it in order before any ranking
+  // heuristic, so a thread tries each listed target once, in the order listed.
+  const chainFirst = (input.settings?.fallbackModelSelections?.length ?? 0) > 0;
+  if (chainFirst) {
+    const configured = pickConfigured();
+    if (configured !== null) return configured;
+  }
+
+  // Tier 1: Healthy sibling seats for the same driver & model, ranked by highest headroom.
+  if (input.allowSiblingSeats !== false && currentProvider !== undefined) {
+    const siblings = input.providers
+      .filter(
+        (candidate) =>
+          !excluded.has(candidate.instanceId) &&
+          candidate.driver === currentProvider.driver &&
+          isUsableFallbackCandidate({
+            provider: candidate,
+            model: input.current.model,
+            now: input.now,
+            settings: input.settings,
+            projectId: input.projectId,
+            bridgeBuckets: input.bridgeBuckets,
+            lane: input.lane,
+          }),
+      )
+      .map((provider) => ({
+        provider,
+        remaining: remainingHeadroomPercent(
+          provider,
+          input.current.model,
+          input.now,
+          findMatchingBridgeBucket(input.bridgeBuckets, provider, input.current.model),
+        ),
+      }))
+      .sort(
+        (left, right) =>
+          right.remaining - left.remaining ||
+          left.provider.instanceId.localeCompare(right.provider.instanceId),
+      );
+    const bestSibling = siblings[0];
+    if (bestSibling !== undefined) {
+      return {
+        selection: {
+          instanceId: bestSibling.provider.instanceId,
+          model: input.current.model,
+          ...(input.current.options === undefined ? {} : { options: input.current.options }),
+        },
+        tier: "sibling",
+        provider: bestSibling.provider,
+      };
+    }
+  }
+
+  // An OpenCode Zen cap leaves other free models on the same instance usable. A refusal of the
+  // whole account (the pool's own denial) does not, so only a Zen cap earns these extra tries.
+  if (currentProvider?.driver === "opencode" && zenCapped) {
+    const model = openCodeFreeModelFallback({
+      current: input.current,
+      provider: currentProvider,
+      now: input.now,
+      settings: input.settings,
+      projectId: input.projectId,
+      bridgeBuckets: input.bridgeBuckets,
+      lane: input.lane,
+      excludedModels: input.excludedModels,
+    });
+    if (model !== null) {
+      return {
+        selection: { instanceId: currentProvider.instanceId, model },
+        tier: "sibling",
+        provider: currentProvider,
+      };
+    }
+  }
+
+  if (!chainFirst) {
+    const configured = pickConfigured();
+    if (configured !== null) return configured;
+  }
+
+  // Tier 3: Live bridge subscription-only backstop (F0/F1/F2 only, strictly zero F3 paid APIs).
+  if (
+    input.allowBridgeDiscovery !== false &&
+    input.bridgeBuckets &&
+    input.bridgeBuckets.length > 0
+  ) {
+    const discovered = input.bridgeBuckets
+      .flatMap((bucket) => {
+        if (!bucket.providerInstanceId || excluded.has(bucket.providerInstanceId)) return [];
+        if (bucket.funding == null || !NON_PAID_FUNDING_TIERS.has(bucket.funding)) return [];
+        if (isBridgeBucketUnavailable(bucket, input.now, input.lane)) return [];
+        const provider = input.providers.find(
+          (entry) => entry.instanceId === bucket.providerInstanceId,
+        );
+        if (!provider || !SUBSCRIPTION_FALLBACK_DRIVERS.has(provider.driver)) return [];
+        const model = concreteModelForBucket(provider, bucket);
+        if (model === null) return [];
+        if (
+          !isUsableFallbackCandidate({
+            provider,
+            model,
+            now: input.now,
+            settings: input.settings,
+            projectId: input.projectId,
+            bridgeBuckets: input.bridgeBuckets,
+            lane: input.lane,
+          })
+        ) {
+          return [];
+        }
+        return [
+          {
+            provider,
+            selection: { instanceId: provider.instanceId, model } satisfies ModelSelection,
+            fundingOrder: fundingRank(bucket.funding),
+            remaining: remainingHeadroomPercent(provider, model, input.now, bucket),
+          },
+        ];
+      })
+      .sort(
+        (left, right) =>
+          left.fundingOrder - right.fundingOrder ||
+          right.remaining - left.remaining ||
+          left.provider.instanceId.localeCompare(right.provider.instanceId),
+      );
+    const bestDiscovered = discovered[0];
+    if (bestDiscovered !== undefined) {
+      return {
+        selection: bestDiscovered.selection,
+        tier: "bridge",
+        provider: bestDiscovered.provider,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function isPrimaryModelSelectionRecovered(input: {
+  readonly selection: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly now: number;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly minHeadroomPercent?: number | undefined;
+}): boolean {
+  const provider = input.providers.find((entry) => entry.instanceId === input.selection.instanceId);
+  if (
+    provider === undefined ||
+    !isUsableFallbackCandidate({
+      provider,
+      model: input.selection.model,
+      now: input.now,
+      settings: input.settings,
+      projectId: input.projectId,
+      bridgeBuckets: input.bridgeBuckets,
+    })
+  ) {
+    return false;
+  }
+  const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, input.selection.model);
+  const headroom = usageHeadroom(provider, input.selection.model, input.now, bucket);
+  // Returning is a bet that the next turn will run. With no window reading at all, only a bridge
+  // bucket that is open and unblocked is evidence for it.
+  if (!headroom.known && !(bucket !== undefined && bucket.status === "available")) {
+    return false;
+  }
+  // Every applicable window must have room: a free session window does not make up for an empty
+  // weekly or monthly one, and returning to such a seat fails the next turn and falls back again.
+  return headroom.percent >= (input.minHeadroomPercent ?? 5);
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
-  readonly explicitSelection?: ModelSelection | null;
+  readonly explicitSelection?: ModelSelection | null | undefined;
   readonly fallbackSelection: ModelSelection | null;
   readonly providers: readonly ServerProvider[];
   readonly now: number;
-  readonly settings?: ServerSettings;
-  readonly projectId?: ProjectId | null;
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
+  if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
+  const bridgeBucket = provider
+    ? findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model)
+    : undefined;
+  const bridgeExhausted =
+    bridgeBucket !== undefined && isBridgeBucketUnavailable(bridgeBucket, input.now);
+  const antigravityNearEmpty =
+    input.settings?.autoFallbackLimitedThreads === true &&
+    provider?.driver === "antigravity" &&
+    remainingHeadroomPercent(provider, selection.model, input.now, bridgeBucket) <= 1;
+  if (!provider || (!window && !bridgeExhausted && !antigravityNearEmpty)) return unchanged;
+
+  const hasChainOrAutoFallback =
+    input.settings?.autoFallbackLimitedThreads === true ||
+    (input.settings?.fallbackModelSelections?.length ?? 0) > 0;
+  if (hasChainOrAutoFallback) {
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: selection,
+      providers: input.providers,
+      settings: input.settings,
+      fallbackSelection: input.fallbackSelection,
+      projectId: input.projectId,
+      now: input.now,
+      bridgeBuckets: input.bridgeBuckets,
+      allowSiblingSeats: true,
+      allowBridgeDiscovery: input.settings?.autoFallbackLimitedThreads === true,
+    });
+    if (resolved !== null) {
+      return {
+        selection: resolved.selection,
+        fallback: { provider, resetsAt: window?.resetsAt ?? bridgeBucket?.resetAt ?? null },
+      };
+    }
+    return unchanged;
+  }
+
+  if (!input.fallbackSelection) return unchanged;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
   if (
-    !provider ||
-    !window ||
     !fallback?.enabled ||
     !fallback.installed ||
     fallback.auth.status === "unauthenticated" ||
@@ -113,7 +769,7 @@ export function resolveNewThreadModelSelection(input: {
     return unchanged;
   return {
     selection: input.fallbackSelection,
-    fallback: { provider, resetsAt: window.resetsAt ?? null },
+    fallback: { provider, resetsAt: window?.resetsAt ?? bridgeBucket?.resetAt ?? null },
   };
 }
 

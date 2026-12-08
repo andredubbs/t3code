@@ -15,6 +15,8 @@ import {
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -81,6 +83,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { ProviderPoolDeniedError, ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -90,7 +93,9 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  cancelledRosterTaskWork,
   isRestartNoteContinuation,
+  mergeRestartCancelledBackgroundWork,
   pendingRestartCancelledBackgroundWork,
   stoppedRunIdsOnProviderThread,
   pendingStoppedDelegatedTasks,
@@ -271,6 +276,10 @@ const refusedBeforePrompt = (error: unknown): boolean =>
     error.detail === CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL) ||
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
 
+const blockedByBackgroundWork = (error: unknown): boolean =>
+  Predicate.isTagged(error, "ClaudeBackgroundWorkBlocksQueryReplacementError") ||
+  (Predicate.hasProperty(error, "cause") && blockedByBackgroundWork(error.cause));
+
 // The provider may have acted on a request it never answered, so a retry could duplicate it.
 const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
 
@@ -422,6 +431,7 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -879,6 +889,10 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+      // Only the usage-limit worker dispatches server-authored continuations onto another seat. Nobody
+      // chose that switch, and refusing it would refuse every later message, so it may stop work.
+      const limitSwitch =
+        manualResume && message.createdBy === "agent" && message.creationSource === "server";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
@@ -1044,6 +1058,10 @@ export const layer: Layer.Layer<
           return;
         }
       }
+      const lane =
+        message.createdBy === "agent" || message.scheduledTaskId !== undefined
+          ? "batch"
+          : "interactive";
       const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
@@ -2610,6 +2628,56 @@ export const layer: Layer.Layer<
           ],
         });
       });
+      // Set once a usage-limit switch stopped the background work that blocked its fresh process.
+      let limitSwitchNote: string | undefined;
+      const stopBackgroundWorkForLimitSwitch = Effect.fn(
+        "ProviderTurnStartService.stopBackgroundWorkForLimitSwitch",
+      )(function* (targetThread: OrchestrationV2ProviderThread) {
+        // The blocking process can belong to an earlier provider thread on the same instance.
+        const holders = [
+          targetThread,
+          ...projection.providerThreads.filter(
+            (candidate) =>
+              candidate.id !== targetThread.id &&
+              candidate.providerInstanceId === targetThread.providerInstanceId &&
+              (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+          ),
+        ];
+        let work: ReadonlyArray<OrchestrationV2RestartCancelledBackgroundWork> = [];
+        for (const holder of holders) {
+          const latestTurn = projection.providerTurns
+            .filter((turn) => turn.providerThreadId === holder.id)
+            .reduce<OrchestrationV2ProviderTurn | undefined>(
+              (latest, turn) =>
+                latest === undefined || turn.ordinal > latest.ordinal ? turn : latest,
+              undefined,
+            );
+          if (latestTurn === undefined) continue;
+          const tasks =
+            holder.pendingBackgroundTasks ??
+            projection.providerThreads.find((candidate) => candidate.id === holder.id)
+              ?.pendingBackgroundTasks ??
+            [];
+          work = mergeRestartCancelledBackgroundWork(work, tasks.map(cancelledRosterTaskWork));
+          // The same restart a Stop requests: the adapter ends the process and settles its tasks.
+          yield* session.interruptTurn({
+            providerThread: holder,
+            providerTurnId: latestTurn.id,
+            requestRuntimeRestart: true,
+          });
+        }
+        yield* Effect.logWarning("Stopped background work to finish a usage-limit switch", {
+          runId: run.id,
+          providerThreadId: targetThread.id,
+          stopped: work.map((entry) => entry.label),
+        });
+        return restartCancelledBackgroundWorkNote(
+          work.length > 0
+            ? work
+            : [{ kind: "task", label: "background work running in the previous agent process" }],
+          "limit_switch",
+        );
+      });
       let inlineDeliveredHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
       let promptDroppedOnTerminal = false;
       const inlineDeliveryLock = yield* Semaphore.make(1);
@@ -2619,6 +2687,83 @@ export const layer: Layer.Layer<
         budget,
         deliveredItemIds,
         retryHandoff,
+      };
+      let providerRejectedStart = false;
+      const finalizeStartFailure = () =>
+        pool?.releaseAttemptLease({
+          attemptId: attempt.id,
+          outcome: providerRejectedStart ? "error" : "cancelled",
+        }) ?? Effect.void;
+      // Native-session recovery can dispatch again under the same orchestration attempt.
+      const acquireLease =
+        pool === undefined
+          ? undefined
+          : yield* Effect.cached(
+              pool.acquireAttemptLease({
+                attemptId: attempt.id,
+                runId: run.id,
+                threadId: run.threadId,
+                providerInstanceId: run.modelSelection.instanceId,
+                lane,
+                // The session and its model have already been bound to this account.
+                explicitTarget: true,
+              }),
+            );
+      const withAttemptLease = <A>(
+        dispatch: () => Effect.Effect<A, ProviderAdapter.ProviderAdapterV2Error>,
+      ) =>
+        acquireLease === undefined
+          ? Effect.suspend(dispatch)
+          : Effect.gen(function* () {
+              const admission = yield* acquireLease;
+              const startError = (cause: unknown) =>
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: session.driver,
+                  threadId: run.threadId,
+                  providerThreadId: providerThread.id,
+                  runId: run.id,
+                  cause,
+                  refusedBeforePrompt: true,
+                });
+              if (admission.kind === "denied") {
+                return yield* startError(new ProviderPoolDeniedError(admission));
+              }
+              if (admission.kind !== "bypassed" || admission.reason !== "bridge_unconfigured") {
+                const stillCurrent = yield* isCurrentAttemptInStatus("running").pipe(
+                  Effect.mapError(startError),
+                  Effect.onError(() => cancelAttemptLease),
+                );
+                if (!stillCurrent) {
+                  yield* cancelAttemptLease;
+                  return yield* startError("The attempt ended before provider dispatch.");
+                }
+              }
+              providerRejectedStart = false;
+              return yield* Effect.suspend(dispatch).pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    providerRejectedStart =
+                      !refusedBeforePrompt(error) &&
+                      !nativeSessionLoadFailed(error) &&
+                      !outcomeUnknown(error);
+                  }),
+                ),
+              );
+            });
+      const cancelAttemptLease =
+        pool?.releaseAttemptLease({ attemptId: attempt.id, outcome: "cancelled" }) ?? Effect.void;
+      const dispatchSession: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        ...session,
+        get providerSession() {
+          return session.providerSession;
+        },
+        startTurn: (input) => withAttemptLease(() => session.startTurn(input)),
+        ...(session.compactThread === undefined
+          ? {}
+          : { compactThread: (input) => withAttemptLease(() => session.compactThread!(input)) }),
+        ...(session.resumeTurn === undefined
+          ? {}
+          : { resumeTurn: (input) => withAttemptLease(() => session.resumeTurn!(input)) }),
       };
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
@@ -2643,7 +2788,7 @@ export const layer: Layer.Layer<
             persist: persistHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
-          const start = compact ? session.compactThread! : session.startTurn;
+          const start = compact ? dispatchSession.compactThread! : dispatchSession.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
             sideChatHandoff === undefined || compact || slashCommand
@@ -2658,7 +2803,8 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          // The switch note leads so the handed-off request stays last, next to the ask to continue.
+          const context = [limitSwitchNote ?? "", delivery.context, sideChatContext, restartNote]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2680,7 +2826,10 @@ export const layer: Layer.Layer<
           const text = slashCommand ? userText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
-              ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
+              ? (dispatchSession.resumeTurn?.({
+                  ...resumeInput,
+                  messageId: resumeMessage.messageId,
+                }) ??
                 Effect.fail(
                   new ProviderAdapter.ProviderResumeUnsupportedError({
                     driver: session.driver,
@@ -2879,10 +3028,38 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
-      return runExecution.startRootRun({
+      const startOrStopWorkForLimitSwitch = (
+        turnInput: Parameters<typeof session.startTurn>[0],
+        compact = false,
+      ) =>
+        startWithHandoffs(turnInput, compact).pipe(
+          Effect.catch((error) =>
+            !limitSwitch || limitSwitchNote !== undefined || !blockedByBackgroundWork(error)
+              ? Effect.fail(error)
+              : stopBackgroundWorkForLimitSwitch(deliveryTarget.providerThread).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: session.driver,
+                        threadId: projection.thread.id,
+                        providerThreadId: providerThread.id,
+                        runId: run.id,
+                        cause,
+                        refusedBeforePrompt: true,
+                      }),
+                  ),
+                  Effect.flatMap((note) => {
+                    limitSwitchNote = note;
+                    return startWithHandoffs(turnInput, compact);
+                  }),
+                ),
+          ),
+        );
+      const deliverySession =
+        carriesPendingContext || limitSwitch
+          ? makeDeliverySession(dispatchSession, startOrStopWorkForLimitSwitch)
+          : dispatchSession;
+      const execution = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
@@ -2895,6 +3072,7 @@ export const layer: Layer.Layer<
         attemptId: attempt.id,
         baseline,
         recoverLostNativeSession,
+        finalizeStartFailure,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
@@ -2944,6 +3122,7 @@ export const layer: Layer.Layer<
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
       });
+      return execution.pipe(Effect.onInterrupt(() => cancelAttemptLease));
     });
 
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
