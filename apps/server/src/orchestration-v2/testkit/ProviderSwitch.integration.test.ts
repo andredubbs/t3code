@@ -112,6 +112,8 @@ function makeTestAdapter(input: {
   readonly lostNativeSessionCause?: unknown;
   readonly refuseStarts?: Ref.Ref<number>;
   readonly refusalCause?: unknown;
+  /** Counts runtime restarts; like Claude's, one ends the background work behind refusals. */
+  readonly runtimeRestarts?: Ref.Ref<number>;
   readonly failInjectionOnce?: Ref.Ref<boolean>;
   readonly nativeThreadGeneration?: Ref.Ref<number>;
   readonly failResume?: boolean;
@@ -543,7 +545,14 @@ function makeTestAdapter(input: {
               }
             }),
           steerTurn: () => Effect.void,
-          interruptTurn: () => Effect.void,
+          interruptTurn: ({ requestRuntimeRestart }) =>
+            requestRuntimeRestart !== true || input.runtimeRestarts === undefined
+              ? Effect.void
+              : Ref.update(input.runtimeRestarts, (restarts) => restarts + 1).pipe(
+                  Effect.andThen(
+                    input.refuseStarts === undefined ? Effect.void : Ref.set(input.refuseStarts, 0),
+                  ),
+                ),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () =>
             unimplemented(input.driver, "readThreadSnapshot unused in provider switch test"),
@@ -3135,6 +3144,127 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
+  it.live("a usage-limit switch stops background work that refuses its fresh process", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("limit-switch-stops-background-work");
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const refuseStarts = yield* Ref.make(0);
+      const runtimeRestarts = yield* Ref.make(0);
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+          driver: CLAUDE_DRIVER,
+          capabilities: ClaudeProviderCapabilitiesV2,
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+          refuseStarts,
+          runtimeRestarts,
+        }),
+        makeTestAdapter({
+          instanceId: CODEX_MODEL_SELECTION.instanceId,
+          driver: CODEX_DRIVER,
+          capabilities: CodexProviderCapabilitiesV2,
+          modelSelection: CODEX_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+          failedRunOrdinals: new Set([2]),
+          failure: makeProviderFailure({
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+          }),
+        }),
+      ]);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const run = Effect.fn("run")(function* (
+          ordinal: number,
+          modelSelection: ModelSelection,
+          author: "user" | "limit-worker" = "user",
+        ) {
+          const latestRunId = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.id;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`limit-switch:${ordinal}`),
+            threadId,
+            messageId: MessageId.make(`limit-switch:${ordinal}`),
+            ...(author === "user"
+              ? { createdBy: "user" as const, creationSource: "web" as const }
+              : {
+                  createdBy: "agent" as const,
+                  creationSource: "server" as const,
+                  ...(latestRunId === undefined ? {} : { manualContinuationOfRunId: latestRunId }),
+                }),
+            text: author === "user" ? `Request ${ordinal}` : "",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.ordinal === ordinal &&
+                (event.payload.status === "completed" || event.payload.status === "failed"),
+            ),
+            Stream.runHead,
+          );
+          yield* worker.drain();
+          return (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.status;
+        });
+        const latestText = Effect.map(
+          Ref.get(capturedTurns),
+          (turns) => turns.findLast((turn) => turn.driver === CLAUDE_DRIVER)?.text ?? "",
+        );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("limit-switch:create"),
+          threadId,
+          projectId,
+          createdBy: "user",
+          creationSource: "web",
+          title: "Limit switch",
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        assert.equal(yield* run(1, CLAUDE_MODEL_SELECTION), "completed");
+        assert.equal(yield* run(2, CODEX_MODEL_SELECTION), "failed");
+        // Claude's background work refuses every fresh process until the runtime restarts.
+        yield* Ref.set(refuseStarts, Number.MAX_SAFE_INTEGER);
+        assert.equal(yield* run(3, CLAUDE_MODEL_SELECTION, "limit-worker"), "completed");
+        assert.equal(yield* Ref.get(runtimeRestarts), 1);
+        const switched = yield* latestText;
+        assert.include(switched, "switched accounts after a usage limit");
+        assert.include(switched, "background work running in the previous agent process");
+
+        assert.equal(yield* run(4, CLAUDE_MODEL_SELECTION), "completed");
+        assert.notInclude(yield* latestText, "switched accounts after a usage limit");
+        // A change the user chose still waits on the work instead of ending it.
+        yield* Ref.set(refuseStarts, Number.MAX_SAFE_INTEGER);
+        assert.equal(yield* run(5, CLAUDE_MODEL_SELECTION), "failed");
+        assert.equal(yield* Ref.get(runtimeRestarts), 1);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "limit-switch-stops-background-work",
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly" },
+              },
+            },
+            registry,
+          ),
+        ),
+      );
+    }),
+  );
   it.live.each(
     (
       [

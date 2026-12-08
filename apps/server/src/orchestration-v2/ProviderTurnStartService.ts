@@ -14,6 +14,8 @@ import {
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -90,7 +92,9 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  cancelledRosterTaskWork,
   isRestartNoteContinuation,
+  mergeRestartCancelledBackgroundWork,
   pendingRestartCancelledBackgroundWork,
   cohortWasStopped,
   pendingStoppedDelegatedTasks,
@@ -270,6 +274,10 @@ const refusedBeforePrompt = (error: unknown): boolean =>
     error.driver === CLAUDE_PROVIDER &&
     error.detail === CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL) ||
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
+
+const blockedByBackgroundWork = (error: unknown): boolean =>
+  Predicate.isTagged(error, "ClaudeBackgroundWorkBlocksQueryReplacementError") ||
+  (Predicate.hasProperty(error, "cause") && blockedByBackgroundWork(error.cause));
 
 // The provider may have acted on a request it never answered, so a retry could duplicate it.
 const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
@@ -807,6 +815,10 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+      // Only the usage-limit worker dispatches server-authored continuations onto another seat. Nobody
+      // chose that switch, and refusing it would refuse every later message, so it may stop work.
+      const limitSwitch =
+        manualResume && message.createdBy === "agent" && message.creationSource === "server";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
@@ -2498,6 +2510,56 @@ export const layer: Layer.Layer<
           ],
         });
       });
+      // Set once a usage-limit switch stopped the background work that blocked its fresh process.
+      let limitSwitchNote: string | undefined;
+      const stopBackgroundWorkForLimitSwitch = Effect.fn(
+        "ProviderTurnStartService.stopBackgroundWorkForLimitSwitch",
+      )(function* (targetThread: OrchestrationV2ProviderThread) {
+        // The blocking process can belong to an earlier provider thread on the same instance.
+        const holders = [
+          targetThread,
+          ...projection.providerThreads.filter(
+            (candidate) =>
+              candidate.id !== targetThread.id &&
+              candidate.providerInstanceId === targetThread.providerInstanceId &&
+              (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+          ),
+        ];
+        let work: ReadonlyArray<OrchestrationV2RestartCancelledBackgroundWork> = [];
+        for (const holder of holders) {
+          const latestTurn = projection.providerTurns
+            .filter((turn) => turn.providerThreadId === holder.id)
+            .reduce<OrchestrationV2ProviderTurn | undefined>(
+              (latest, turn) =>
+                latest === undefined || turn.ordinal > latest.ordinal ? turn : latest,
+              undefined,
+            );
+          if (latestTurn === undefined) continue;
+          const tasks =
+            holder.pendingBackgroundTasks ??
+            projection.providerThreads.find((candidate) => candidate.id === holder.id)
+              ?.pendingBackgroundTasks ??
+            [];
+          work = mergeRestartCancelledBackgroundWork(work, tasks.map(cancelledRosterTaskWork));
+          // The same restart a Stop requests: the adapter ends the process and settles its tasks.
+          yield* session.interruptTurn({
+            providerThread: holder,
+            providerTurnId: latestTurn.id,
+            requestRuntimeRestart: true,
+          });
+        }
+        yield* Effect.logWarning("Stopped background work to finish a usage-limit switch", {
+          runId: run.id,
+          providerThreadId: targetThread.id,
+          stopped: work.map((entry) => entry.label),
+        });
+        return restartCancelledBackgroundWorkNote(
+          work.length > 0
+            ? work
+            : [{ kind: "task", label: "background work running in the previous agent process" }],
+          "limit_switch",
+        );
+      });
       let inlineDeliveredHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
       let promptDroppedOnTerminal = false;
       const inlineDeliveryLock = yield* Semaphore.make(1);
@@ -2622,7 +2684,8 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          // The switch note leads so the handed-off request stays last, next to the ask to continue.
+          const context = [limitSwitchNote ?? "", delivery.context, sideChatContext, restartNote]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2839,9 +2902,37 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(dispatchSession, startWithHandoffs)
-        : dispatchSession;
+      const startOrStopWorkForLimitSwitch = (
+        turnInput: Parameters<typeof session.startTurn>[0],
+        compact = false,
+      ) =>
+        startWithHandoffs(turnInput, compact).pipe(
+          Effect.catch((error) =>
+            !limitSwitch || limitSwitchNote !== undefined || !blockedByBackgroundWork(error)
+              ? Effect.fail(error)
+              : stopBackgroundWorkForLimitSwitch(deliveryTarget.providerThread).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: session.driver,
+                        threadId: projection.thread.id,
+                        providerThreadId: providerThread.id,
+                        runId: run.id,
+                        cause,
+                        refusedBeforePrompt: true,
+                      }),
+                  ),
+                  Effect.flatMap((note) => {
+                    limitSwitchNote = note;
+                    return startWithHandoffs(turnInput, compact);
+                  }),
+                ),
+          ),
+        );
+      const deliverySession =
+        carriesPendingContext || limitSwitch
+          ? makeDeliverySession(dispatchSession, startOrStopWorkForLimitSwitch)
+          : dispatchSession;
       const execution = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
