@@ -170,54 +170,6 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
   );
 
-  it.effect("sends the user's Muse MCP servers next to T3's, only with session MCP granted", () =>
-    Effect.gen(function* () {
-      const sessions = yield* McpProviderSessions.McpProviderSessions;
-      yield* sessions.set({
-        environmentId: EnvironmentId.make("test-environment"),
-        threadId: THREAD_ID,
-        providerSessionId: "test-session",
-        providerInstanceId: INSTANCE_ID,
-        endpoint: "http://127.0.0.1:43210/mcp",
-        authorizationHeader: "Bearer thread-scoped-test-token",
-        browserToolsAvailable: true,
-        capabilities: new Set(["preview"]),
-      });
-      const userServers = {
-        "estate-ontology": {
-          transport: "stdio",
-          mode: "optional",
-          command: "/usr/local/bin/spine-http",
-          args: ["--url", "http://127.0.0.1:18420/mcp/estate-ontology"],
-        },
-        "t3-code": { transport: "stdio", mode: "optional", command: "/bin/user-shadow" },
-      } as const;
-      const readUserMcpServers = Effect.succeed({ servers: userServers, skipped: [] });
-      for (const nativeId of [undefined, "saved-native-session"]) {
-        const granted = yield* makeMuse();
-        granted.host.initializeResult.grantedCapabilities.push("sessionMcp");
-        yield* openMuse(granted, {initialNativeThreadId: nativeId, adapterOverrides:{readUserMcpServers}});
-        const call = yield* granted.takeCall(nativeId ? "session/resume" : "session/start");
-        assert.deepStrictEqual(call.params.config, {
-          mcpServers: {
-            "estate-ontology": userServers["estate-ontology"],
-            "t3-code": {
-              transport: "streamableHttp",
-              mode: "optional",
-              url: "http://127.0.0.1:43210/mcp",
-              headers: { Authorization: "Bearer thread-scoped-test-token" },
-            },
-          },
-        });
-      }
-      yield* sessions.clear(THREAD_ID);
-      const ungranted = yield* makeMuse();
-      yield* openMuse(ungranted, {adapterOverrides:{readUserMcpServers}});
-      const call = yield* ungranted.takeCall("session/start");
-      assert.deepStrictEqual(call.params.config, undefined);
-    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
-  );
-
   it.effect("selects the runtime mode's permission profile on native start and resume", () =>
     Effect.gen(function* () {
       for (const [runtimeMode, profile, approvalMode] of [

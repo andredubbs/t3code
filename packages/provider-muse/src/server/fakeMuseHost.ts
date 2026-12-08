@@ -241,7 +241,7 @@ export const openMuseHarness = Effect.fn("MuseTest.openHarness")(function* (
     readonly existingProviderThread?: OrchestrationV2ProviderThread;
     readonly adapterOverrides?: Pick<
       MuseAdapterOptions,
-      "createHost" | "nativeEventLogger" | "modelCatalog" | "continuationRequests" | "onUsageLimits" | "readUserMcpServers"
+      "createHost" | "nativeEventLogger" | "modelCatalog" | "continuationRequests" | "onUsageLimits"
     >;
   },
 ) {
