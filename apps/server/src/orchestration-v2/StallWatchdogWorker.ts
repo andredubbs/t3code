@@ -11,6 +11,8 @@ import {
 } from "@t3tools/contracts";
 import {
   type BridgePoolBucketStatus,
+  exhaustedUsageWindow,
+  findMatchingBridgeBucket,
   resolveUsageLimitFallbackSelection,
 } from "@t3tools/shared/usageLimits";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -34,13 +36,18 @@ import { MAX_AUTO_FALLBACK_HOPS } from "./UsageLimitRecoveryWorker.ts";
 export const DEFAULT_DELEGATED_FIRST_PROGRESS_STALL_MS = 10 * 60 * 1000;
 export const DEFAULT_DELEGATED_NO_PROGRESS_STALL_MS = 15 * 60 * 1000;
 export const DEFAULT_RUN_IDLE_NUDGE_MS = 20 * 60 * 1000;
+export const DEFAULT_WAITING_RUN_IDLE_NUDGE_MS = 90 * 60 * 1000;
 export const MAX_CONSECUTIVE_RUN_IDLE_NUDGES = 2;
 const INTERRUPT_SETTLE_RETRY_MS = 5 * 1000;
+
+const BACKGROUND_WAIT_TEXT_RE =
+  /\b(?:waiting (?:on|for)\b|in the background\b|running in(?: the)? background\b|training run\b|merge train\b|queued (?:in|for|behind)\b|background (?:job|task|run|worker|watcher|check|process)\b|colab\b[\s\S]{0,60}\b(?:training|run|job|finishing|running)\b|wake me (?:on|when)\b|notified when\b)/i;
 
 export interface StallWatchdogThresholds {
   readonly delegatedFirstProgressMs: number;
   readonly delegatedNoProgressMs: number;
   readonly runIdleNudgeMs: number;
+  readonly waitingRunIdleNudgeMs?: number;
 }
 
 function parsePositiveMs(raw: string | undefined, fallback: number): number {
@@ -62,7 +69,34 @@ export function resolveStallWatchdogThresholds(
       DEFAULT_DELEGATED_NO_PROGRESS_STALL_MS,
     ),
     runIdleNudgeMs: parsePositiveMs(env.T3_STALL_RUN_IDLE_NUDGE_MS, DEFAULT_RUN_IDLE_NUDGE_MS),
+    waitingRunIdleNudgeMs: parsePositiveMs(
+      env.T3_STALL_WAITING_RUN_IDLE_NUDGE_MS,
+      DEFAULT_WAITING_RUN_IDLE_NUDGE_MS,
+    ),
   };
+}
+
+export function isRunWaitingOnBackgroundWork(
+  candidate: Pick<
+    ProjectionStore.ProjectionStallWatchdogCandidate,
+    | "runStatus"
+    | "hasPendingBackgroundTasks"
+    | "blockedOnThreadWait"
+    | "progressItemCount"
+    | "latestAssistantText"
+  >,
+): boolean {
+  if (
+    candidate.runStatus === "waiting" ||
+    candidate.hasPendingBackgroundTasks === true ||
+    candidate.blockedOnThreadWait === true
+  ) {
+    return true;
+  }
+  if (candidate.progressItemCount > 0 && typeof candidate.latestAssistantText === "string") {
+    return BACKGROUND_WAIT_TEXT_RE.test(candidate.latestAssistantText);
+  }
+  return false;
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
@@ -182,7 +216,7 @@ export function evaluateStallWatchdogCandidate(
     return { type: "wait", wakeAtMs: deadlineMs };
   }
 
-  // 5. General run idle nudge (20m with no output).
+  // 5. General run idle nudge (20m with no output; 90m when legitimately waiting on background work).
   if (stall?.runId === candidate.runId) {
     return null;
   }
@@ -191,7 +225,10 @@ export function evaluateStallWatchdogCandidate(
   }
   const lastActivityMs =
     candidate.lastProgressAt !== null ? DateTime.toEpochMillis(candidate.lastProgressAt) : anchorMs;
-  const deadlineMs = lastActivityMs + thresholds.runIdleNudgeMs;
+  const idleLimitMs = isRunWaitingOnBackgroundWork(candidate)
+    ? (thresholds.waitingRunIdleNudgeMs ?? DEFAULT_WAITING_RUN_IDLE_NUDGE_MS)
+    : thresholds.runIdleNudgeMs;
+  const deadlineMs = lastActivityMs + idleLimitMs;
   if (nowMs >= deadlineMs) {
     return {
       type: "trigger_run_idle_nudge",
@@ -330,6 +367,54 @@ export function buildDelegatedStallParentNotice(input: {
   return `Stalled helper "${input.taskTitle}" on ${input.sourceLabel} (${reason} for ${duration}) — cancelled; no fallback lane with capacity available.`;
 }
 
+export function isCurrentSeatUnavailableForNudge(input: {
+  readonly candidate: Pick<ProjectionStore.ProjectionStallWatchdogCandidate, "modelSelection">;
+  readonly nowMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+}): boolean {
+  const { candidate, nowMs, providers, bridgeBuckets } = input;
+  // When no provider snapshot is available (e.g., stripped test harness), do not block same-seat dispatch.
+  if (providers.length === 0 && (bridgeBuckets === undefined || bridgeBuckets.length === 0)) {
+    return false;
+  }
+  const provider = providers.find(
+    (entry) => entry.instanceId === candidate.modelSelection.instanceId,
+  );
+  if (provider !== undefined) {
+    if (
+      !provider.enabled ||
+      !provider.installed ||
+      provider.auth.status === "unauthenticated" ||
+      (provider.status !== "ready" && provider.status !== "warning")
+    ) {
+      return true;
+    }
+    if (exhaustedUsageWindow(provider, nowMs, candidate.modelSelection.model)) {
+      return true;
+    }
+    const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, candidate.modelSelection.model);
+    if (bucket !== undefined) {
+      if ((bucket.blockers?.length ?? 0) > 0) return true;
+      if (bucket.status != null && bucket.status !== "available") return true;
+      if (bucket.t3CooldownUntil != null) {
+        const untilMs = Date.parse(bucket.t3CooldownUntil);
+        if (Number.isFinite(untilMs) && untilMs > nowMs) return true;
+      }
+      if (
+        bucket.remainingPercent !== undefined &&
+        bucket.remainingPercent !== null &&
+        Number.isFinite(bucket.remainingPercent) &&
+        bucket.remainingPercent <= 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
 export function buildRunIdleNudgeCommand(input: {
   readonly candidate: ProjectionStore.ProjectionStallWatchdogCandidate;
   readonly elapsedMs: number;
@@ -338,6 +423,9 @@ export function buildRunIdleNudgeCommand(input: {
     OrchestrationV2Command,
     { readonly type: "message.dispatch" }
   >["dispatchMode"];
+  readonly modelSelection?: ProjectionStore.ProjectionStallWatchdogCandidate["modelSelection"];
+  readonly manualContinuationOfRunId?: OrchestrationV2Run["id"];
+  readonly notificationSummary?: string;
 }): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> {
   const { candidate, elapsedMs } = input;
   const duration = formatStallDuration(elapsedMs);
@@ -348,6 +436,10 @@ export function buildRunIdleNudgeCommand(input: {
     commandId: CommandId.make(`${prefix}:${identity}`),
     messageId: MessageId.make(`${prefix}:${identity}`),
     threadId: candidate.id,
+    ...(input.manualContinuationOfRunId === undefined
+      ? {}
+      : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
+    ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
     text: `No output has been produced for ${duration}. Check what you are waiting on (a background batch, tool call, or child task) and either continue working or report failure.`,
     attachments: [],
     dispatchMode: input.dispatchMode ?? { type: "restart_active", targetRunId: candidate.runId },
@@ -356,8 +448,71 @@ export function buildRunIdleNudgeCommand(input: {
     notification: {
       source: { kind: "system" },
       outcome: "updated",
-      summary: `Stall watchdog nudged idle run (${duration} without output)`,
+      summary:
+        input.notificationSummary ??
+        `Stall watchdog nudged idle run (${duration} without output)`,
     },
+  };
+}
+
+export function buildRunIdleNudgeFallbackCommand(input: {
+  readonly candidate: ProjectionStore.ProjectionStallWatchdogCandidate;
+  readonly elapsedMs: number;
+  readonly nowMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly settings: ServerSettingsShape;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+  readonly runs?: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
+  >;
+}): {
+  readonly command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+  readonly targetInstanceId: string;
+  readonly targetLabel: string;
+  readonly targetModel: string;
+  readonly sourceLabel: string;
+} | null {
+  const { candidate, elapsedMs, nowMs, providers, settings } = input;
+  const chain = failoverChainState(candidate.runId, input.runs ?? []);
+  if (chain.hops >= MAX_AUTO_FALLBACK_HOPS) {
+    return null;
+  }
+  chain.excludedInstanceIds.add(candidate.modelSelection.instanceId);
+
+  const fallback = resolveUsageLimitFallbackSelection({
+    current: candidate.modelSelection,
+    providers,
+    settings,
+    fallbackSelection: settings.fallbackModelSelection,
+    projectId: candidate.projectId ?? null,
+    now: nowMs,
+    excludedInstanceIds: chain.excludedInstanceIds,
+    ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
+    allowSiblingSeats: true,
+    allowBridgeDiscovery: true,
+    preferFreeOpenCode: false,
+  });
+  if (fallback === null) {
+    return null;
+  }
+
+  const sourceLabel = providerLabel(providers, candidate.modelSelection.instanceId);
+  const targetLabel = providerLabel(providers, fallback.selection.instanceId);
+  const duration = formatStallDuration(elapsedMs);
+  return {
+    targetInstanceId: fallback.selection.instanceId,
+    targetLabel,
+    targetModel: fallback.selection.model,
+    sourceLabel,
+    command: buildRunIdleNudgeCommand({
+      candidate,
+      elapsedMs,
+      commandPrefix: `stall-nudge-fallback:${fallback.selection.instanceId}`,
+      dispatchMode: { type: "start_immediately" },
+      modelSelection: fallback.selection,
+      manualContinuationOfRunId: candidate.runId,
+      notificationSummary: `Stall watchdog nudged idle run (${duration} without output) on ${targetLabel} (${fallback.selection.model}) because ${sourceLabel} had no capacity`,
+    }),
   };
 }
 
@@ -557,6 +712,7 @@ const makeSweep = Effect.gen(function* () {
       },
     );
 
+    const NO_CAPACITY_RETRY_MS = 60 * 1000;
     let acted = false;
     let nextWakeAtMs = Infinity;
 
@@ -570,7 +726,7 @@ const makeSweep = Effect.gen(function* () {
         continue;
       }
 
-      acted = true;
+      let candidateActed = true;
       yield* Effect.gen(function* () {
         switch (decision.type) {
           case "clear_stall": {
@@ -633,7 +789,78 @@ const makeSweep = Effect.gen(function* () {
             break;
           }
           case "trigger_run_idle_nudge": {
+            const providers = yield* loadProviders();
+            const preferences = yield* loadPreferences();
+            const bridgeBuckets = yield* loadBridgeBuckets();
+            const recoveryProjection = yield* projections
+              .getRuntimeRecoveryProjection(candidate.id)
+              .pipe(Effect.orElseSucceed(() => null));
+            const currentUnavailable = isCurrentSeatUnavailableForNudge({
+              candidate,
+              nowMs,
+              providers,
+              ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
+            });
+            const resolveFallback = () =>
+              buildRunIdleNudgeFallbackCommand({
+                candidate,
+                elapsedMs: decision.elapsedMs,
+                nowMs,
+                providers,
+                settings: preferences,
+                ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
+                ...(recoveryProjection === null ? {} : { runs: recoveryProjection.runs }),
+              });
+
             const nextNudgeCount = (candidate.stallState?.nudgeCount ?? 0) + 1;
+            if (currentUnavailable) {
+              const fallback = resolveFallback();
+              if (fallback === null) {
+                candidateActed = false;
+                if (nowMs + NO_CAPACITY_RETRY_MS < nextWakeAtMs) {
+                  nextWakeAtMs = nowMs + NO_CAPACITY_RETRY_MS;
+                }
+                yield* Effect.logWarning(
+                  "orchestration-v2.stall-watchdog.nudge-skipped-no-capacity",
+                  {
+                    threadId: candidate.id,
+                    runId: candidate.runId,
+                    providerInstanceId: candidate.modelSelection.instanceId,
+                    model: candidate.modelSelection.model,
+                  },
+                );
+                break;
+              }
+              const stallState: OrchestrationV2StallState = {
+                runId: candidate.runId,
+                kind: "run_idle",
+                detectedAt: DateTime.formatIso(now),
+                nudgeCount: nextNudgeCount,
+                reroutedToInstanceId: fallback.command.modelSelection!.instanceId,
+                reroutedToModel: fallback.command.modelSelection!.model,
+              };
+              stalledThreadIds.add(candidate.id);
+              yield* threads.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(`stall-nudge-mark:${candidate.id}:${candidate.runId}`),
+                threadId: candidate.id,
+                stallState,
+              });
+              yield* threads
+                .dispatch({
+                  type: "run.interrupt",
+                  commandId: CommandId.make(
+                    `stall-nudge-interrupt:${candidate.id}:${candidate.runId}`,
+                  ),
+                  threadId: candidate.id,
+                  runId: candidate.runId,
+                  reason: `Interrupted idle run (${formatStallDuration(decision.elapsedMs)} without output) to resume on ${fallback.targetLabel}.`,
+                })
+                .pipe(Effect.ignoreCause);
+              yield* threads.dispatch(fallback.command);
+              break;
+            }
+
             const stallState: OrchestrationV2StallState = {
               runId: candidate.runId,
               kind: "run_idle",
@@ -653,8 +880,9 @@ const makeSweep = Effect.gen(function* () {
             });
             yield* threads.dispatch(nudge).pipe(
               Effect.catchCause(() =>
-                // Fallback when the stuck run has no provider turn yet (e.g. stuck in starting/preparing).
+                // Fallback when the stuck run has no provider turn yet or admission rejected the current seat.
                 Effect.gen(function* () {
+                  const fallback = resolveFallback();
                   yield* threads
                     .dispatch({
                       type: "run.interrupt",
@@ -666,12 +894,32 @@ const makeSweep = Effect.gen(function* () {
                       reason: `Interrupted idle run (${formatStallDuration(decision.elapsedMs)} without output) for stall nudge.`,
                     })
                     .pipe(Effect.ignoreCause);
-                  yield* threads.dispatch(
-                    buildRunIdleNudgeCommand({
-                      candidate,
-                      elapsedMs: decision.elapsedMs,
-                      commandPrefix: "stall-nudge-start",
-                      dispatchMode: { type: "start_immediately" },
+                  const sameSeatStart = buildRunIdleNudgeCommand({
+                    candidate,
+                    elapsedMs: decision.elapsedMs,
+                    commandPrefix: "stall-nudge-start",
+                    dispatchMode: { type: "start_immediately" },
+                  });
+                  yield* threads.dispatch(sameSeatStart).pipe(
+                    Effect.catchCause((sameSeatCause) => {
+                      if (fallback === null) {
+                        return Effect.failCause(sameSeatCause);
+                      }
+                      return Effect.gen(function* () {
+                        yield* threads.dispatch({
+                          type: "thread.metadata.update",
+                          commandId: CommandId.make(
+                            `stall-nudge-rerouted:${candidate.id}:${candidate.runId}:${fallback.targetInstanceId}`,
+                          ),
+                          threadId: candidate.id,
+                          stallState: {
+                            ...stallState,
+                            reroutedToInstanceId: fallback.command.modelSelection!.instanceId,
+                            reroutedToModel: fallback.command.modelSelection!.model,
+                          },
+                        });
+                        yield* threads.dispatch(fallback.command);
+                      });
                     }),
                   );
                 }),
@@ -690,6 +938,9 @@ const makeSweep = Effect.gen(function* () {
           }),
         ),
       );
+      if (candidateActed) {
+        acted = true;
+      }
     }
 
     if (acted) return;
