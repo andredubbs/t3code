@@ -437,7 +437,8 @@ it.each([
         leaseId: `lease-for:${settled.id}`,
         attemptId: settled.id,
         outcome,
-        ...(providerResult === "limited" ? { resetAt } : {}),
+        // A limit names the model that ran, so the pool charges the bucket serving it.
+        ...(providerResult === "limited" ? { resetAt, servedModel: modelSelection.model } : {}),
       },
     ]);
   },

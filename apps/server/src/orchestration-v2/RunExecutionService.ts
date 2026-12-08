@@ -1066,7 +1066,10 @@ export const layer: Layer.Layer<
                   : "error"),
           ...(providerTerminal.status === "failed" &&
           providerTerminal.failure.class === "usage_limit"
-            ? { resetAt: providerTerminal.failure.resetAt ?? null }
+            ? {
+                resetAt: providerTerminal.failure.resetAt ?? null,
+                servedModel: input.run.modelSelection.model,
+              }
             : {}),
         };
         // Every settled run, failed or stopped included, captures a rollback point for the next message; enqueue before later starts on this effect lane.
