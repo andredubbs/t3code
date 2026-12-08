@@ -87,6 +87,8 @@ export interface BridgePoolBucketStatus {
   readonly t3CooldownUntil?: string | null | undefined;
   readonly remainingPercent?: number | null | undefined;
   readonly resetAt?: string | null | undefined;
+  /** Headroom the bridge keeps for typed turns; batch admissions at or below it are refused. */
+  readonly interactiveReservePct?: number | null | undefined;
   readonly blockers?:
     | readonly {
         readonly gate?: string | null | undefined;
@@ -94,6 +96,8 @@ export interface BridgePoolBucketStatus {
       }[]
     | undefined;
 }
+
+export type PoolLane = "interactive" | "batch";
 
 export type UsageLimitFallbackTier = "sibling" | "configured" | "bridge";
 
@@ -120,7 +124,11 @@ function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
   return (bucket.blockers ?? []).some((blocker) => blocker.gate === "G3");
 }
 
-function isBridgeBucketUnavailable(bucket: BridgePoolBucketStatus, now: number): boolean {
+function isBridgeBucketUnavailable(
+  bucket: BridgePoolBucketStatus,
+  now: number,
+  lane: PoolLane = "interactive",
+): boolean {
   if (isPaidBridgeBucket(bucket)) return true;
   if ((bucket.blockers?.length ?? 0) > 0) return true;
   if (bucket.status != null && bucket.status !== "available") return true;
@@ -128,15 +136,16 @@ function isBridgeBucketUnavailable(bucket: BridgePoolBucketStatus, now: number):
     const untilMs = Date.parse(bucket.t3CooldownUntil);
     if (Number.isFinite(untilMs) && untilMs > now) return true;
   }
-  if (
-    bucket.remainingPercent !== undefined &&
-    bucket.remainingPercent !== null &&
-    Number.isFinite(bucket.remainingPercent) &&
-    bucket.remainingPercent <= 0
-  ) {
-    return true;
-  }
-  return false;
+  const remaining = bucket.remainingPercent;
+  if (remaining == null || !Number.isFinite(remaining)) return false;
+  if (remaining <= 0) return true;
+  // Mirrors the bridge's G9 gate (ai-usage-tracker route-engine), which refuses batch work here.
+  return (
+    lane === "batch" &&
+    bucket.chargeType !== "usage_metered" &&
+    bucket.interactiveReservePct != null &&
+    remaining <= bucket.interactiveReservePct
+  );
 }
 
 function isMeteredModelForProvider(provider: ServerProvider, model: string): boolean {
@@ -144,6 +153,19 @@ function isMeteredModelForProvider(provider: ServerProvider, model: string): boo
     return model.startsWith("openrouter/") || model.startsWith("google/");
   }
   return false;
+}
+
+// Lane-watch trial buckets carry the seat ("opencode-go"), not the T3 instance ("opencode").
+function seatBuckets(
+  bridgeBuckets: readonly BridgePoolBucketStatus[],
+  instanceId: string,
+): readonly BridgePoolBucketStatus[] {
+  const seats = new Set(
+    bridgeBuckets
+      .filter((bucket) => bucket.providerInstanceId === instanceId || bucket.seat === instanceId)
+      .map((bucket) => bucket.seat),
+  );
+  return bridgeBuckets.filter((bucket) => seats.has(bucket.seat));
 }
 
 export function findMatchingBridgeBucket(
@@ -157,9 +179,11 @@ export function findMatchingBridgeBucket(
       bucket.providerInstanceId === provider.instanceId || bucket.seat === provider.instanceId,
   );
   if (matching.length === 0) return undefined;
-  if (matching.length === 1) return matching[0];
-  const exact = matching.find((bucket) => bucket.models?.includes(model));
+  const exact = seatBuckets(bridgeBuckets, provider.instanceId).find((bucket) =>
+    bucket.models?.includes(model),
+  );
   if (exact) return exact;
+  if (matching.length === 1) return matching[0];
   switch (provider.driver) {
     case "antigravity": {
       const isGemini = /^gemini-/i.test(model);
@@ -254,6 +278,7 @@ function isUsableFallbackCandidate(input: {
   readonly projectId?: ProjectId | null | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly disallowMetered?: boolean | undefined;
+  readonly lane?: PoolLane | undefined;
 }): boolean {
   const { provider, model, now, settings, projectId, bridgeBuckets } = input;
   if (
@@ -274,7 +299,7 @@ function isUsableFallbackCandidate(input: {
   if (exhaustedUsageWindow(provider, now, model)) return false;
   if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) return false;
   const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
-  if (bucket && isBridgeBucketUnavailable(bucket, now)) return false;
+  if (bucket && isBridgeBucketUnavailable(bucket, now, input.lane)) return false;
   if (
     provider.driver === "antigravity" &&
     remainingHeadroomPercent(provider, model, now, bucket) <= 1
@@ -342,15 +367,14 @@ function openCodeFreeModelFallback(input: {
   readonly projectId?: ProjectId | null | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly excludedModels?: ReadonlySet<string> | undefined;
+  readonly lane?: PoolLane | undefined;
 }): string | null {
   const zenCapped = input.current.model.startsWith("opencode/");
-  const bridgeModels = (input.bridgeBuckets ?? []).flatMap((bucket) =>
-    (bucket.providerInstanceId === input.provider.instanceId ||
-      bucket.seat === input.provider.instanceId) &&
-    bucket.funding === "F0" &&
-    !isBridgeBucketUnavailable(bucket, input.now)
-      ? (bucket.models ?? [])
-      : [],
+  const bridgeModels = seatBuckets(input.bridgeBuckets ?? [], input.provider.instanceId).flatMap(
+    (bucket) =>
+      bucket.funding === "F0" && !isBridgeBucketUnavailable(bucket, input.now, input.lane)
+        ? (bucket.models ?? [])
+        : [],
   );
   const preference = (model: string) => {
     const index = (OPENCODE_FREE_FALLBACK_MODELS as readonly string[]).indexOf(model);
@@ -369,6 +393,7 @@ function openCodeFreeModelFallback(input: {
           settings: input.settings,
           projectId: input.projectId,
           bridgeBuckets: input.bridgeBuckets,
+          lane: input.lane,
         }),
     )
     .sort(
@@ -391,6 +416,8 @@ export function resolveUsageLimitFallbackSelection(input: {
   /** Models on the current instance already tried in this failover chain. */
   readonly excludedModels?: ReadonlySet<string> | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  /** Lane the fallback dispatch will be admitted on; server-created switches run as batch. */
+  readonly lane?: PoolLane | undefined;
   readonly allowSiblingSeats?: boolean | undefined;
   readonly allowBridgeDiscovery?: boolean | undefined;
 }): UsageLimitFallbackResolution | null {
@@ -414,6 +441,7 @@ export function resolveUsageLimitFallbackSelection(input: {
             settings: input.settings,
             projectId: input.projectId,
             bridgeBuckets: input.bridgeBuckets,
+            lane: input.lane,
           }),
       )
       .map((provider) => ({
@@ -453,6 +481,7 @@ export function resolveUsageLimitFallbackSelection(input: {
       settings: input.settings,
       projectId: input.projectId,
       bridgeBuckets: input.bridgeBuckets,
+      lane: input.lane,
       excludedModels: input.excludedModels,
     });
     if (model !== null) {
@@ -489,6 +518,7 @@ export function resolveUsageLimitFallbackSelection(input: {
         settings: input.settings,
         projectId: input.projectId,
         bridgeBuckets: input.bridgeBuckets,
+        lane: input.lane,
       })
     ) {
       continue;
@@ -510,7 +540,7 @@ export function resolveUsageLimitFallbackSelection(input: {
       .flatMap((bucket) => {
         if (!bucket.providerInstanceId || excluded.has(bucket.providerInstanceId)) return [];
         if (bucket.funding == null || !NON_PAID_FUNDING_TIERS.has(bucket.funding)) return [];
-        if (isBridgeBucketUnavailable(bucket, input.now)) return [];
+        if (isBridgeBucketUnavailable(bucket, input.now, input.lane)) return [];
         const provider = input.providers.find(
           (entry) => entry.instanceId === bucket.providerInstanceId,
         );
@@ -525,6 +555,7 @@ export function resolveUsageLimitFallbackSelection(input: {
             settings: input.settings,
             projectId: input.projectId,
             bridgeBuckets: input.bridgeBuckets,
+            lane: input.lane,
           })
         ) {
           return [];
@@ -582,7 +613,9 @@ export function isPrimaryModelSelectionRecovered(input: {
   }
   const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, input.selection.model);
   const minHeadroom = input.minHeadroomPercent ?? 5;
-  return remainingHeadroomPercent(provider, input.selection.model, input.now, bucket) >= minHeadroom;
+  return (
+    remainingHeadroomPercent(provider, input.selection.model, input.now, bucket) >= minHeadroom
+  );
 }
 
 export function resolveNewThreadModelSelection(input: {

@@ -301,6 +301,8 @@ export function limitFallbackCommand(input: {
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
+    // This dispatch is createdBy "agent", which ProviderTurnStartService admits on the batch lane.
+    lane: "batch",
   });
   if (fallback === null) {
     return null;

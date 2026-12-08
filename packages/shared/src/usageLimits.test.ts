@@ -2356,3 +2356,106 @@ describe("automatic usage-limit fallback selection", () => {
     expect(resolved.fallback?.provider.instanceId).toBe(codexCornell.instanceId);
   });
 });
+
+describe("server-created fallback lane (Dec 8 Muse → DeepSeek → nothing)", () => {
+  const muse = provider({
+    instanceId: ProviderInstanceId.make("muse"),
+    driver: ProviderDriverKind.make("muse"),
+    models: [
+      { slug: "muse-ember-1.1", name: "Ember 1.1", isCustom: false, capabilities: null },
+      { slug: "muse-wonder-1.0", name: "Wonder 1.0", isCustom: false, capabilities: null },
+    ],
+  });
+  const opencode = provider({
+    instanceId: ProviderInstanceId.make("opencode"),
+    driver: ProviderDriverKind.make("opencode"),
+    models: ["opencode-go/deepseek-v4.1-flash", "opencode-go/subq-savant-1.4-free"].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+  });
+  const bridgeBuckets: BridgePoolBucketStatus[] = [
+    {
+      id: "muse",
+      seat: "muse",
+      providerInstanceId: "muse",
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      status: "available",
+      t3CooldownUntil: "2026-09-08T00:00:00.000Z",
+      interactiveReservePct: 20,
+    },
+    {
+      id: "opencode-go",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      models: ["opencode-go/deepseek-v4.1-flash"],
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      status: "available",
+      remainingPercent: 11,
+      interactiveReservePct: 20,
+    },
+    {
+      id: "opencode-go:free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      models: ["opencode/deepseek-v4.1-flash-free"],
+      funding: "F0",
+      chargeType: "free",
+      status: "available",
+      remainingPercent: 100,
+      t3CooldownUntil: "2026-09-03T18:00:00.000Z",
+      blockers: [{ gate: "G7", summary: "cooldown" }],
+      interactiveReservePct: 20,
+    },
+    {
+      id: "trial:opencode-go:subq-savant-1.4-free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode-go",
+      models: ["opencode-go/subq-savant-1.4-free"],
+      funding: "F0",
+      chargeType: "free",
+      status: "available",
+      remainingPercent: 100,
+      interactiveReservePct: 20,
+    },
+  ];
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      [muse.instanceId]: { driver: muse.driver, enabled: true, config: {} },
+      [opencode.instanceId]: { driver: opencode.driver, enabled: true, config: {} },
+    },
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelections: [
+      { instanceId: muse.instanceId, model: "muse-wonder-1.0" },
+      { instanceId: opencode.instanceId, model: "opencode-go/deepseek-v4.1-flash" },
+      { instanceId: opencode.instanceId, model: "opencode-go/subq-savant-1.4-free" },
+    ],
+  };
+  const resolve = (lane: "interactive" | "batch") =>
+    resolveUsageLimitFallbackSelection({
+      current: { instanceId: muse.instanceId, model: "muse-ember-1.1" },
+      providers: [muse, opencode],
+      settings,
+      now,
+      bridgeBuckets,
+      allowSiblingSeats: true,
+      allowBridgeDiscovery: true,
+      lane,
+    });
+
+  it("skips a subscription under the interactive reserve and lands on the open Go free model", () => {
+    expect(resolve("batch")?.selection).toEqual({
+      instanceId: opencode.instanceId,
+      model: "opencode-go/subq-savant-1.4-free",
+    });
+  });
+
+  it("still offers the reserve-protected subscription to typed turns", () => {
+    expect(resolve("interactive")?.selection.model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+});
