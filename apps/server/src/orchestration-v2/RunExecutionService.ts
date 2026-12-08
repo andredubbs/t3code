@@ -907,7 +907,10 @@ export const layer: Layer.Layer<
                   : "error"),
           ...(providerTerminal.status === "failed" &&
           providerTerminal.failure.class === "usage_limit"
-            ? { resetAt: providerTerminal.failure.resetAt ?? null }
+            ? {
+                resetAt: providerTerminal.failure.resetAt ?? null,
+                servedModel: input.run.modelSelection.model,
+              }
             : {}),
         };
         const finalization = {

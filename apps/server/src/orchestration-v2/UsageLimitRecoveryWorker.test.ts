@@ -26,9 +26,11 @@ import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
+  autoFallbackReturnRecord,
   limitFallbackCommand,
   limitFallbackReturnDecision,
   limitRecoveryCommand,
+  MAX_AUTO_FALLBACK_HOPS,
   MIN_AUTO_FALLBACK_RETURN_MS,
 } from "./UsageLimitRecoveryWorker.ts";
 
@@ -455,9 +457,17 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
       [antigravity.instanceId]: { driver: antigravity.driver, enabled: true, config: {} },
     },
     autoFallbackLimitedThreads: true,
-    // The configured chain leads with another provider; the free Go model must still win.
+    // The configured chain leads with another provider, and its order wins when that provider is open.
     fallbackModelSelections: [
       { instanceId: antigravity.instanceId, model: "gemini-4-neon" },
+      { instanceId: opencode.instanceId, model: "opencode/deepseek-v4.1-flash-free" },
+    ],
+  };
+  // A chain whose only entry is the capped Zen model offers nothing, so the free Go model on the
+  // same instance is the next best target.
+  const zenOnlySettings = {
+    ...settings,
+    fallbackModelSelections: [
       { instanceId: opencode.instanceId, model: "opencode/deepseek-v4.1-flash-free" },
     ],
   };
@@ -539,7 +549,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
             }),
             Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
             Layer.mock(ServerSettings.ServerSettingsService)({
-              getSettings: Effect.succeed(settings),
+              getSettings: Effect.succeed(zenOnlySettings),
               streamChanges: Stream.never,
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -572,7 +582,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
       thread: zenFailure(run2, "opencode-go/iceman-contributor-free"),
       nowMs,
       providers,
-      settings,
+      settings: zenOnlySettings,
       bridgeBuckets,
       runs: [
         {
@@ -597,6 +607,19 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         instanceId: opencode.instanceId,
         model: "opencode-go/beam-contributor",
       });
+    }
+  });
+  it("still walks the configured chain in order after a Zen cap while another provider is open", () => {
+    const cmd = limitFallbackCommand({
+      thread: zenFailure(RunId.make("run:limited"), "opencode/deepseek-v4.1-flash-free"),
+      nowMs,
+      providers,
+      settings,
+      bridgeBuckets,
+    });
+    assert.equal(cmd?.type, "message.dispatch");
+    if (cmd?.type === "message.dispatch") {
+      assert.equal(cmd.modelSelection?.instanceId, antigravity.instanceId);
     }
   });
 });
@@ -783,5 +806,316 @@ describe("auto-fallback primary model return", () => {
       settings,
     });
     assert.equal(decision.action, "drop");
+  });
+});
+
+// Dec 8 2026, 10:54-11:08 local: Opus hit its real limit and the Unemployment thread cycled
+// Opus -> OpenCode Go DeepSeek -> Beam Contributor -> Opus for 170 five-second attempts, every one
+// refused by the pool. A fallback incident now tries each target once, in settings order.
+describe("limitFallbackCommand incident: each target once, in fallbackModelSelections order", () => {
+  const chainSettings = [
+    ["muse-api", "muse-ember-1.1"],
+    ["antigravity-stunkcandy", "gemini-4-neon"],
+    ["antigravity-icloud", "gemini-4-neon"],
+    ["antigravity", "gemini-4-neon"],
+    ["antigravity-stunkcandy", "gemini-4-carbon"],
+    ["codex-cornell", "gpt-6.2-sol"],
+    ["codex-gmail", "gpt-6.2-sol"],
+    ["claudeAgent", "claude-opus-5-5"],
+    ["antigravity-stunkcandy", "gemini-4-hydrogen"],
+    ["codex-cornell", "gpt-6.1-terra"],
+    ["muse", "muse-wonder-1.0"],
+    ["claudeAgent", "claude-sonnet-5-5"],
+    ["opencode", "opencode-go/deepseek-v4.1-flash"],
+    ["opencode", "opencode-go/subq-savant-1.4-free"],
+    ["opencode", "opencode-go/hy4-flash"],
+  ] as const;
+  const driverOf = (instanceId: string): ProviderDriverKind =>
+    ProviderDriverKind.make(
+      instanceId.startsWith("antigravity")
+        ? "antigravity"
+        : instanceId.startsWith("codex")
+          ? "codex"
+          : instanceId.startsWith("muse")
+            ? "muse"
+            : instanceId === "opencode"
+              ? "opencode"
+              : "claudeAgent",
+    );
+  const instances = [...new Set(chainSettings.map(([instanceId]) => instanceId))];
+  const providers: ServerProvider[] = instances.map((instanceId) => ({
+    instanceId: ProviderInstanceId.make(instanceId),
+    driver: driverOf(instanceId),
+    displayName: instanceId,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-19T11:55:00.000Z",
+    models: chainSettings
+      .filter(([id]) => id === instanceId)
+      .map(([, slug]) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+    slashCommands: [],
+    skills: [],
+  }));
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: Object.fromEntries(
+      providers.map((provider) => [
+        provider.instanceId,
+        { driver: provider.driver, enabled: true, config: {} },
+      ]),
+    ),
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelections: chainSettings.map(([instanceId, model]) => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      model,
+    })),
+  };
+  const origin = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-opus-5-5",
+  };
+
+  // Replays one incident: every dispatched target is refused, as the pool did that morning.
+  const replay = (bridgeBuckets?: Parameters<typeof limitFallbackCommand>[0]["bridgeBuckets"]) => {
+    const runs: Array<{
+      id: RunId;
+      providerInstanceId: ProviderInstanceId;
+      manualContinuationOfRunId?: RunId;
+      modelSelection: { instanceId: ProviderInstanceId; model: string };
+    }> = [
+      { id: RunId.make("run:0"), providerInstanceId: origin.instanceId, modelSelection: origin },
+    ];
+    const attempts: Array<{ instanceId: string; model: string }> = [];
+    for (let step = 0; step < 100; step += 1) {
+      const latest = runs[runs.length - 1]!;
+      const thread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+        ...failedThread(5_000, -48 * HOUR_MS),
+        latestRunId: latest.id,
+        modelSelection: latest.modelSelection,
+      };
+      const cmd = limitFallbackCommand({
+        thread,
+        nowMs,
+        providers,
+        settings,
+        ...(bridgeBuckets === undefined ? {} : { bridgeBuckets }),
+        // The worker hands over at most the last MAX_AUTO_FALLBACK_HOPS + 1 runs of the chain.
+        runs: runs.slice(-(MAX_AUTO_FALLBACK_HOPS + 1)),
+      });
+      if (cmd === null || cmd.type !== "message.dispatch" || cmd.modelSelection === undefined) {
+        return { attempts, runs, parked: true };
+      }
+      attempts.push({ instanceId: cmd.modelSelection.instanceId, model: cmd.modelSelection.model });
+      runs.push({
+        id: RunId.make(`run:${step + 1}`),
+        providerInstanceId: cmd.modelSelection.instanceId,
+        manualContinuationOfRunId: latest.id,
+        modelSelection: cmd.modelSelection,
+      });
+    }
+    return { attempts, runs, parked: false };
+  };
+
+  it("walks the list in order, never repeats a target or the origin, and parks", () => {
+    const { attempts, parked } = replay();
+    assert.isTrue(parked);
+    assert.isAtMost(attempts.length, MAX_AUTO_FALLBACK_HOPS);
+    assert.deepEqual(
+      attempts.map((attempt) => `${attempt.instanceId}/${attempt.model}`),
+      [
+        "muse-api/muse-ember-1.1",
+        "antigravity-stunkcandy/gemini-4-neon",
+        "antigravity-icloud/gemini-4-neon",
+        "antigravity/gemini-4-neon",
+      ],
+    );
+    assert.equal(new Set(attempts.map((a) => a.instanceId)).size, attempts.length);
+    assert.notInclude(
+      attempts.map((a) => a.instanceId),
+      "claudeAgent",
+    );
+  });
+
+  it("lets a pool refusal of OpenCode take the whole instance out instead of trying each Go model", () => {
+    // Only OpenCode is open in the pool's own status, as at 10:54: Opus is spent and every
+    // other seat is blocked, so the single open target is tried once and the thread parks.
+    const blocked = (instanceId: string) => ({
+      id: `${instanceId}:seat`,
+      seat: instanceId,
+      providerInstanceId: instanceId,
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      status: "available",
+      remainingPercent: 100,
+      blockers: [{ gate: "G7", summary: "cooldown" }],
+    });
+    const bridgeBuckets = [
+      ...instances.filter((id) => id !== "opencode").map(blocked),
+      {
+        id: "trial:opencode-go:subq-savant-1.4-free",
+        seat: "opencode-go",
+        providerInstanceId: "opencode",
+        funding: "F0",
+        chargeType: "free",
+        models: ["opencode-go/subq-savant-1.4-free"],
+        status: "available",
+        remainingPercent: 100,
+      },
+      {
+        id: "opencode-go",
+        seat: "opencode-go",
+        providerInstanceId: "opencode",
+        funding: "F1",
+        chargeType: "fixed_subscription",
+        models: ["opencode-go/deepseek-v4.1-flash", "opencode-go/hy4-flash"],
+        status: "available",
+        remainingPercent: 11,
+        interactiveReservePct: 20,
+      },
+    ];
+    const { attempts, parked } = replay(bridgeBuckets);
+    assert.isTrue(parked);
+    assert.deepEqual(attempts, [
+      { instanceId: "opencode", model: "opencode-go/subq-savant-1.4-free" },
+    ]);
+  });
+
+  it("continues a failed run under one command id whichever seat is picked", () => {
+    const thread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+      ...failedThread(5_000, -48 * HOUR_MS),
+      latestRunId: RunId.make("run:same"),
+      modelSelection: origin,
+    };
+    const first = limitFallbackCommand({ thread, nowMs, providers, settings });
+    const secondSweep = limitFallbackCommand({
+      thread,
+      nowMs,
+      providers: providers.filter((provider) => provider.instanceId !== "muse-api"),
+      settings,
+    });
+    assert.equal(first?.type, "message.dispatch");
+    assert.equal(secondSweep?.type, "message.dispatch");
+    if (first?.type === "message.dispatch" && secondSweep?.type === "message.dispatch") {
+      assert.notEqual(first.modelSelection?.instanceId, secondSweep.modelSelection?.instanceId);
+      assert.equal(first.commandId, secondSweep.commandId);
+      assert.equal(first.messageId, secondSweep.messageId);
+    }
+  });
+});
+
+describe("auto-fallback return holds until the origin's named reset", () => {
+  const originSelection = {
+    instanceId: ProviderInstanceId.make("muse"),
+    model: "muse-ember-1.1",
+  };
+  const fallbackSelection = {
+    instanceId: ProviderInstanceId.make("muse-api"),
+    model: "muse-ember-1.1",
+  };
+  const resetMs = nowMs + 5 * 24 * HOUR_MS;
+  const resetIso = DateTime.formatIso(DateTime.makeUnsafe(resetMs));
+
+  it("records the origin's reset once, from the first failure of the thread", () => {
+    const first = autoFallbackReturnRecord({
+      existing: undefined,
+      threadId: ThreadId.make("thread:muse"),
+      projectId: null,
+      origin: originSelection,
+      fallback: fallbackSelection,
+      usageLimitResetAt: resetIso,
+      nowMs,
+    });
+    assert.equal(first.originResetAtMs, resetMs);
+    const later = autoFallbackReturnRecord({
+      existing: first,
+      threadId: ThreadId.make("thread:muse"),
+      projectId: null,
+      origin: originSelection,
+      fallback: { instanceId: ProviderInstanceId.make("opencode"), model: "x" },
+      usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + HOUR_MS)),
+      nowMs: nowMs + 1_000,
+    });
+    assert.equal(later.originResetAtMs, resetMs);
+    const passed = autoFallbackReturnRecord({
+      existing: undefined,
+      threadId: ThreadId.make("thread:muse"),
+      projectId: null,
+      origin: originSelection,
+      fallback: fallbackSelection,
+      usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - HOUR_MS)),
+      nowMs,
+    });
+    assert.isUndefined(passed.originResetAtMs);
+  });
+
+  it("keeps the thread on the fallback until then even when the origin reads healthy", () => {
+    const muse: ServerProvider = {
+      instanceId: originSelection.instanceId,
+      driver: ProviderDriverKind.make("muse"),
+      displayName: "Muse",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      models: [{ slug: originSelection.model, name: "Ember", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      // Only the session window is visible to T3, and it is empty of use.
+      usageLimits: {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        windows: [
+          {
+            id: "session",
+            kind: "session",
+            label: "Session",
+            usedPercent: 0,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5 * HOUR_MS)),
+          },
+        ],
+      },
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoFallbackLimitedThreads: true,
+      providerInstances: { [muse.instanceId]: { driver: muse.driver, enabled: true, config: {} } },
+    };
+    const projection = {
+      thread: {
+        id: ThreadId.make("thread:muse"),
+        projectId: "proj:1",
+        providerInstanceId: fallbackSelection.instanceId,
+        modelSelection: fallbackSelection,
+        archivedAt: null,
+        settledOverride: null,
+      },
+      runs: [{ id: RunId.make("run:1"), status: "completed" }],
+    } as never;
+    const record = {
+      threadId: ThreadId.make("thread:muse"),
+      projectId: null,
+      originSelection,
+      fallbackSelection,
+      switchedAtMs: nowMs - 10 * MIN_AUTO_FALLBACK_RETURN_MS,
+      originResetAtMs: resetMs,
+    };
+    const decide = (at: number) =>
+      limitFallbackReturnDecision({ record, projection, nowMs: at, providers: [muse], settings });
+    assert.equal(decide(nowMs).action, "keep");
+    assert.equal(decide(resetMs - 1).action, "keep");
+    assert.equal(
+      limitFallbackReturnDecision({
+        record: { ...record, originResetAtMs: undefined },
+        projection,
+        nowMs,
+        providers: [muse],
+        settings,
+      }).action,
+      "restore",
+    );
   });
 });

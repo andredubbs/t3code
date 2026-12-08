@@ -112,6 +112,17 @@ const decodePoolBucket = Schema.decodeUnknownOption(
     chargeType: Schema.optional(Schema.NullOr(Schema.String)),
     status: Schema.optional(Schema.NullOr(Schema.String)),
     t3CooldownUntil: Schema.optional(Schema.NullOr(Schema.String)),
+    windows: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          kind: Schema.optional(Schema.NullOr(Schema.String)),
+          remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+          usedPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+          resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+        }),
+      ),
+    ),
     availability: Schema.optional(
       Schema.Struct({
         remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -193,6 +204,11 @@ export type ReleaseAttemptLease = {
   readonly resetAt?: string | null;
   readonly reason?: string;
   readonly durationMs?: number;
+  /**
+   * The model the run actually used. The lease is acquired by account, so the pool cannot know it;
+   * without it a refused free model cools the paid bucket that happened to hold the lease.
+   */
+  readonly servedModel?: string;
 };
 
 export class ProviderPoolDeniedError extends Schema.TaggedError<
@@ -343,6 +359,7 @@ const make = Effect.gen(function* () {
             ...(bucket.t3CooldownUntil === undefined
               ? {}
               : { t3CooldownUntil: bucket.t3CooldownUntil }),
+            ...(bucket.windows === undefined ? {} : { windows: bucket.windows }),
             ...(bucket.availability?.remainingPercent === undefined
               ? {}
               : { remainingPercent: bucket.availability.remainingPercent }),

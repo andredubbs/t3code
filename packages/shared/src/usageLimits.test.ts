@@ -7,6 +7,7 @@ import {
   type UsageLimitSourceAccount,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -27,6 +28,7 @@ import {
   usesChatGptSharing,
   resolveNewThreadModelSelection,
   resolveUsageLimitFallbackSelection,
+  isPrimaryModelSelectionRecovered,
   type BridgePoolBucketStatus,
 } from "./usageLimits.ts";
 import { collectLimitNotices } from "./usageLimitsCopy.ts";
@@ -2170,7 +2172,7 @@ describe("automatic usage-limit fallback selection", () => {
     [opencodePaid.instanceId]: { driver: opencodePaid.driver, enabled: true, config: {} },
   };
 
-  it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options", () => {
+  it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options when no ordered chain is set", () => {
     const current = {
       instanceId: agGmail.instanceId,
       model: "gemini-4-neon",
@@ -2183,11 +2185,8 @@ describe("automatic usage-limit fallback selection", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [
-          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
-          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
-        ],
       },
+      fallbackSelection: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
       now,
     });
     expect(resolved?.tier).toBe("sibling");
@@ -2195,6 +2194,28 @@ describe("automatic usage-limit fallback selection", () => {
       instanceId: agStunkcandy.instanceId,
       model: "gemini-4-neon",
       options: [{ id: "thought_level", value: "high" }],
+    });
+  });
+
+  it("walks an ordered fallbackModelSelections chain in the order listed, before ranking sibling seats", () => {
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      now,
+    });
+    expect(resolved?.tier).toBe("configured");
+    expect(resolved?.selection).toEqual({
+      instanceId: codexGmail.instanceId,
+      model: "gpt-6.2-sol",
     });
   });
 
@@ -2457,5 +2478,108 @@ describe("server-created fallback lane (Dec 8 Muse → DeepSeek → nothing)", (
 
   it("still offers the reserve-protected subscription to typed turns", () => {
     expect(resolve("interactive")?.selection.model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+});
+
+describe("return to primary needs headroom in every quota window (Dec 8 Muse bounce)", () => {
+  const iso = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(now + offsetMs));
+  const sessionWindow = (usedPercent: number) => ({
+    id: "session",
+    kind: "session" as const,
+    label: "Session",
+    usedPercent,
+    resetsAt: iso(5 * 3_600_000),
+  });
+  const weeklyWindow = (usedPercent: number) => ({
+    id: "weekly",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent,
+    resetsAt: iso(5 * 86_400_000),
+  });
+  const muse = (
+    windows:
+      | ReadonlyArray<ReturnType<typeof sessionWindow> | ReturnType<typeof weeklyWindow>>
+      | undefined,
+  ) =>
+    provider({
+      instanceId: ProviderInstanceId.make("muse"),
+      driver: ProviderDriverKind.make("muse"),
+      models: [{ slug: "muse-ember-1.1", name: "Ember 1.1", isCustom: false, capabilities: null }],
+      ...(windows === undefined
+        ? {}
+        : { usageLimits: { checkedAt: iso(-60_000), windows: [...windows] } }),
+    });
+  const selection = { instanceId: ProviderInstanceId.make("muse"), model: "muse-ember-1.1" };
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: { [selection.instanceId]: { driver: "muse", enabled: true, config: {} } },
+  } as never;
+  const recovered = (p: ServerProvider, bridgeBuckets?: readonly BridgePoolBucketStatus[]) =>
+    isPrimaryModelSelectionRecovered({
+      selection,
+      providers: [p],
+      now,
+      settings,
+      ...(bridgeBuckets === undefined ? {} : { bridgeBuckets }),
+    });
+  const openBucket = (overrides: Partial<BridgePoolBucketStatus> = {}): BridgePoolBucketStatus => ({
+    id: "muse",
+    seat: "muse",
+    providerInstanceId: "muse",
+    funding: "F1",
+    chargeType: "fixed_subscription",
+    status: "available",
+    ...overrides,
+  });
+
+  it("stays on the fallback while weekly is empty even though the session window is full", () => {
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(100)]))).toBe(false);
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(98)]))).toBe(false);
+  });
+
+  it("returns only when session, weekly and monthly all have headroom", () => {
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(40)]))).toBe(true);
+    const monthly = {
+      id: "monthly",
+      kind: "weekly" as const,
+      label: "Monthly",
+      usedPercent: 99,
+      resetsAt: iso(20 * 86_400_000),
+    };
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(40), monthly]))).toBe(false);
+  });
+
+  it("does not let a session-bound bridge figure hide an empty weekly window", () => {
+    // The bridge's binding figure can be the session window alone (100% left) while the
+    // provider's own weekly reading is spent; the tighter of the two decides.
+    const bucket = openBucket({ remainingPercent: 100 });
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(97)]), [bucket])).toBe(false);
+  });
+
+  it("reads every window the bridge reports for the bucket", () => {
+    const bucket = openBucket({
+      remainingPercent: 100,
+      windows: [
+        { id: "session", kind: "session", remainingPercent: 100, resetAt: iso(5 * 3_600_000) },
+        { id: "weekly", kind: "weekly", remainingPercent: 0, resetAt: iso(5 * 86_400_000) },
+      ],
+    });
+    expect(recovered(muse([sessionWindow(0)]), [bucket])).toBe(false);
+    const healthy = openBucket({
+      windows: [
+        { id: "session", kind: "session", remainingPercent: 100, resetAt: iso(5 * 3_600_000) },
+        { id: "weekly", kind: "weekly", remainingPercent: 60, resetAt: iso(5 * 86_400_000) },
+      ],
+    });
+    expect(recovered(muse([sessionWindow(0)]), [healthy])).toBe(true);
+  });
+
+  it("does not return on silence: no window reading and no open bridge bucket is not recovery", () => {
+    expect(recovered(muse(undefined))).toBe(false);
+    expect(recovered(muse(undefined), [openBucket()])).toBe(true);
+    expect(
+      recovered(muse(undefined), [openBucket({ blockers: [{ gate: "G7", summary: "cooldown" }] })]),
+    ).toBe(false);
   });
 });

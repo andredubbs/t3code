@@ -60,6 +60,8 @@ export const AutoFallbackOriginRecord = Schema.Struct({
   originSelection: ModelSelection,
   fallbackSelection: ModelSelection,
   switchedAtMs: Schema.Number,
+  /** When the origin's failed window reopens; the thread stays on the fallback until then. */
+  originResetAtMs: Schema.optional(Schema.Number),
 });
 export type AutoFallbackOriginRecord = typeof AutoFallbackOriginRecord.Type;
 
@@ -121,6 +123,11 @@ export function limitFallbackReturnDecision(input: {
   if (nowMs - record.switchedAtMs < MIN_AUTO_FALLBACK_RETURN_MS) {
     return { action: "keep" };
   }
+  // The provider named when the exhausted window reopens. Returning earlier bets on a seat that
+  // said no (Muse Code, 2026-12-08: a 5-hour window read 0% used while the weekly one ran to Dec 13).
+  if (record.originResetAtMs !== undefined && nowMs < record.originResetAtMs) {
+    return { action: "keep" };
+  }
   const recovered = isPrimaryModelSelectionRecovered({
     selection: record.originSelection,
     providers,
@@ -144,6 +151,34 @@ export function limitFallbackReturnDecision(input: {
       ),
       modelSelection: record.originSelection,
     },
+  };
+}
+
+export function autoFallbackReturnRecord(input: {
+  readonly existing: AutoFallbackOriginRecord | undefined;
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId | null;
+  readonly origin: ModelSelection;
+  readonly fallback: ModelSelection;
+  readonly usageLimitResetAt: string | null;
+  readonly nowMs: number;
+}): AutoFallbackOriginRecord {
+  // A later hop's reset belongs to that hop, so only the thread's first failure names the origin's.
+  const resetMs =
+    input.usageLimitResetAt === null ? Number.NaN : Date.parse(input.usageLimitResetAt);
+  const originResetAtMs =
+    input.existing !== undefined
+      ? input.existing.originResetAtMs
+      : Number.isFinite(resetMs) && resetMs > input.nowMs
+        ? resetMs
+        : undefined;
+  return {
+    threadId: input.threadId,
+    projectId: input.projectId,
+    originSelection: input.origin,
+    fallbackSelection: input.fallback,
+    switchedAtMs: input.nowMs,
+    ...(originResetAtMs === undefined ? {} : { originResetAtMs }),
   };
 }
 
@@ -308,7 +343,9 @@ export function limitFallbackCommand(input: {
     return null;
   }
 
-  const identity = `${thread.id}:${thread.latestRunId}:${fallback.selection.instanceId}`;
+  // One failed run is continued once. The id carries no target, so a second sweep that resolves a
+  // different seat for the same run replays this command instead of starting a second copy.
+  const identity = `${thread.id}:${thread.latestRunId}`;
   const sourceLabel = providerLabel(providers, thread.modelSelection.instanceId);
   const targetLabel = providerLabel(providers, fallback.selection.instanceId);
   return {
@@ -522,13 +559,18 @@ const makeSweep = Effect.gen(function* () {
             dispatchedFallback !== null &&
             !isSameSeatSelection(dispatchedFallback.origin, dispatchedFallback.fallback)
           ) {
-            pendingFallbackReturns.set(thread.id, {
-              threadId: thread.id,
-              projectId: dispatchedFallback.projectId,
-              originSelection: dispatchedFallback.origin,
-              fallbackSelection: dispatchedFallback.fallback,
-              switchedAtMs: nowMs,
-            });
+            pendingFallbackReturns.set(
+              thread.id,
+              autoFallbackReturnRecord({
+                existing: pendingFallbackReturns.get(thread.id),
+                threadId: thread.id,
+                projectId: dispatchedFallback.projectId,
+                origin: dispatchedFallback.origin,
+                fallback: dispatchedFallback.fallback,
+                usageLimitResetAt: thread.usageLimitResetAt ?? null,
+                nowMs,
+              }),
+            );
             yield* persistFallbackReturns();
           }
         }
