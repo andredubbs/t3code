@@ -287,6 +287,7 @@ describe("limitFallbackCommand automatic failover", () => {
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
+              getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
             }),
             Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -335,6 +336,88 @@ describe("limitFallbackCommand automatic failover", () => {
             ProviderInstanceId.make("antigravity-stunkcandy"),
           );
           assert.equal(cmd.manualContinuationOfRunId, candidate.latestRunId);
+        }
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("worker sweep reads the whole failover chain, not just the latest run", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+      const run1 = RunId.make("run:1");
+      const run2 = RunId.make("run:2");
+      const runs = new Map([
+        [run1, { id: run1, providerInstanceId: agIcloud.instanceId }],
+        [
+          run2,
+          {
+            id: run2,
+            providerInstanceId: agGmail.instanceId,
+            manualContinuationOfRunId: run1,
+          },
+        ],
+      ]);
+      const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+        ...failedThread(5_000, -48 * HOUR_MS),
+        latestRunId: run2,
+        modelSelection: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      };
+      const layer = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              // Production keeps only live runs and the latest one here.
+              getRuntimeRecoveryProjection: () =>
+                Effect.succeed({ runs: [runs.get(run2)] } as never),
+              getRun: (_threadId, runId) => Effect.succeed(runs.get(runId) as never),
+              getLimitRecoveryWakeAt: () => Effect.succeed(null),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.never,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(settings),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () =>
+                Effect.succeed([
+                  {
+                    id: "antigravity-icloud:gemini",
+                    seat: "antigravity-icloud",
+                    providerInstanceId: "antigravity-icloud",
+                    funding: "F2",
+                    remainingPercent: 90,
+                    blockers: [],
+                  },
+                  {
+                    id: "antigravity-stunkcandy:gemini",
+                    seat: "antigravity-stunkcandy",
+                    providerInstanceId: "antigravity-stunkcandy",
+                    funding: "F2",
+                    remainingPercent: 56,
+                    blockers: [],
+                  },
+                ]),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const cmd = yield* Queue.take(dispatched);
+        assert.equal(cmd.type, "message.dispatch");
+        if (cmd.type === "message.dispatch") {
+          // iCloud has more headroom but already failed earlier in this chain.
+          assert.equal(cmd.modelSelection?.instanceId, agStunkcandy.instanceId);
         }
       }).pipe(Effect.provide(layer));
     }),
@@ -448,6 +531,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
+              getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
             }),
             Layer.mock(ThreadManagement.ThreadManagementService)({

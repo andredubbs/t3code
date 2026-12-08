@@ -5,6 +5,7 @@ import {
   ProjectId,
   ThreadId,
   type OrchestrationV2Command,
+  type RunId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type ServerProvider,
@@ -379,6 +380,25 @@ const makeSweep = Effect.gen(function* () {
             Effect.logWarning("orchestration-v2.limit-recovery.origin-persist-failed", { cause }),
           ),
         );
+  // The runtime recovery projection holds only live runs and the latest one, so it never shows
+  // the earlier hops. Without them the hop cap never trips and a seat that already failed is
+  // picked again, which cycled one thread through three refused seats every five seconds.
+  const loadFailoverChain = Effect.fn("UsageLimitRecoveryWorker.loadFailoverChain")(function* (
+    threadId: ThreadId,
+    latestRunId: RunId,
+  ) {
+    const chain: Array<FailoverChainRun> = [];
+    let runId: RunId | undefined = latestRunId;
+    while (runId !== undefined && chain.length <= MAX_AUTO_FALLBACK_HOPS) {
+      const run = yield* projections
+        .getRun(threadId, runId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (run === undefined || chain.some((entry) => entry.id === run.id)) break;
+      chain.push(run);
+      runId = run.manualContinuationOfRunId;
+    }
+    return chain;
+  });
   const due = DueHint.make();
   // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
   const noFallbackRunIds = new Set<string>();
@@ -449,16 +469,14 @@ const makeSweep = Effect.gen(function* () {
           // A provider limit reaches the pool when its lease is released. Reporting one here
           // would also count the pool's own refusals and keep a healthy seat cooling down.
           const bridgeBuckets = yield* loadBridgeBuckets();
-          const recoveryProjection = yield* projections
-            .getRuntimeRecoveryProjection(thread.id)
-            .pipe(Effect.orElseSucceed(() => null));
+          const runs = yield* loadFailoverChain(thread.id, thread.latestRunId);
           command = limitFallbackCommand({
             thread,
             nowMs,
             providers,
             settings: preferences,
             ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
-            ...(recoveryProjection === null ? {} : { runs: recoveryProjection.runs }),
+            runs,
           });
           if (command === null) {
             noFallbackRunIds.add(thread.latestRunId);
