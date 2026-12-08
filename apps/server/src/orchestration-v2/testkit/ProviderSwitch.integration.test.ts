@@ -47,10 +47,7 @@ import {
   ClaudeBackgroundWorkBlocksQueryReplacementError,
   ClaudeProviderCapabilities,
 } from "../Adapters/ClaudeAdapter.ts";
-import {
-  CodexProviderCapabilities,
-  canReuseCodexContextUsage,
-} from "../Adapters/CodexAdapter.ts";
+import { CodexProviderCapabilities } from "../Adapters/CodexAdapter.ts";
 import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/adapter";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
@@ -63,11 +60,7 @@ import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import {
-  CLAUDE_MODEL_SELECTION,
-  CODEX_MODEL_SELECTION,
-  GROK_MODEL_SELECTION,
-} from "../../../testkit/fixtures/shared.ts";
+import { CLAUDE_MODEL_SELECTION, CODEX_MODEL_SELECTION } from "../../../testkit/fixtures/shared.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -122,7 +115,7 @@ function makeTestAdapter(input: {
   readonly failForcedNativeThreadOnce?: Ref.Ref<boolean>;
   readonly initialContextUsage?: OrchestrationV2ProviderThread["contextUsage"];
   readonly getModelContextWindow?: (selection: ModelSelection) => number | undefined;
-  readonly canReuseContextUsage?: ProviderAdapter.ProviderAdapterV2SessionRuntime["canReuseContextUsage"];
+  readonly canReuseContextUsage?: ProviderAdapter.ProviderAdapterSessionRuntime["canReuseContextUsage"];
   readonly tokenUsageByRunOrdinal?: Readonly<
     Record<number, Omit<OrchestrationV2ProviderTurnTokenUsage, "updatedAt">>
   >;
@@ -153,8 +146,8 @@ function makeTestAdapter(input: {
   // ACP cannot truncate, so its rollback answers with a fresh, empty native session.
   readonly rollback?: "truncates" | "replaces_native_thread";
   readonly beforeForcedNativeThread?: Effect.Effect<void>;
-  readonly unloadThread?: ProviderAdapter.ProviderAdapterV2SessionRuntime["unloadThread"];
-}): ProviderAdapter.ProviderAdapterV2["Service"] {
+  readonly unloadThread?: ProviderAdapter.ProviderAdapterSessionRuntime["unloadThread"];
+}): ProviderAdapter.ProviderAdapter["Service"] {
   return {
     instanceId: input.instanceId,
     driver: input.driver,
@@ -163,7 +156,7 @@ function makeTestAdapter(input: {
     openSession: (sessionInput) =>
       Effect.gen(function* () {
         if (input.holdOpenSession !== undefined) yield* Deferred.await(input.holdOpenSession);
-        const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         if (input.runtimeStarts !== undefined) {
           yield* Ref.update(input.runtimeStarts, (starts) => [
             ...starts,
@@ -190,7 +183,7 @@ function makeTestAdapter(input: {
           lastError: null,
         };
 
-        const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
           instanceId: input.instanceId,
           driver: input.driver,
           providerSessionId: sessionInput.providerSessionId,
@@ -284,7 +277,7 @@ function makeTestAdapter(input: {
           ...(input.injectedHistory === undefined
             ? {}
             : {
-                injectHistory: (history: ProviderAdapter.ProviderAdapterV2HistoricalContext) =>
+                injectHistory: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
                   Ref.update(input.injectedHistory!, (current) => [
                     ...current,
                     ...historyResponseItems(history.messages, history.context),
@@ -438,7 +431,7 @@ function makeTestAdapter(input: {
                 input.responseByThreadId?.[turnInput.threadId]?.[turnInput.runOrdinal] ??
                 input.responseByRunOrdinal[turnInput.runOrdinal] ??
                 `${input.driver} response for run ${turnInput.runOrdinal}`;
-              const providerEvents: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> = [
+              const providerEvents: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> = [
                 {
                   type: "provider_turn.updated",
                   driver: input.driver,
@@ -693,6 +686,158 @@ describe("orchestration v2 provider switching", () => {
           ProviderReplayHarness.layerWithRegistry(
             {
               name: "limit-switch-stops-background-work",
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly" },
+              },
+            },
+            registry,
+          ),
+        ),
+      );
+    }),
+  );
+  it.live("messages queued on a seat that hit its usage limit follow the usage-limit switch", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("limit-switch-moves-queued-messages");
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+          driver: CLAUDE_DRIVER,
+          capabilities: ClaudeProviderCapabilities,
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+        }),
+        makeTestAdapter({
+          instanceId: CODEX_MODEL_SELECTION.instanceId,
+          driver: CODEX_DRIVER,
+          capabilities: CodexProviderCapabilities,
+          modelSelection: CODEX_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+          // A spent seat: every turn it takes hits the limit again.
+          failedRunOrdinals: new Set(Array.from({ length: 20 }, (_, index) => index + 1)),
+          failure: makeProviderFailure({
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+          }),
+          holdFirstTurn: started,
+          releaseFirstTurn: release,
+        }),
+      ]);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        // The web composer pins the model the user had selected when they sent.
+        const send = (key: string, queue: boolean) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`limit-queue:${key}`),
+            threadId,
+            messageId: MessageId.make(`limit-queue:${key}`),
+            createdBy: "user",
+            creationSource: "web",
+            text: `Request ${key}`,
+            attachments: [],
+            modelSelection: CODEX_MODEL_SELECTION,
+            dispatchMode: { type: queue ? "queue_after_active" : "start_immediately" },
+          });
+        const settled = (key: string) =>
+          orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.userMessageId === MessageId.make(`limit-queue:${key}`) &&
+                (event.payload.status === "completed" || event.payload.status === "failed"),
+            ),
+            Stream.runHead,
+            Effect.andThen(worker.drain()),
+            Effect.andThen(orchestrator.getThreadProjection(threadId)),
+            Effect.map((projection) =>
+              projection.runs.find(
+                (candidate) => candidate.userMessageId === MessageId.make(`limit-queue:${key}`),
+              ),
+            ),
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("limit-queue:create"),
+          threadId,
+          projectId,
+          createdBy: "user",
+          creationSource: "web",
+          title: "Limit switch with queued messages",
+          modelSelection: CODEX_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* send("first", false);
+        yield* Deferred.await(started);
+        yield* send("queued-a", true);
+        yield* send("queued-b", true);
+        yield* Deferred.succeed(release, undefined);
+        const limited = yield* settled("first");
+        assert.equal(limited?.status, "failed");
+
+        // The usage-limit worker's switch, shaped as limitFallbackCommand builds it.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("limit-queue:fallback"),
+          threadId,
+          messageId: MessageId.make("limit-queue:fallback"),
+          manualContinuationOfRunId: limited!.id,
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          text: "",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "Auto-switched to Claude after Codex hit usage limit",
+          },
+        });
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).runs
+            .filter((candidate) => candidate.status === "queued")
+            .map((candidate) => [candidate.providerInstanceId, candidate.modelSelection]),
+          [
+            [CLAUDE_MODEL_SELECTION.instanceId, CLAUDE_MODEL_SELECTION],
+            [CLAUDE_MODEL_SELECTION.instanceId, CLAUDE_MODEL_SELECTION],
+          ],
+        );
+
+        const queuedA = yield* settled("queued-a");
+        assert.equal(queuedA?.status, "completed");
+        assert.equal(queuedA?.providerInstanceId, CLAUDE_MODEL_SELECTION.instanceId);
+        const queuedB = yield* settled("queued-b");
+        assert.equal(queuedB?.status, "completed");
+        assert.equal(queuedB?.providerInstanceId, CLAUDE_MODEL_SELECTION.instanceId);
+        const turns = yield* Ref.get(capturedTurns);
+        assert.deepEqual(
+          turns.filter((turn) => turn.driver === CODEX_DRIVER).map((turn) => turn.text),
+          ["Request first"],
+        );
+        const claudeText = turns
+          .filter((turn) => turn.driver === CLAUDE_DRIVER)
+          .map((turn) => turn.text)
+          .join("\n");
+        assert.include(claudeText, "Request queued-a");
+        assert.include(claudeText, "Request queued-b");
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "limit-switch-moves-queued-messages",
               runtimePolicyOverride: {
                 cwd,
                 approvalPolicy: "never",
