@@ -257,6 +257,9 @@ export interface ProjectionStallWatchdogCandidate {
   readonly delegatedTaskId: NodeId | null;
   readonly delegatedTaskTitle: string | null;
   readonly hasPendingRuntimeRequest: boolean;
+  readonly hasPendingBackgroundTasks?: boolean;
+  readonly blockedOnThreadWait?: boolean;
+  readonly latestAssistantText?: string | null;
 }
 
 export type ProjectionThreadPullRequests = Pick<
@@ -6191,6 +6194,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly delegated_task_id: string | null;
           readonly delegated_task_title: string | null;
           readonly has_pending_request: number;
+          readonly has_pending_background_tasks: number;
+          readonly latest_assistant_text: string | null;
         }>`
           SELECT t.payload_json,
             r.run_id,
@@ -6252,7 +6257,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests req
               WHERE req.thread_id = t.thread_id AND req.status = 'pending'
-            ) AS has_pending_request
+            ) AS has_pending_request,
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_provider_threads pt
+              WHERE pt.thread_id = t.thread_id
+                AND json_valid(pt.payload_json)
+                AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+            ) AS has_pending_background_tasks,
+            (
+              SELECT COALESCE(
+                CASE WHEN json_valid(msg.payload_json)
+                  THEN json_extract(msg.payload_json, '$.text')
+                  ELSE NULL END,
+                msg.search_text
+              )
+              FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = t.thread_id
+                AND msg.run_id = r.run_id
+                AND msg.role = 'assistant'
+              ORDER BY msg.updated_at DESC, msg.message_id DESC
+              LIMIT 1
+            ) AS latest_assistant_text
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
             SELECT latest.run_id FROM orchestration_v2_projection_runs latest
@@ -6327,6 +6352,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               row.delegated_task_id !== null ? NodeId.make(row.delegated_task_id) : forkedTaskId,
             delegatedTaskTitle: row.delegated_task_title,
             hasPendingRuntimeRequest: row.has_pending_request !== 0,
+            hasPendingBackgroundTasks: row.has_pending_background_tasks !== 0,
+            blockedOnThreadWait: thread.blockedOnThreadWait === true,
+            latestAssistantText: row.latest_assistant_text ?? null,
           });
         }
         return candidates;
