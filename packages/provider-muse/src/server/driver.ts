@@ -26,6 +26,7 @@ import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/sn
 import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
+import { readMuseUserMcpServers } from "./userMcpServers.ts";
 import { museUsageReader } from "./usage.ts";
 import type * as MuseUsageHome from "./MuseUsageHome.ts";
 import {
@@ -210,6 +211,11 @@ export const MuseDriver: ProviderDriver<
       settings: effectiveConfig,
       environment: processEnvironment,
       modelCatalog,
+      readUserMcpServers: readMuseUserMcpServers({
+        binaryPath: effectiveConfig.binaryPath,
+        environment: processEnvironment,
+        cwd,
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       continuationRequests,
       onUsageLimits: (report) =>
