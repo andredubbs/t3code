@@ -706,6 +706,48 @@ export function UsageLimitsPooled({
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
+      {quotaSources.map((source) => (
+        <section key={source.key} className="flex flex-col gap-3">
+          <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
+          {source.quotaAccounts?.map((account) => (
+            <div key={account.id} className="grid gap-2">
+              <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
+              {account.windows.map((window) => {
+                const remaining = remainingPercent(window);
+                const reset = formatResetsIn(window, now, m);
+                const reading = gt`${{ remaining }}% left`;
+                return (
+                  <div
+                    key={window.id}
+                    className="grid items-center gap-x-4 gap-y-1.5 rounded-lg border border-border/60 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_11rem]"
+                  >
+                    <span className="text-foreground">{window.label}</span>
+                    <div
+                      role="meter"
+                      aria-label={window.label}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={remaining}
+                      aria-valuetext={reading}
+                      className="h-3 min-w-0 overflow-hidden rounded-full bg-muted-foreground/10"
+                    >
+                      <div
+                        aria-hidden
+                        className="h-full rounded-full bg-primary/60"
+                        style={{ width: `${100 - window.usedPercent}%` }}
+                      />
+                    </div>
+                    <span className="text-xs text-muted-foreground tabular-nums sm:text-end">
+                      {reading}
+                      {reset ? ` · ${reset}` : ""}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </section>
+      ))}
       <SegmentPopoverContext value={segmentPopover}>
         {pools.map((pool) => (
           <Fragment key={pool.driver}>
@@ -726,31 +768,6 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
-      {quotaSources.map((source) => (
-        <section key={source.key} className="space-y-3 rounded-xl border p-4">
-          <h2 className="text-sm font-medium">{source.label}</h2>
-          {source.quotaAccounts?.map((account) => (
-            <div key={account.id} className="space-y-1">
-              <h3 className="text-sm font-medium">{account.label}</h3>
-              {account.windows.map((window) => {
-                const reset = formatResetsIn(window, now, m);
-                return (
-                  <div
-                    key={window.id}
-                    className="flex justify-between gap-3 text-sm text-muted-foreground"
-                  >
-                    <span>{window.label}</span>
-                    <span>
-                      {gt`${{ remaining: remainingPercent(window) }}% left`}
-                      {reset ? ` · ${reset}` : ""}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </section>
-      ))}
       {externalLinks.map((link) => (
         <section
           key={link.url}
