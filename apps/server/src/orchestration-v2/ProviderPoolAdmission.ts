@@ -99,6 +99,7 @@ const decodeRecommendations = Schema.decodeUnknownOption(
 const decodePoolStatus = Schema.decodeUnknownOption(
   Schema.Struct({
     buckets: Schema.Array(Schema.Unknown),
+    interactiveReservePct: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
 const decodePoolBucket = Schema.decodeUnknownOption(
@@ -348,6 +349,9 @@ const make = Effect.gen(function* () {
             ...(bucket.availability?.resetAt === undefined
               ? {}
               : { resetAt: bucket.availability.resetAt }),
+            ...(parsed.interactiveReservePct == null
+              ? {}
+              : { interactiveReservePct: parsed.interactiveReservePct }),
             ...(bucket.availability?.blockers === undefined
               ? {}
               : { blockers: bucket.availability.blockers }),
