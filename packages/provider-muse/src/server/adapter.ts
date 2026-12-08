@@ -103,7 +103,6 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
-import type { MuseUserMcpServers } from "./userMcpServers.ts";
 
 const MUSE_PROVIDER = ProviderDriverKind.make("muse");
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
@@ -209,8 +208,6 @@ export interface MuseAdapterV2Options {
   readonly modelCatalog?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly createHost?: typeof createMuseSdkHost;
   readonly requestTimeoutMs?: number;
-  /** The user's own Muse MCP servers, forwarded to each session next to T3's. Never fails. */
-  readonly readUserMcpServers?: Effect.Effect<MuseUserMcpServers>;
   readonly nativeEventLogger?: ProviderEventLoggers.EventNdjsonLogger;
   /** Receives every account-wide usage report, whichever session's host sent it. */
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
@@ -1957,15 +1954,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             return yield* protocolError(
               "Update Muse Code to a version that supports session MCP servers",
             );
-          const userMcpServers =
-            options.readUserMcpServers &&
-            host.initializeResult.grantedCapabilities.includes("sessionMcp")
-              ? (yield* options.readUserMcpServers).servers
-              : {};
-          const mcpServers = {
-            ...userMcpServers,
-            ...(mcpSession
-              ? {
+          const config = mcpSession
+            ? {
+                mcpServers: {
                   // Muse's required default fails runs if T3 tools are unreachable; make them optional.
                   "t3-code": {
                     transport: "streamableHttp",
@@ -1973,10 +1964,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     url: mcpSession.endpoint,
                     headers: { Authorization: mcpSession.authorizationHeader },
                   },
-                }
-              : {}),
-          };
-          const config = Object.keys(mcpServers).length > 0 ? { mcpServers } : undefined;
+                },
+              }
+            : undefined;
           const startModel = yield* resolveModel(args.modelSelection);
           const permissionProfile = musePermissionProfile(args.runtimePolicy.runtimeMode);
           if (requestedId) yield* reportStartupPhase("resume");
