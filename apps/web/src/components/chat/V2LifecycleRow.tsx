@@ -4,7 +4,12 @@ import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { AgentElapsed } from "./AgentElapsed";
 import { projectedSubagentsToRuntime } from "@t3tools/client-runtime/state/subagentRuntime";
 import { use, type ReactNode } from "react";
-import { useThreadShell, useProject } from "../../state/entities";
+import {
+  useThreadShell,
+  useProject,
+  useQuietThreadShell,
+  useThreadProjection,
+} from "../../state/entities";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
@@ -22,6 +27,7 @@ import {
   type HandoffTimelineRun,
   resolveModelSwitchChange,
 } from "@t3tools/client-runtime/handoff";
+import { deriveLiveSubagentActivity } from "@t3tools/client-runtime/state/subagent-activity";
 import {
   formatSubagentDisplayTitle,
   subagentCardDetail,
@@ -473,6 +479,10 @@ function SubagentTimelineLink(props: {
   const gt = useGT();
   const m = useMessages();
   const threadId = props.threadId;
+  const childRef =
+    threadId !== null ? scopeThreadRef(props.parentRef.environmentId, threadId) : null;
+  const childProjection = useThreadProjection(childRef)?.projection ?? null;
+  const childShell = useQuietThreadShell(childRef);
   // A task in a linked environment opens there, or read-only through this one.
   const remoteOpener = useLinkedThreadOpener(props.parentRef, remote, props.title);
   const trigger = useSideThreadTrigger();
@@ -486,11 +496,32 @@ function SubagentTimelineLink(props: {
   const panel = threadId !== null || remoteOpener?.mode === "linked";
   const liveStatus = agent?.status ?? props.status;
   const status = props.event ? props.event.status : liveStatus;
-  const statusLabel = props.event?.label ?? m(subagentStatusVisual(liveStatus).label);
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
+  const liveActivity =
+    props.origin === "app_owned" && childRef !== null
+      ? deriveLiveSubagentActivity(
+          {
+            status: liveStatus,
+            progress,
+            result,
+            startedAt: agent?.startedAt ?? props.startedAt,
+            completedAt: agent?.completedAt ?? props.completedAt,
+            updatedAt: agent?.updatedAt,
+            childProjection,
+            childShell,
+          },
+          m,
+        )
+      : null;
+  const needsInput = liveActivity?.workerState === "needs_input";
+  const statusLabel =
+    props.event?.label ??
+    (needsInput ? gt`Needs input` : m(subagentStatusVisual(liveStatus).label));
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
-  const rawDetail = settled ? result || progress : progress || result;
+  const rawDetail = settled
+    ? result || progress || liveActivity?.activity
+    : progress || liveActivity?.activity || result;
   const detail = subagentCardDetail(rawDetail);
   const failed = status === "failed";
   const timing = {
@@ -521,7 +552,11 @@ function SubagentTimelineLink(props: {
         <span
           className={cn(
             "block text-2xs leading-relaxed",
-            failed ? "text-destructive" : "text-muted-foreground",
+            failed
+              ? "text-destructive"
+              : needsInput
+                ? "text-warning-foreground"
+                : "text-muted-foreground",
           )}
         >
           {detail === null ? (
@@ -535,7 +570,14 @@ function SubagentTimelineLink(props: {
       </span>
       {detail !== null && (props.event !== undefined || status !== "completed") ? (
         <span
-          className={cn("shrink-0 text-xs", failed ? "text-destructive" : "text-muted-foreground")}
+          className={cn(
+            "shrink-0 text-xs",
+            failed
+              ? "text-destructive"
+              : needsInput
+                ? "text-warning-foreground"
+                : "text-muted-foreground",
+          )}
         >
           {statusLabel}
         </span>
@@ -588,7 +630,7 @@ function SubagentTimelineLink(props: {
           modelSelection={agent?.modelSelection}
           status={liveStatus}
           result={agent?.result ?? props.result}
-          progress={agent?.progress ?? props.progress}
+          progress={agent?.progress ?? props.progress ?? liveActivity?.activity ?? undefined}
         />
       </ThreadHoverCardPopup>
     </Tooltip>

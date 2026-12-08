@@ -4,8 +4,10 @@ import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderSession,
   ProviderDriverKind,
+  OrchestrationV2Subagent,
   ThreadId,
 } from "@t3tools/contracts";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   compactBackgroundWorkLabels,
@@ -33,6 +35,7 @@ import { Fragment } from "react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
+import { SubagentCommandCenter } from "./SubagentCommandCenter";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
@@ -210,10 +213,15 @@ export function backgroundWorkNowItem(
     readonly threadId: ThreadId;
     readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
     readonly turnItems: ThreadStructure["turnItems"];
+    readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
     readonly stopDisabled: boolean;
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
-    readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly onOpenThread: (
+      threadId: ThreadId,
+      environmentId?: EnvironmentId,
+      intent?: SideThreadOpenIntent,
+    ) => void;
   },
   resolve: MessageResolver = m,
 ): ThreadNowItem | null {
@@ -253,6 +261,7 @@ export function backgroundWorkNowItem(
     .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
   const isCommand = (row: (typeof rows)[number]) => row.task.kind !== "subagent";
   const startedAtMs = only?.startedAtMs ?? null;
+  const hasSubagents = input.tasks.some((task) => task.kind === "subagent");
   return {
     id: `background-work:${input.threadId}`,
     icon: rows.every(isCommand) ? <TerminalIcon /> : <CircleDashedIcon />,
@@ -272,7 +281,7 @@ export function backgroundWorkNowItem(
       ) : (
         presentation.title
       ),
-    description: only ? (
+    description: hasSubagents ? undefined : only ? (
       only.activity
     ) : newest ? (
       <>
@@ -286,6 +295,16 @@ export function backgroundWorkNowItem(
         </Fragment>
       ))
     ),
+    body: hasSubagents ? (
+      <SubagentCommandCenter
+        environmentId={input.environmentId}
+        threadId={input.threadId}
+        tasks={input.tasks}
+        turnItems={input.turnItems}
+        subagents={input.subagents}
+        onOpenThread={onOpenThread}
+      />
+    ) : undefined,
     actions: (
       <>
         {startedAtMs === null ? null : (
@@ -302,6 +321,7 @@ export function backgroundWorkNowItem(
           threadId={input.threadId}
           tasks={input.tasks}
           turnItems={input.turnItems}
+          subagents={input.subagents}
           onOpenThread={onOpenThread}
           lineLabel={only?.task.label}
         />

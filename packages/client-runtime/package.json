@@ -468,6 +468,10 @@
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
     },
+    "./state/subagent-activity": {
+      "types": "./src/state/subagentActivity.ts",
+      "default": "./src/state/subagentActivity.ts"
+    },
     "./state/subagentRuntime": {
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
