@@ -944,6 +944,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   icon: "request" as const,
                   className: "text-guest-foreground",
                 }
+              : status === "stalled"
+                ? {
+                    label: gt({ context: "thread status: stalled" })`Stalled`,
+                    icon: "failed" as const,
+                    className: "text-warning-foreground",
+                  }
               : status === "limited"
                 ? {
                     label: gt({ context: "thread status: usage limited" })`Limited`,

@@ -1187,8 +1187,10 @@ const make = Effect.gen(function* () {
             })).messages;
       const dropped = new Set<RunId>();
       for (const run of laterRuns) {
-        if (run.restartContinuationOfRunId !== undefined) {
-          if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
+        const continuationParentRunId =
+          run.restartContinuationOfRunId ?? run.manualContinuationOfRunId;
+        if (continuationParentRunId !== undefined) {
+          if (dropped.has(continuationParentRunId)) dropped.add(run.id);
           continue;
         }
         const own = laterMessages.filter((message) => message.runId === run.id);
@@ -1212,6 +1214,9 @@ const make = Effect.gen(function* () {
           pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter((task) => kept(task.runId)),
         })),
       };
+      if (all.thread.stallState?.reroutePending === true) {
+        return undefined;
+      }
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
       if (
@@ -1262,7 +1267,7 @@ const make = Effect.gen(function* () {
             // What delegated work reads besides runs: tasks and their
             // deliveries, and a provider thread's background tasks.
             ...(untilDelegatedWorkSettled
-              ? (["subagent.updated", "provider-thread.updated"] as const)
+              ? (["subagent.updated", "provider-thread.updated", "thread.updated"] as const)
               : []),
           ] as const
         ).map((eventType) =>

@@ -19,7 +19,9 @@ import {
   getFallbackThreadIdAfterDelete,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
+  resolveSidebarFolderDot,
   resolveThreadStatusPill,
+  resolveWindowTitleThreadStatus,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
   resolveSidebarReorderableThreadKeys,
@@ -239,6 +241,32 @@ describe("resolveThreadStatusPill", () => {
     };
     expect(resolveThreadListStatus(blocked)).toBe("waiting");
     expect(resolveThreadStatusPill({ thread: blocked })).toMatchObject({ label: "Waiting" });
+  });
+
+  it("shows Stalled instead of Working once the stall watchdog fires", () => {
+    const stalled = {
+      ...baseThread,
+      runtime: {
+        status: "running" as const,
+        activeRunId: RunId.make("run:stalled"),
+        activeRunStatus: "running" as const,
+        providerInstanceId: ProviderInstanceId.make("codex-gmail"),
+        activityStartedAt: "2026-12-06T19:40:00.000Z",
+        lastError: null,
+        lastErrorClass: null,
+      },
+      stallState: {
+        runId: RunId.make("run:stalled"),
+        kind: "run_idle" as const,
+        detectedAt: "2026-12-06T20:00:00.000Z",
+        nudgeCount: 1,
+      },
+    };
+    expect(resolveThreadListStatus(stalled)).toBe("stalled");
+    expect(resolveThreadStatusPill({ thread: stalled })).toMatchObject({ label: "Stalled" });
+    expect(resolveWindowTitleThreadStatus(stalled)).toBe("Stalled");
+    expect(resolveSidebarFolderDot([stalled])).toBe("attention");
+    expect(resolveThreadListStatus({ ...stalled, stallState: null })).toBe("working");
   });
 });
 

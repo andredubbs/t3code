@@ -1,0 +1,611 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  type OrchestratorMcpTaskRole,
+  type ProviderOptionSelection,
+  ProviderOptionSelections,
+} from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+
+const PersistedAttemptLease = Schema.Struct({
+  attemptId: Schema.String,
+  leaseId: Schema.String,
+  bucket: Schema.String,
+  seatId: Schema.String,
+  target: Schema.String,
+  runId: Schema.String,
+  threadId: Schema.String,
+  acquiredAt: Schema.String,
+  expiresAt: Schema.String,
+});
+type PersistedAttemptLease = typeof PersistedAttemptLease.Type;
+
+const LeaseState = Schema.fromJsonString(Schema.Array(PersistedAttemptLease));
+const decodeState = Schema.decodeUnknownOption(LeaseState);
+const encodeState = Schema.encodeEffect(LeaseState);
+const BridgeLeaseTarget = Schema.Union([
+  Schema.String,
+  Schema.Struct({
+    providerInstanceId: Schema.optional(Schema.String),
+  }),
+]);
+const decodeAcquisition = Schema.decodeUnknownOption(
+  Schema.Struct({
+    bucket: Schema.optional(Schema.String),
+    seatId: Schema.optional(Schema.String),
+    target: Schema.optional(BridgeLeaseTarget),
+    leaseId: Schema.optional(Schema.String),
+    lease: Schema.Struct({
+      id: Schema.optional(Schema.String),
+      leaseId: Schema.optional(Schema.String),
+      bucket: Schema.optional(Schema.String),
+      seatId: Schema.optional(Schema.String),
+      target: Schema.optional(BridgeLeaseTarget),
+      acquiredAt: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+      expiresAt: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+    }),
+  }),
+);
+const decodeRawLeaseId = Schema.decodeUnknownOption(
+  Schema.Struct({
+    leaseId: Schema.optional(Schema.String),
+    lease: Schema.optional(
+      Schema.Struct({
+        id: Schema.optional(Schema.String),
+        leaseId: Schema.optional(Schema.String),
+      }),
+    ),
+  }),
+);
+const BridgeDenialRejection = Schema.Struct({
+  gate: Schema.optional(Schema.NullOr(Schema.String)),
+  summary: Schema.optional(Schema.NullOr(Schema.String)),
+  reason: Schema.optional(Schema.NullOr(Schema.String)),
+  evidence: Schema.optional(
+    Schema.Struct({
+      active: Schema.optional(Schema.NullOr(Schema.Number)),
+      max: Schema.optional(Schema.NullOr(Schema.Number)),
+      until: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+    }),
+  ),
+});
+const decodeDenial = Schema.decodeUnknownOption(
+  Schema.Struct({
+    reason: Schema.optional(Schema.String),
+    message: Schema.optional(Schema.String),
+    resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+    rejected: Schema.optional(Schema.Array(BridgeDenialRejection)),
+    rejectedAlternatives: Schema.optional(Schema.Array(BridgeDenialRejection)),
+  }),
+);
+
+const decodeRecommendations = Schema.decodeUnknownOption(
+  Schema.Struct({ recommendations: Schema.Array(Schema.Unknown) }),
+);
+const decodePoolStatus = Schema.decodeUnknownOption(
+  Schema.Struct({
+    buckets: Schema.Array(Schema.Unknown),
+  }),
+);
+const decodePoolBucket = Schema.decodeUnknownOption(
+  Schema.Struct({
+    id: Schema.String,
+    seat: Schema.String,
+    providerInstanceId: Schema.optional(Schema.NullOr(Schema.String)),
+    models: Schema.optional(Schema.Array(Schema.String)),
+    funding: Schema.optional(Schema.NullOr(Schema.String)),
+    chargeType: Schema.optional(Schema.NullOr(Schema.String)),
+    status: Schema.optional(Schema.NullOr(Schema.String)),
+    t3CooldownUntil: Schema.optional(Schema.NullOr(Schema.String)),
+    availability: Schema.optional(
+      Schema.Struct({
+        remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+        resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+        blockers: Schema.optional(
+          Schema.Array(
+            Schema.Struct({
+              gate: Schema.optional(Schema.NullOr(Schema.String)),
+              summary: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  }),
+);
+const decodeRecommendation = Schema.decodeUnknownOption(
+  Schema.Struct({
+    rank: Schema.optional(Schema.Number),
+    seatId: Schema.optional(Schema.NonEmptyString),
+    target: Schema.Struct({
+      providerInstanceId: Schema.optional(Schema.NonEmptyString),
+      model: Schema.NonEmptyString,
+      options: Schema.optional(Schema.Unknown),
+    }),
+  }),
+);
+const decodeOptions = Schema.decodeUnknownOption(ProviderOptionSelections);
+const poolRoleByTaskRole = {
+  implementation: "bulk_code_research",
+  research: "bulk_code_research",
+  review: "mid_review",
+  design: "frontier_lead",
+  test: "bulk_code_research",
+  general: "bulk_code_research",
+} as const satisfies Record<OrchestratorMcpTaskRole, string>;
+
+type ProviderRecommendation = {
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly options: ReadonlyArray<ProviderOptionSelection>;
+};
+
+type AcquireAttemptLease = {
+  readonly attemptId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly providerInstanceId: string;
+  readonly lane: "interactive" | "batch";
+  readonly explicitTarget: boolean;
+  readonly role?: string;
+  readonly ttlSeconds?: number;
+  readonly nowMs?: number;
+};
+
+type DeniedAttemptLease = {
+  readonly kind: "denied";
+  readonly reason: string;
+  readonly message: string;
+  readonly resetAt: string | null;
+};
+
+type AttemptLeaseAdmission =
+  | { readonly kind: "acquired"; readonly lease: PersistedAttemptLease }
+  | DeniedAttemptLease
+  | { readonly kind: "bypassed"; readonly reason: string };
+
+export type ReleaseAttemptLease = {
+  readonly attemptId: string;
+  readonly outcome: "ok" | "rate_limited" | "error" | "timeout" | "cancelled";
+  readonly statusCode?: number;
+  readonly resetAt?: string | null;
+  readonly reason?: string;
+  readonly durationMs?: number;
+};
+
+export class ProviderPoolDeniedError extends Schema.TaggedError<
+  ProviderPoolDeniedError,
+  { readonly brand: unique symbol }
+>()("ProviderPoolDeniedError", {
+  reason: Schema.String,
+  message: Schema.String,
+  resetAt: Schema.NullOr(Schema.String),
+}) {}
+
+export class ProviderPoolLeaseService extends Context.Service<
+  ProviderPoolLeaseService,
+  {
+    readonly recommendProviderTarget: (request: {
+      readonly role: OrchestratorMcpTaskRole;
+      readonly lane: AcquireAttemptLease["lane"];
+      readonly excludeInstanceIds?: ReadonlyArray<string>;
+    }) => Effect.Effect<ReadonlyArray<ProviderRecommendation> | null>;
+    readonly getPoolStatus: () => Effect.Effect<ReadonlyArray<BridgePoolBucketStatus> | null>;
+    readonly acquireAttemptLease: (
+      request: AcquireAttemptLease,
+    ) => Effect.Effect<AttemptLeaseAdmission>;
+    readonly releaseAttemptLease: (request: ReleaseAttemptLease) => Effect.Effect<void>;
+    readonly reconcileOrphanedLeases: () => Effect.Effect<void>;
+  }
+>()("t3/orchestration-v2/ProviderPoolAdmission/ProviderPoolLeaseService") {}
+
+const bridgeConfig = Config.all({
+  keyFile: Config.option(Config.NonEmptyString("T3_QUOTA_POOL_KEY_FILE")),
+  port: Config.Port("T3_QUOTA_POOL_PORT").pipe(Config.withDefault(8790)),
+}).pipe(Config.option);
+
+function isoTime(value: string | number | undefined, fallback: number) {
+  return DateTime.formatIso(
+    DateTime.make(value ?? fallback).pipe(Option.getOrElse(() => DateTime.makeUnsafe(fallback))),
+  );
+}
+
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const http = yield* HttpClient.HttpClient;
+  const bridge = Option.getOrUndefined(
+    yield* bridgeConfig.pipe(Effect.orElseSucceed(() => Option.none())),
+  );
+  const keyFile = bridge === undefined ? undefined : Option.getOrUndefined(bridge.keyFile);
+  const stateFile = Option.getOrUndefined(
+    yield* Config.option(Config.NonEmptyString("T3_QUOTA_POOL_LEASE_STATE_FILE")).pipe(
+      Effect.orElseSucceed(() => Option.none()),
+    ),
+  );
+  const active = new Map<string, PersistedAttemptLease>();
+  const pendingAcquisitions = new Map<string, Deferred.Deferred<AttemptLeaseAdmission>>();
+  const durable = new Map<string, PersistedAttemptLease>();
+  const orphans = new Map<string, PersistedAttemptLease>();
+  const stateLock = yield* Semaphore.make(1);
+
+  const saveState =
+    stateFile === undefined
+      ? Effect.void
+      : stateLock.withPermit(
+          Effect.gen(function* () {
+            yield* writeFileStringAtomically({
+              filePath: stateFile,
+              contents: yield* encodeState([...durable.values()]),
+            });
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
+
+  if (stateFile !== undefined) {
+    const saved = yield* fs
+      .readFileString(stateFile)
+      .pipe(
+        Effect.catch((error) =>
+          error.reason._tag === "NotFound"
+            ? Effect.undefined
+            : Effect.logWarning("Could not read provider pool lease state").pipe(
+                Effect.as(undefined),
+              ),
+        ),
+      );
+    if (saved !== undefined) {
+      const leases = decodeState(saved);
+      if (Option.isNone(leases)) {
+        yield* Effect.logWarning("Invalid provider pool lease state");
+      } else {
+        for (const lease of leases.value) {
+          orphans.set(lease.attemptId, lease);
+          durable.set(lease.attemptId, lease);
+        }
+      }
+    }
+  }
+
+  const readKey =
+    keyFile === undefined
+      ? Effect.undefined
+      : fs.readFileString(keyFile).pipe(
+          Effect.map((contents) => contents.trim() || undefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+
+  const post = (
+    key: string,
+    endpoint: "acquire" | "release" | "recommend",
+    body: object,
+  ) =>
+    HttpClientRequest.post(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    }).pipe(
+      HttpClientRequest.bodyJsonUnsafe(body),
+      http.execute,
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    );
+
+  const get = (key: string, endpoint: "status") =>
+    HttpClientRequest.get(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    }).pipe(
+      http.execute,
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    );
+
+  const getPoolStatus = Effect.fn("ProviderPoolLeaseService.getPoolStatus")(
+    function* () {
+      const key = yield* readKey;
+      if (key === undefined) return null;
+      const response = yield* get(key, "status");
+      if (response.status !== 200) return null;
+      const parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
+      if (parsed === undefined) return null;
+      return parsed.buckets.flatMap((raw): ReadonlyArray<BridgePoolBucketStatus> => {
+        const bucket = Option.getOrUndefined(decodePoolBucket(raw));
+        if (bucket === undefined) return [];
+        return [
+          {
+            id: bucket.id,
+            seat: bucket.seat,
+            ...(bucket.providerInstanceId === undefined
+              ? {}
+              : { providerInstanceId: bucket.providerInstanceId }),
+            ...(bucket.models === undefined ? {} : { models: bucket.models }),
+            ...(bucket.funding === undefined ? {} : { funding: bucket.funding }),
+            ...(bucket.chargeType === undefined ? {} : { chargeType: bucket.chargeType }),
+            ...(bucket.status === undefined ? {} : { status: bucket.status }),
+            ...(bucket.t3CooldownUntil === undefined
+              ? {}
+              : { t3CooldownUntil: bucket.t3CooldownUntil }),
+            ...(bucket.availability?.remainingPercent === undefined
+              ? {}
+              : { remainingPercent: bucket.availability.remainingPercent }),
+            ...(bucket.availability?.resetAt === undefined
+              ? {}
+              : { resetAt: bucket.availability.resetAt }),
+            ...(bucket.availability?.blockers === undefined
+              ? {}
+              : { blockers: bucket.availability.blockers }),
+          },
+        ];
+      });
+    },
+    Effect.timeout("1500 millis"),
+    Effect.orElseSucceed(() => null),
+  );
+
+  const recommendProviderTarget = Effect.fn("ProviderPoolLeaseService.recommendProviderTarget")(
+    function* (
+      request: Parameters<ProviderPoolLeaseService["Service"]["recommendProviderTarget"]>[0],
+    ) {
+      const key = yield* readKey;
+      if (key === undefined) return null;
+      const response = yield* post(key, "recommend", {
+        role: poolRoleByTaskRole[request.role],
+        surface: "t3",
+        lane: request.lane,
+        count: 3,
+        exclude: request.excludeInstanceIds ?? [],
+      });
+      if (response.status !== 200) return null;
+      const result = Option.getOrUndefined(decodeRecommendations(yield* response.json));
+      if (result === undefined) return null;
+      return result.recommendations
+        .flatMap((value, index) => {
+          const candidate = Option.getOrUndefined(decodeRecommendation(value));
+          const providerInstanceId = candidate?.target.providerInstanceId ?? candidate?.seatId;
+          if (candidate === undefined || providerInstanceId === undefined) return [];
+          return [
+            {
+              rank: candidate.rank ?? index + 1,
+              providerInstanceId,
+              model: candidate.target.model,
+              options: Option.getOrElse(decodeOptions(candidate.target.options), () => []),
+            },
+          ];
+        })
+        .toSorted((left, right) => left.rank - right.rank);
+    },
+    Effect.timeout("750 millis"),
+    Effect.orElseSucceed(() => null),
+  );
+
+  const release = Effect.fnUntraced(function* (
+    lease: PersistedAttemptLease,
+    request: ReleaseAttemptLease,
+  ) {
+    const sent = yield* Effect.gen(function* () {
+      const key = yield* readKey;
+      if (key === undefined) return false;
+      const response = yield* post(key, "release", { leaseId: lease.leaseId, ...request });
+      return response.status >= 200 && response.status < 300;
+    }).pipe(
+      Effect.interruptible,
+      Effect.timeout("750 millis"),
+      Effect.orElseSucceed(() => false),
+    );
+    if (!sent) return false;
+    durable.delete(lease.attemptId);
+    return yield* saveState.pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+  });
+
+  const acquire = Effect.fnUntraced(function* (
+    request: AcquireAttemptLease,
+  ): Effect.fn.Return<AttemptLeaseAdmission> {
+    if (keyFile === undefined) return { kind: "bypassed", reason: "bridge_unconfigured" };
+    const ttlSeconds = request.ttlSeconds ?? 900;
+    let status: number | undefined;
+    const response = yield* Effect.gen(function* () {
+      const key = yield* readKey;
+      if (key === undefined) return undefined;
+      const response = yield* post(key, "acquire", {
+        attemptId: request.attemptId,
+        exactTarget: request.explicitTarget ? request.providerInstanceId : undefined,
+        lane: request.lane,
+        role: request.role,
+        surface: "t3",
+        owner: "t3-server",
+        ttlSeconds,
+      });
+      status = response.status;
+      return status === 200 || status === 503
+        ? yield* response.json.pipe(Effect.orElseSucceed(() => null))
+        : null;
+    }).pipe(Effect.interruptible, Effect.timeout("750 millis"), Effect.result);
+    const body = response._tag === "Success" ? response.success : undefined;
+    if (status === 503) {
+      const denial = Option.getOrUndefined(decodeDenial(body));
+      const rejections = denial?.rejected ?? denial?.rejectedAlternatives ?? [];
+      const concurrencyRejection = rejections.find(
+        (entry) =>
+          entry.summary === "concurrency_saturated" || entry.reason === "concurrency_saturated",
+      );
+      if (concurrencyRejection !== undefined) {
+        const activeCount = concurrencyRejection.evidence?.active;
+        const maxCount = concurrencyRejection.evidence?.max;
+        const slots =
+          typeof activeCount === "number" && typeof maxCount === "number"
+            ? ` (${activeCount}/${maxCount})`
+            : "";
+        return {
+          kind: "denied",
+          reason: "concurrency_saturated",
+          message:
+            denial?.message ??
+            `This account is temporarily at its concurrent turn limit${slots}. Retry in a moment.`,
+          resetAt: null,
+        };
+      }
+      const cooldownUntil = rejections.find((entry) => entry.evidence?.until != null)?.evidence
+        ?.until;
+      const derivedResetAt =
+        denial?.resetAt ??
+        (cooldownUntil !== undefined && cooldownUntil !== null
+          ? isoTime(cooldownUntil, Date.now())
+          : null);
+      return {
+        kind: "denied",
+        reason: denial?.reason ?? "pool_unavailable",
+        message: denial?.message ?? "The provider pool has no eligible capacity for this turn.",
+        resetAt: derivedResetAt,
+      };
+    }
+    if (response._tag === "Failure") {
+      return {
+        kind: "bypassed",
+        reason: Cause.isTimeoutError(response.failure) ? "bridge_timeout" : "bridge_unreachable",
+      };
+    }
+    if (status === undefined) return { kind: "bypassed", reason: "bridge_key_unavailable" };
+    if (status !== 200) return { kind: "bypassed", reason: "bridge_http_error" };
+    const result = Option.getOrUndefined(decodeAcquisition(body));
+    const leaseId = result?.lease.id ?? result?.lease.leaseId ?? result?.leaseId;
+    const bucket = result?.bucket ?? result?.lease.bucket;
+    const seatId = result?.seatId ?? result?.lease.seatId;
+    const rawTarget = result?.target ?? result?.lease.target;
+    const target =
+      typeof rawTarget === "string"
+        ? rawTarget
+        : (rawTarget?.providerInstanceId ?? seatId);
+    if (result === undefined || !leaseId || !bucket || !seatId || !target) {
+      // Never leak an acquired bridge lease if the response schema mismatches.
+      const leaked = Option.getOrUndefined(decodeRawLeaseId(body));
+      const leakedLeaseId = leaked?.lease?.id ?? leaked?.lease?.leaseId ?? leaked?.leaseId;
+      if (leakedLeaseId) {
+        const key = yield* readKey;
+        if (key !== undefined) {
+          yield* post(key, "release", {
+            leaseId: leakedLeaseId,
+            attemptId: request.attemptId,
+            outcome: "cancelled",
+          }).pipe(Effect.timeout("750 millis"), Effect.ignore);
+        }
+      }
+      return { kind: "bypassed", reason: "bridge_invalid_lease" };
+    }
+
+    const nowMs = request.nowMs ?? (yield* Clock.currentTimeMillis);
+    const lease = {
+      attemptId: request.attemptId,
+      leaseId,
+      bucket,
+      seatId,
+      target,
+      runId: request.runId,
+      threadId: request.threadId,
+      acquiredAt: isoTime(result.lease.acquiredAt, nowMs),
+      expiresAt: isoTime(
+        result.lease.expiresAt,
+        nowMs + Math.min(3600, Math.max(30, ttlSeconds)) * 1000,
+      ),
+    };
+    if (stateFile !== undefined) durable.set(lease.attemptId, lease);
+    const saved = yield* saveState.pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    const mismatch = request.explicitTarget && lease.target !== request.providerInstanceId;
+    if (!saved || mismatch) {
+      yield* release(lease, { attemptId: request.attemptId, outcome: "cancelled" });
+      return mismatch
+        ? {
+            kind: "denied",
+            reason: "exact_target_mismatch",
+            message: "The provider pool returned a different account than the one selected.",
+            resetAt: null,
+          }
+        : { kind: "bypassed", reason: "lease_state_unavailable" };
+    }
+    active.set(lease.attemptId, lease);
+    return { kind: "acquired", lease };
+  });
+
+  const acquireAttemptLease = Effect.fn("ProviderPoolLeaseService.acquireAttemptLease")(function* (
+    request: AcquireAttemptLease,
+  ) {
+    const held = active.get(request.attemptId);
+    if (held !== undefined) return { kind: "acquired", lease: held } as const;
+    const pending = pendingAcquisitions.get(request.attemptId);
+    if (pending !== undefined) return yield* Deferred.await(pending);
+
+    const acquisition = Deferred.makeUnsafe<AttemptLeaseAdmission>();
+    pendingAcquisitions.set(request.attemptId, acquisition);
+    return yield* acquire(request).pipe(
+      Effect.onExit((exit) => Deferred.done(acquisition, exit)),
+      Effect.ensuring(Effect.sync(() => pendingAcquisitions.delete(request.attemptId))),
+    );
+  }, Effect.uninterruptible);
+
+  const finalizeAttemptLease = Effect.fn("ProviderPoolLeaseService.finalizeAttemptLease")(
+    function* (request: ReleaseAttemptLease) {
+      const pending = pendingAcquisitions.get(request.attemptId);
+      if (pending !== undefined) yield* Deferred.await(pending);
+      const lease = active.get(request.attemptId);
+      if (lease === undefined) return;
+      active.delete(request.attemptId);
+      if (!(yield* release(lease, request))) {
+        yield* Effect.logWarning("Could not finalize provider pool lease", {
+          attemptId: request.attemptId,
+        });
+      }
+    },
+    Effect.uninterruptible,
+  );
+
+  const reconcileOrphanedLeases = Effect.fn("ProviderPoolLeaseService.reconcileOrphanedLeases")(
+    function* () {
+      const previous = [...orphans.values()];
+      orphans.clear();
+      yield* Effect.forEach(
+        previous,
+        (lease) =>
+          Effect.gen(function* () {
+            if (!(yield* release(lease, { attemptId: lease.attemptId, outcome: "cancelled" }))) {
+              orphans.set(lease.attemptId, lease);
+              yield* Effect.logWarning("Could not reconcile orphaned provider pool lease", {
+                attemptId: lease.attemptId,
+              });
+            }
+          }),
+        { concurrency: 4, discard: true },
+      );
+    },
+    Effect.uninterruptible,
+  );
+
+  yield* reconcileOrphanedLeases();
+  return ProviderPoolLeaseService.of({
+    recommendProviderTarget,
+    getPoolStatus,
+    acquireAttemptLease,
+    releaseAttemptLease: finalizeAttemptLease,
+    reconcileOrphanedLeases,
+  });
+});
+
+export const layer = Layer.effect(ProviderPoolLeaseService, make).pipe(
+  Layer.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),
+);

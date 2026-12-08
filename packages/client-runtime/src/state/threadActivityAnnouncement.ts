@@ -8,6 +8,7 @@ export type ThreadActivityStatus = "working" | "approval" | "input" | "idle";
 /** Background threads say these too, so a status sounds the same wherever it's heard. */
 export const THREAD_STATUS_TEXT = {
   working: msg("Working"),
+  stalled: msg("Stalled"),
   approval: msg("Needs approval"),
   input: msg("Needs your input"),
   done: msg("Done"),
