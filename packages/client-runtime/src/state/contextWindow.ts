@@ -274,6 +274,10 @@ export function hasDismissedResumeCompaction(
   });
 }
 
+const FOUNDRY_COLD_COMPACT_MIN_TOKENS = 350_000;
+const FOUNDRY_COLD_COMPACT_IDLE_MS = 60 * 60_000;
+const FOUNDRY_COLD_COMPACT_DRIVERS = new Set(["antigravity", "codex"]);
+
 export function shouldOfferResumeCompaction(input: {
   readonly provider: string | null | undefined;
   readonly usedTokens: number | null | undefined;
@@ -281,20 +285,30 @@ export function shouldOfferResumeCompaction(input: {
   readonly promptCacheTtlMs?: number | undefined;
   readonly now: string;
 }): boolean {
-  if (
-    input.provider !== "claudeAgent" ||
-    (input.usedTokens ?? 0) < COMPACTION_SUGGESTION_MIN_TOKENS
-  ) {
+  const usedTokens = input.usedTokens ?? 0;
+  const updatedAt = Date.parse(input.updatedAt ?? "");
+  const now = Date.parse(input.now);
+  if (!Number.isFinite(updatedAt) || !Number.isFinite(now)) {
     return false;
   }
 
-  const updatedAt = Date.parse(input.updatedAt ?? "");
-  const now = Date.parse(input.now);
-  return (
-    Number.isFinite(updatedAt) &&
-    Number.isFinite(now) &&
-    now - updatedAt >= (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS)
-  );
+  if (input.provider === "claudeAgent") {
+    return (
+      usedTokens >= COMPACTION_SUGGESTION_MIN_TOKENS &&
+      now - updatedAt >= (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS)
+    );
+  }
+
+  // Foundry Wave 2 cache-collapse operating point (0.8869 ROC-AUC, 7.32x Lift@10%):
+  // Antigravity/Codex threads >=350K tokens idle >=60m are >=85% likely to miss prompt cache.
+  if (input.provider != null && FOUNDRY_COLD_COMPACT_DRIVERS.has(input.provider)) {
+    return (
+      usedTokens >= FOUNDRY_COLD_COMPACT_MIN_TOKENS &&
+      now - updatedAt >= (input.promptCacheTtlMs ?? FOUNDRY_COLD_COMPACT_IDLE_MS)
+    );
+  }
+
+  return false;
 }
 
 /**

@@ -22,6 +22,7 @@ const claude = ProviderInstanceId.make("claudeAgent");
 const claudeWork = ProviderInstanceId.make("claude_work");
 const claudeOtherHome = ProviderInstanceId.make("claude_other_home");
 const codex = ProviderInstanceId.make("codex");
+const antigravity = ProviderInstanceId.make("antigravity-stunkcandy");
 const lastTurnAt = "2026-10-30T14:23:02.000Z";
 const returnedAt = "2026-10-30T23:03:21.000Z";
 
@@ -49,13 +50,19 @@ function sendInput(
   const source = overrides.source ?? claude;
   const sourceSelection = {
     instanceId: source,
-    model: source === codex ? "gpt-5.4" : "claude-opus-4-6",
+    model:
+      source === codex
+        ? "gpt-5.4"
+        : source === antigravity
+          ? "gemini-4-neon"
+          : "claude-opus-4-6",
   };
   const providers = [
     { instanceId: claude, driver: "claudeAgent", groupKey: "claude:~/.claude" },
     { instanceId: claudeWork, driver: "claudeAgent", groupKey: "claude:~/.claude" },
     { instanceId: claudeOtherHome, driver: "claudeAgent", groupKey: "claude:~/.claude-other" },
     { instanceId: codex, driver: "codex", groupKey: "codex:~/.codex" },
+    { instanceId: antigravity, driver: "antigravity", groupKey: "antigravity:~/.agy" },
   ].map(({ instanceId, driver, groupKey }) => ({
     instanceId,
     driver: ProviderDriverKind.make(driver),
@@ -202,5 +209,31 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
     );
+  });
+
+  it("compacts stale Antigravity and Codex threads at or above the 350K Foundry cold-cache floor", () => {
+    expect(
+      compactBeforeSendTokens(
+        sendInput({ source: antigravity, selected: antigravity, usedTokens: 410_000 }),
+      ),
+    ).toBe(410_000);
+    expect(
+      compactBeforeSendTokens(
+        sendInput({
+          source: antigravity,
+          selected: antigravity,
+          usedTokens: 410_000,
+          now: "2026-10-30T15:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      compactBeforeSendTokens(
+        sendInput({ source: antigravity, selected: antigravity, usedTokens: 320_000 }),
+      ),
+    ).toBeNull();
+    expect(
+      compactBeforeSendTokens(sendInput({ source: codex, selected: codex, usedTokens: 380_000 })),
+    ).toBe(380_000);
   });
 });
