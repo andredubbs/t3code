@@ -3726,6 +3726,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
   // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
+  // Pre-restart follow-ups queued behind a run cut by a server restart were only held so the
+  // restart continuation could finish first; once that continuation completes cleanly, release
+  // them as well while keeping any holds that pre-date the cut run (e.g., an earlier manual Stop).
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
@@ -3742,14 +3745,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnItemRunIds: [completedRunId],
       },
     );
+    const completedRun = latestExecutedRun(projection.runs);
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
     if (
-      latestExecutedRun(projection.runs)?.id !== completedRunId ||
+      completedRun?.id !== completedRunId ||
       projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
       return;
+    let restartCutRootOrdinal: number | undefined;
+    if (completedRun.restartContinuationOfRunId !== undefined) {
+      const runsById = new Map(projection.runs.map((run) => [run.id, run]));
+      let cursor: OrchestrationV2Run | undefined = completedRun;
+      const seen = new Set<RunId>([completedRun.id]);
+      while (cursor?.restartContinuationOfRunId !== undefined) {
+        const source = runsById.get(cursor.restartContinuationOfRunId);
+        if (source === undefined || seen.has(source.id)) break;
+        seen.add(source.id);
+        cursor = source;
+        restartCutRootOrdinal = source.ordinal;
+      }
+    }
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -3757,7 +3774,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .map((message) => message.id),
     );
     const now = yield* DateTime.now;
-    const released = held.filter((run) => unattended.has(run.userMessageId));
+    const released = held.filter(
+      (run) =>
+        unattended.has(run.userMessageId) ||
+        (restartCutRootOrdinal !== undefined &&
+          run.ordinal > restartCutRootOrdinal &&
+          run.ordinal < completedRun.ordinal),
+    );
     if (released.length === 0) return;
     yield* writeSystemEvents(
       released.map((run) => ({
