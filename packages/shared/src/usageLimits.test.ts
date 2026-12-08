@@ -9,6 +9,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  type BridgePoolBucketStatus,
   type LimitAccount,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
@@ -21,6 +22,7 @@ import {
   paceOf,
   paceRemainingPercent,
   resolveNewThreadModelSelection,
+  resolveUsageLimitFallbackSelection,
   unshownFailedHubAccounts,
 } from "./usageLimits.ts";
 
@@ -1223,5 +1225,146 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
+  const makeTestProvider = (input: {
+    readonly instanceId: string;
+    readonly driver: string;
+    readonly models: ReadonlyArray<string>;
+    readonly usedPercent?: number;
+  }): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(input.instanceId),
+    driver: ProviderDriverKind.make(input.driver),
+    displayName: input.instanceId,
+    enabled: true,
+    isDefault: false,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-09-03T12:00:00.000Z",
+    models: input.models.map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+    ...(input.usedPercent === undefined
+      ? {}
+      : {
+          usageLimits: {
+            checkedAt: "2026-09-03T12:00:00.000Z",
+            windows: [
+              {
+                id: "primary",
+                kind: "session" as const,
+                label: "Primary",
+                usedPercent: input.usedPercent,
+                resetsAt: "2026-09-03T18:00:00.000Z",
+              },
+            ],
+          },
+        }),
+  });
+
+  it("prefers free OpenCode lanes first when preferFreeOpenCode is enabled", () => {
+    const codexCornell = makeTestProvider({
+      instanceId: "codex-cornell",
+      driver: "codex",
+      models: ["gpt-6.2-sol"],
+      usedPercent: 100,
+    });
+    const codexGmail = makeTestProvider({
+      instanceId: "codex-gmail",
+      driver: "codex",
+      models: ["gpt-6.2-sol"],
+      usedPercent: 20,
+    });
+    const opencodeFree = makeTestProvider({
+      instanceId: "opencode",
+      driver: "opencode",
+      models: [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/hy4-flash-free",
+        "openrouter/anthropic/claude-opus-5.5",
+      ],
+    });
+    const agStunkcandy = makeTestProvider({
+      instanceId: "antigravity-stunkcandy",
+      driver: "antigravity",
+      models: ["gemini-4-neon"],
+      usedPercent: 10,
+    });
+    const enabledProviderInstances = {
+      ...DEFAULT_SERVER_SETTINGS.providerInstances,
+      [codexCornell.instanceId]: { driver: codexCornell.driver, enabled: true },
+      [codexGmail.instanceId]: { driver: codexGmail.driver, enabled: true },
+      [opencodeFree.instanceId]: { driver: opencodeFree.driver, enabled: true },
+      [agStunkcandy.instanceId]: { driver: agStunkcandy.driver, enabled: true },
+    };
+    const buckets: BridgePoolBucketStatus[] = [
+      {
+        id: "opencode-go:free",
+        seat: "opencode-go",
+        providerInstanceId: "opencode",
+        funding: "F0",
+        status: "available",
+        remainingPercent: 100,
+        models: ["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"],
+        blockers: [],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        status: "available",
+        remainingPercent: 90,
+        models: ["gemini-4-neon"],
+        blockers: [],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      providers: [codexCornell, codexGmail, opencodeFree, agStunkcandy],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      bridgeBuckets: buckets,
+      preferFreeOpenCode: true,
+      now,
+    });
+    expect(resolved?.tier).toBe("free_opencode");
+    expect(resolved?.selection).toEqual({
+      instanceId: opencodeFree.instanceId,
+      model: "opencode/deepseek-v4.1-flash-free",
+    });
+
+    const fellThrough = resolveUsageLimitFallbackSelection({
+      current: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      providers: [codexCornell, opencodeFree, agStunkcandy],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      excludedInstanceIds: new Set([opencodeFree.instanceId]),
+      bridgeBuckets: buckets,
+      preferFreeOpenCode: true,
+      now,
+    });
+    expect(fellThrough?.tier).toBe("configured");
+    expect(fellThrough?.selection.instanceId).toBe(agStunkcandy.instanceId);
   });
 });
