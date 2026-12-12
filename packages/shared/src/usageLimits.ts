@@ -775,6 +775,13 @@ function isFreeOpenCodeBackstop(candidate: ModelSelection): boolean {
   );
 }
 
+// Astra continuity requires the original model and options, even when a global
+// fallback chain or the stall watchdog prefers another provider.
+function requiresSameModel(model: string): boolean {
+  return /(?:^|[/:_-])astra(?:$|[/:_-])/i.test(model);
+}
+
+
 export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly current: ModelSelection;
   readonly providers: readonly ServerProvider[];
@@ -795,6 +802,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly resolution: UsageLimitFallbackResolution | null;
   readonly trace: UsageLimitFallbackTrace;
 } {
+  const sameModelOnly = requiresSameModel(input.current.model);
   const lane: PoolLane = input.lane ?? "interactive";
   const skipped: UsageLimitFallbackTraceEntry[] = [];
   const finish = (
@@ -815,7 +823,6 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       trace,
     };
   };
-
   const excluded = new Set<string>(input.excludedInstanceIds);
   excluded.add(input.current.instanceId);
   // The Zen free-model cap is shared by every `opencode/` model, so once one tripped (now or earlier
@@ -898,7 +905,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   };
 
   // Tier 0 (opt-in): Prefer free OpenCode lanes with capacity first (e.g. delegated stall reroutes).
-  if (input.preferFreeOpenCode === true) {
+  if (!sameModelOnly && input.preferFreeOpenCode === true) {
     const freeOpenCode = resolveFreeOpenCodeFallback({
       providers: input.providers,
       settings: input.settings,
@@ -911,14 +918,6 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     if (freeOpenCode !== null) {
       return finish(freeOpenCode);
     }
-  }
-
-  // For ordinary recovery the user's ordered chain takes precedence over any ranking
-  // heuristic, so a thread tries each listed target once, in the order listed.
-  const chainFirst = (input.settings?.fallbackModelSelections?.length ?? 0) > 0;
-  if (chainFirst) {
-    const configured = pickConfigured();
-    if (configured !== null) return configured;
   }
 
   // Tier 1: Healthy sibling seats for the exact same driver & model (highest headroom first).
@@ -996,6 +995,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       });
     }
   }
+
+  if (sameModelOnly) return finish(null);
 
   // Tier 2a: Ordered configured subscription/non-free fallbacks.
   const paidConfiguredMatch = pickConfigured(paidConfigured);
@@ -1212,7 +1213,7 @@ export function resolveNewThreadModelSelection(input: {
     return unchanged;
   }
 
-  if (!input.fallbackSelection) return unchanged;
+  if (!input.fallbackSelection || requiresSameModel(selection.model)) return unchanged;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );

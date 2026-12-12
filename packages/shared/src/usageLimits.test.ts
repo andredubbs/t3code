@@ -76,6 +76,70 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it.each(["gpt-6.3-astra", "openai-codex/gpt-6.3-astra", "gpt-astra-latest"])(
+    "keeps %s on the same model and effort across quota and stall recovery",
+    (model) => {
+      const current = { ...selection, model, options: [{ id: "reasoningEffort", value: "xhigh" }] };
+      const ember = { instanceId: ProviderInstanceId.make("muse-api"), model: "muse-ember-1.1" };
+      const muse = provider({
+        instanceId: ember.instanceId,
+        driver: ProviderDriverKind.make("muse"),
+      });
+      const openCode = provider({
+        instanceId: ProviderInstanceId.make("opencode"),
+        driver: ProviderDriverKind.make("opencode"),
+        models: [
+          {
+            slug: "opencode/muse-ember-1.1-free",
+            name: "Ember",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      });
+      const sibling = provider({ instanceId: ProviderInstanceId.make("codex-cornell") });
+      const input = {
+        now,
+        current,
+        providers: [limited, muse, openCode],
+        fallbackSelection: ember,
+        defaultSelection: current,
+      };
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: Object.fromEntries(
+          [...input.providers, sibling].map(({ instanceId, driver }) => [
+            instanceId,
+            { driver, enabled: true, config: {} },
+          ]),
+        ),
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          ember,
+          { instanceId: openCode.instanceId, model: openCode.models[0]!.slug },
+        ],
+      };
+      // The configured Ember route must actually be eligible for other work.
+      expect(
+        resolveUsageLimitFallbackSelection({ ...input, settings, current: selection })?.selection,
+      ).toEqual(ember);
+      expect(resolveNewThreadModelSelection(input)).toEqual({ selection: current, fallback: null });
+      expect(resolveNewThreadModelSelection({ ...input, settings }).selection).toEqual(current);
+      expect(resolveUsageLimitFallbackSelection({ ...input, settings })).toBeNull();
+      expect(
+        resolveUsageLimitFallbackSelection({ ...input, settings, preferFreeOpenCode: true }),
+      ).toBeNull();
+
+      const healthy = { ...input, settings, providers: [...input.providers, sibling] };
+      expect(resolveUsageLimitFallbackSelection(healthy)?.selection).toEqual({
+        ...current,
+        instanceId: sibling.instanceId,
+      });
+      expect(
+        resolveNewThreadModelSelection({ ...healthy, explicitSelection: ember }).selection,
+      ).toEqual(ember);
+    },
+  );
   it.each([
     ["exhausted default", {}, fallback],
     ["explicit selection", { explicitSelection: selection }, selection],
@@ -1838,6 +1902,26 @@ describe("server-created fallback lane (Dec 8 Muse → DeepSeek → nothing)", (
     });
   });
 
+  it.each([
+    { funding: "F3" },
+    { chargeType: "usage_metered" },
+    { privacy: ["public"] },
+    { surfaces: ["cli"] },
+    { models: ["opencode-go/another-model"] },
+  ])("keeps unsafe or mismatched Go routes out of typed fallback (%o)", (overrides) => {
+    const picked = resolveUsageLimitFallbackSelection({
+      current: { instanceId: muse.instanceId, model: "muse-ember-1.1" },
+      providers: [muse, opencode],
+      settings,
+      now,
+      bridgeBuckets: bridgeBuckets.map((b) =>
+        b.id === "opencode-go" ? { ...b, ...overrides } : b,
+      ),
+      lane: "interactive",
+    });
+    expect(picked?.selection.model).toBe("opencode-go/subq-savant-1.4-free");
+  });
+
   it("still offers the reserve-protected subscription to typed turns", () => {
     expect(resolve("interactive")?.selection.model).toBe("opencode-go/deepseek-v4.1-flash");
   });
@@ -2040,8 +2124,8 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
     instanceId: ProviderInstanceId.make(input.instanceId),
     driver: ProviderDriverKind.make(input.driver),
     displayName: input.instanceId,
+    version: null,
     enabled: true,
-    isDefault: false,
     installed: true,
     status: "ready",
     auth: { status: "authenticated" },
@@ -2099,7 +2183,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
           ...DEFAULT_SERVER_SETTINGS,
           providerInstances: {
             ...DEFAULT_SERVER_SETTINGS.providerInstances,
-            opencode: { driver: opencode.driver, enabled: true },
+            [opencode.instanceId]: { driver: opencode.driver, enabled: true, config: {} },
           },
           fallbackModelSelections: models.map((model) => ({
             instanceId: opencode.instanceId,
