@@ -1520,7 +1520,11 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
 });
 export type OrchestrationV2ProviderThread = typeof OrchestrationV2ProviderThread.Type;
 
+const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
+
 export const OrchestrationV2HistoricalMessage = Schema.Struct({
+  createdBy: Schema.optional(OrchestrationV2Actor),
+  phase: Schema.optional(AssistantMessagePhase),
   role: Schema.Literals(["user", "assistant"]),
   text: Schema.String,
   runStatus: Schema.optional(Schema.String),
@@ -2114,8 +2118,6 @@ export const OrchestrationV2ModelSwitch = Schema.Struct({
   to: ModelSelection,
 });
 export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
-
-const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
 const OrchestrationV2TurnItemBaseFields = {
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */

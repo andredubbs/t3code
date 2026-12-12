@@ -204,6 +204,8 @@ export function historicalMessage(
       return null;
   }
   return {
+    ...(item.type === "user_message" ? { createdBy: item.createdBy } : {}),
+    ...(item.type === "assistant_message" && item.phase ? { phase: item.phase } : {}),
     role: item.type === "user_message" ? "user" : "assistant",
     text,
     threadId: item.threadId,
@@ -340,6 +342,14 @@ export function selectHistory(input: {
   // A usage-limit resume or a bare /compact is still history, but it carries no new user instruction.
   const isInstruction = (message: OrchestrationV2HistoricalMessage) =>
     message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
+  // The user role also carries worker prompts. Reserve the original goal, recent
+  // steering and the last explicit answer before filling up on progress reports.
+  // Older handoffs lack provenance, so keep their existing fallback below.
+  const isHuman = (message: OrchestrationV2HistoricalMessage) =>
+    isInstruction(message) && message.createdBy === "user";
+  tryAdd(messages.findLastIndex(isHuman));
+  tryAdd(messages.findIndex(isHuman));
+  tryAdd(messages.findLastIndex((message) => message.phase === "final_answer"));
   tryAdd(messages.findLastIndex(isInstruction));
   tryAdd(messages.findLastIndex((message) => message.kind === "assistant_message"));
   tryAdd(messages.findIndex(isInstruction));
@@ -348,8 +358,14 @@ export function selectHistory(input: {
   );
   tryAdd(messages.findLastIndex((message) => message.kind === "file_change"));
   for (let index = messages.length - 1; index >= 0; index--) {
-    if (isTurn(messages[index]!)) tryAdd(index);
+    if (isHuman(messages[index]!)) tryAdd(index);
   }
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]!.phase === "final_answer") tryAdd(index);
+  }
+  for (let index = messages.length - 1; index >= 0; index--) {
+  if (isTurn(messages[index]!)) tryAdd(index);
+}
   for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
   const omittedItemIds = messages
     .filter((_, index) => !selected.has(index))

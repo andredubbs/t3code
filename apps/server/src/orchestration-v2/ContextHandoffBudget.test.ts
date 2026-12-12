@@ -615,6 +615,85 @@ describe("handoff budget", () => {
 });
 
 describe("handoff delivery", () => {
+  it.effect("carries the user's changed scope and prior answer through a noisy handoff", () =>
+    Effect.gen(function* () {
+      const id = (name: string) => TurnItemId.make(`item:${name}`);
+      const base = {
+        threadId,
+        runId: RunId.make("run:source"),
+        nodeId: null,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      };
+      const request = (name: string, text: string, actor: "user" | "agent" = "user") =>
+        historicalMessage({
+          ...base,
+          type: "user_message",
+          id: id(name),
+          createdBy: actor,
+          creationSource: actor === "user" ? "mobile" : "mcp",
+          inputIntent: "turn_start",
+          messageId: MessageId.make(name),
+          text,
+          attachments: [],
+        })!;
+      const answer = historicalMessage({
+        ...base,
+        type: "assistant_message",
+        id: id("reply"),
+        messageId: MessageId.make("reply"),
+        phase: "final_answer",
+        text: "One broken queue hands work to both consumers.",
+        streaming: false,
+      })!;
+      const inputs = [
+        request("start", "Find what stalls delivery."),
+        answer,
+        request("change", "Repair the shared queue. Leave the products alone."),
+        request("continue", "Go ahead."),
+        ...Array.from({ length: 50 }, (_, i) =>
+          message(`update-${i}`, "assistant", "Checking another worker. ".repeat(20)),
+        ),
+        request("worker", "Worker received a job.", "agent"),
+      ];
+      const selected = selectHistory({ messages: inputs, budget: 8_000, coverage: "history" });
+      const durable = decodeHandoff({
+        ...handoff,
+        history: {
+          ...handoff.history!,
+          messages: selected.messages,
+          omittedItems: selected.omittedItems,
+          omittedItemIds: selected.omittedItemIds,
+        },
+      });
+      const result = yield* deliverContextHandoffs({
+        handoffs: [durable],
+        providerThread,
+        budget: 4_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: (history) => {
+          assert.deepEqual(
+            history.messages.slice(0, 4).map((row) => row.itemId),
+            inputs.slice(0, 4).map((row) => row.itemId),
+          );
+          assert.equal(history.messages.at(-1)?.itemId, id("worker"));
+          assert.isAtMost(historyCost(history.messages, history.context), 4_000);
+          return Effect.succeed(true);
+        },
+        persist: () => Effect.void,
+      });
+      assert.equal(result.context, "");
+    }),
+  );
+
   it.effect.each([{ native: true, label: "injected" }])(
     "records omitted recovery coverage separately from $label text",
     ({ native }) =>
