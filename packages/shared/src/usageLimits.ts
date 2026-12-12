@@ -260,16 +260,25 @@ function eligibleOpenCodeFallback(
   model: string,
   bucket: BridgePoolBucketStatus | undefined,
   now: number,
+  configuredInteractive: boolean,
 ): boolean {
   if (!/^(opencode|opencode-go)\//i.test(model)) return true;
-  if (!isFreeOpenCodeModel(model)) return false;
+  // A typed turn can use its configured, included subscription only when the
+  // bridge confirms this exact model. Discovery and background work stay free-only.
+  const subscription =
+    configuredInteractive &&
+    usesGoPlan(model) &&
+    bucket?.funding === "F1" &&
+    bucket.chargeType === "fixed_subscription" &&
+    bucket.status === "available";
+  if (!subscription && !isFreeOpenCodeModel(model)) return false;
   // The bridge is optional. When present, a generic seat match cannot
   // certify a missing trial, even if another model on the seat is free.
   if (!bucket) return true;
   return (
-    bucket.funding === "F0" &&
+    (subscription ||
+      (bucket.funding === "F0" && (bucket.chargeType == null || bucket.chargeType === "free"))) &&
     bucket.models?.includes(model) === true &&
-    (bucket.chargeType == null || bucket.chargeType === "free") &&
     (bucket.privacy == null || bucket.privacy.includes("estate")) &&
     (bucket.surfaces == null || bucket.surfaces.includes("t3")) &&
     (bucket.expiresAt == null || Date.parse(bucket.expiresAt) > now)
@@ -433,7 +442,7 @@ function bridgeBucketRejectionReason(
   return null;
 }
 
-function isBridgeBucketUnavailable(
+export function isBridgeBucketUnavailable(
   bucket: BridgePoolBucketStatus,
   now: number,
   lane: PoolLane = "interactive",
@@ -613,6 +622,7 @@ function canRouteAutomatically(provider: ServerProvider): boolean {
 }
 
 function fallbackCandidateRejectionReason(input: {
+  readonly configuredInteractive?: boolean;
   readonly provider: ServerProvider | undefined;
   readonly model: string;
   readonly now: number;
@@ -641,7 +651,9 @@ function fallbackCandidateRejectionReason(input: {
     return "metered_disallowed";
   }
   if (provider.driver === "opencode") {
-    if (!eligibleOpenCodeFallback(model, bucket, now)) return "opencode_fallback_ineligible";
+    if (!eligibleOpenCodeFallback(model, bucket, now, input.configuredInteractive === true)) {
+      return "opencode_fallback_ineligible";
+    }
     if (isFreeOpenCodeModel(model) && !bucket && provider.models.length === 0) {
       return "opencode_catalog_empty";
     }
@@ -660,6 +672,7 @@ function fallbackCandidateRejectionReason(input: {
 }
 
 function isUsableFallbackCandidate(input: {
+  readonly configuredInteractive?: boolean;
   readonly provider: ServerProvider | undefined;
   readonly model: string;
   readonly now: number;
@@ -884,6 +897,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       const reason = fallbackCandidateRejectionReason({
         provider,
         model: candidate.model,
+        configuredInteractive: input.lane === "interactive",
         now: input.now,
         settings: input.settings,
         projectId: input.projectId,

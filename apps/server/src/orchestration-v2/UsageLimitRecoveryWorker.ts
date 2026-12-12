@@ -15,6 +15,9 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
   type BridgePoolBucketStatus,
+  exhaustedUsageWindow,
+  findMatchingBridgeBucket,
+  isBridgeBucketUnavailable,
   isPrimaryModelSelectionRecovered,
   type UsageLimitFallbackTrace,
   resolveUsageLimitFallbackSelectionWithTrace,
@@ -31,6 +34,7 @@ import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { recoveryPacing } from "./RecoveryPacing.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -511,6 +515,7 @@ const makeSweep = Effect.gen(function* () {
     return chain;
   });
   const due = DueHint.make();
+  const beginPass = recoveryPacing();
   // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
   const noFallbackRunIds = new Set<string>();
   yield* forkParked(
@@ -565,7 +570,11 @@ const makeSweep = Effect.gen(function* () {
             );
 
     let acted = false;
-    for (const thread of candidates) {
+    const pass = beginPass(nowMs);
+    // The projection is in thread ID order. Prefer older failures to fresh ones.
+    const age = (t: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
+      DateTime.toEpochMillis(t.latestRunCompletedAt ?? t.updatedAt);
+    for (const thread of [...candidates].sort((a, b) => age(a) - age(b))) {
       let command: OrchestrationV2Command | null = null;
       let isFallbackDispatch = false;
       if (
@@ -609,6 +618,37 @@ const makeSweep = Effect.gen(function* () {
         );
       }
       if (command === null) continue;
+      if (command.type === "message.dispatch") {
+        const target = command.modelSelection ?? thread.modelSelection;
+        if (target !== undefined) {
+          // Share one read per sweep. Never reroute a pinned resume here. The real
+          // attempt must still obtain its lease, including when no meter is configured.
+          const providers = yield* loadProviders();
+          const buckets = yield* loadBridgeBuckets();
+          const decision = pass.check(target.instanceId, target.model, () => {
+            const provider = providers.find((p) => p.instanceId === target.instanceId);
+            const bucket = provider
+              ? findMatchingBridgeBucket(buckets ?? undefined, provider, target.model)
+              : undefined;
+            return (
+              exhaustedUsageWindow(provider, nowMs, target.model) !== undefined ||
+              (bucket !== undefined && isBridgeBucketUnavailable(bucket, nowMs, "batch"))
+            );
+          });
+          if (decision !== "cooldown") {
+            yield* Effect.logInfo("orchestration-v2.limit-recovery.admission", {
+              sourceRun: thread.latestRunId,
+              target: target.instanceId,
+              model: target.model,
+              reset: thread.usageLimitResetAt,
+              decision,
+              fallback: isFallbackDispatch,
+              waitMs: Math.max(0, nowMs - age(thread)),
+            });
+          }
+          if (decision !== "admit") continue;
+        }
+      }
       acted = true;
       const dispatchedFallback =
         isFallbackDispatch &&
@@ -720,7 +760,7 @@ const makeSweep = Effect.gen(function* () {
       autoFallback && pendingFallbackReturns.size > 0
         ? nowMs + AUTO_FALLBACK_RETURN_POLL_MS
         : Infinity;
-    const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt);
+    const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt, pass.wakeAt);
     yield* due.record(readVersion, wakeAt, nowMs);
   });
 });
