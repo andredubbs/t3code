@@ -1,3 +1,4 @@
+import { providerPressure } from "../ProviderPressure.ts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
@@ -130,7 +131,9 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
                   }),
                 );
                 if (shouldSchedule) {
-                  yield* Effect.sleep(Duration.millis(Math.max(1, input.flushIntervalMs))).pipe(
+                  yield* Effect.sleep(
+                    Duration.millis(Math.max(1, providerPressure.interval(input.flushIntervalMs))),
+                  ).pipe(
                     Effect.andThen(flushDirty),
                     Effect.interruptible,
                     Effect.forkIn(coalescerScope),

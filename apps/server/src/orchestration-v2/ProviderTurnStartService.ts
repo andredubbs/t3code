@@ -109,6 +109,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { providerPressure } from "./ProviderPressure.ts";
 import { recoveryContext } from "./RecoveryPacing.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -3993,6 +3994,29 @@ export const layer: Layer.Layer<
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
+          // Wait before acquiring any workspace or provider lease. The normal start path
+          // rereads the run after this interruptible delay, including stops and replacements.
+          if (providerPressure.busy()) {
+            const context = yield* projectionStore.getThreadRecords(
+              input.threadId,
+              ["messages", "runs"],
+              {
+                runIds: [input.runId],
+                messageRunIds: [input.runId],
+              },
+            );
+            const run = context.runs.find((candidate) => candidate.id === input.runId);
+            const message = context.messages.find(
+              (candidate) => candidate.id === run?.userMessageId,
+            );
+            if (run?.status === "starting" && message) {
+              const delay = providerPressure.startDelay(message);
+              if (delay > 0) {
+                yield* Effect.annotateCurrentSpan("orchestration_v2.background_delay_ms", delay);
+                yield* Effect.sleep(delay);
+              }
+            }
+          }
           let { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
           let admission;
           if (input.launchSlot && isDelegatedAppThread(thread)) {

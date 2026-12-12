@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { makeProviderPressure } from "./ProviderPressure.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 
 const driver = ProviderDriverKind.make("codex");
@@ -55,6 +56,7 @@ const control: ProviderAdapter.ProviderAdapterEvent = {
 const recordBatches = Effect.fn("test.recordProviderBatches")(function* (
   beforeCommit: Effect.Effect<void> = Effect.void,
   isViewed?: (threadId: string) => boolean,
+  pressure = makeProviderPressure(),
 ) {
   const output = yield* Queue.unbounded<ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>>();
   let current: ProviderAdapter.ProviderAdapterEvent[] = [];
@@ -69,6 +71,7 @@ const recordBatches = Effect.fn("test.recordProviderBatches")(function* (
     true,
     undefined,
     isViewed,
+    pressure,
   );
   const process = (raw: ProviderAdapter.ProviderAdapterEvent) =>
     raw.type === "background_work.updated"
@@ -618,12 +621,18 @@ it.effect("makes streams wait to read more once the shared backlog is full", () 
   }),
 );
 
-it.effect.each([false])(
-  "orders a backlog by focus, thread kind and a finishing control with starved=%s",
-  (starved) =>
+it.effect.each([false, true])(
+  "commits focused and finishing work ahead of bulk snapshots under pressure=%s",
+  (congested) =>
     Effect.gen(function* () {
       const writer = yield* blockFirstCommit;
-      const recorder = yield* recordBatches(writer.block, (threadId) => threadId === "focused");
+      const pressure = makeProviderPressure(() => 0);
+      if (congested) pressure.observe(1500, 4);
+      const recorder = yield* recordBatches(
+        writer.block,
+        (threadId) => threadId === "focused",
+        pressure,
+      );
       const leading = yield* recorder
         .consume(Stream.make(event(-1)), recorder.process, Effect.succeed(false))
         .pipe(Effect.forkScoped({ startImmediately: true }));
@@ -658,20 +667,21 @@ it.effect.each([false])(
           .pipe(Effect.forkScoped({ startImmediately: true })),
       );
       yield* Deferred.await(pulled);
-      yield* TestClock.adjust(starved ? "30 seconds" : 0);
+      yield* TestClock.adjust(0);
       yield* Deferred.succeed(writer.release, undefined);
       yield* Fiber.join(leading);
-      const outputs = yield* Queue.takeN(recorder.output, 3);
+      const outputs = Array.from(yield* Queue.takeN(recorder.output, congested ? 4 : 3));
       yield* Effect.forEach(consumers, Fiber.interrupt, { discard: true });
-      // Waiting 30 seconds ranks a subagent like a main thread.
-      const order = starved
-        ? ["focused", "finishing", "subagent", "main"]
-        : ["focused", "finishing", "main", "subagent"];
-      assert.deepEqual(Array.from(outputs), [
-        [event(-1)],
-        order.map((name) => snapshot(name, name, name)),
-        [control],
-      ]);
+      const snapshots = (names: string[]) => names.map((name) => snapshot(name, name, name));
+      assert.deepEqual(outputs[0], [event(-1)]);
+      const urgent = snapshots(["focused", "finishing"]);
+      const bulk = snapshots(["main", "subagent"]);
+      if (congested) {
+        assert.deepEqual(outputs[1], urgent);
+        assert.sameDeepMembers(outputs.slice(2), [bulk, [control]]);
+      } else {
+        assert.deepEqual(outputs.slice(1), [[...urgent, ...bulk], [control]]);
+      }
     }),
 );
 
@@ -703,3 +713,23 @@ it.effect.each(["failure", "stop"] as const)(
       );
     }),
 );
+
+it("slows only partial output and new background starts during shared writer congestion", () => {
+  let time = 0;
+  const pressure = makeProviderPressure(
+    () => time,
+    () => false,
+  );
+  pressure.observe(3000, 1);
+  pressure.observe(500, 25);
+  assert.equal(pressure.interval(50), 50);
+  pressure.observe(1500, 25);
+  assert.equal(pressure.interval(50), 400);
+  assert.equal(pressure.startDelay({ createdBy: "agent" }), 0);
+  assert.equal(pressure.startDelay({ createdBy: "user" }), 0);
+  assert.equal(pressure.startDelay({ createdBy: "user", scheduledTaskId: "auto" }), 1000);
+  for (let i = 0; i < 20; i++) assert.isAtMost(pressure.startDelay({ createdBy: "agent" }), 6000);
+  time += 10001;
+  assert.equal(pressure.interval(50), 50);
+  assert.equal(pressure.startDelay({ createdBy: "agent" }), 0);
+});

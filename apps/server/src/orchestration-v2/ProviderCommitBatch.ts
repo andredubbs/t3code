@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { providerPressure } from "./ProviderPressure.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { estimateSerializedBytes } from "./LiveStreamBudget.ts";
 
@@ -159,6 +160,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
   ) => Effect.Effect<void, CommitBatchError> = (work) => work,
   /** Whether a client has the thread open; its streams rank first. */
   isViewed: (threadId: string) => boolean = () => false,
+  pressure = providerPressure,
 ) {
   const wake = yield* Queue.sliding<void>(1);
   const backlog = yield* Semaphore.make(MAX_QUEUED);
@@ -364,7 +366,11 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         ).pipe(Effect.exit);
         const committed = taken === 0 ? units : units.slice(0, taken);
         const jobs = committed.flatMap((unit) => [unit.job, ...unit.superseded]);
+        const waitMs =
+          (yield* Clock.currentTimeMillis) - Math.min(...jobs.map((job) => job.queuedAt));
+        pressure.observe(waitMs, streams.size);
         yield* Effect.annotateCurrentSpan({
+          "orchestration_v2.pressure": pressure.busy(),
           "orchestration_v2.work_item_count": committed.length,
           "orchestration_v2.coalesced_work_item_count": jobs.length - committed.length,
           "orchestration_v2.deferred_work_item_count": units.length - committed.length,
@@ -372,8 +378,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
           "orchestration_v2.raw_json_bytes": jobs.reduce((bytes, job) => bytes + job.bytes, 0),
           "orchestration_v2.batch_flush_reason": reason,
           "orchestration_v2.backlog_batching": true,
-          "orchestration_v2.batch_wait_ms":
-            (yield* Clock.currentTimeMillis) - Math.min(...jobs.map((job) => job.queuedAt)),
+          "orchestration_v2.batch_wait_ms": waitMs,
         });
         for (const { job, superseded } of committed) {
           const outcome = outcomes.get(job) ?? Exit.void;
@@ -395,7 +400,25 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       Effect.gen(function* () {
         const batch = nextBatch(yield* Clock.currentTimeMillis);
         if (batch === undefined) return yield* Queue.take(wake);
-        const taken = yield* commitPrefix(batch.units, batch.reason);
+        // Ordering jobs inside one transaction still makes a visible answer wait for the
+        // last background job to commit. Release the urgent prefix first when congested.
+        // Drain the remainder before looking at new arrivals so no stream can starve.
+        const urgent = (unit: Unit) => {
+          const stream = unit.job.stream;
+          return (
+            stream.finishing ||
+            (stream.priority !== undefined && isViewed(stream.priority.threadId))
+          );
+        };
+        const split = pressure.busy() ? batch.units.findIndex((unit) => !urgent(unit)) : -1;
+        const chunks =
+          split > 0 ? [batch.units.slice(0, split), batch.units.slice(split)] : [batch.units];
+        let taken = 0;
+        for (const units of chunks) {
+          const count = yield* commitPrefix(units, batch.reason);
+          taken += count;
+          if (count < units.length) break;
+        }
         let released = batch.dequeued;
         if (taken < batch.units.length) {
           // A command may now need a different stream. Restore the unfinished jobs
