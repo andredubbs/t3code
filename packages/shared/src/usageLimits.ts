@@ -249,11 +249,14 @@ function resolveFreeOpenCodeFallback(input: {
   readonly settings?: ServerSettings | undefined;
   readonly projectId?: ProjectId | null | undefined;
   readonly now: number;
+  readonly lane?: PoolLane | undefined;
   readonly excluded: ReadonlySet<string>;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
 }): UsageLimitFallbackResolution | null {
   const openCodeProviders = input.providers
-    .filter((provider) => provider.driver === "opencode" && !input.excluded.has(provider.instanceId))
+    .filter(
+      (provider) => provider.driver === "opencode" && !input.excluded.has(provider.instanceId),
+    )
     .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
   if (openCodeProviders.length === 0) return null;
 
@@ -266,7 +269,7 @@ function resolveFreeOpenCodeFallback(input: {
       .flatMap((bucket) => {
         if (!bucket.providerInstanceId || input.excluded.has(bucket.providerInstanceId)) return [];
         if (bucket.funding !== "F0") return [];
-        if (isBridgeBucketUnavailable(bucket, input.now)) return [];
+        if (isBridgeBucketUnavailable(bucket, input.now, input.lane)) return [];
         const provider = providerByInstanceId.get(bucket.providerInstanceId);
         if (!provider) return [];
         const model = concreteModelForBucket(provider, bucket);
@@ -279,6 +282,7 @@ function resolveFreeOpenCodeFallback(input: {
             settings: input.settings,
             projectId: input.projectId,
             bridgeBuckets: input.bridgeBuckets,
+            lane: input.lane,
           })
         ) {
           return [];
@@ -333,6 +337,7 @@ function resolveFreeOpenCodeFallback(input: {
           settings: input.settings,
           projectId: input.projectId,
           bridgeBuckets: input.bridgeBuckets,
+          lane: input.lane,
         })
       ) {
         return {
@@ -564,6 +569,19 @@ function providerSupportsModel(provider: ServerProvider, model: string): boolean
   return provider.models.length === 0 || provider.models.some((entry) => entry.slug === model);
 }
 
+function canRouteAutomatically(provider: ServerProvider): boolean {
+  // An auth probe can fail before the driver identifies the account. A retained
+  // model list does not make an errored provider a working route.
+  return (
+    provider.enabled &&
+    provider.installed &&
+    provider.status !== "error" &&
+    provider.status !== "disabled" &&
+    provider.auth.status !== "unauthenticated" &&
+    isProviderAvailable(provider)
+  );
+}
+
 function fallbackCandidateRejectionReason(input: {
   readonly provider: ServerProvider | undefined;
   readonly model: string;
@@ -575,14 +593,7 @@ function fallbackCandidateRejectionReason(input: {
   readonly lane?: PoolLane | undefined;
 }): string | null {
   const { provider, model, now, settings, projectId, bridgeBuckets } = input;
-  if (
-    !provider?.enabled ||
-    !provider.installed ||
-    provider.auth.status === "unauthenticated" ||
-    !isProviderAvailable(provider)
-  ) {
-    return "provider_unavailable";
-  }
+  if (!provider || !canRouteAutomatically(provider)) return "provider_unavailable";
   if (
     settings &&
     !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, provider.instanceId)
@@ -859,10 +870,19 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       now: input.now,
       excluded,
       bridgeBuckets: input.bridgeBuckets,
+      lane: input.lane,
     });
     if (freeOpenCode !== null) {
       return finish(freeOpenCode);
     }
+  }
+
+  // For ordinary recovery the user's ordered chain takes precedence over any ranking
+  // heuristic, so a thread tries each listed target once, in the order listed.
+  const chainFirst = (input.settings?.fallbackModelSelections?.length ?? 0) > 0;
+  if (chainFirst) {
+    const configured = pickConfigured();
+    if (configured !== null) return configured;
   }
 
   // Tier 1: Healthy sibling seats for the exact same driver & model (highest headroom first).
@@ -1126,7 +1146,11 @@ export function resolveNewThreadModelSelection(input: {
     input.settings?.autoFallbackLimitedThreads === true &&
     provider?.driver === "antigravity" &&
     remainingHeadroomPercent(provider, selection.model, input.now, bridgeBucket) <= 1;
-  if (!provider || (!window && !bridgeExhausted && !antigravityNearEmpty)) return unchanged;
+  if (
+    !provider ||
+    (canRouteAutomatically(provider) && !window && !bridgeExhausted && !antigravityNearEmpty)
+  )
+    return unchanged;
 
   const hasChainOrAutoFallback =
     input.settings?.autoFallbackLimitedThreads === true ||
@@ -1157,17 +1181,14 @@ export function resolveNewThreadModelSelection(input: {
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
   if (
-    !fallback?.enabled ||
-    !fallback.installed ||
-    fallback.auth.status === "unauthenticated" ||
-    !isProviderAvailable(fallback) ||
-    exhaustedUsageWindow(fallback, input.now, input.fallbackSelection.model) ||
-    (input.settings &&
-      !resolveProjectProviderInstanceEnabled(
-        input.settings,
-        input.projectId ?? null,
-        fallback.instanceId,
-      ))
+    !isUsableFallbackCandidate({
+      provider: fallback,
+      model: input.fallbackSelection.model,
+      now: input.now,
+      settings: input.settings,
+      projectId: input.projectId,
+      bridgeBuckets: input.bridgeBuckets,
+    })
   )
     return unchanged;
   return {

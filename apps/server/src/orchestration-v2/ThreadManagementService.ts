@@ -1713,7 +1713,11 @@ const make = Effect.gen(function* () {
             // What delegated work reads besides runs: tasks and their
             // deliveries, and a provider thread's background tasks.
             ...(untilDelegatedWorkSettled
-              ? (["subagent.updated", "provider-thread.updated", "thread.updated"] as const)
+              ? ([
+                  "subagent.updated",
+                  "provider-thread.updated",
+                  "thread.metadata-updated",
+                ] as const)
               : []),
           ] as const
         ).map((eventType) =>

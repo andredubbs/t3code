@@ -7756,6 +7756,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getStallWatchdogCandidates = Effect.fn("ProjectionStore.getStallWatchdogCandidates")(
       function* () {
         const rows = yield* sql<{
+          readonly thread_id: string;
           readonly payload_json: string;
           readonly run_id: string;
           readonly run_status: string;
@@ -7770,7 +7771,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly has_pending_background_tasks: number;
           readonly latest_assistant_text: string | null;
         }>`
-          SELECT t.payload_json,
+          SELECT t.thread_id, t.payload_json,
             r.run_id,
             r.status AS run_status,
             r.requested_at AS run_requested_at,
@@ -7892,6 +7893,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             )
           ORDER BY t.thread_id
         `;
+        if (rows.length === 0) return [];
+        // Waiting on a child is derived from active execution items. It is not
+        // persisted in the thread payload, and must match what the UI reports.
+        const { pendingTurnItemsByThreadId } = yield* pendingBackgroundDataByThreadId({
+          providerThreadRows: [],
+          pendingTurnItemRows: yield* selectShellPendingTurnItemRows(
+            rows.map((row) => ThreadId.make(row.thread_id)),
+          ),
+        });
         const candidates: Array<ProjectionStallWatchdogCandidate> = [];
         for (const row of rows) {
           const thread = yield* decodeThreadPayload(row.payload_json);
@@ -7926,7 +7936,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             delegatedTaskTitle: row.delegated_task_title,
             hasPendingRuntimeRequest: row.has_pending_request !== 0,
             hasPendingBackgroundTasks: row.has_pending_background_tasks !== 0,
-            blockedOnThreadWait: thread.blockedOnThreadWait === true,
+            blockedOnThreadWait: deriveBlockedOnThreadWait({
+              activeRun:
+                row.run_status === "running"
+                  ? { id: RunId.make(row.run_id), status: "running" }
+                  : null,
+              turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+            }),
             latestAssistantText: row.latest_assistant_text ?? null,
           });
         }

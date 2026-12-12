@@ -99,6 +99,7 @@ describe("new thread model fallback", () => {
   });
   it.each([
     { enabled: false },
+    { status: "error" as const, auth: { status: "unknown" as const } },
     { auth: { status: "unauthenticated" as const } },
     { usageLimits: limited.usageLimits },
   ])("rejects an unusable fallback: %j", (overrides) => {
@@ -106,6 +107,20 @@ describe("new thread model fallback", () => {
       resolveNewThreadModelSelection({
         ...defaults,
         providers: [limited, { ...available, ...overrides }],
+      }).selection,
+    ).toEqual(selection);
+  });
+  it("avoids a broken default even without quota data and preserves explicit selections", () => {
+    const broken = provider({ status: "error", auth: { status: "unknown" } });
+    const input = { ...defaults, providers: [broken, available] };
+    expect(resolveNewThreadModelSelection(input).selection).toEqual(fallback);
+    expect(
+      resolveNewThreadModelSelection({ ...input, explicitSelection: selection }).selection,
+    ).toEqual(selection);
+    expect(
+      resolveNewThreadModelSelection({
+        ...input,
+        providers: [provider({ status: "warning" }), available],
       }).selection,
     ).toEqual(selection);
   });
@@ -2110,9 +2125,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [
-          { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
-        ],
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
       },
       bridgeBuckets: buckets,
       preferFreeOpenCode: true,
@@ -2124,6 +2137,24 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
       model: "opencode/deepseek-v4.1-flash-free",
     });
 
+    const reserved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      providers: [codexCornell, opencodeFree, agStunkcandy],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
+      },
+      bridgeBuckets: buckets.map((bucket) =>
+        bucket.funding === "F0"
+          ? { ...bucket, remainingPercent: 8, interactiveReservePct: 10 }
+          : bucket,
+      ),
+      preferFreeOpenCode: true,
+      lane: "batch",
+      now,
+    });
+    expect(reserved?.selection.instanceId).toBe(agStunkcandy.instanceId);
     const fellThrough = resolveUsageLimitFallbackSelection({
       current: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
       providers: [codexCornell, opencodeFree, agStunkcandy],
@@ -2131,9 +2162,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [
-          { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
-        ],
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
       },
       excludedInstanceIds: new Set([opencodeFree.instanceId]),
       bridgeBuckets: buckets,

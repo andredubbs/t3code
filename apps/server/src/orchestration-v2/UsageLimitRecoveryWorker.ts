@@ -258,13 +258,13 @@ export function autoFallbackReturnRecord(input: {
   };
 }
 
-type FailoverChainRun = Pick<
+export type FailoverChainRun = Pick<
   OrchestrationV2Run,
   "id" | "providerInstanceId" | "manualContinuationOfRunId"
 > &
   Partial<Pick<OrchestrationV2Run, "modelSelection">>;
 
-function failoverChainState(
+export function failoverChainState(
   latestRunId: NonNullable<ProjectionStore.ProjectionLimitRecoveryCandidate["latestRunId"]>,
   runs: ReadonlyArray<FailoverChainRun>,
 ) {
@@ -501,7 +501,7 @@ const makeSweep = Effect.gen(function* () {
     const chain: Array<FailoverChainRun> = [];
     let runId: RunId | undefined = latestRunId;
     while (runId !== undefined && chain.length <= MAX_AUTO_FALLBACK_HOPS) {
-      const run = yield* projections
+      const run: OrchestrationV2Run | undefined = yield* projections
         .getRun(threadId, runId)
         .pipe(Effect.orElseSucceed(() => undefined));
       if (run === undefined || chain.some((entry) => entry.id === run.id)) break;

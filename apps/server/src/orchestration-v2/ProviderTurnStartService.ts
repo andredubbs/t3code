@@ -3847,26 +3847,27 @@ export const layer: Layer.Layer<
         compact = false,
       ) =>
         startWithHandoffs(turnInput, compact).pipe(
-          Effect.catch((error) =>
-            !limitSwitch || limitSwitchNote !== undefined || !blockedByBackgroundWork(error)
-              ? Effect.fail(error)
-              : stopBackgroundWorkForLimitSwitch(deliveryTarget.providerThread).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderAdapter.ProviderAdapterTurnStartError({
-                        driver: session.driver,
-                        threadId: projection.thread.id,
-                        providerThreadId: providerThread.id,
-                        runId: run.id,
-                        cause,
-                        refusedBeforePrompt: true,
-                      }),
-                  ),
-                  Effect.flatMap((note) => {
-                    limitSwitchNote = note;
-                    return startWithHandoffs(turnInput, compact);
-                  }),
+          Effect.catchIf(
+            (error) =>
+              limitSwitch && limitSwitchNote === undefined && blockedByBackgroundWork(error),
+            () =>
+              stopBackgroundWorkForLimitSwitch(deliveryTarget.providerThread).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: session.driver,
+                      threadId: projection.thread.id,
+                      providerThreadId: providerThread.id,
+                      runId: run.id,
+                      cause,
+                      refusedBeforePrompt: true,
+                    }),
                 ),
+                Effect.flatMap((note) => {
+                  limitSwitchNote = note;
+                  return startWithHandoffs(turnInput, compact);
+                }),
+              ),
           ),
         );
       const deliverySession =

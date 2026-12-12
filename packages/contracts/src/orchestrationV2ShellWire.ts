@@ -113,6 +113,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
   snoozedUntil: "null",
   snoozedAt: "null",
   limitRecovery: "null",
+  stallState: "keep",
   pinnedAt: "null",
   autoSettleDisabledAt: "null",
   pinOrderKey: "null",

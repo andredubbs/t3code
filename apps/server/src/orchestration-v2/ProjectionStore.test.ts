@@ -9178,6 +9178,59 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("the watchdog distinguishes a worker waiting on a child from active execution", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("worker-wait");
+      const projection = yield* store.getThreadProjection(threadId);
+      const run = projection.runs[0]!;
+      const item = projection.turnItems[0]!;
+      const now = yield* DateTime.now;
+      yield* store.apply({
+        id: EventId.make("event:worker-wait:resumed"),
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...run, status: "running", completedAt: null },
+      });
+      for (const [toolName, blocked] of [
+        ["t3_thread_wait", true],
+        ["read_file", false],
+      ] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:worker-wait:${toolName}`),
+          type: "turn-item.updated",
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId ?? undefined,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: item.id,
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            title: toolName,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "dynamic_tool",
+            status: "running",
+            toolName,
+            input: {},
+          },
+        });
+        const candidates = yield* store.getStallWatchdogCandidates();
+        assert.equal(candidates.find((row) => row.id === threadId)?.blockedOnThreadWait, blocked);
+      }
+    }),
+  );
+
   it.effect("projects only the latest failed root turn's limit into SQL and memory shells", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -9236,6 +9289,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.deepEqual(candidate, {
             id: sqlShell.id,
             providerInstanceId: sqlShell.providerInstanceId,
+            projectId: sqlShell.projectId,
+            modelSelection: sqlShell.modelSelection,
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
             usageLimitResetAt: sqlShell.usageLimitResetAt,

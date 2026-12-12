@@ -31,7 +31,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { MAX_AUTO_FALLBACK_HOPS } from "./UsageLimitRecoveryWorker.ts";
+import { type FailoverChainRun, failoverChainState, MAX_AUTO_FALLBACK_HOPS } from "./UsageLimitRecoveryWorker.ts";
 
 export const DEFAULT_DELEGATED_FIRST_PROGRESS_STALL_MS = 10 * 60 * 1000;
 export const DEFAULT_DELEGATED_NO_PROGRESS_STALL_MS = 15 * 60 * 1000;
@@ -238,27 +238,6 @@ export function evaluateStallWatchdogCandidate(
   return { type: "wait", wakeAtMs: deadlineMs };
 }
 
-function failoverChainState(
-  latestRunId: OrchestrationV2Run["id"],
-  runs: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
-  >,
-) {
-  const byId = new Map(runs.map((run) => [run.id, run]));
-  const excludedInstanceIds = new Set<string>();
-  const visited = new Set<string>();
-  let hops = 0;
-  let cursor = byId.get(latestRunId);
-  while (cursor !== undefined && !visited.has(cursor.id)) {
-    visited.add(cursor.id);
-    excludedInstanceIds.add(cursor.providerInstanceId);
-    if (cursor.manualContinuationOfRunId === undefined) break;
-    hops += 1;
-    cursor = byId.get(cursor.manualContinuationOfRunId);
-  }
-  return { excludedInstanceIds, hops };
-}
-
 function providerLabel(providers: readonly ServerProvider[], instanceId: string): string {
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return provider?.displayName?.trim() || instanceId;
@@ -285,9 +264,7 @@ export function buildDelegatedStallFallbackCommand(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
-  readonly runs?: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
-  >;
+  readonly runs?: ReadonlyArray<FailoverChainRun>;
 }): {
   readonly command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
   readonly targetInstanceId: string;
@@ -310,6 +287,8 @@ export function buildDelegatedStallFallbackCommand(input: {
     projectId: candidate.projectId ?? null,
     now: nowMs,
     excludedInstanceIds: chain.excludedInstanceIds,
+    excludedModels: chain.triedModels,
+    lane: "batch",
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
@@ -462,9 +441,7 @@ export function buildRunIdleNudgeFallbackCommand(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
-  readonly runs?: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "providerInstanceId" | "manualContinuationOfRunId">
-  >;
+  readonly runs?: ReadonlyArray<FailoverChainRun>;
 }): {
   readonly command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
   readonly targetInstanceId: string;
@@ -487,6 +464,8 @@ export function buildRunIdleNudgeFallbackCommand(input: {
     projectId: candidate.projectId ?? null,
     now: nowMs,
     excludedInstanceIds: chain.excludedInstanceIds,
+    excludedModels: chain.triedModels,
+    lane: "batch",
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
