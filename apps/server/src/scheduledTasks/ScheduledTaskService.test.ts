@@ -1,3 +1,9 @@
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as NodeUtil from "node:util";
 
 import { assert, it } from "@effect/vitest";
@@ -5,6 +11,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  type OrchestrationV2Run,
   ProjectId,
   RunId,
   ScheduledTaskId,
@@ -883,7 +890,8 @@ it.effect.each([
         sendMode: outcome.mode,
         prompt: "Update the notes",
         enabled: true,
-        schedule: { type: "interval", everyMs: 60_000 },
+        // Keep the next occurrence outside the 15-minute quota recovery window.
+        schedule: { type: "interval", everyMs: 86_400_000 },
         projectId,
         threadId,
         workspaceStrategy: { type: "root" },
@@ -1030,6 +1038,16 @@ it.effect.each([
         });
       }
 
+      if (outcome.status === "failed") {
+        yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((t) => t.id === task.id && t.lastRunError === outcome.error),
+          ),
+          Stream.runHead,
+        );
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("16 minutes");
+      }
       const finalTask = Option.getOrUndefined(
         yield* service.subscribeList().pipe(
           Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
@@ -1044,6 +1062,144 @@ it.effect.each([
       assert.equal(finalTask?.runCount, 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each(["completed", "cancelled", "no fallback"] as const)(
+  "tracks the scheduled occurrence through a quota failure (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:recovery");
+      const threadId = ThreadId.make("thread:recovery");
+      const originalId = RunId.make("run:scheduled");
+      const fallbackId = RunId.make("run:fallback");
+      const originalMessage = yield* Ref.make<MessageId>(MessageId.make("unused"));
+      const published = yield* Deferred.make<void>();
+      const recoveryMessage = MessageId.make(`limit-fallback:${threadId}:${originalId}`);
+      const failure = {
+        type: "error",
+        status: "failed",
+        runId: originalId,
+        nodeId: "node:root",
+        failure: { class: "usage_limit", message: "No eligible capacity" },
+      };
+      const original = {
+        id: originalId,
+        status: "failed",
+        rootNodeId: "node:root",
+      } as OrchestrationV2Run;
+      const fallback = {
+        id: fallbackId,
+        userMessageId: recoveryMessage,
+        manualContinuationOfRunId: originalId,
+        status: outcome === "cancelled" ? "cancelled" : "completed",
+      } as OrchestrationV2Run;
+      const unrelated = {
+        ...fallback,
+        id: RunId.make("run:unrelated"),
+        manualContinuationOfRunId: RunId.make("run:another-occurrence"),
+      };
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) =>
+                Ref.set(originalMessage, input.messageId).pipe(Effect.as({} as never)),
+              getThreadShell: () =>
+                Effect.succeed({ projectId, archivedAt: null, deletedAt: null } as never),
+              getThreadEventSequence: () => Effect.succeed(0),
+              getProjectThreadRecords: (_thread, fields, filter) =>
+                Effect.gen(function* () {
+                  const userMessageId = yield* Ref.get(originalMessage);
+                  if (fields.length === 1 && fields[0] === "runs" && filter === undefined) {
+                    return {
+                      runs: (yield* Deferred.isDone(published))
+                        ? [unrelated, fallback]
+                        : [unrelated],
+                    } as never;
+                  }
+                  return {
+                    runs: [{ ...original, userMessageId }],
+                    messages: [{ id: userMessageId, runId: originalId }],
+                    turnItems: [failure],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Effect.succeed({
+                  threadId,
+                  run: input.runId === fallbackId ? fallback : original,
+                  timedOut: false,
+                }),
+              streamStoredEventsFrom: () =>
+                Stream.make({ event: { type: "run.created", payload: unrelated } } as never).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.await(published)).pipe(
+                      Stream.map(
+                        () => ({ event: { type: "run.created", payload: fallback } }) as never,
+                      ),
+                    ),
+                  ),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:recovery"),
+          title: "Recovery drill",
+          prompt: "Publish a synthetic receipt",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 86_400_000 },
+          projectId,
+          threadId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* service.runNow({ id: task.id });
+        const observedFailure = yield* service.subscribeList().pipe(
+          Stream.map(({ tasks }) => tasks[0]),
+          Stream.filter((current) => current?.lastRunStatus === "failed"),
+          Stream.runHead,
+        );
+        assert.equal(Option.getOrThrow(observedFailure)?.lastRunError, "No eligible capacity");
+        yield* TestClock.adjust("1 second");
+        const pending = () =>
+          sql<{ pending_outcome_message_id: string | null }>`
+            SELECT pending_outcome_message_id FROM scheduled_tasks WHERE task_id = ${task.id}
+          `.pipe(Effect.map((rows) => rows[0]?.pending_outcome_message_id));
+        assert.equal(yield* pending(), yield* Ref.get(originalMessage));
+
+        if (outcome !== "no fallback") yield* Deferred.succeed(published, undefined);
+        if (outcome === "completed") {
+          const recovered = yield* service.subscribeList().pipe(
+            Stream.map(({ tasks }) => tasks[0]),
+            Stream.filter((current) => current?.lastRunStatus === "succeeded"),
+            Stream.runHead,
+          );
+          assert.equal(Option.getOrThrow(recovered)?.lastRunError, null);
+        } else if (outcome === "no fallback") {
+          yield* TestClock.adjust("16 minutes");
+        }
+        yield* TestClock.adjust("1 second");
+        assert.isNull(yield* pending());
+        const [current] = (yield* service.list()).tasks;
+        assert.equal(current?.lastRunStatus, outcome === "completed" ? "succeeded" : "failed");
+        assert.equal(current?.runCount, 1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("a one-time task is removed once its turn completes", () =>

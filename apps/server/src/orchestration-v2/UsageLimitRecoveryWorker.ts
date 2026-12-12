@@ -43,6 +43,8 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 export const MAX_AUTO_FALLBACK_AGE_MS = 15 * 60 * 1000;
 export const MAX_AUTO_FALLBACK_HOPS = 4;
+export const autoFallbackMessageId = (threadId: ThreadId, sourceRunId: OrchestrationV2Run["id"]) =>
+  MessageId.make(`limit-fallback:${threadId}:${sourceRunId}`);
 export const MIN_AUTO_FALLBACK_RETURN_MS = 60 * 1000;
 export const AUTO_FALLBACK_RETURN_POLL_MS = 5 * 60 * 1000;
 export const AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT = 5;
@@ -365,7 +367,7 @@ export function limitFallbackDecision(input: {
     command: {
       type: "message.dispatch",
       commandId: CommandId.make(`limit-fallback:${identity}`),
-      messageId: MessageId.make(`limit-fallback:${identity}`),
+      messageId: autoFallbackMessageId(thread.id, thread.latestRunId),
       threadId: thread.id,
       manualContinuationOfRunId: thread.latestRunId,
       modelSelection: fallback.selection,

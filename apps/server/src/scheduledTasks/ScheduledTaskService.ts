@@ -91,6 +91,10 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { MAX_OVERDUE_ARM_MS } from "../orchestration-v2/usageLimitRecovery.ts";
 import {
+  autoFallbackMessageId,
+  MAX_AUTO_FALLBACK_AGE_MS,
+} from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
+import {
   currentFixedTimeSlot,
   isMissedFixedTimeRun,
   isSameSchedule,
@@ -1338,6 +1342,14 @@ export const layer = Layer.effect(
         if (run.status === "completed" && !undelivered) {
           const cleared = yield* clearHeldWarning(isContinuation || run.id !== messageRunId);
           const unqueued = yield* markQueued(false);
+          // Keep the corrected result on a recovered one-time schedule.
+          if (
+            run.manualContinuationOfRunId !== undefined &&
+            run.userMessageId === autoFallbackMessageId(threadId, run.manualContinuationOfRunId)
+          ) {
+            if (cleared || unqueued) yield* notifyChanged;
+            return yield* finished;
+          }
           const removed = yield* sql`
             DELETE FROM scheduled_tasks
             WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
@@ -1405,7 +1417,9 @@ export const layer = Layer.effect(
               ? Date.parse(resetAt)
               : DateTime.toEpochMillis(run.completedAt ?? run.requestedAt);
           const remainingGraceMs =
-            graceAnchorMs + MAX_OVERDUE_ARM_MS - (yield* Clock.currentTimeMillis);
+            graceAnchorMs +
+            (resetAt === null ? MAX_AUTO_FALLBACK_AGE_MS : MAX_OVERDUE_ARM_MS) -
+            (yield* Clock.currentTimeMillis);
           if (armed || remainingGraceMs >= 0) {
             yield* threadManagement
               .streamStoredEventsFrom({ threadId, afterSequence: waitFromSequence })
