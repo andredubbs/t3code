@@ -103,6 +103,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
+import { isFreeOpenCodeModel } from "@t3tools/shared/usageLimits";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import { fileChangeOperation } from "@t3tools/shared/toolActivity";
 import {
@@ -495,7 +496,7 @@ const hasPinnedTarget = (target: OrchestratorMcpTarget | undefined) =>
 
 /** OpenCode Go bills its own models against the paid allowance; its free and contributor models do not. */
 export const isPaidOpenCodeGoModel = (model: string | undefined) =>
-  model !== undefined && /^opencode-go\//i.test(model) && !/free|contributor/i.test(model);
+  model !== undefined && /^opencode-go\//i.test(model) && !isFreeOpenCodeModel(model);
 
 /** A pin the pool may move to a free model: a paid Go model, unless the caller keeps it. */
 const reroutablePaidPin = (
@@ -2164,6 +2165,12 @@ const make = Effect.gen(function* () {
           continue;
         const advertised = advertisedModel(provider, recommendation.model);
         if (advertised === undefined) continue;
+        if (
+          provider.driver === "opencode" &&
+          /^(opencode|opencode-go)\//i.test(advertised.slug) &&
+          (recommendation.funding !== "F0" || !isFreeOpenCodeModel(advertised.slug))
+        )
+          continue;
         const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
           projectId: input.parent.thread.projectId,
           instanceId: provider.instanceId,
@@ -2223,7 +2230,7 @@ const make = Effect.gen(function* () {
         for (const recommendation of recommendations ?? []) {
           if (recommendation.funding !== "F0") continue;
           const advertised = advertisedModel(provider, recommendation.model);
-          if (advertised === undefined || isPaidOpenCodeGoModel(advertised.slug)) continue;
+          if (advertised === undefined || !isFreeOpenCodeModel(advertised.slug)) continue;
           const descriptors = advertised.capabilities?.optionDescriptors ?? [];
           const callerOptions = input.target?.options?.filter(
             (selection) => invalidOptionSelections([selection], descriptors).length === 0,

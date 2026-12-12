@@ -2,7 +2,7 @@
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, it as liveIt } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
@@ -112,6 +112,16 @@ const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
 
 const EPOCH = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
+describe("OpenCode Go delegation", () => {
+  it("recognizes free trials without trusting arbitrary substrings", () => {
+    const isPaid = OrchestratorMcpService.isPaidOpenCodeGoModel;
+    assert.isFalse(isPaid("opencode-go/beam-contributor"));
+    assert.isFalse(isPaid("opencode-go/iceman-contributor-free"));
+    assert.isTrue(isPaid("opencode-go/freeform-pro"));
+    assert.isTrue(isPaid("opencode-go/kimi-k3"));
+    assert.isFalse(isPaid("private/anything"));
+  });
+});
 const defaultEnvDescriptor: ExecutionEnvironmentDescriptor = {
   environmentId: EnvironmentId.make("environment:mcp-service-test"),
   label: "MCP Test",
@@ -1673,6 +1683,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     thread: { title: "Child" },
   });
 
+  const routingAdapters = (ids: ReadonlyArray<ProviderInstanceId>) =>
+    ProviderAdapterRegistry.layerFromAdapters(ids.map((id) => makeStubAdapter(id)));
   const routedInstanceId = ProviderInstanceId.make("pool-routed");
   const skippedInstanceId = ProviderInstanceId.make("pool-skipped");
   const routedSelection = {
@@ -1726,7 +1738,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     { label: "inherits the parent when a recommendation times out", bridge: "timeout" },
     { label: "inherits the parent when the key file is missing", bridge: "missing-key" },
   ];
-  it.live.each(routingCases)("$label", (testCase) =>
+  liveIt.live.each(routingCases)("$label", (testCase) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const keyDir = yield* fs.makeTempDirectoryScoped();
@@ -1805,19 +1817,20 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         ],
       };
       const dispatched = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
-      const taskFor = (selection: ModelSelection) => ({
-        id: taskId,
-        threadId: parentThreadId,
-        runId: parentRunId,
-        parentNodeId,
-        origin: "app_owned",
-        childThreadId,
-        driver,
-        providerInstanceId: selection.instanceId,
-        model: selection.model,
-        status: "running",
-        result: null,
-      });
+      const taskFor = (selection: ModelSelection) =>
+        makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          childThreadId,
+          driver,
+          providerInstanceId: selection.instanceId,
+          model: selection.model,
+          status: "running",
+          result: null,
+        });
       const layerDependencies = Layer.mergeAll(
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -1852,18 +1865,17 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             );
           },
         }),
-        providerRegistryLayer([
+        ProviderRegistryMock.layer([
           providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
           providerSnapshot({ instanceId: skippedInstanceId, driver, model: "skipped-model" }),
           routedProvider,
         ]),
-        adapterRegistryLayer([
+        routingAdapters([
           codexInstanceId,
           routedInstanceId,
           ...(testCase.skipped === "missing-adapter" ? [] : [skippedInstanceId]),
         ]),
         Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
-        Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         ServerSettings.layerTest(),
@@ -1885,7 +1897,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       yield* Effect.gen(function* () {
         assert.equal((yield* delegate).status, "running");
         if (testCase.retry === true) assert.equal((yield* delegate).status, "running");
-      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }).pipe(
+        Effect.provide(
+          Layer.fresh(OrchestratorMcpService.layer.pipe(Layer.provide(layerDependencies))),
+        ),
+      );
       const expected =
         testCase.target === undefined && testCase.bridge === undefined
           ? routedSelection
@@ -1913,7 +1929,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             ]
           : [],
       );
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(Layer.merge(layerMcpSupportBase, NodeServices.layer))),
   );
 
   const openCodeInstanceId = ProviderInstanceId.make("opencode");
@@ -1942,7 +1958,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       expected: paidGoPin,
     },
   ];
-  it.live.each(paidPinCases)("$label", (testCase) =>
+  liveIt.live.each(paidPinCases)("$label", (testCase) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const keyDir = yield* fs.makeTempDirectoryScoped();
@@ -2000,19 +2016,20 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       const dispatched = yield* Ref.make<
         ReadonlyArray<{ selection: ModelSelection; requested: ModelSelection | undefined }>
       >([]);
-      const taskFor = (selection: ModelSelection) => ({
-        id: taskId,
-        threadId: parentThreadId,
-        runId: parentRunId,
-        parentNodeId,
-        origin: "app_owned",
-        childThreadId,
-        driver,
-        providerInstanceId: selection.instanceId,
-        model: selection.model,
-        status: "running",
-        result: null,
-      });
+      const taskFor = (selection: ModelSelection) =>
+        makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          childThreadId,
+          driver,
+          providerInstanceId: selection.instanceId,
+          model: selection.model,
+          status: "running",
+          result: null,
+        });
       const layerDependencies = Layer.mergeAll(
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -2041,7 +2058,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             );
           },
         }),
-        providerRegistryLayer([
+        ProviderRegistryMock.layer([
           providerSnapshot({
             instanceId: codexInstanceId,
             driver: ProviderDriverKind.make("codex"),
@@ -2049,9 +2066,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           }),
           openCodeProvider,
         ]),
-        adapterRegistryLayer([codexInstanceId, openCodeInstanceId]),
+        routingAdapters([codexInstanceId, openCodeInstanceId]),
         Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
-        Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         ServerSettings.layerTest(),
@@ -2072,7 +2088,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             ? {}
             : { allowPaidModel: testCase.allowPaidModel }),
         }),
-      ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      ).pipe(
+        Effect.provide(
+          Layer.fresh(OrchestratorMcpService.layer.pipe(Layer.provide(layerDependencies))),
+        ),
+      );
       const rerouted = testCase.expected.model !== paidGoPin.model;
       assert.deepEqual(yield* Ref.get(dispatched), [
         { selection: testCase.expected, requested: rerouted ? paidGoPin : undefined },
@@ -2092,7 +2112,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
               },
             ],
       );
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(Layer.merge(layerMcpSupportBase, NodeServices.layer))),
   );
 
   it.effect.each([

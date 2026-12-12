@@ -196,6 +196,17 @@ describe("new thread model fallback", () => {
     ["antigravity", ["3p-5h"], "antigravity-default", false, undefined, undefined],
     ["antigravity", ["gemini-5h"], "antigravity-default", true, undefined, undefined],
     ["opencode", ["go_weekly"], "opencode/big-pickle", false, undefined, undefined],
+    ["opencode", ["go_weekly"], "opencode-go/beam-contributor", false, undefined, undefined],
+    ["opencode", ["go_weekly"], "opencode-go/iceman-contributor-free", false, undefined, undefined],
+    [
+      "opencode",
+      ["go_weekly"],
+      "opencode-go/beam-contributor",
+      true,
+      ["opencode-go/beam-contributor"],
+      undefined,
+    ],
+    ["opencode", ["budget_all"], "opencode-go/beam-contributor", true, undefined, ["opencode-go"]],
     ["opencode", ["go_weekly"], "opencode-go/big-pickle", true, undefined, undefined],
     ["opencode", ["budget_model"], "opencode/other", false, ["opencode/limited"], undefined],
     ["opencode", ["budget_model"], "opencode/limited", true, ["opencode/limited"], undefined],
@@ -2059,6 +2070,70 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
             ],
           },
         }),
+  });
+
+  it("skips restricted trials and paid Go in configured, catalog and bridge recovery", () => {
+    const restricted = "opencode/nemotron-3.5-lightning-free";
+    const paid = "opencode-go/kimi-k3";
+    const beam = "opencode-go/beam-contributor";
+    const current = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-sol" };
+    const opencode = makeTestProvider({
+      instanceId: "opencode",
+      driver: "opencode",
+      models: [restricted, paid, beam],
+    });
+    const fallback = (
+      models: string[],
+      preferFreeOpenCode: boolean,
+      bridgeBuckets?: BridgePoolBucketStatus[],
+    ) =>
+      resolveUsageLimitFallbackSelection({
+        current,
+        providers: [
+          { ...opencode, models: opencode.models.filter((m) => models.includes(m.slug)) },
+        ],
+        now,
+        bridgeBuckets,
+        preferFreeOpenCode,
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            ...DEFAULT_SERVER_SETTINGS.providerInstances,
+            opencode: { driver: opencode.driver, enabled: true },
+          },
+          fallbackModelSelections: models.map((model) => ({
+            instanceId: opencode.instanceId,
+            model,
+          })),
+        },
+      });
+    const bucket = {
+      id: "trial:opencode-go:beam",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      funding: "F0",
+      chargeType: "free",
+      status: "available",
+      models: [beam],
+      privacy: ["estate"],
+      surfaces: ["t3"],
+    };
+    for (const prefer of [true, false]) {
+      expect(fallback([restricted, paid], prefer)).toBeNull();
+      expect(fallback([restricted, paid, beam], prefer)?.selection.model).toBe(beam);
+      expect(fallback([beam], prefer, [bucket])?.selection.model).toBe(beam);
+      for (const changes of [
+        { funding: "F1" },
+        { models: [restricted] },
+        { privacy: ["public"] },
+        { surfaces: ["cli"] },
+        { expiresAt: "2000-01-01T00:00:00Z" },
+        { expiresAt: "bad-time" },
+        { chargeType: "metered" },
+      ]) {
+        expect(fallback([beam], prefer, [{ ...bucket, ...changes }])).toBeNull();
+      }
+    }
   });
 
   it("prefers free OpenCode lanes first when preferFreeOpenCode is enabled", () => {

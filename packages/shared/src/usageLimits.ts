@@ -146,7 +146,8 @@ export function exhaustedUsageWindow(
     }
     case "opencode":
       return exhausted.find(
-        (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
+        (window) =>
+          !window.id.startsWith("go_") || window.modelIds !== undefined || usesGoPlan(model),
       );
     default:
       return exhausted[0];
@@ -169,6 +170,9 @@ export interface BridgePoolBucketStatus {
   readonly models?: readonly string[] | undefined;
   readonly funding?: string | null | undefined;
   readonly chargeType?: string | null | undefined;
+  readonly expiresAt?: string | null | undefined;
+  readonly privacy?: readonly string[] | undefined;
+  readonly surfaces?: readonly string[] | undefined;
   readonly status?: string | null | undefined;
   readonly t3CooldownUntil?: string | null | undefined;
   readonly remainingPercent?: number | null | undefined;
@@ -238,9 +242,37 @@ const PREFERRED_FREE_OPENCODE_MODELS: readonly string[] = [
   "opencode/flint-40b-free",
 ];
 
-function isFreeOpenCodeModel(model: string): boolean {
+// Contributor trials have a separate allocation from the paid Go plan. A
+// model-specific stop or an account budget still applies to free requests.
+export function isFreeOpenCodeModel(model: string): boolean {
   return (
-    (model.startsWith("opencode/") || model.startsWith("opencode-go/")) && /-free$/i.test(model)
+    /^(opencode|opencode-go)\//i.test(model) &&
+    !/nemotron/i.test(model) &&
+    (/-free$/i.test(model) || model === "opencode-go/beam-contributor")
+  );
+}
+
+function usesGoPlan(model: string): boolean {
+  return model.startsWith("opencode-go/") && !isFreeOpenCodeModel(model);
+}
+
+function eligibleOpenCodeFallback(
+  model: string,
+  bucket: BridgePoolBucketStatus | undefined,
+  now: number,
+): boolean {
+  if (!/^(opencode|opencode-go)\//i.test(model)) return true;
+  if (!isFreeOpenCodeModel(model)) return false;
+  // The bridge is optional. When present, a generic seat match cannot
+  // certify a missing trial, even if another model on the seat is free.
+  if (!bucket) return true;
+  return (
+    bucket.funding === "F0" &&
+    bucket.models?.includes(model) === true &&
+    (bucket.chargeType == null || bucket.chargeType === "free") &&
+    (bucket.privacy == null || bucket.privacy.includes("estate")) &&
+    (bucket.surfaces == null || bucket.surfaces.includes("t3")) &&
+    (bucket.expiresAt == null || Date.parse(bucket.expiresAt) > now)
   );
 }
 
@@ -321,13 +353,10 @@ function resolveFreeOpenCodeFallback(input: {
     const catalogFreeSlugs = provider.models
       .map((entry) => entry.slug)
       .filter((slug) => isFreeOpenCodeModel(slug));
-    const orderedSlugs =
-      catalogFreeSlugs.length > 0
-        ? [
-            ...PREFERRED_FREE_OPENCODE_MODELS.filter((slug) => catalogFreeSlugs.includes(slug)),
-            ...catalogFreeSlugs.filter((slug) => !PREFERRED_FREE_OPENCODE_MODELS.includes(slug)),
-          ]
-        : PREFERRED_FREE_OPENCODE_MODELS;
+    const orderedSlugs = [
+      ...PREFERRED_FREE_OPENCODE_MODELS.filter((slug) => catalogFreeSlugs.includes(slug)),
+      ...catalogFreeSlugs.filter((slug) => !PREFERRED_FREE_OPENCODE_MODELS.includes(slug)),
+    ];
     for (const model of orderedSlugs) {
       if (
         isUsableFallbackCandidate({
@@ -466,7 +495,7 @@ export function findMatchingBridgeBucket(
       );
     }
     case "opencode": {
-      const isFree = /-free$/i.test(model);
+      const isFree = isFreeOpenCodeModel(model);
       return (
         matching.find((bucket) =>
           isFree ? bucket.id.endsWith(":free") : !bucket.id.endsWith(":free"),
@@ -544,7 +573,8 @@ function usageHeadroom(
     if (
       provider.driver === "opencode" &&
       window.id.startsWith("go_") &&
-      !model.startsWith("opencode-go/")
+      window.modelIds === undefined &&
+      !usesGoPlan(model)
     ) {
       return false;
     }
@@ -609,6 +639,12 @@ function fallbackCandidateRejectionReason(input: {
   }
   if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) {
     return "metered_disallowed";
+  }
+  if (provider.driver === "opencode") {
+    if (!eligibleOpenCodeFallback(model, bucket, now)) return "opencode_fallback_ineligible";
+    if (isFreeOpenCodeModel(model) && !bucket && provider.models.length === 0) {
+      return "opencode_catalog_empty";
+    }
   }
   if (bucket) {
     const bridgeReason = bridgeBucketRejectionReason(bucket, now, input.lane);

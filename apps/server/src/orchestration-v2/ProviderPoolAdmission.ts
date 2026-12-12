@@ -131,6 +131,9 @@ const decodePoolBucket = Schema.decodeUnknownOption(
     models: Schema.optional(Schema.Array(Schema.String)),
     funding: Schema.optional(Schema.NullOr(Schema.String)),
     chargeType: Schema.optional(Schema.NullOr(Schema.String)),
+    expiresAt: Schema.optional(Schema.NullOr(Schema.String)),
+    privacy: Schema.optional(Schema.Array(Schema.String)),
+    surfaces: Schema.optional(Schema.Array(Schema.String)),
     status: Schema.optional(Schema.NullOr(Schema.String)),
     t3CooldownUntil: Schema.optional(Schema.NullOr(Schema.String)),
     creditOverflow: Schema.optional(
@@ -386,6 +389,9 @@ const make = Effect.gen(function* () {
             ...(bucket.models === undefined ? {} : { models: bucket.models }),
             ...(bucket.funding === undefined ? {} : { funding: bucket.funding }),
             ...(bucket.chargeType === undefined ? {} : { chargeType: bucket.chargeType }),
+            ...(bucket.expiresAt === undefined ? {} : { expiresAt: bucket.expiresAt }),
+            ...(bucket.privacy === undefined ? {} : { privacy: bucket.privacy }),
+            ...(bucket.surfaces === undefined ? {} : { surfaces: bucket.surfaces }),
             ...(bucket.status === undefined ? {} : { status: bucket.status }),
             ...(bucket.t3CooldownUntil === undefined
               ? {}
