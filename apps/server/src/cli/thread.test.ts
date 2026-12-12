@@ -42,6 +42,60 @@ const provideToolSession = (call: McpToolSession["call"]) =>
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
 
+it.effect("send queues by default and delivers explicit steering to the active turn only", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-send-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+
+    const calls: unknown[] = [];
+    const connect = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        calls.push("pending");
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      assert.strictEqual(tool, "t3_thread_send");
+      calls.push(args.mode);
+      return Effect.succeed({
+        structuredContent: {
+          threadId,
+          runId,
+          messageId: "message-1",
+          status: args.mode === "steer" ? "running" : "queued",
+          delivery: args.mode === "steer" ? "steered" : "queued",
+        },
+      });
+    });
+    const run = Command.runWith(threadCommand, { version: "0.0.0" });
+    const send = ["send", threadId, "Correction", "--base-dir", baseDir];
+    yield* run(send).pipe(connect);
+    yield* run([...send, "--steer"]).pipe(connect);
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Steered.");
+    for (const flags of [["--wait"], ["--output-schema", "unused.json"]]) {
+      const problem = yield* run([...send, "--steer", ...flags]).pipe(connect, Effect.flip);
+      assert.match(String(problem), /--steer updates an existing turn/);
+    }
+    assert.deepStrictEqual(calls, ["pending", "queue", "steer"]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect("list includes delegated threads across pages and still leaves out subagents", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

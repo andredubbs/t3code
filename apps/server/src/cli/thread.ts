@@ -1326,15 +1326,27 @@ const threadSendCommand = Command.make("send", {
     ),
     Flag.withDefault(false),
   ),
+  steer: Flag.Boolean("steer").pipe(
+    Flag.withDescription(
+      "Correct the current turn. Fail if no turn is running. Never starts a new turn.",
+    ),
+    Flag.withDefault(false),
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Send a message to a thread. A busy thread gets it as its next turn; nothing is interrupted. A thread waiting on a question gets it as the answer.",
+    "Send a message. By default it answers a pending question or queues behind a busy turn. Use --steer to correct a running turn without answering a question.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      if (flags.steer && (flags.wait || Option.isSome(flags.outputSchema))) {
+        return yield* new ThreadUsageError({
+          detail:
+            "--steer updates an existing turn. Omit --wait and --output-schema, which need a new turn.",
+        });
+      }
       const threadId = yield* decodeThreadId(flags.thread);
       const message = yield* readMessageArgument(flags.message);
       const output = yield* readOutputSchema(flags.outputSchema);
@@ -1343,7 +1355,10 @@ const threadSendCommand = Command.make("send", {
         Effect.fn("cli.thread.send")(function* (tools) {
           // Work already running when this is sent is not this message's to wait for.
           const followWakes = flags.wait ? yield* threadIsIdle(tools, threadId) : false;
-          const requestId = yield* answerPendingQuestion(tools, threadId, message, flags.fresh);
+          // An explicit correction is never consent to answer a pending question.
+          const requestId = flags.steer
+            ? null
+            : yield* answerPendingQuestion(tools, threadId, message, flags.fresh);
           if (requestId !== null) {
             if (flags.wait) {
               const { thread } = yield* tools.call(
@@ -1365,12 +1380,17 @@ const threadSendCommand = Command.make("send", {
             {
               threadId,
               message,
-              mode: "queue",
+              mode: flags.steer ? "steer" : "queue",
               ...(flags.fresh ? { freshContext: true } : {}),
               ...output,
             },
             OrchestratorMcpThreadSendResult,
           );
+          if (flags.steer && sent.delivery !== "steered") {
+            return yield* new ThreadUsageError({
+              detail: `Requested steering but T3 reported ${sent.delivery} for ${sent.messageId}. Check the thread before resending.`,
+            });
+          }
           if (flags.wait) {
             return yield* finishRun(tools, {
               threadId,
@@ -1381,7 +1401,13 @@ const threadSendCommand = Command.make("send", {
           }
           yield* flags.json
             ? printJson(sent)
-            : Console.log(sent.delivery === "queued" ? "Queued." : "Sent.");
+            : Console.log(
+                sent.delivery === "queued"
+                  ? "Queued."
+                  : sent.delivery === "steered"
+                    ? "Steered."
+                    : "Sent.",
+              );
         }),
       );
     }).pipe(reportThreadErrors),
