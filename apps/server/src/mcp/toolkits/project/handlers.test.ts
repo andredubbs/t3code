@@ -423,6 +423,70 @@ it.effect(
     }),
 );
 
+it.effect("isolated client workers use Auto within both client and project ceilings", () =>
+  Effect.gen(function* () {
+    const launch = Effect.fn("test.launchWorker")(function* (
+      runtimeModeCeiling: RuntimeMode,
+      defaultRuntimeMode: RuntimeMode,
+      runtimeMode: RuntimeMode,
+      worktree = true,
+    ) {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const instanceId = ProviderInstanceId.make("codex-worker");
+      const { projectId, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling,
+        defaultRuntimeMode,
+        launched,
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-01-01T00:00:00Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+      });
+      const result = yield* call("t3_thread_launch", {
+        projectId,
+        title: "Worker",
+        modelSelection: { instanceId, model: "test-model" },
+        message: "Run tests",
+        runtimeMode,
+        ...(worktree
+          ? {
+              workspaceStrategy: {
+                type: "worktree" as const,
+                baseRef: "main",
+                startFromOrigin: true,
+              },
+            }
+          : {}),
+      });
+      expect(launched, JSON.stringify(result.at(-1)?.result)).toHaveLength(1);
+      return launched[0]?.runtimeMode;
+    });
+    expect(yield* launch("full-access", "auto", "auto-accept-edits")).toBe("auto");
+    expect(yield* launch("auto-accept-edits", "auto", "auto-accept-edits")).toBe(
+      "auto-accept-edits",
+    );
+    expect(yield* launch("full-access", "auto", "approval-required")).toBe("approval-required");
+    expect(yield* launch("full-access", "full-access", "auto-accept-edits")).toBe("auto");
+    expect(yield* launch("full-access", "approval-required", "auto-accept-edits")).toBe(
+      "auto-accept-edits",
+    );
+    expect(yield* launch("full-access", "auto", "auto-accept-edits", false)).toBe(
+      "auto-accept-edits",
+    );
+  }),
+);
+
 it.effect("a launch steps an inherited mode down to the provider's, and refuses one it lacks", () =>
   Effect.scoped(
     Effect.gen(function* () {

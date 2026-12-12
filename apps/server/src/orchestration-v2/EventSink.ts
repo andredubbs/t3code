@@ -511,6 +511,7 @@ const layerBase: Layer.Layer<
           if (
             current?.status !== "pending" ||
             current.kind !== event.payload.kind ||
+            current.nodeId !== event.payload.nodeId ||
             current.providerTurnId !== event.payload.providerTurnId ||
             current.responseCapability.type === "message"
           ) {

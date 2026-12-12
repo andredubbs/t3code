@@ -636,8 +636,7 @@ const launchesThread = McpToolAccess.startsThreads(
       // within the ceiling it was approved with.
       const projectDefaults = caller === undefined ? projectSettings : undefined;
       const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
-      const bridgeBuckets =
-        projectDefaults && pool ? yield* pool.getPoolStatus() : null;
+      const bridgeBuckets = projectDefaults && pool ? yield* pool.getPoolStatus() : null;
       const modelSelection =
         launchedModel ??
         validatedModelSelection ??
@@ -670,12 +669,28 @@ const launchesThread = McpToolAccess.startsThreads(
           : runtimeMode;
       if (!replaying) {
         const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-        startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-          modelSelection,
-          supportedRuntimeModes: providers.find(
-            (provider) => provider.instanceId === modelSelection.instanceId,
-          )?.supportedRuntimeModes,
-        });
+        const selectedProvider = providers.find(
+          (provider) => provider.instanceId === modelSelection.instanceId,
+        );
+        // External clients request edit mode for isolated workers. Use Codex review
+        // only for an unattended launch within both the client and project limits.
+        const autoReview =
+          (projectDefaults?.defaultRuntimeMode === "auto" ||
+            projectDefaults?.defaultRuntimeMode === "full-access") &&
+          Boolean(input.message?.trim()) &&
+          context.limits.runtimeMode === "full-access" &&
+          linkOrigin === undefined &&
+          interactionMode === "default" &&
+          strategy?.type === "worktree" &&
+          input.runtimeMode === "auto-accept-edits" &&
+          selectedProvider?.driver === "codex" &&
+          (selectedProvider.supportedRuntimeModes === undefined ||
+            selectedProvider.supportedRuntimeModes.includes("auto"));
+        startedRuntimeMode = yield* resolveRuntimeMode(
+          autoReview ? context.limits.runtimeMode : startedRuntimeMode,
+          autoReview ? "auto" : input.runtimeMode,
+          { modelSelection, supportedRuntimeModes: selectedProvider?.supportedRuntimeModes },
+        );
       }
       const launchedFrom = McpInvocationContext.callerThread(scope);
       const result = yield* ThreadMessageIntake.launchThread({
