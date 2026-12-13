@@ -266,7 +266,10 @@ const make = Effect.gen(function* () {
     ),
   );
   const active = new Map<string, PersistedAttemptLease>();
-  const pendingAcquisitions = new Map<string, Deferred.Deferred<AttemptLeaseAdmission>>();
+  const pendingAcquisitions = new Map<
+    string,
+    { result: Deferred.Deferred<AttemptLeaseAdmission>; stop: Deferred.Deferred<void> }
+  >();
   const durable = new Map<string, PersistedAttemptLease>();
   const orphans = new Map<string, PersistedAttemptLease>();
   const stateLock = yield* Semaphore.make(1);
@@ -593,31 +596,48 @@ const make = Effect.gen(function* () {
     return { kind: "acquired", lease };
   });
 
-  // Share a bridge snapshot read across a burst of refusals. Never convert a
-  // confirmed denial into fail-open admission if the recheck loses connectivity.
-  const recheck = yield* Effect.cachedWithTTL(
-    Effect.sleep("350 millis").pipe(Effect.andThen(getPoolStatus())),
-    "5 seconds",
-  );
+  // Status and acquire read the same bridge snapshot. Try a quick recovery,
+  // then cross its 20s cache window before treating zero balance as final.
+  const acquireWithBackoff = Effect.fnUntraced(function* (
+    request: AcquireAttemptLease,
+    stop: Deferred.Deferred<void>,
+  ): Effect.fn.Return<AttemptLeaseAdmission> {
+    let admission = yield* acquire(request);
+    let quotaRetries = 0;
+    let slotRetries = 0;
+    while (admission.kind === "denied") {
+      const delay =
+        admission.reason === "quota_exhausted"
+          ? [500, 20_000][quotaRetries++]
+          : admission.reason === "concurrency_saturated"
+            ? [2_000, 4_000, 8_000, 16_000, 30_000][slotRetries++]
+            : undefined;
+      if (delay === undefined) break;
+      const stopped = yield* Deferred.await(stop).pipe(
+        Effect.timeoutOption(delay),
+        Effect.interruptible,
+      );
+      if (Option.isSome(stopped)) break;
+      const next = yield* acquire(request);
+      // A bridge outage must never bypass a confirmed refusal.
+      if (next.kind === "bypassed") break;
+      admission = next;
+    }
+    return admission;
+  });
+
   const acquireAttemptLease = Effect.fn("ProviderPoolLeaseService.acquireAttemptLease")(function* (
     request: AcquireAttemptLease,
   ) {
     const held = active.get(request.attemptId);
     if (held !== undefined) return { kind: "acquired", lease: held } as const;
     const pending = pendingAcquisitions.get(request.attemptId);
-    if (pending !== undefined) return yield* Deferred.await(pending);
+    if (pending !== undefined) return yield* Deferred.await(pending.result);
 
     const acquisition = Deferred.makeUnsafe<AttemptLeaseAdmission>();
-    pendingAcquisitions.set(request.attemptId, acquisition);
-    return yield* acquire(request).pipe(
-      Effect.flatMap((first) =>
-        Effect.gen(function* () {
-          if (first.kind !== "denied" || first.reason !== "quota_exhausted") return first;
-          yield* recheck;
-          const second = yield* acquire(request);
-          return second.kind === "bypassed" ? first : second;
-        }),
-      ),
+    const stop = Deferred.makeUnsafe<void>();
+    pendingAcquisitions.set(request.attemptId, { result: acquisition, stop });
+    return yield* acquireWithBackoff(request, stop).pipe(
       Effect.onExit((exit) => Deferred.done(acquisition, exit)),
       Effect.ensuring(Effect.sync(() => pendingAcquisitions.delete(request.attemptId))),
     );
@@ -626,7 +646,10 @@ const make = Effect.gen(function* () {
   const finalizeAttemptLease = Effect.fn("ProviderPoolLeaseService.finalizeAttemptLease")(
     function* (request: ReleaseAttemptLease) {
       const pending = pendingAcquisitions.get(request.attemptId);
-      if (pending !== undefined) yield* Deferred.await(pending);
+      if (pending !== undefined) {
+        yield* Deferred.succeed(pending.stop, undefined);
+        yield* Deferred.await(pending.result);
+      }
       const lease = active.get(request.attemptId);
       if (lease === undefined) return;
       active.delete(request.attemptId);
