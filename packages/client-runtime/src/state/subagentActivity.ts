@@ -33,7 +33,16 @@ export const SUBAGENT_QUIET_AFTER_MS = 60_000;
 /** Minimum in-flight tool duration before the row renders a live tool elapsed badge. */
 export const SUBAGENT_TOOL_ELAPSED_MIN_MS = 5_000;
 
+// Historical projections carry the pool refusal in result, without a reason code.
+// Duration alone cannot distinguish a refused launch from a fast provider crash.
+export function isPoolRefusal(result: string | null | undefined): boolean {
+  return /^(?:No eligible capacity for this turn — |The provider pool has no eligible capacity for this turn\.|This account is temporarily at its concurrent turn limit)/.test(
+    result?.trim() ?? "",
+  );
+}
+
 export type SubagentWorkerState =
+  | "rejected"
   | "needs_input"
   | "failed"
   | "stopped"
@@ -407,7 +416,7 @@ export function deriveLiveSubagentActivity(
 
   let workerState: SubagentWorkerState;
   if (input.status === "failed") {
-    workerState = "failed";
+    workerState = isPoolRefusal(input.result) ? "rejected" : "failed";
   } else if (input.status === "cancelled" || input.status === "interrupted") {
     workerState = "stopped";
   } else if (input.status === "completed") {
@@ -442,6 +451,8 @@ export function deriveLiveSubagentActivity(
   if (workerState === "needs_input") {
     activity = inputPrompt;
     activityTone = "warning";
+  } else if (workerState === "rejected") {
+    activity = subagentCardDetail(input.result);
   } else if (workerState === "failed") {
     activity = lastErrorLabel(input.result, input.progress, childProjection, resolve);
     activityTone = "destructive";

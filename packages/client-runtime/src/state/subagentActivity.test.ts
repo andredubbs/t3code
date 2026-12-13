@@ -229,6 +229,20 @@ describe("deriveLiveSubagentActivity", () => {
     expect(activity.pullRequests[0]?.number).toBe(50);
   });
 
+  it("keeps pool refusals neutral without hiding fast failures", () => {
+    for (const reason of ["quota exhausted", "concurrency_saturated"]) {
+      const activity = deriveLiveSubagentActivity({
+        status: "failed",
+        result: "No eligible capacity for this turn — seat: " + reason + ".",
+      });
+      expect(activity.workerState).toBe("rejected");
+      expect(activity.activityTone).toBe("muted");
+    }
+    expect(
+      deriveLiveSubagentActivity({ status: "failed", result: "Provider exited" }).workerState,
+    ).toBe("failed");
+  });
+
   it("falls back to provider_native progress or waiting for first progress", () => {
     const native = deriveLiveSubagentActivity({
       status: "running",

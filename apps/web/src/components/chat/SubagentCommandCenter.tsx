@@ -5,7 +5,7 @@ import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-ru
 import {
   deriveLiveSubagentActivity,
   formatCompactSubagentAge,
-  SUBAGENT_QUIET_AFTER_MS,
+  isPoolRefusal,
   SUBAGENT_TOOL_ELAPSED_MIN_MS,
   type SubagentWorkerState,
 } from "@t3tools/client-runtime/state/subagent-activity";
@@ -59,7 +59,6 @@ import { AgentElapsed } from "./AgentElapsed";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { EnvironmentSubagentAvatar } from "./V2LifecycleRow";
 
-const COLLAPSED_ACTIVE_CAP = 5;
 const COARSE_TICK_MS = 5_000;
 
 type SubagentTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
@@ -81,7 +80,6 @@ export interface CommandCenterWorkerEntry {
   readonly startedAt: DateTime.Utc | null;
   readonly completedAt: DateTime.Utc | null;
   readonly updatedAt: DateTime.Utc | null;
-  readonly order: number;
 }
 
 function useCoarseNowMs(active: boolean): number {
@@ -136,7 +134,6 @@ export function buildCommandCenterWorkers(input: {
   const seenChildThreadIds = new Set<ThreadId>();
   const cohortRunIds = new Set<string>();
 
-  let order = 0;
   for (const task of input.tasks) {
     if (task.kind !== "subagent") continue;
     const item = matchSubagentItem(task, input.turnItems);
@@ -174,7 +171,6 @@ export function buildCommandCenterWorkers(input: {
       startedAt: agent?.startedAt ?? item?.startedAt ?? null,
       completedAt: agent?.completedAt ?? item?.completedAt ?? null,
       updatedAt: agent?.updatedAt ?? item?.updatedAt ?? null,
-      order: order++,
     });
   }
 
@@ -209,32 +205,20 @@ export function buildCommandCenterWorkers(input: {
       startedAt: agent?.startedAt ?? candidate.startedAt,
       completedAt: agent?.completedAt ?? candidate.completedAt,
       updatedAt: agent?.updatedAt ?? candidate.updatedAt,
-      order: order++,
     });
   }
 
   return workers;
 }
 
-function coarseAttentionGroup(
+function workerGroup(
   worker: CommandCenterWorkerEntry,
   shell: Pick<EnvironmentThreadShell, "hasPendingApprovals" | "hasPendingUserInput"> | undefined,
-  nowMs: number,
-): { readonly group: 0 | 1 | 2; readonly state: SubagentWorkerState } {
-  if (worker.status === "failed") return { group: 0, state: "failed" };
-  if (worker.status === "cancelled" || worker.status === "interrupted") {
-    return { group: 0, state: "stopped" };
-  }
-  if (worker.status === "completed") return { group: 2, state: "completed" };
-  if (worker.status === "idle") return { group: 2, state: "idle" };
-  if (shell?.hasPendingApprovals || shell?.hasPendingUserInput) {
-    return { group: 0, state: "needs_input" };
-  }
-  const updatedMs = worker.updatedAt ? DateTime.toEpochMillis(worker.updatedAt) : null;
-  if (updatedMs !== null && nowMs > 0 && nowMs - updatedMs >= SUBAGENT_QUIET_AFTER_MS) {
-    return { group: 1, state: "quiet" };
-  }
-  return { group: 1, state: "active" };
+) {
+  if (worker.status === "failed") return isPoolRefusal(worker.result) ? "rejected" : "failed";
+  if (worker.status === "cancelled" || worker.status === "interrupted") return "stopped";
+  if (worker.status === "completed" || worker.status === "idle") return "finished";
+  return shell?.hasPendingApprovals || shell?.hasPendingUserInput ? "input" : "running";
 }
 
 function WorkerStateGlyph({ state }: { readonly state: SubagentWorkerState }) {
@@ -257,6 +241,7 @@ function WorkerStateGlyph({ state }: { readonly state: SubagentWorkerState }) {
           <AlertCircleIcon className="size-3" />
         </span>
       );
+    case "rejected":
     case "stopped":
       return (
         <span
@@ -387,15 +372,17 @@ function SubagentCommandCenterRow(props: {
   };
 
   const stateBadge =
-    live.workerState === "needs_input"
-      ? gt`needs input`
-      : live.workerState === "failed"
-        ? gt`failed`
-        : live.workerState === "stopped"
-          ? gt`stopped`
-          : live.workerState === "quiet"
-            ? gt`quiet`
-            : null;
+    live.workerState === "rejected"
+      ? gt`Not started`
+      : live.workerState === "needs_input"
+        ? gt`needs input`
+        : live.workerState === "failed"
+          ? gt`failed`
+          : live.workerState === "stopped"
+            ? gt`stopped`
+            : live.workerState === "quiet"
+              ? gt`quiet`
+              : null;
 
   const ageText =
     live.workerState === "quiet" ? formatCompactSubagentAge(live.lastActivityAtMs, nowMs) : null;
@@ -576,31 +563,23 @@ export function SubagentCommandCenter(props: {
       .filter((shell) => shell.environmentId === props.environmentId)
       .map((shell) => [shell.id, shell] as const),
   );
-  const classified = workers
-    .map((worker) => {
-      const shell = worker.childThreadId ? shellById.get(worker.childThreadId) : undefined;
-      const { group, state } = coarseAttentionGroup(worker, shell, nowMs);
-      return { worker, group, state };
-    })
-    .sort((left, right) => left.group - right.group || left.worker.order - right.worker.order);
-
-  const attentionRows = classified.filter((entry) => entry.group === 0);
-  const activeRows = classified.filter((entry) => entry.group === 1);
-  const finishedRows = classified.filter((entry) => entry.group === 2);
-
-  const visibleRows = expandedAll
-    ? classified
-    : [...attentionRows, ...activeRows.slice(0, COLLAPSED_ACTIVE_CAP)];
-  const hiddenActiveCount = expandedAll ? 0 : Math.max(0, activeRows.length - COLLAPSED_ACTIVE_CAP);
-  const hiddenFinishedCount = expandedAll ? 0 : finishedRows.length;
-  const hiddenTotal = hiddenActiveCount + hiddenFinishedCount;
-  const collapsible =
-    hiddenTotal > 0 ||
-    (expandedAll && (activeRows.length > COLLAPSED_ACTIVE_CAP || finishedRows.length > 0));
-
+  const groups: Record<ReturnType<typeof workerGroup>, CommandCenterWorkerEntry[]> = {
+    running: [],
+    input: [],
+    failed: [],
+    finished: [],
+    stopped: [],
+    rejected: [],
+  };
+  for (const worker of workers) {
+    const shell = worker.childThreadId ? shellById.get(worker.childThreadId) : undefined;
+    groups[workerGroup(worker, shell)].push(worker);
+  }
+  const { running, input, failed, finished, stopped, rejected } = groups;
+  const visibleRows = [...running, ...input, ...failed];
+  if (expandedAll) visibleRows.push(...finished, ...stopped, ...rejected);
+  const hiddenTotal = finished.length + stopped.length + rejected.length;
   const parentRef = scopeThreadRef(props.environmentId, props.threadId);
-  const needsInputCount = attentionRows.filter((entry) => entry.state === "needs_input").length;
-  const failedCount = attentionRows.filter((entry) => entry.state === "failed").length;
 
   return (
     <TooltipProvider>
@@ -608,40 +587,40 @@ export function SubagentCommandCenter(props: {
         data-subagent-command-center="true"
         className="rounded-lg border border-border/70 bg-card/55 p-1 shadow-xs"
       >
-        {needsInputCount > 0 || failedCount > 0 || finishedRows.length > 0 ? (
+        {input.length > 0 || failed.length > 0 || finished.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2 px-2 pt-1 pb-0.5 text-3xs text-muted-foreground">
-            {needsInputCount > 0 ? (
+            {running.length > 0 ? (
+              <span>
+                <T>
+                  <Var>{running.length}</Var> running
+                </T>
+              </span>
+            ) : null}
+            {input.length > 0 ? (
               <span className="font-medium text-warning-foreground">
                 <T>
-                  <Var>{needsInputCount}</Var> needs input
+                  <Var>{input.length}</Var> needs input
                 </T>
               </span>
             ) : null}
-            {failedCount > 0 ? (
+            {failed.length > 0 ? (
               <span className="font-medium text-destructive">
                 <T>
-                  <Var>{failedCount}</Var> failed
+                  <Var>{failed.length}</Var> failed
                 </T>
               </span>
             ) : null}
-            {activeRows.length > 0 ? (
+            {finished.length > 0 ? (
               <span>
                 <T>
-                  <Var>{activeRows.length}</Var> running
-                </T>
-              </span>
-            ) : null}
-            {finishedRows.length > 0 ? (
-              <span>
-                <T>
-                  <Var>{finishedRows.length}</Var> finished
+                  <Var>{finished.length}</Var> finished
                 </T>
               </span>
             ) : null}
           </div>
         ) : null}
         <div className="divide-y divide-border/40">
-          {visibleRows.map(({ worker }) => (
+          {visibleRows.map((worker) => (
             <SubagentCommandCenterRow
               key={worker.key}
               environmentId={props.environmentId}
@@ -652,7 +631,7 @@ export function SubagentCommandCenter(props: {
             />
           ))}
         </div>
-        {collapsible ? (
+        {hiddenTotal > 0 ? (
           <button
             type="button"
             onClick={() => setExpandedAll((current) => !current)}
@@ -667,9 +646,7 @@ export function SubagentCommandCenter(props: {
             ) : (
               <span>
                 {gt`Show ${{ count: hiddenTotal }} more`}
-                {hiddenFinishedCount > 0 && hiddenActiveCount === 0
-                  ? ` (${gt`${{ count: hiddenFinishedCount }} finished`})`
-                  : null}
+                {rejected.length > 0 ? ` · ${gt`${{ count: rejected.length }} not started`}` : null}
               </span>
             )}
           </button>

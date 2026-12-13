@@ -130,7 +130,7 @@ function resetMockState() {
 }
 
 describe("SubagentCommandCenter", () => {
-  it("renders live child work, orders attention first, collapses finished waves, and opens on click", async () => {
+  it("renders live child work, orders running work first, collapses finished waves, and opens on click", async () => {
     using _reset = resetMockState();
     const nowIso = "2026-12-03T22:00:33.000Z";
     const olderIso = "2026-12-03T22:00:00.000Z";
@@ -273,6 +273,28 @@ describe("SubagentCommandCenter", () => {
           ],
           turnItems: [
             makeSubagentItem({
+              id: "item-refusal",
+              subagentId: "sub-refusal",
+              childThreadId: "child-refusal",
+              title: "Earlier launch",
+              status: "failed",
+              ordinal: 0,
+              startedAt: olderIso,
+              completedAt: olderIso,
+              result: "No eligible capacity for this turn — codex: quota exhausted.",
+            }),
+            makeSubagentItem({
+              id: "item-crash",
+              subagentId: "sub-crash",
+              childThreadId: "child-crash",
+              title: "Provider crash",
+              status: "failed",
+              ordinal: 4,
+              startedAt: olderIso,
+              completedAt: nowIso,
+              result: "Provider exited unexpectedly",
+            }),
+            makeSubagentItem({
               id: "item-a",
               subagentId: "sub-a",
               childThreadId: "child-a",
@@ -341,11 +363,11 @@ describe("SubagentCommandCenter", () => {
     const commandCenter = document.querySelector("[data-subagent-command-center='true']");
     expect(commandCenter).not.toBeNull();
 
-    // Attention-first ordering places Wave B (needs input) before Wave A (active).
     const rows = [...document.querySelectorAll("[data-subagent-command-center-row]")];
     expect(rows.map((row) => row.getAttribute("data-subagent-command-center-row"))).toEqual([
-      "sub-b",
       "sub-a",
+      "sub-b",
+      "sub-crash",
     ]);
 
     await expect.element(page.getByText(/Merge perks PR #50 now\?/)).toBeVisible();
@@ -354,7 +376,14 @@ describe("SubagentCommandCenter", () => {
 
     // Finished cohort sibling Wave D collapses by default and expands on click.
     await expect.element(page.getByText("Wave D: Repo Sweep")).not.toBeInTheDocument();
-    await screen.getByRole("button", { name: /Show 1 more/ }).click();
+    expect(commandCenter?.textContent).toContain("1 failed");
+    await screen.getByRole("button", { name: /Show 2 more/ }).click();
+    expect(
+      commandCenter
+        ?.querySelectorAll("[data-subagent-command-center-row]")[4]
+        ?.getAttribute("data-subagent-command-center-row"),
+    ).toBe("sub-refusal");
+    await expect.element(page.getByText("Not started")).toBeVisible();
     await expect.element(page.getByText("Wave D: Repo Sweep")).toBeVisible();
     await expect.element(page.getByText("315/315 repos audited")).toBeVisible();
 
