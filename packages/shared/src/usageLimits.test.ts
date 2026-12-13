@@ -6,6 +6,7 @@ import {
   type ServerProvider,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -22,6 +23,10 @@ import {
   paceRemainingPercent,
   resolveNewThreadModelSelection,
   unshownFailedHubAccounts,
+  intervalCapacity,
+  resolveUsageLimitFallbackSelection,
+  isPrimaryModelSelectionRecovered,
+  type BridgePoolBucketStatus,
 } from "./usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
@@ -1223,5 +1228,531 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("automatic usage-limit fallback selection", () => {
+  const agGmail = provider({
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "Gmail",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 100 }],
+    },
+  });
+  const agIcloud = provider({
+    instanceId: ProviderInstanceId.make("antigravity-icloud"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "iCloud",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 71 }],
+    },
+  });
+  const agStunkcandy = provider({
+    instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "stunkcandy",
+    models: [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "gemini-weekly", usedPercent: 44 }],
+    },
+  });
+  const codexCornell = provider({
+    instanceId: ProviderInstanceId.make("codex-cornell"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex — cornell",
+    models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "primary", usedPercent: 100 }],
+    },
+  });
+  const codexGmail = provider({
+    instanceId: ProviderInstanceId.make("codex-gmail"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex — gmail",
+    models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, id: "primary", usedPercent: 30 }],
+    },
+  });
+  const opencodePaid = provider({
+    instanceId: ProviderInstanceId.make("opencode"),
+    driver: ProviderDriverKind.make("opencode"),
+    models: [
+      {
+        slug: "openrouter/anthropic/claude-opus-5.5",
+        name: "OpenRouter Opus",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+  });
+
+  const providers = [agGmail, agIcloud, agStunkcandy, codexCornell, codexGmail, opencodePaid];
+  const enabledProviderInstances = {
+    [agGmail.instanceId]: { driver: agGmail.driver, enabled: true, config: {} },
+    [agIcloud.instanceId]: { driver: agIcloud.driver, enabled: true, config: {} },
+    [agStunkcandy.instanceId]: { driver: agStunkcandy.driver, enabled: true, config: {} },
+    [codexCornell.instanceId]: { driver: codexCornell.driver, enabled: true, config: {} },
+    [codexGmail.instanceId]: { driver: codexGmail.driver, enabled: true, config: {} },
+    [opencodePaid.instanceId]: { driver: opencodePaid.driver, enabled: true, config: {} },
+  };
+
+  it("routes an exhausted interval through Cornell, then Neon, then waits for reset", () => {
+    const resetAt = new Date(now + 3600000).toISOString();
+    const input = {
+      current: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+      providers: [codexGmail, { ...codexCornell, usageLimits: codexGmail.usageLimits }, agIcloud],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      bridgeBuckets: [codexGmail, codexCornell, agIcloud].map((entry, i) => ({
+        id: entry.instanceId,
+        seat: entry.instanceId,
+        remainingPercent: i === 0 ? 0 : 72,
+        resetAt,
+      })),
+      now,
+    };
+    expect(intervalCapacity(input)?.selection?.instanceId).toBe(codexCornell.instanceId);
+    input.bridgeBuckets[1]!.remainingPercent = 0;
+    expect(intervalCapacity(input)?.selection?.instanceId).toBe(agIcloud.instanceId);
+    input.bridgeBuckets[2]!.remainingPercent = 0;
+    expect(intervalCapacity(input)).toEqual({ resumeAt: resetAt });
+    input.bridgeBuckets[0]!.remainingPercent = 100;
+    expect(intervalCapacity(input)).toBeNull();
+  });
+
+  it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options when no ordered chain is set", () => {
+    const current = {
+      instanceId: agGmail.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    };
+    const resolved = resolveUsageLimitFallbackSelection({
+      current,
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+      },
+      fallbackSelection: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+      now,
+    });
+    expect(resolved?.tier).toBe("sibling");
+    expect(resolved?.selection).toEqual({
+      instanceId: agStunkcandy.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+  });
+
+  it("walks an ordered fallbackModelSelections chain in the order listed, before ranking sibling seats", () => {
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      now,
+    });
+    expect(resolved?.tier).toBe("configured");
+    expect(resolved?.selection).toEqual({
+      instanceId: codexGmail.instanceId,
+      model: "gpt-6.2-sol",
+    });
+  });
+
+  it("falls through to the configured cross-provider chain when all sibling seats are exhausted or excluded", () => {
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "codex-cornell",
+        seat: "codex-cornell",
+        providerInstanceId: "codex-cornell",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "codex-gmail",
+        seat: "codex-gmail",
+        providerInstanceId: "codex-gmail",
+        funding: "F2",
+        remainingPercent: 70,
+        blockers: [],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+          {
+            instanceId: codexGmail.instanceId,
+            model: "gpt-6.2-sol",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          },
+        ],
+      },
+      bridgeBuckets,
+      now,
+    });
+    expect(resolved?.tier).toBe("configured");
+    expect(resolved?.selection).toEqual({
+      instanceId: codexGmail.instanceId,
+      model: "gpt-6.2-sol",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+  });
+
+  it("never falls back to paid F3 bridge buckets or metered OpenRouter models", () => {
+    const paidOnlyBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "codex-gmail",
+        seat: "codex-gmail",
+        providerInstanceId: "codex-gmail",
+        funding: "F3",
+        chargeType: "metered",
+        remainingPercent: 100,
+        blockers: [],
+      },
+      {
+        id: "openrouter",
+        seat: "openrouter",
+        providerInstanceId: "opencode",
+        funding: "F3",
+        chargeType: "metered",
+        remainingPercent: 100,
+        blockers: [],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: opencodePaid.instanceId, model: "openrouter/anthropic/claude-opus-5.5" },
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+        ],
+      },
+      bridgeBuckets: paidOnlyBuckets,
+      now,
+    });
+    expect(resolved).toBeNull();
+  });
+
+  it("uses sibling seats and ordered fallback chains for new threads when default is exhausted", () => {
+    const resolved = resolveNewThreadModelSelection({
+      defaultSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      fallbackSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+      providers: [
+        codexCornell,
+        { ...codexGmail, usageLimits: codexCornell.usageLimits },
+        agStunkcandy,
+        agIcloud,
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+          {
+            instanceId: agStunkcandy.instanceId,
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+        ],
+      },
+      now,
+    });
+    expect(resolved.selection).toEqual({
+      instanceId: agStunkcandy.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+    expect(resolved.fallback?.provider.instanceId).toBe(codexCornell.instanceId);
+  });
+});
+
+describe("server-created fallback lane (Dec 8 Muse → DeepSeek → nothing)", () => {
+  const muse = provider({
+    instanceId: ProviderInstanceId.make("muse"),
+    driver: ProviderDriverKind.make("muse"),
+    models: [
+      { slug: "muse-ember-1.1", name: "Ember 1.1", isCustom: false, capabilities: null },
+      { slug: "muse-wonder-1.0", name: "Wonder 1.0", isCustom: false, capabilities: null },
+    ],
+  });
+  const opencode = provider({
+    instanceId: ProviderInstanceId.make("opencode"),
+    driver: ProviderDriverKind.make("opencode"),
+    models: ["opencode-go/deepseek-v4.1-flash", "opencode-go/subq-savant-1.4-free"].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+  });
+  const bridgeBuckets: BridgePoolBucketStatus[] = [
+    {
+      id: "muse",
+      seat: "muse",
+      providerInstanceId: "muse",
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      status: "available",
+      t3CooldownUntil: "2026-09-08T00:00:00.000Z",
+      interactiveReservePct: 20,
+    },
+    {
+      id: "opencode-go",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      models: ["opencode-go/deepseek-v4.1-flash"],
+      funding: "F1",
+      chargeType: "fixed_subscription",
+      status: "available",
+      remainingPercent: 11,
+      interactiveReservePct: 20,
+    },
+    {
+      id: "opencode-go:free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode",
+      models: ["opencode/deepseek-v4.1-flash-free"],
+      funding: "F0",
+      chargeType: "free",
+      status: "available",
+      remainingPercent: 100,
+      t3CooldownUntil: "2026-09-03T18:00:00.000Z",
+      blockers: [{ gate: "G7", summary: "cooldown" }],
+      interactiveReservePct: 20,
+    },
+    {
+      id: "trial:opencode-go:subq-savant-1.4-free",
+      seat: "opencode-go",
+      providerInstanceId: "opencode-go",
+      models: ["opencode-go/subq-savant-1.4-free"],
+      funding: "F0",
+      chargeType: "free",
+      status: "available",
+      remainingPercent: 100,
+      interactiveReservePct: 20,
+    },
+  ];
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      [muse.instanceId]: { driver: muse.driver, enabled: true, config: {} },
+      [opencode.instanceId]: { driver: opencode.driver, enabled: true, config: {} },
+    },
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelections: [
+      { instanceId: muse.instanceId, model: "muse-wonder-1.0" },
+      { instanceId: opencode.instanceId, model: "opencode-go/deepseek-v4.1-flash" },
+      { instanceId: opencode.instanceId, model: "opencode-go/subq-savant-1.4-free" },
+    ],
+  };
+  const resolve = (lane: "interactive" | "batch") =>
+    resolveUsageLimitFallbackSelection({
+      current: { instanceId: muse.instanceId, model: "muse-ember-1.1" },
+      providers: [muse, opencode],
+      settings,
+      now,
+      bridgeBuckets,
+      allowSiblingSeats: true,
+      allowBridgeDiscovery: true,
+      lane,
+    });
+
+  it("skips a subscription under the interactive reserve and lands on the open Go free model", () => {
+    expect(resolve("batch")?.selection).toEqual({
+      instanceId: opencode.instanceId,
+      model: "opencode-go/subq-savant-1.4-free",
+    });
+  });
+
+  it("still offers the reserve-protected subscription to typed turns", () => {
+    expect(resolve("interactive")?.selection.model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+});
+
+describe("return to primary needs headroom in every quota window (Dec 8 Muse bounce)", () => {
+  const iso = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(now + offsetMs));
+  const sessionWindow = (usedPercent: number) => ({
+    id: "session",
+    kind: "session" as const,
+    label: "Session",
+    usedPercent,
+    resetsAt: iso(5 * 3_600_000),
+  });
+  const weeklyWindow = (usedPercent: number) => ({
+    id: "weekly",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent,
+    resetsAt: iso(5 * 86_400_000),
+  });
+  const muse = (
+    windows:
+      | ReadonlyArray<ReturnType<typeof sessionWindow> | ReturnType<typeof weeklyWindow>>
+      | undefined,
+  ) =>
+    provider({
+      instanceId: ProviderInstanceId.make("muse"),
+      driver: ProviderDriverKind.make("muse"),
+      models: [{ slug: "muse-ember-1.1", name: "Ember 1.1", isCustom: false, capabilities: null }],
+      ...(windows === undefined
+        ? {}
+        : { usageLimits: { checkedAt: iso(-60_000), windows: [...windows] } }),
+    });
+  const selection = { instanceId: ProviderInstanceId.make("muse"), model: "muse-ember-1.1" };
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: { [selection.instanceId]: { driver: "muse", enabled: true, config: {} } },
+  } as never;
+  const recovered = (p: ServerProvider, bridgeBuckets?: readonly BridgePoolBucketStatus[]) =>
+    isPrimaryModelSelectionRecovered({
+      selection,
+      providers: [p],
+      now,
+      settings,
+      ...(bridgeBuckets === undefined ? {} : { bridgeBuckets }),
+    });
+  const openBucket = (overrides: Partial<BridgePoolBucketStatus> = {}): BridgePoolBucketStatus => ({
+    id: "muse",
+    seat: "muse",
+    providerInstanceId: "muse",
+    funding: "F1",
+    chargeType: "fixed_subscription",
+    status: "available",
+    ...overrides,
+  });
+
+  it("stays on the fallback while weekly is empty even though the session window is full", () => {
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(100)]))).toBe(false);
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(98)]))).toBe(false);
+  });
+
+  it("returns only when session, weekly and monthly all have headroom", () => {
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(40)]))).toBe(true);
+    const monthly = {
+      id: "monthly",
+      kind: "weekly" as const,
+      label: "Monthly",
+      usedPercent: 99,
+      resetsAt: iso(20 * 86_400_000),
+    };
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(40), monthly]))).toBe(false);
+  });
+
+  it("does not let a session-bound bridge figure hide an empty weekly window", () => {
+    // The bridge's binding figure can be the session window alone (100% left) while the
+    // provider's own weekly reading is spent; the tighter of the two decides.
+    const bucket = openBucket({ remainingPercent: 100 });
+    expect(recovered(muse([sessionWindow(0), weeklyWindow(97)]), [bucket])).toBe(false);
+  });
+
+  it("reads every window the bridge reports for the bucket", () => {
+    const bucket = openBucket({
+      remainingPercent: 100,
+      windows: [
+        { id: "session", kind: "session", remainingPercent: 100, resetAt: iso(5 * 3_600_000) },
+        { id: "weekly", kind: "weekly", remainingPercent: 0, resetAt: iso(5 * 86_400_000) },
+      ],
+    });
+    expect(recovered(muse([sessionWindow(0)]), [bucket])).toBe(false);
+    const healthy = openBucket({
+      windows: [
+        { id: "session", kind: "session", remainingPercent: 100, resetAt: iso(5 * 3_600_000) },
+        { id: "weekly", kind: "weekly", remainingPercent: 60, resetAt: iso(5 * 86_400_000) },
+      ],
+    });
+    expect(recovered(muse([sessionWindow(0)]), [healthy])).toBe(true);
+  });
+
+  it("does not return on silence: no window reading and no open bridge bucket is not recovery", () => {
+    expect(recovered(muse(undefined))).toBe(false);
+    expect(recovered(muse(undefined), [openBucket()])).toBe(true);
+    expect(
+      recovered(muse(undefined), [openBucket({ blockers: [{ gate: "G7", summary: "cooldown" }] })]),
+    ).toBe(false);
   });
 });

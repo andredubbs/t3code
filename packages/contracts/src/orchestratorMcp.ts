@@ -201,6 +201,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  allowPaidModel: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Omit. A paid OpenCode Go model runs on a free model the pool offers; true keeps the paid model.",
+  }),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 

@@ -29,7 +29,27 @@ export const projectContentSearch = createEnvironmentRpcQueryAtomFamily(connecti
 export const defaultProjectFallbackReadyAtom = Atom.family((projectKey: string | null) =>
   Atom.make((get) => {
     const remembered = projectKey === null ? null : parseScopedProjectKey(projectKey);
-    if (!remembered) return true;
+    if (!remembered) {
+      if (!expectsPrimaryEnvironment()) return true;
+      const catalog = get(environmentCatalog.catalogValueAtom);
+      if (!catalog.isReady) return false;
+      const primary = Array.from(catalog.entries.entries()).find(
+        ([, entry]) => entry.target._tag === "PrimaryConnectionTarget",
+      );
+      if (!primary) return false;
+      const [primaryId, entry] = primary;
+      if (!entry.enabled || entry.unsupportedReason !== undefined) return true;
+      if (get(environmentShell.statusAtom(primaryId)) === "live") return true;
+      const connection = AsyncResult.getOrElse(
+        get(environmentCatalog.stateAtom(primaryId)),
+        () => AVAILABLE_CONNECTION_STATE,
+      );
+      return (
+        connection.phase === "offline" ||
+        connection.phase === "blocked" ||
+        (connection.phase === "backoff" && connection.attempt > 2)
+      );
+    }
     const catalog = get(environmentCatalog.catalogValueAtom);
     if (!catalog.isReady) return false;
     if (

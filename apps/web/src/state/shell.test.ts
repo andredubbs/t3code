@@ -1,4 +1,5 @@
 import {
+  AVAILABLE_CONNECTION_STATE,
   BearerConnectionTarget,
   PrimaryConnectionTarget,
 } from "@t3tools/client-runtime/connection";
@@ -6,10 +7,12 @@ import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/conn
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import { createAllEnvironmentProjectSnapshotsReadyAtom } from "./shell";
+import { createAllEnvironmentProjectSnapshotsReadyAtom, environmentShell } from "./shell";
+import { environmentCatalog } from "../connection/catalog";
+import { defaultProjectFallbackReadyAtom } from "./projects";
 
 const LOCAL = EnvironmentId.make("local");
 const REMOTE = EnvironmentId.make("remote");
@@ -116,4 +119,37 @@ describe("project snapshot readiness", () => {
     expect(registry.get(ready)).toBe(true);
     registry.dispose();
   });
+});
+
+it("waits for primary discovery when there is no remembered project on desktop", () => {
+  vi.stubGlobal("window", { desktopBridge: { getLocalEnvironmentEnabled: () => true } });
+  const check = (
+    initialValues: NonNullable<Parameters<typeof AtomRegistry.make>[0]>["initialValues"],
+  ) => {
+    const registry = AtomRegistry.make({ initialValues });
+    try {
+      return registry.get(defaultProjectFallbackReadyAtom(null));
+    } finally {
+      registry.dispose();
+    }
+  };
+  try {
+    expect(check([[environmentCatalog.catalogValueAtom, catalogState([REMOTE])]])).toBe(false);
+    expect(
+      check([
+        [environmentCatalog.catalogValueAtom, catalogState([LOCAL, REMOTE])],
+        [environmentShell.statusAtom(LOCAL), "empty"],
+        [environmentCatalog.stateAtom(LOCAL), AsyncResult.success(AVAILABLE_CONNECTION_STATE)],
+      ]),
+    ).toBe(false);
+    expect(
+      check([
+        [environmentCatalog.catalogValueAtom, catalogState([LOCAL, REMOTE])],
+        [environmentShell.statusAtom(LOCAL), "live"],
+        [environmentCatalog.stateAtom(LOCAL), AsyncResult.success(AVAILABLE_CONNECTION_STATE)],
+      ]),
+    ).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

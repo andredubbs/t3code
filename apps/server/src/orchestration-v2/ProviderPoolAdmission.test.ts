@@ -1,0 +1,676 @@
+// @effect-diagnostics nodeBuiltinImport:off -- A real loopback HTTP server and lease file stand in for the bridge.
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  ProviderTurnId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
+import { expect, it } from "vite-plus/test";
+
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+
+const instanceId = ProviderInstanceId.make("pool-test-account");
+// A spent window still has a reset ahead of it; a past timestamp is not a window
+// the thread can wait for, so keep this in the future.
+const resetAt = "2099-01-01T00:00:00.000Z";
+
+const request = {
+  attemptId: "attempt:one",
+  runId: "run:one",
+  threadId: "thread:one",
+  providerInstanceId: instanceId,
+  lane: "interactive",
+  explicitTarget: true,
+  nowMs: Date.parse("2026-12-03T12:00:00Z"),
+} as const;
+
+type Body = Record<string, unknown>;
+type Reply = { readonly status: number; readonly body: object };
+const acquired = (attemptId: unknown, target: string = instanceId): Reply => ({
+  status: 200,
+  body: {
+    bucket: "test-bucket",
+    seatId: "test-seat",
+    target,
+    lease: { id: `lease-for:${String(attemptId)}` },
+  },
+});
+const denied: Reply = {
+  status: 503,
+  body: { reason: "exact_target_ineligible", message: "Account limited", resetAt },
+};
+
+async function fakeBridge(
+  admit: (body: Body) => Reply | undefined | Promise<Reply | undefined> = (body) =>
+    acquired(body.attemptId),
+) {
+  const root = await mkdtemp(join(tmpdir(), "t3-provider-pool-"));
+  const keyFile = join(root, "key");
+  const stateFile = join(root, "leases.json");
+  const key = randomUUID();
+  await writeFile(keyFile, key, { mode: 0o600 });
+  const acquisitions: Body[] = [];
+  const releases: Body[] = [];
+  const requested = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const server = createServer((incoming, response) => {
+    void (async () => {
+      if (incoming.headers.authorization !== `Bearer ${key}`) {
+        response.writeHead(401).end();
+        return;
+      }
+      if (incoming.method === "GET" && incoming.url === "/pool/status") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ buckets: [] }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as Body;
+      const send = (reply: Reply) => {
+        response.writeHead(reply.status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(reply.body));
+      };
+      if (incoming.url === "/pool/acquire") {
+        acquisitions.push(body);
+        requested.resolve();
+        const reply = await admit(body);
+        if (reply !== undefined) send(reply);
+      } else if (incoming.url === "/pool/release") {
+        releases.push(body);
+        send({ status: 200, body: { released: true } });
+        released.resolve();
+      } else {
+        response.writeHead(404).end();
+      }
+    })().catch((error: unknown) => response.destroy(error instanceof Error ? error : undefined));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("Expected TCP listener");
+  const layer = (options: { durable?: boolean; missingKey?: boolean } = {}) =>
+    ProviderPoolAdmission.layer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            T3_QUOTA_POOL_KEY_FILE: options.missingKey === true ? join(root, "missing") : keyFile,
+            T3_QUOTA_POOL_PORT: String(address.port),
+            ...(options.durable === true ? { T3_QUOTA_POOL_LEASE_STATE_FILE: stateFile } : {}),
+          }),
+        ),
+      ),
+    );
+  const close = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  return {
+    acquisitions,
+    releases,
+    requested: requested.promise,
+    released: released.promise,
+    stateFile,
+    layer,
+    close,
+    [Symbol.asyncDispose]: async () => {
+      await close();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+const acquire = ProviderPoolAdmission.ProviderPoolLeaseService.use((pool) =>
+  pool.acquireAttemptLease(request),
+);
+
+it("coalesces repeated in-flight acquisition and allows independent concurrent attempts", async () => {
+  await using bridge = await fakeBridge();
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const pool = yield* ProviderPoolAdmission.ProviderPoolLeaseService;
+      const [first, second, independent] = yield* Effect.all(
+        [
+          pool.acquireAttemptLease(request),
+          pool.acquireAttemptLease(request),
+          pool.acquireAttemptLease({ ...request, attemptId: "attempt:two", explicitTarget: false }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(first).toEqual(second);
+      expect(first.kind).toBe("acquired");
+      expect(independent.kind).toBe("acquired");
+      expect(yield* pool.acquireAttemptLease(request)).toEqual(first);
+      expect(bridge.acquisitions).toHaveLength(2);
+      expect(bridge.acquisitions.find((body) => body.attemptId === request.attemptId)).toEqual({
+        attemptId: request.attemptId,
+        threadId: request.threadId,
+        exactTarget: instanceId,
+        lane: "interactive",
+        surface: "t3",
+        owner: "t3-server",
+        ttlSeconds: 900,
+      });
+      expect(
+        bridge.acquisitions.find((body) => body.attemptId === "attempt:two"),
+      ).not.toHaveProperty("exactTarget");
+    }).pipe(Effect.provide(bridge.layer())),
+  );
+});
+
+it.each(["timeout", "refused connection", "missing key"] as const)(
+  "fails open on %s",
+  async (failure) => {
+    await using bridge = await fakeBridge(() => undefined);
+    if (failure === "refused connection") await bridge.close();
+    const result = await Effect.runPromise(
+      acquire.pipe(Effect.provide(bridge.layer({ missingKey: failure === "missing key" }))),
+    );
+    expect(result).toEqual({
+      kind: "bypassed",
+      reason: {
+        timeout: "bridge_timeout",
+        "refused connection": "bridge_unreachable",
+        "missing key": "bridge_key_unavailable",
+      }[failure],
+    });
+    expect(bridge.acquisitions).toHaveLength(failure === "timeout" ? 1 : 0);
+  },
+);
+
+it("cancels a substituted lease even if the bridge returns 200", async () => {
+  await using bridge = await fakeBridge((body) => acquired(body.attemptId, "wrong-account"));
+  expect(await Effect.runPromise(acquire.pipe(Effect.provide(bridge.layer())))).toMatchObject({
+    kind: "denied",
+    reason: "exact_target_mismatch",
+  });
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: `lease-for:${request.attemptId}`,
+      attemptId: request.attemptId,
+      outcome: "cancelled",
+    },
+  ]);
+});
+
+it("rehydrates a durable lease on startup and releases the orphan as cancelled", async () => {
+  await using bridge = await fakeBridge();
+  const layer = bridge.layer({ durable: true });
+  const admission = await Effect.runPromise(acquire.pipe(Effect.provide(layer)));
+  expect(admission.kind).toBe("acquired");
+  if (admission.kind !== "acquired") throw new Error("Expected an acquired lease");
+  expect(JSON.parse(await readFile(bridge.stateFile, "utf8"))).toEqual([admission.lease]);
+  expect(bridge.releases).toEqual([]);
+
+  await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.use((pool) =>
+      pool.reconcileOrphanedLeases(),
+    ).pipe(Effect.provide(layer)),
+  );
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: admission.lease.leaseId,
+      attemptId: request.attemptId,
+      outcome: "cancelled",
+    },
+  ]);
+  expect(JSON.parse(await readFile(bridge.stateFile, "utf8"))).toEqual([]);
+});
+
+const driver = ProviderDriverKind.make("codex");
+const modelSelection = { instanceId, model: "fake-model" };
+type ProviderResult = "completed" | "limited" | "reject" | "wait";
+
+function fakeAdapter(result: ProviderResult, starts: ProviderAdapter.ProviderAdapterV2TurnInput[]) {
+  const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+    instanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: (session) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const providerSessionId = session.providerSessionId;
+        return {
+          instanceId,
+          driver,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: session.runtimePolicy.cwd ?? tmpdir(),
+            model: modelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.fromQueue(events),
+          ensureThread: ({ threadId }) =>
+            Effect.succeed({
+              id: ProviderThreadId.make(`native:${threadId}`),
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          startTurn: (turn) =>
+            Effect.gen(function* () {
+              starts.push(turn);
+              if (result === "reject") {
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver,
+                  threadId: turn.threadId,
+                  providerThreadId: turn.providerThread.id,
+                  runId: turn.runId,
+                  cause: new Error("Fake provider refused the request"),
+                });
+              }
+              const providerTurnId = ProviderTurnId.make(`turn:${turn.attemptId}`);
+              yield* Queue.offer(events, {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: {
+                  id: providerTurnId,
+                  providerThreadId: turn.providerThread.id,
+                  nodeId: turn.rootNodeId,
+                  runAttemptId: turn.attemptId,
+                  nativeTurnRef: null,
+                  ordinal: turn.providerTurnOrdinal,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              });
+              if (result === "wait") return;
+              const terminal: ProviderAdapter.ProviderAdapterV2Event = {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId,
+                runOrdinal: turn.runOrdinal,
+                threadDisposition: "reusable",
+                ...(result === "limited"
+                  ? ({
+                      status: "failed",
+                      failure: makeProviderFailure({ class: "usage_limit", resetAt }),
+                      failureItemOrdinal: 101,
+                    } as const)
+                  : ({ status: "completed", failure: null } as const)),
+              };
+              yield* Queue.offer(events, terminal);
+              yield* Queue.offer(events, terminal);
+            }),
+          steerTurn: () => Effect.die("unused"),
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.die("unused"),
+          readThreadSnapshot: () => Effect.die("unused"),
+          rollbackThread: () => Effect.die("unused"),
+          forkThread: () => Effect.die("unused"),
+        };
+      }),
+  };
+  return adapter;
+}
+
+const threadId = ThreadId.make("thread:pool-integration");
+const dispatch = (createdBy: "user" | "agent" = "user") =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-pool-thread"),
+      threadId,
+      projectId: ProjectId.make("project:pool-test"),
+      title: "Pool test",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("send-pool-message"),
+      threadId,
+      messageId: MessageId.make("message:pool-test"),
+      text: "Test a provider turn",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy,
+      creationSource: createdBy === "agent" ? "mcp" : "web",
+    });
+  });
+
+const terminalAttempt = Effect.gen(function* () {
+  const sink = yield* EventSink.EventSinkV2;
+  return yield* sink.stream({ threadId, eventType: "run-attempt.updated" }).pipe(
+    Stream.filterMap((stored) =>
+      stored.event.type === "run-attempt.updated" &&
+      stored.event.payload.status !== "pending" &&
+      stored.event.payload.status !== "running"
+        ? Result.succeed(stored.event)
+        : Result.fail(undefined),
+    ),
+    Stream.runHead,
+    Effect.map((event) => {
+      if (event._tag === "None") throw new Error("Expected a terminal attempt");
+      return event.value;
+    }),
+  );
+});
+
+it.each([
+  { providerResult: "completed", outcome: "ok", status: "completed" },
+  { providerResult: "limited", outcome: "rate_limited", status: "failed" },
+  { providerResult: "reject", outcome: "error", status: "failed" },
+] as const)(
+  "releases once for committed $providerResult even with duplicate terminals",
+  async ({ providerResult, outcome, status }) => {
+    await using bridge = await fakeBridge();
+    const starts: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+    const runtime = ProviderReplayHarness.layerWithRegistry(
+      { name: `provider-pool-${providerResult}` },
+      ProviderAdapterRegistry.layerSingle(fakeAdapter(providerResult, starts)),
+      { runEffectWorker: false, providerPool: bridge.layer() },
+    );
+    const settled = await Effect.runPromise(
+      Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        yield* dispatch();
+        yield* worker.drain();
+        const terminal = yield* terminalAttempt;
+        yield* Effect.promise(() => bridge.released);
+        yield* sink.write({
+          events: [{ ...terminal, id: EventId.make("event:duplicate-terminal") }],
+        });
+        return terminal.payload;
+      }).pipe(Effect.provide(runtime)),
+    );
+    expect(settled.status).toBe(status);
+    expect(starts).toHaveLength(1);
+    expect(bridge.acquisitions).toHaveLength(1);
+    expect(bridge.releases).toEqual([
+      {
+        leaseId: `lease-for:${settled.id}`,
+        attemptId: settled.id,
+        outcome,
+        // A limit names the model that ran, so the pool charges the bucket serving it.
+        ...(providerResult === "limited" ? { resetAt, servedModel: modelSelection.model } : {}),
+      },
+    ]);
+  },
+);
+
+it.each(["user", "agent"] as const)(
+  "settles a denied %s turn as usage_limit before provider dispatch",
+  async (createdBy) => {
+    await using bridge = await fakeBridge(() => denied);
+    const starts: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+    const runtime = ProviderReplayHarness.layerWithRegistry(
+      { name: `provider-pool-denied-${createdBy}` },
+      ProviderAdapterRegistry.layerSingle(fakeAdapter("wait", starts)),
+      { runEffectWorker: false, providerPool: bridge.layer() },
+    );
+    const projection = await Effect.runPromise(
+      Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* dispatch(createdBy);
+        yield* worker.drain();
+        return yield* orchestrator.getThreadProjection(threadId);
+      }).pipe(Effect.provide(runtime)),
+    );
+    expect(starts).toEqual([]);
+    expect(bridge.releases).toEqual([]);
+    expect(bridge.acquisitions).toEqual([
+      expect.objectContaining({
+        exactTarget: instanceId,
+        lane: createdBy === "agent" ? "batch" : "interactive",
+      }),
+    ]);
+    expect(projection.attempts[0]?.status).toBe("failed");
+    expect(projection.turnItems).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        failure: expect.objectContaining({ class: "usage_limit", resetAt }),
+      }),
+    );
+  },
+);
+
+it("releases as cancelled when Stop commits while admission is in flight", async () => {
+  const proceed = Promise.withResolvers<void>();
+  await using bridge = await fakeBridge(async (body) => {
+    await proceed.promise;
+    return acquired(body.attemptId);
+  });
+  const starts: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+  const runtime = ProviderReplayHarness.layerWithRegistry(
+    { name: "provider-pool-stop-in-admission" },
+    ProviderAdapterRegistry.layerSingle(fakeAdapter("wait", starts)),
+    { runEffectWorker: false, providerPool: bridge.layer() },
+  );
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* dispatch();
+      const draining = yield* worker.drain().pipe(Effect.forkChild);
+      yield* Effect.promise(() => bridge.requested);
+      yield* orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-pool-thread"),
+          threadId,
+        })
+        .pipe(Effect.ensuring(Effect.sync(() => proceed.resolve())));
+      yield* Fiber.join(draining);
+      yield* Effect.promise(() => bridge.released);
+    }).pipe(Effect.provide(runtime)),
+  );
+  expect(starts).toEqual([]);
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: `lease-for:${String(bridge.acquisitions[0]?.attemptId)}`,
+      attemptId: bridge.acquisitions[0]?.attemptId,
+      outcome: "cancelled",
+    },
+  ]);
+});
+
+it("decodes nested live t3-limits-bridge acquire payloads and releases the lease on completion", async () => {
+  await using bridge = await fakeBridge((body) => ({
+    status: 200,
+    body: {
+      ok: true,
+      leaseId: `live-lease:${String(body.attemptId)}`,
+      lease: {
+        leaseId: `live-lease:${String(body.attemptId)}`,
+        bucket: `${String(body.exactTarget)}:gemini`,
+        seatId: String(body.exactTarget),
+        target: {
+          providerInstanceId: String(body.exactTarget),
+          model: "gemini-4-neon",
+          options: {},
+        },
+        acquiredAt: "2026-12-05T15:28:20.339Z",
+        expiresAt: "2026-12-05T15:43:20.339Z",
+      },
+    },
+  }));
+  const admission = await Effect.runPromise(
+    Effect.gen(function* () {
+      const pool = yield* ProviderPoolAdmission.ProviderPoolLeaseService;
+      const result = yield* pool.acquireAttemptLease({
+        attemptId: "attempt:nested-live-shape",
+        runId: "run:1",
+        threadId: "thread:1",
+        providerInstanceId: "antigravity-stunkcandy",
+        lane: "interactive",
+        explicitTarget: true,
+      });
+      yield* pool.releaseAttemptLease({
+        attemptId: "attempt:nested-live-shape",
+        outcome: "ok",
+      });
+      return result;
+    }).pipe(Effect.provide(bridge.layer())),
+  );
+  expect(admission).toEqual({
+    kind: "acquired",
+    lease: expect.objectContaining({
+      attemptId: "attempt:nested-live-shape",
+      leaseId: "live-lease:attempt:nested-live-shape",
+      bucket: "antigravity-stunkcandy:gemini",
+      seatId: "antigravity-stunkcandy",
+      target: "antigravity-stunkcandy",
+    }),
+  });
+  expect(bridge.releases).toEqual([
+    {
+      leaseId: "live-lease:attempt:nested-live-shape",
+      attemptId: "attempt:nested-live-shape",
+      outcome: "ok",
+    },
+  ]);
+});
+
+it("classifies bridge concurrency_saturated 503 denials distinctly from usage limits", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      rejected: [
+        {
+          bucket: "antigravity-stunkcandy:gemini",
+          gate: "G8",
+          summary: "concurrency_saturated",
+          evidence: { active: 40, max: 40 },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "concurrency_saturated",
+    message: "This account is temporarily at its concurrent turn limit (40/40). Retry in a moment.",
+    resetAt: null,
+  });
+});
+
+it("names an unconfigured pinned target instead of calling every refusal a usage limit", async () => {
+  // Captured live from the bridge: a pinned instance the router does not route.
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "claude-main:fable",
+      message:
+        "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
+      resetAt: null,
+      rejected: [
+        { bucket: null, target: "claude-main:fable", reason: "exact_target_not_configured" },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "exact_target_not_configured",
+    message:
+      "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
+    resetAt: null,
+  });
+});
+
+const exhausted: Reply = {
+  status: 503,
+  body: {
+    reason: "exact_target_ineligible",
+    rejectedAlternatives: [{ gate: "G8", evidence: { remainingPct: 0 } }],
+  },
+};
+
+it("rechecks zero capacity once under the same attempt after a manual reset", async () => {
+  let calls = 0;
+  await using bridge = await fakeBridge((body) =>
+    ++calls === 1 ? exhausted : acquired(body.attemptId),
+  );
+  const result = await Effect.runPromise(acquire.pipe(Effect.provide(bridge.layer())));
+  expect(result.kind).toBe("acquired");
+  expect(bridge.acquisitions.map((entry) => entry.attemptId)).toEqual([
+    request.attemptId,
+    request.attemptId,
+  ]);
+});
+
+it("retains a confirmed exhaustion if the recheck fails", async () => {
+  let calls = 0;
+  await using bridge = await fakeBridge(() =>
+    ++calls === 1 ? exhausted : { status: 500, body: {} },
+  );
+  const result = await Effect.runPromise(acquire.pipe(Effect.provide(bridge.layer())));
+  expect(result).toMatchObject({ kind: "denied", reason: "quota_exhausted" });
+  expect(calls).toBe(2);
+});

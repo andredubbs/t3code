@@ -116,6 +116,7 @@ function startWithMissingWorktree(
   const runId = RunId.make("run_provider_turn_start_projection_failure");
   const attemptId = RunAttemptId.make("attempt_provider_turn_start_projection_failure");
   const rootNodeId = NodeId.make("node_provider_turn_start_projection_failure");
+  const providerInstanceId = ProviderInstanceId.make("codex-fixture");
   const providerThreadId = ProviderThreadId.make(
     "provider_thread_provider_turn_start_projection_failure",
   );
@@ -141,6 +142,8 @@ function startWithMissingWorktree(
         rootNodeId,
         activeAttemptId: attemptId,
         providerThreadId,
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "model-latest" },
         userMessageId: messageId,
         ordinal: 2,
       },

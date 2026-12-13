@@ -8283,7 +8283,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.creationSource !== "server" && command.creationSource !== "provider") ||
         (dispatchMode.type !== "queue_after_active" &&
           !(
-            command.restartContinuationOfRunId !== undefined &&
+            (command.restartContinuationOfRunId !== undefined ||
+              command.manualContinuationOfRunId !== undefined) &&
             dispatchMode.type === "start_immediately"
           )))
     ) {
@@ -8439,11 +8440,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const notification =
       command.manualContinuationOfRunId === undefined
         ? command.notification
-        : {
+        : (command.notification ?? {
             source: { kind: "system" as const },
             outcome: "updated" as const,
             summary: "Resumed thread",
-          };
+          });
     const dispatchText =
       command.manualContinuationOfRunId !== undefined
         ? ""
@@ -8661,6 +8662,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: releasedAt,
         payload: { ...held, queueHeld: false },
       });
+    }
+    // Only the usage-limit worker continues a run onto another seat from the server. Messages
+    // still queued on the spent seat move with it, or they hit the limit and switch back.
+    const limitSwitchedFrom =
+      command.createdBy === "agent" &&
+      command.creationSource === "server" &&
+      command.modelSelection !== undefined
+        ? projection.runs.find((run) => run.id === command.manualContinuationOfRunId)
+            ?.providerInstanceId
+        : undefined;
+    if (
+      command.modelSelection !== undefined &&
+      limitSwitchedFrom !== undefined &&
+      limitSwitchedFrom !== command.modelSelection.instanceId
+    ) {
+      for (const queued of projection.runs) {
+        const queuedMessage = projection.messages.find(
+          (candidate) => candidate.id === queued.userMessageId,
+        );
+        if (
+          queued.status !== "queued" ||
+          queued.modelSelection.instanceId !== limitSwitchedFrom ||
+          queuedMessage === undefined ||
+          followsCurrentConversation(queuedMessage) ||
+          isBufferedProviderNotification(queuedMessage)
+        ) {
+          continue;
+        }
+        const event = yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: queued.id,
+          ...(queued.rootNodeId === null ? {} : { nodeId: queued.rootNodeId }),
+          providerInstanceId: command.modelSelection.instanceId,
+          occurredAt: releasedAt,
+          payload: {
+            ...queued,
+            modelSelection: command.modelSelection,
+            providerInstanceId: command.modelSelection.instanceId,
+          },
+        });
+        projection = applyToProjection(projection, event);
+      }
     }
     if (shouldQueue) {
       if (pendingMergeBackTransfers.length > 0) {
@@ -10742,6 +10789,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         title: command.title ?? null,
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
+        ...(command.requestedModelSelection === undefined
+          ? {}
+          : { requestedModelSelection: command.requestedModelSelection }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,

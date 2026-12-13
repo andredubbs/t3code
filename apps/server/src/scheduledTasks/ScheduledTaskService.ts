@@ -1,3 +1,7 @@
+import { intervalCapacity } from "@t3tools/shared/usageLimits";
+import { ProviderPoolLeaseService } from "../orchestration-v2/ProviderPoolAdmission.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   CommandId,
   MessageId,
@@ -509,6 +513,9 @@ export const layer = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const digest = yield* Digest.Digest;
     const mac = yield* Mac.Mac;
+    const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
+    const registry = Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry));
+    const preferences = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const serviceScope = yield* Effect.scope;
@@ -1131,6 +1138,49 @@ export const layer = Layer.effect(
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        // A bound thread owns its session. Only a fresh interval launch can
+        // switch accounts here. Never rewrite the user's saved selection.
+        let alternate: ScheduledTask["modelSelection"] | undefined;
+        if (
+          trigger === "scheduled" &&
+          active.schedule.type === "interval" &&
+          (active.threadId === null || scheduledTaskThreadMode(active) === "fresh_session") &&
+          pool &&
+          registry &&
+          preferences
+        ) {
+          const capacity = yield* Effect.gen(function* () {
+            const buckets = yield* pool.getPoolStatus();
+            if (!buckets) return null;
+            const target =
+              active.threadId === null
+                ? active
+                : yield* threadManagement.getThreadShell(ThreadId.make(active.threadId));
+            if (!target?.modelSelection) return null;
+            return intervalCapacity({
+              current: target.modelSelection,
+              projectId: target.projectId,
+              providers: yield* registry.getProviders,
+              settings: yield* preferences.getSettings,
+              bridgeBuckets: buckets,
+              now: DateTime.toEpochMillis(startedAt),
+            });
+          }).pipe(
+            Effect.timeout("3 seconds"),
+            Effect.orElseSucceed(() => null),
+          );
+          if (capacity?.resumeAt) {
+            yield* sql`
+              UPDATE scheduled_tasks SET next_run_at = ${capacity.resumeAt}
+              WHERE task_id = ${active.id} AND updated_at = ${active.updatedAt}
+                AND enabled = 1 AND next_run_at = ${active.nextRunAt}
+                AND last_run_status <> 'running'
+            `;
+            yield* notifyChanged;
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+          alternate = capacity?.selection;
+        }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
         if (
@@ -1215,6 +1265,7 @@ export const layer = Layer.effect(
               attachments: [],
               mode: "queue",
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+              ...(alternate && projectId === active.projectId ? { modelSelection: alternate } : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
             })
@@ -1245,7 +1296,7 @@ export const layer = Layer.effect(
                       projectId: active.projectId,
                       title: active.title,
                       titleRenamed: true,
-                      modelSelection: active.modelSelection,
+                      modelSelection: alternate ?? active.modelSelection,
                       runtimeMode: active.runtimeMode,
                       interactionMode: active.interactionMode,
                       workspaceStrategy,
@@ -1267,7 +1318,7 @@ export const layer = Layer.effect(
               )
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
-                // follows the thread's current provider, so it passes none.
+                // follows the thread's current provider unless a fresh session needs spillover.
                 sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
                   Effect.as(ThreadId.make(active.threadId)),
                 ),

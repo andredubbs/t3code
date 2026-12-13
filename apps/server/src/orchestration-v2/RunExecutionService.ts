@@ -49,6 +49,8 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
+import { ProviderPoolDeniedError, type ReleaseAttemptLease } from "./ProviderPoolAdmission.ts";
+import { classifyPoolDenialFailure } from "./PoolDenialFailure.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
@@ -624,6 +626,8 @@ export class RunExecutionIngestError extends Schema.TaggedError<RunExecutionInge
   }
 }
 const isRunExecutionIngestError = Schema.is(RunExecutionIngestError);
+const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+const isProviderPoolDeniedError = Schema.is(ProviderPoolDeniedError);
 
 export const RunExecutionServiceV2Error = Schema.Union([
   RunExecutionStartError,
@@ -657,6 +661,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
+  readonly finalizeStartFailure?: () => Effect.Effect<void>;
   readonly hasWorkspaceMoved?: () => Effect.Effect<boolean, never>;
   /** Restores inline context handoffs if the provider drops this turn's prompt before persisting it. */
   readonly loadDroppedInlineHandoffs?: () => Effect.Effect<
@@ -754,6 +759,7 @@ export const layer: Layer.Layer<
         readonly lostToolCalls?: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly restoredHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
         readonly terminal: ProviderTerminalEvent;
+        readonly attemptLeaseOutcome?: ReleaseAttemptLease["outcome"];
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
@@ -882,7 +888,28 @@ export const layer: Layer.Layer<
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
         // Stopped runs capture rollback points for the next message; enqueue before later starts on this effect lane.
+        const providerTerminal = input.openRunOwnedSubagentsTerminal ?? input.terminal;
+        const attemptLeaseFinalization: ReleaseAttemptLease = {
+          attemptId: input.attempt.id,
+          outcome:
+            input.attemptLeaseOutcome ??
+            (providerTerminal.status === "completed"
+              ? "ok"
+              : providerTerminal.status !== "failed"
+                ? "cancelled"
+                : providerTerminal.failure.class === "usage_limit"
+                  ? "rate_limited"
+                  : "error"),
+          ...(providerTerminal.status === "failed" &&
+          providerTerminal.failure.class === "usage_limit"
+            ? {
+                resetAt: providerTerminal.failure.resetAt ?? null,
+                servedModel: input.run.modelSelection.model,
+              }
+            : {}),
+        };
         const finalization = {
+          attemptLeaseFinalization,
           effects:
             input.terminal.status === "completed" ||
             input.terminal.status === "interrupted" ||
@@ -1069,6 +1096,7 @@ export const layer: Layer.Layer<
               : {}),
             events: finalization.events,
             effects: finalization.effects,
+            attemptLeaseFinalization,
           });
           if (!result.committed) {
             if (restoredHandoffEvents.length > 0) {
@@ -1864,7 +1892,7 @@ export const layer: Layer.Layer<
           if (isRootProviderThreadUpdate && rootTerminalAlreadySeen && storedEvents.length === 0) {
             yield* Ref.set(providerThreadOwnerLost, true);
           }
-          return storedEvents.length;
+          return storedEvents;
         });
         // The timer only wakes ingestion. The flush runs as an ingestion step outside any provider
         // batch, so it stays ordered with routing and snapshots, and a write has committed when
@@ -1937,6 +1965,7 @@ export const layer: Layer.Layer<
             yield* Ref.set(latestRootProviderTurn, event.providerTurn);
           }
           let storedEventCount = 0;
+          let terminal = event.type === "turn.terminal" ? event : undefined;
           const deliveredEvent = assistantStreaming.filter(
             event,
             DateTime.toEpochMillis(yield* DateTime.now),
@@ -1961,7 +1990,7 @@ export const layer: Layer.Layer<
                 shouldStartProviderTurn().pipe(Effect.orElseSucceed(() => true)),
               ]),
             );
-            storedEventCount = stored;
+            storedEventCount = stored.length;
             if (!owned) {
               yield* Ref.get(latestProviderThread).pipe(
                 Effect.flatMap((providerThread) =>
@@ -1982,7 +2011,19 @@ export const layer: Layer.Layer<
               );
             }
           } else if (deliveredEvent) {
-            storedEventCount = yield* ingestDelivered(event, deliveredEvent);
+            const stored = yield* ingestDelivered(event, deliveredEvent);
+            storedEventCount = stored.length;
+            if (terminal?.status === "failed") {
+              for (const { event: normalized } of stored) {
+                if (
+                  normalized.type === "turn-item.updated" &&
+                  normalized.payload.type === "error"
+                ) {
+                  terminal = { ...terminal, failure: normalized.payload.failure };
+                  break;
+                }
+              }
+            }
           } else if (
             event.type === "turn_item.updated" &&
             (event.turnItem.type === "assistant_message" || event.turnItem.type === "reasoning") &&
@@ -2018,10 +2059,10 @@ export const layer: Layer.Layer<
               Math.max(current, event.turnItem.ordinal),
             );
           }
-          if (event.type === "turn.terminal") {
-            yield* Ref.set(terminalEvent, event);
+          if (terminal !== undefined) {
+            yield* Ref.set(terminalEvent, terminal);
             yield* Ref.set(rootTerminalSeen, true);
-            yield* finalizeRootRun(event);
+            yield* finalizeRootRun(terminal);
           }
           if (event.type === "background_work.updated") {
             if (event.pending) {
@@ -2239,6 +2280,7 @@ export const layer: Layer.Layer<
                       ),
                       ...(droppedPrompt ? { promptDropped: true as const } : {}),
                     },
+                    attemptLeaseOutcome: runtimeLost ? "error" : "cancelled",
                     failureItemPersisted: false,
                     refreshAfterTurn,
                   }).pipe(
@@ -2389,12 +2431,33 @@ export const layer: Layer.Layer<
               Effect.forkDetach,
             ),
           ),
-          Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
+          Effect.catchCause((cause) => {
+            const error = Cause.squash(cause);
+            const denial =
+              isProviderAdapterTurnStartError(error) && isProviderPoolDeniedError(error.cause)
+                ? error.cause
+                : undefined;
+            const failure =
+              denial === undefined
+                ? makeProviderFailure({
+                    cause: error,
+                    class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                  })
+                : makeProviderFailure({
+                    code: denial.reason,
+                    resetAt: denial.resetAt,
+                    ...classifyPoolDenialFailure(denial),
+                  });
+            const logFailure =
+              denial === undefined
+                ? Effect.logError("orchestration V2 provider turn start failed", {
+                    runId: input.run.id,
+                    cause,
+                  })
+                : Effect.void;
+            return logFailure.pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
+              Effect.andThen(input.finalizeStartFailure ?? (() => Effect.void)),
               Effect.andThen(Ref.get(latestProviderThread)),
               Effect.flatMap((providerThread) =>
                 Ref.get(latestTurnItemOrdinal).pipe(
@@ -2412,13 +2475,8 @@ export const layer: Layer.Layer<
                             expectedStatus: "running",
                           },
                           openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
-                            latestItemOrdinal + 1,
-                          ),
+                          terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
+                          attemptLeaseOutcome: "cancelled",
                           failureItemPersisted: false,
                           refreshAfterTurn,
                         }),
@@ -2435,8 +2493,8 @@ export const layer: Layer.Layer<
                     cause: { start: cause, write: writeCause },
                   }),
               ),
-            ),
-          ),
+            );
+          }),
         );
       }),
     } satisfies RunExecutionServiceV2Shape);
