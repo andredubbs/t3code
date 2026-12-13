@@ -1758,3 +1758,24 @@ export function collectProviderUsageLimits(
   }
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
+
+/** Check only the selected model's binding bucket. Other models may have independent windows. */
+export function intervalCapacity(input: {
+  current: ModelSelection;
+  providers: readonly ServerProvider[];
+  settings: ServerSettings;
+  projectId?: ProjectId;
+  bridgeBuckets: readonly BridgePoolBucketStatus[];
+  now: number;
+}) {
+  const provider = input.providers.find((entry) => entry.instanceId === input.current.instanceId);
+  const bucket =
+    provider && findMatchingBridgeBucket(input.bridgeBuckets, provider, input.current.model);
+  if (bucket?.remainingPercent !== 0) return null;
+  if (input.settings.autoFallbackLimitedThreads) {
+    const alternate = resolveUsageLimitFallbackSelection({ ...input, lane: "batch" });
+    if (alternate) return { selection: alternate.selection };
+  }
+  const reset = Date.parse(bucket.resetAt ?? "");
+  return reset > input.now ? { resumeAt: new Date(reset).toISOString() } : null;
+}

@@ -27,6 +27,7 @@ import {
   paceRemainingPercent,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
+  intervalCapacity,
   resolveUsageLimitFallbackSelection,
   isPrimaryModelSelectionRecovered,
   type BridgePoolBucketStatus,
@@ -2171,6 +2172,37 @@ describe("automatic usage-limit fallback selection", () => {
     [codexGmail.instanceId]: { driver: codexGmail.driver, enabled: true, config: {} },
     [opencodePaid.instanceId]: { driver: opencodePaid.driver, enabled: true, config: {} },
   };
+
+  it("routes an exhausted interval through Cornell, then Neon, then waits for reset", () => {
+    const resetAt = new Date(now + 3600000).toISOString();
+    const input = {
+      current: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+      providers: [codexGmail, { ...codexCornell, usageLimits: codexGmail.usageLimits }, agIcloud],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: enabledProviderInstances,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+        ],
+      },
+      bridgeBuckets: [codexGmail, codexCornell, agIcloud].map((entry, i) => ({
+        id: entry.instanceId,
+        seat: entry.instanceId,
+        remainingPercent: i === 0 ? 0 : 72,
+        resetAt,
+      })),
+      now,
+    };
+    expect(intervalCapacity(input)?.selection?.instanceId).toBe(codexCornell.instanceId);
+    input.bridgeBuckets[1]!.remainingPercent = 0;
+    expect(intervalCapacity(input)?.selection?.instanceId).toBe(agIcloud.instanceId);
+    input.bridgeBuckets[2]!.remainingPercent = 0;
+    expect(intervalCapacity(input)).toEqual({ resumeAt: resetAt });
+    input.bridgeBuckets[0]!.remainingPercent = 100;
+    expect(intervalCapacity(input)).toBeNull();
+  });
 
   it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options when no ordered chain is set", () => {
     const current = {
