@@ -77,6 +77,8 @@ const BridgeDenialRejection = Schema.Struct({
   reason: Schema.optional(Schema.NullOr(Schema.String)),
   evidence: Schema.optional(
     Schema.Struct({
+      remainingPct: Schema.optional(Schema.NullOr(Schema.Number)),
+      remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
       active: Schema.optional(Schema.NullOr(Schema.Number)),
       max: Schema.optional(Schema.NullOr(Schema.Number)),
       until: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
@@ -512,7 +514,13 @@ const make = Effect.gen(function* () {
           : null);
       return {
         kind: "denied",
-        reason: denial?.reason ?? "pool_unavailable",
+        reason: rejections.some(
+          (entry) =>
+            entry.gate === "G8" &&
+            (entry.evidence?.remainingPct ?? entry.evidence?.remainingPercent) === 0,
+        )
+          ? "quota_exhausted"
+          : (denial?.reason ?? "pool_unavailable"),
         message: denial?.message ?? "The provider pool has no eligible capacity for this turn.",
         resetAt: derivedResetAt,
       };
@@ -585,6 +593,12 @@ const make = Effect.gen(function* () {
     return { kind: "acquired", lease };
   });
 
+  // Share a bridge snapshot read across a burst of refusals. Never convert a
+  // confirmed denial into fail-open admission if the recheck loses connectivity.
+  const recheck = yield* Effect.cachedWithTTL(
+    Effect.sleep("350 millis").pipe(Effect.andThen(getPoolStatus())),
+    "5 seconds",
+  );
   const acquireAttemptLease = Effect.fn("ProviderPoolLeaseService.acquireAttemptLease")(function* (
     request: AcquireAttemptLease,
   ) {
@@ -596,6 +610,14 @@ const make = Effect.gen(function* () {
     const acquisition = Deferred.makeUnsafe<AttemptLeaseAdmission>();
     pendingAcquisitions.set(request.attemptId, acquisition);
     return yield* acquire(request).pipe(
+      Effect.flatMap((first) =>
+        Effect.gen(function* () {
+          if (first.kind !== "denied" || first.reason !== "quota_exhausted") return first;
+          yield* recheck;
+          const second = yield* acquire(request);
+          return second.kind === "bypassed" ? first : second;
+        }),
+      ),
       Effect.onExit((exit) => Deferred.done(acquisition, exit)),
       Effect.ensuring(Effect.sync(() => pendingAcquisitions.delete(request.attemptId))),
     );

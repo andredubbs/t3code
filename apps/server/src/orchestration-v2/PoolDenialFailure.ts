@@ -3,7 +3,7 @@ import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts";
 /**
  * How a provider-pool refusal reaches the thread.
  *
- * A pool refusal is not a usage limit unless the bridge named a reset time;
+ * A quota gate with zero remaining or an explicit reset identifies a usage limit;
  * otherwise the thread shows "Reset time unavailable; retry manually" for a
  * limit nobody hit (canton-case-20261207-2a2c4709).
  */
@@ -32,9 +32,8 @@ const hasResetWindow = (value: string | null | undefined) =>
 /**
  * Classifies a pool refusal for the thread's failure record.
  *
- * Only a refusal that names a reset time becomes a usage limit: that is the one
- * shape where waiting ends the blockage and the recovery banner can schedule a
- * resume. Everything else is a provider error that stays retryable on demand.
+ * A zero balance permits immediate fallback even without a scheduled reset.
+ * Ambiguous refusals stay retryable on demand.
  */
 export function classifyPoolDenialFailure(denial: PoolDenialInput): PoolDenialVerdict {
   if (denial.reason === UNCONFIGURED_TARGET_REASON) {
@@ -47,7 +46,7 @@ export function classifyPoolDenialFailure(denial: PoolDenialInput): PoolDenialVe
   if (denial.reason === "concurrency_saturated" || denial.reason === "exact_target_mismatch") {
     return { class: "provider_error", retryable: true, message: denial.message };
   }
-  if (hasResetWindow(denial.resetAt)) {
+  if (denial.reason === "quota_exhausted" || hasResetWindow(denial.resetAt)) {
     return { class: "usage_limit", retryable: true, message: denial.message };
   }
   return { class: "provider_error", retryable: true, message: denial.message };

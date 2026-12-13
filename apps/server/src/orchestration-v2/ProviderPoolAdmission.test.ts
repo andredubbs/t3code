@@ -82,8 +82,13 @@ async function fakeBridge(
   const released = Promise.withResolvers<void>();
   const server = createServer((incoming, response) => {
     void (async () => {
-      if (incoming.method !== "POST" || incoming.headers.authorization !== `Bearer ${key}`) {
+      if (incoming.headers.authorization !== `Bearer ${key}`) {
         response.writeHead(401).end();
+        return;
+      }
+      if (incoming.method === "GET" && incoming.url === "/pool/status") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ buckets: [] }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -637,4 +642,35 @@ it("names an unconfigured pinned target instead of calling every refusal a usage
       "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
     resetAt: null,
   });
+});
+
+const exhausted: Reply = {
+  status: 503,
+  body: {
+    reason: "exact_target_ineligible",
+    rejectedAlternatives: [{ gate: "G8", evidence: { remainingPct: 0 } }],
+  },
+};
+
+it("rechecks zero capacity once under the same attempt after a manual reset", async () => {
+  let calls = 0;
+  await using bridge = await fakeBridge((body) =>
+    ++calls === 1 ? exhausted : acquired(body.attemptId),
+  );
+  const result = await Effect.runPromise(acquire.pipe(Effect.provide(bridge.layer())));
+  expect(result.kind).toBe("acquired");
+  expect(bridge.acquisitions.map((entry) => entry.attemptId)).toEqual([
+    request.attemptId,
+    request.attemptId,
+  ]);
+});
+
+it("retains a confirmed exhaustion if the recheck fails", async () => {
+  let calls = 0;
+  await using bridge = await fakeBridge(() =>
+    ++calls === 1 ? exhausted : { status: 500, body: {} },
+  );
+  const result = await Effect.runPromise(acquire.pipe(Effect.provide(bridge.layer())));
+  expect(result).toMatchObject({ kind: "denied", reason: "quota_exhausted" });
+  expect(calls).toBe(2);
 });
