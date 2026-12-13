@@ -1157,6 +1157,8 @@ export class ProviderAdapter extends Context.Service<
     readonly preload?: Effect.Effect<void>;
     /** Captured before opening each runtime. */
     readonly viewedIdlePolicy?: () => ViewedIdlePolicy;
+    /** Report changes atomically with the session's busy set. False rejects a late start. */
+    readonly setSessionBusy?: (session: object, busy: boolean) => boolean;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterError

@@ -439,6 +439,50 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("drains every active session and applies only the latest settings", () =>
+    Effect.gen(function* () {
+      const id = ProviderInstanceId.make("drain");
+      const config = (model: string) => ({
+        [id]: {
+          driver: CodexDriver.driverKind,
+          enabled: true,
+          config: makeCodexConfig({ enabled: true, customModels: [model] }),
+        },
+      });
+      const { registry, mutator } = yield* makeProviderInstanceRegistry({
+        drivers: [CodexDriver],
+        configMap: config("first"),
+      });
+      const adapter = (yield* registry.getInstance(id))!.orchestrationAdapter;
+      const changes = yield* registry.subscribeChanges;
+      const a = {};
+      const b = {};
+      const busy = adapter.setSessionBusy!;
+      expect(busy(a, true)).toBe(true);
+      expect(busy(b, true)).toBe(true);
+      const retired = yield* adapter.retired!.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* mutator.reconcile(config("second"));
+      yield* mutator.reconcile(config("latest"));
+      busy(a, false);
+      busy(a, false);
+      yield* Effect.yieldNow;
+      expect(retired.pollUnsafe()).toBeUndefined();
+      expect((yield* registry.getInstance(id))!.orchestrationAdapter).toBe(adapter);
+      busy(b, false);
+      yield* Fiber.join(retired);
+      expect(busy(a, true)).toBe(false);
+      yield* PubSub.take(changes);
+      const fresh = (yield* registry.getInstance(id))!.orchestrationAdapter;
+      expect(fresh).not.toBe(adapter);
+      yield* mutator.reconcile(config("latest"));
+      expect((yield* registry.getInstance(id))!.orchestrationAdapter).toBe(fresh);
+      fresh.setSessionBusy!(a, true);
+      yield* mutator.reconcile({});
+      yield* fresh.retired!;
+      expect(yield* registry.getInstance(id)).toBeUndefined();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("retires the adapter only when a runtime setting changes", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("account-a");

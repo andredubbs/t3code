@@ -55,7 +55,36 @@ interface InstanceSecrets {
   readonly config: ReadonlyArray<SettingsSecretSlot & { readonly value: string }>;
 }
 
+function makeTurnActivity() {
+  const busy = new Set<object>();
+  let waiting: Deferred.Deferred<void> | undefined;
+  let closing = false;
+  return {
+    setSessionBusy(session: object, active: boolean) {
+      if (active) {
+        if (closing) return false;
+        busy.add(session);
+      } else if (busy.delete(session) && busy.size === 0 && waiting) {
+        const ready = waiting;
+        waiting = undefined;
+        Deferred.doneUnsafe(ready, Effect.void);
+      }
+      return true;
+    },
+    defer() {
+      if (busy.size === 0) return undefined;
+      if (waiting) return { ready: undefined };
+      waiting = Deferred.makeUnsafe<void>();
+      return { ready: Deferred.await(waiting) };
+    },
+    close() {
+      closing = true;
+    },
+  };
+}
+
 interface LiveEntry {
+  readonly activity: ReturnType<typeof makeTurnActivity>;
   readonly instance: ProviderInstance;
   readonly scope: Scope.Closeable;
   readonly entry: ProviderInstanceConfig;
@@ -461,11 +490,13 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
         return Scope.close(childScope, Exit.void);
       }),
   );
+  const activity = makeTurnActivity();
   const { instance, setPresentation } = withLivePresentation(
     {
       ...created,
       orchestrationAdapter: {
         ...created.orchestrationAdapter,
+        setSessionBusy: activity.setSessionBusy,
         retired: Deferred.await(retired),
         superseded: Deferred.await(superseded),
         openSession: Effect.fn("ProviderInstanceRegistry.openSession")(function* (
@@ -492,6 +523,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   return {
     kind: "live" as const,
     live: {
+      activity,
       instance,
       scope: childScope,
       entry,
@@ -508,6 +540,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
 
 const makeReconcile = <R>(input: {
   readonly state: RegistryState;
+  readonly retryLatest: Effect.Effect<void>;
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
   readonly parentScope: Scope.Scope;
@@ -539,11 +572,14 @@ const makeReconcile = <R>(input: {
       }
 
       // New sessions see the replacement while open sessions finish on the old catalog.
+      const pending = new Set<ProviderInstanceId>();
+      const waits: Array<{ scope: Scope.Scope; ready: Effect.Effect<void> }> = [];
       const removedIds: Array<ProviderInstanceId> = [];
       const replacedIds = new Set<ProviderInstanceId>();
       const catalogChanges = new Map<ProviderInstanceId, LiveEntry>();
       for (const [instanceId, live] of previousEntries) {
         if (!nextKeys.has(instanceId)) {
+          live.activity.close();
           removedIds.push(instanceId);
           continue;
         }
@@ -552,11 +588,30 @@ const makeReconcile = <R>(input: {
           rebuild.has(instanceId) ||
           (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry))
         ) {
+          // Defer catalog changes while a turn is busy. Other changes can revoke access
+          // or replace the executable, so they must take effect immediately.
+          const catalogChange =
+            nextEntry !== undefined && !rebuild.has(instanceId) && catalogOnly(live.entry, nextEntry);
+          if (catalogChange && resolveEntryEnabled(nextEntry, nextEntry.config)) {
+            const drain = live.activity.defer();
+            if (drain) {
+              pending.add(instanceId);
+              if (drain.ready) waits.push({ scope: live.scope, ready: drain.ready });
+              continue;
+            }
+          }
+          live.activity.close();
           replacedIds.add(instanceId);
-          if (nextEntry && !rebuild.has(instanceId) && catalogOnly(live.entry, nextEntry)) {
+          if (catalogChange) {
             catalogChanges.set(instanceId, live);
           }
         }
+      }
+      for (const { scope, ready } of waits) {
+        yield* ready.pipe(
+          Effect.andThen(Effect.forkIn(input.retryLatest, parentScope)),
+          Effect.forkIn(scope),
+        );
       }
       // Keep the published catalog available until its replacement is ready.
       const retiredIds = [...removedIds, ...replacedIds].filter((id) => !catalogChanges.has(id));
@@ -611,7 +666,7 @@ const makeReconcile = <R>(input: {
 
         const existing = previousEntries.get(instanceId);
         if (existing !== undefined && !replacedIds.has(instanceId)) {
-          if (entryEqual(existing.entry, entry)) {
+          if (pending.has(instanceId) || entryEqual(existing.entry, entry)) {
             builtEntries.set(instanceId, existing);
           } else {
             existing.setPresentation(entry);
@@ -742,7 +797,16 @@ export const makeProviderInstanceRegistry = Effect.fn(
   yield* Effect.addFinalizer(() => PubSub.shutdown(changes));
 
   const state: RegistryState = { entries, unavailable, secretsUnreadable, changes };
+  const retryLatest: Effect.Effect<void> = Effect.suspend(() =>
+    semaphore.withPermits(1)(
+      Ref.get(configMapRef).pipe(
+        Effect.flatMap((latest) => reconcileWithR(latest)),
+        Effect.provideContext(driverContext),
+      ),
+    ),
+  );
   const reconcileWithR = makeReconcile({
+    retryLatest,
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),

@@ -415,6 +415,7 @@ interface LiveSessionEntry {
   readonly requestIdleRelease: Deferred.Deferred<void> | undefined;
   readonly superseded: Deferred.Deferred<void> | undefined;
   readonly busyTurns: ReadonlySet<string>;
+  readonly setBusy: (busy: boolean) => boolean;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
@@ -1911,12 +1912,11 @@ export const layerWithOptions = (
                   // The caller settled its own turns; one whose end never arrives must not keep
                   // the session from going idle once the turn it was kept for ends.
                   const kept = new Map(current);
-                  kept.set(key, {
-                    ...existing,
-                    busyTurns: new Set(
-                      [...existing.busyTurns].filter((turnKey) => !isOwnBusyTurn(turnKey, own)),
-                    ),
-                  });
+                  const busyTurns = new Set(
+                    [...existing.busyTurns].filter((turnKey) => !isOwnBusyTurn(turnKey, own)),
+                  );
+                  if (busyTurns.size === 0) existing.setBusy(false);
+                  kept.set(key, { ...existing, busyTurns });
                   return ["kept", kept] as const;
                 }
                 const updated = new Map(current);
@@ -2536,6 +2536,7 @@ export const layerWithOptions = (
               if (entry === undefined || entry.runtime !== runtime) {
                 return [undefined, current] as const;
               }
+              if (!entry.setBusy(true)) return [undefined, current] as const;
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
@@ -2568,6 +2569,7 @@ export const layerWithOptions = (
               }
               const busyTurns = new Set(entry.busyTurns);
               busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
+              if (busyTurns.size === 0) entry.setBusy(false);
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
@@ -4093,6 +4095,12 @@ export const layerWithOptions = (
                 }
               });
               const sessionScope = yield* Scope.fork(sessionScopes);
+              const setBusy = (busy: boolean) =>
+                adapter.setSessionBusy?.(sessionScope, busy) ?? true;
+              yield* Scope.addFinalizer(
+                sessionScope,
+                Effect.sync(() => setBusy(false)),
+              );
               // Keep port discovery scanning while any provider session is open, including ACP/Muse.
               if (Option.isSome(portDiscovery)) {
                 const releaseAgent = portDiscovery.value.trackAgent();
@@ -4212,6 +4220,7 @@ export const layerWithOptions = (
                 requestIdleRelease,
                 superseded,
                 busyTurns: new Set(),
+                setBusy,
                 idleFiber: null,
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
