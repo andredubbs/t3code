@@ -21,7 +21,7 @@ import * as Stream from "effect/Stream";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapter.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -29,17 +29,17 @@ import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
 const adapter = {
   instanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("Runs here never reach a provider"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
@@ -156,6 +156,28 @@ const setupThread = (threadId: ThreadId) =>
     return { orchestrator, eventSink, send, runFor, startedRunIds, runUpdates, updateRun, endRun };
   });
 
+it.effect("does not count idle time after a completed foreground answer on a restart wake", () =>
+  Effect.gen(function* () {
+    const { send, runFor, updateRun } = yield* setupThread(ThreadId.make("thread:restart-clock"));
+    yield* send("answered", { start: true });
+    const now = yield* DateTime.now;
+    yield* updateRun("answered", "completed", {
+      startedAt: now,
+      completedAt: now,
+      status: "completed",
+      restartCancelledBackgroundWork: [{ kind: "monitor", label: "CI", awaited: true }],
+    });
+    const answered = yield* runFor("answered");
+    assert.isNotNull(answered.startedAt);
+    yield* send("background-wake", {
+      start: true,
+      createdBy: "agent",
+      restartContinuationOfRunId: answered.id,
+    });
+    assert.isUndefined((yield* runFor("background-wake")).workStartedAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect(
   "releases and drains pre-restart held user follow-ups after a restart continuation completes cleanly",
   () =>
@@ -181,7 +203,12 @@ it.effect(
             ...(cutRun.rootNodeId === null ? {} : { nodeId: cutRun.rootNodeId }),
             providerInstanceId: cutRun.providerInstanceId,
             occurredAt: recoveryAt,
-            payload: { ...cutRun, status: "cancelled", startedAt: recoveryAt, completedAt: recoveryAt },
+            payload: {
+              ...cutRun,
+              status: "cancelled",
+              startedAt: recoveryAt,
+              completedAt: recoveryAt,
+            },
           },
           {
             id: EventId.make(`${threadId}:recovery:hold`),
@@ -205,6 +232,7 @@ it.effect(
       });
       const cont1 = yield* runFor("restart-cont-1");
       assert.equal(cont1.status, "starting");
+      assert.deepEqual(cont1.workStartedAt, recoveryAt);
       assert.isTrue((yield* runFor("queued-followup")).queueHeld);
 
       // Simulate a second restart cutting continuation 1, followed by continuation 2 completing cleanly.
@@ -252,7 +280,12 @@ it.effect(
             ...(cutRun.rootNodeId === null ? {} : { nodeId: cutRun.rootNodeId }),
             providerInstanceId: cutRun.providerInstanceId,
             occurredAt: recoveryAt,
-            payload: { ...cutRun, status: "cancelled", startedAt: recoveryAt, completedAt: recoveryAt },
+            payload: {
+              ...cutRun,
+              status: "cancelled",
+              startedAt: recoveryAt,
+              completedAt: recoveryAt,
+            },
           },
           {
             id: EventId.make(`${threadId}:recovery:hold`),

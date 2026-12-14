@@ -805,7 +805,12 @@ function wakeWorkStartedAt(
       (left, right) =>
         DateTime.Order(right.startedAt, left.startedAt) || right.run.ordinal - left.run.ordinal,
     )[0]?.run;
-  return previous === undefined ? {} : { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
+  // A notification can arrive long after a foreground answer. Its idle gap
+  // is not work. Keep continuity only for genuinely interrupted restarts.
+  if (previous === undefined || previous.status === "completed" || previous.status === "waiting") {
+    return {};
+  }
+  return { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
@@ -4190,11 +4195,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.catchCause((cause) => Effect.logWarning("Failed to end a restart load", { cause })),
   );
 
-  // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
-  // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
-  // Pre-restart follow-ups queued behind a run cut by a server restart were only held so the
-  // restart continuation could finish first; once that continuation completes cleanly, release
-  // them as well while keeping any holds that pre-date the cut run (e.g., an earlier manual Stop).
+  // Clean completion releases unattended messages and follow-ups held for this restart.
+  // Preserve earlier manual Stop holds: only a person can release those.
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
