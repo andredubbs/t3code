@@ -835,6 +835,7 @@ it.effect("only unattended timer receipts take the immediate settlement path", (
     const store = yield* ProjectionStore.ProjectionStoreV2;
     for (const [name, text, eligible] of [
       ["quiet", "No changes.", true],
+      ["receipt", "DONE", true],
       [
         "progress",
         "Air readiness: database exists; 39,974 vault sources read; 4,244 vault models have predictions; corpus projection and embedding jobs are running.",

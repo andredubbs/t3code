@@ -307,7 +307,7 @@ export function routineScheduledReceipt(text: string): boolean {
   if (!text || text.length > 320) return false;
   const line = text.trim().replaceAll("**", "");
   return (
-    /^(?:ok|healthy|all clear|all (?:systems|checks|services) (?:healthy|ok|passed)|nothing (?:new|to report|to do)|no (?:new (?:items|results|matches|arrivals|yard arrivals|updates|issues)|(?:actionable |material |significant )?(?:changes?|updates?|issues?|delta)|(?:further )?action (?:needed|required))|no[- ]?op|unchanged|up to date|already up to date|check (?:passed|complete)|completed successfully)(?:[.,; —]+(?:no (?:changes?|issues?|action (?:needed|required))|nothing to report))?[.!]?$/i.test(
+    /^(?:ok|done|healthy|all clear|all (?:systems|checks|services) (?:healthy|ok|passed)|nothing (?:new|to report|to do)|no (?:new (?:items|results|matches|arrivals|yard arrivals|updates|issues)|(?:actionable |material |significant )?(?:changes?|updates?|issues?|delta)|(?:further )?action (?:needed|required))|no[- ]?op|unchanged|up to date|already up to date|check (?:passed|complete)|completed successfully)(?:[.,; —]+(?:no (?:changes?|issues?|action (?:needed|required))|nothing to report))?[.!]?$/i.test(
       line,
     ) ||
     /^Air readiness: database exists; [1-9][0-9,]* vault sources read; [1-9][0-9,]* vault models have predictions; corpus projection and embedding jobs are running[.]?$/.test(
@@ -7925,10 +7925,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             thread.lineage.relationshipToParent === "subagent"
               ? thread.lineage.parentThreadId
               : null;
-          const isDelegatedTask =
-            parentThreadId !== null || thread.delegatedFrom !== undefined;
-          const forkedTaskId =
-            thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : null;
+          const isDelegatedTask = parentThreadId !== null || thread.delegatedFrom !== undefined;
+          const forkedTaskId = thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : null;
           candidates.push({
             id: thread.id,
             projectId: thread.projectId,
@@ -13983,7 +13981,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT CASE WHEN json_extract(reply.payload_json, '$.streaming') = 0
                     AND json_array_length(reply.payload_json, '$.attachments') = 0
                     THEN substr(json_extract(reply.payload_json, '$.text'),1,321) END
-                  FROM orchestration_v2_projection_messages reply
+                  FROM orchestration_v2_projection_messages reply INDEXED BY orchestration_v2_projection_messages_thread_created_idx
                   WHERE reply.thread_id = t.thread_id AND reply.run_id = r.run_id
                     AND reply.role = 'assistant'
                     AND NOT EXISTS (
@@ -13991,7 +13989,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       WHERE artifact.thread_id = t.thread_id AND artifact.run_id = r.run_id
                         AND (artifact.streaming = 1 OR json_array_length(artifact.payload_json, '$.attachments') > 0)
                     )
-                  ORDER BY reply.created_at DESC, reply.updated_at DESC, reply.message_id DESC
+                  ORDER BY reply.created_at DESC, reply.message_id DESC
                   LIMIT 1
                 ) END AS routine_receipt,
               r.run_id AS latest_run_id,
