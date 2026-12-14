@@ -1059,6 +1059,13 @@ export const layerWithOptions = (
               willRetry: effect.attemptCount < maxAttempts,
             });
           }
+          // Give a restarting provider or an existing writer time to release the same thread.
+          const reconnect =
+            effect.request.type === "provider-turn.start" &&
+            Option.exists(
+              Cause.findErrorOption(exit.cause),
+              ProviderTurnStartService.temporaryProviderFailure,
+            );
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
@@ -1073,7 +1080,10 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    delayMs: Math.min(
+                      30_000,
+                      (reconnect ? 2000 : 100) * 2 ** Math.max(0, effect.attemptCount - 1),
+                    ),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

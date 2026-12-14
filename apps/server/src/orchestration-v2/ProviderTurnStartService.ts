@@ -366,6 +366,25 @@ const ACP_CONNECTION_LOST_TAGS = [
   "AcpInputStreamEndedError",
 ] as const;
 
+const temporaryStartFailures = new Set<string>([
+  ...ACP_CONNECTION_LOST_TAGS,
+  "CodexAppServerTransportError",
+  "CodexAppServerProcessExitedError",
+  "CodexAppServerInputStreamEndedError",
+  "ProviderAdapterThreadInUseError",
+]);
+
+export function temporaryProviderFailure(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  while (typeof error === "object" && error !== null && !seen.has(error)) {
+    seen.add(error);
+    if ("_tag" in error && typeof error._tag === "string" && temporaryStartFailures.has(error._tag))
+      return true;
+    error = "cause" in error ? error.cause : undefined;
+  }
+  return false;
+}
+
 const nativeSessionLoadFailed = (error: unknown): boolean =>
   (isAcpRequestError(error) && NATIVE_SESSION_LOAD_METHODS.has(error.method)) ||
   ACP_CONNECTION_LOST_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
@@ -2944,8 +2963,7 @@ export const layer: Layer.Layer<
         // resumed it without answering. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
-          (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            outcomeUnknown(resumed.failure))
+          (temporaryProviderFailure(resumed.failure) || outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }

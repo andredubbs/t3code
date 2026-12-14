@@ -271,7 +271,7 @@ const scripted = Story.make({
   name: "provider-turn-start-errors",
   providers: { codex: { scriptOpenSession: true, scriptResumeThread: true } },
 });
-const retryDelays = [100, 200, 400, 800].map(Duration.millis);
+const retryDelays = [2000, 4000, 8000, 16000].map(Duration.millis);
 
 const openError = (requiresSignIn = false) =>
   Story.fail(
