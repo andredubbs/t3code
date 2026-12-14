@@ -7,8 +7,8 @@ import {
   ProjectId,
   ProviderThreadId,
   RunId,
-  RuntimeRequestId,
   ScheduledTaskId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -92,6 +92,7 @@ const createRun = Effect.fn(function* (
   threadId: ThreadId,
   status: OrchestrationV2Run["status"] = "completed",
   ordinal = 1,
+  timer = false,
 ) {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const runId = RunId.make(`run:${threadId}:${ordinal}`);
@@ -107,7 +108,9 @@ const createRun = Effect.fn(function* (
       providerInstanceId,
       modelSelection,
       providerThreadId: null,
-      userMessageId: MessageId.make(`message:${runId}`),
+      userMessageId: MessageId.make(
+        timer ? `scheduled-task-message:${runId}:scheduled` : `message:${runId}`,
+      ),
       rootNodeId: null,
       activeAttemptId: null,
       status,
@@ -825,5 +828,66 @@ it.effect("sql: settlement candidate sweep walks active shell index without temp
       single.map((thread) => thread.id),
       [newer],
     );
+  }).pipe(Effect.provide(layerSql)),
+);
+it.effect("only unattended timer receipts take the immediate settlement path", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    for (const [name, text, eligible] of [
+      ["quiet", "No changes.", true],
+      [
+        "progress",
+        "Air readiness: database exists; 39,974 vault sources read; 4,244 vault models have predictions; corpus projection and embedding jobs are running.",
+        true,
+      ],
+      ["failed", "OK", false],
+      ["manual", "Healthy", false],
+      ["queued", "All clear.", false],
+      ["report", "No changes.\nNew report attached", false],
+      ["blocked", "Healthy, but approval needed", false],
+      ["open", "No action needed", false],
+      ["reopened", "No changes. No action required.", true],
+      ["human", "No changes.", false],
+      ["empty", "", false],
+    ] as const) {
+      const id = yield* createThread(name, name === "reopened" ? { unsettledAt: old } : {});
+      const ordinal = name === "open" || name === "reopened" ? 2 : 1;
+      const runId = yield* createRun(id, name === "failed" ? "failed" : "completed", ordinal, true);
+      const send = Effect.fn(function* (key: string, role: "user" | "assistant", body: string) {
+        yield* store.apply({
+          id: EventId.make(`event:${id}:${key}`),
+          type: "message.updated",
+          threadId: id,
+          occurredAt: old,
+          payload: {
+            id: MessageId.make(
+              key === "timer" ? `scheduled-task-message:${runId}:scheduled` : `${key}:${runId}`,
+            ),
+            createdBy: key === "human" ? "user" : "agent",
+            creationSource: key === "human" ? "web" : "mcp",
+            ...(key === "timer" && name !== "manual"
+              ? { scheduledTaskId: ScheduledTaskId.make("test") }
+              : {}),
+            threadId: id,
+            runId,
+            nodeId: null,
+            role,
+            text: body,
+            attachments: [],
+            streaming: false,
+            createdAt: key === "progress" ? DateTime.subtract(old, { seconds: 1 }) : old,
+            updatedAt: old,
+          },
+        });
+      });
+      yield* send("timer", "user", "Check status");
+      if (name === "human") yield* send("human", "user", "Wait");
+      if (name === "progress") yield* send("progress", "assistant", "Checking now.");
+      if (text) yield* send("final", "assistant", text);
+      if (name === "queued") yield* createRun(id, "queued", 2);
+      const [candidate] = yield* store.getSettlementCandidates(id);
+      assert.ok(candidate);
+      assert.equal(ThreadSettlementService.settlesWithoutLookup(candidate), eligible, name);
+    }
   }).pipe(Effect.provide(layerSql)),
 );

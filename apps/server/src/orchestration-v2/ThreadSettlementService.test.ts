@@ -482,3 +482,12 @@ describe("worktreeUsedByOtherThread", () => {
     expect(used([childOf(archivedParent.id)], [archivedParent])).toBe(false);
   });
 });
+
+it("settles a routine timer receipt without a lookup only after completion", () => {
+  const timer = { ...shell({ status: "completed" }), routineSchedule: true };
+  expect(ThreadSettlementService.settlesWithoutLookup(timer)).toBe(true);
+  expect(ThreadSettlementService.settlesWithoutLookup({ ...timer, status: "running" })).toBe(false);
+  expect(ThreadSettlementService.settlesWithoutLookup({ ...timer, routineSchedule: false })).toBe(
+    false,
+  );
+});

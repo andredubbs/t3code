@@ -241,6 +241,20 @@ function pullRequestSettles(
   return pullRequestAtMs >= userAnchorMs;
 }
 
+export function settlesWithoutLookup(
+  thread: ProjectionStore.ProjectionSettlementCandidate,
+): boolean {
+  if (isDelegatedAppThread(thread)) return true;
+  return (
+    thread.routineSchedule === true &&
+    thread.status === "completed" &&
+    !thread.linkedPullRequest &&
+    !thread.branchPullRequest &&
+    !thread.pullRequests?.length &&
+    !thread.pendingBackgroundTasks?.length
+  );
+}
+
 export function isAutoSettlementCandidate(
   thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "latestResumingMessageAt">,
   nowMs: number,
@@ -458,7 +472,7 @@ export const make = Effect.gen(function* () {
     const completedRunId = threadId === undefined ? undefined : completedRunIds.get(threadId);
     if (threadId !== undefined) completedRunIds.delete(threadId);
     const settlesWithoutTimer = (thread: ProjectionStore.ProjectionSettlementCandidate) =>
-      isDelegatedAppThread(thread) ||
+      settlesWithoutLookup(thread) ||
       (thread.latestRunQuiet === true && thread.latestRunId === completedRunId);
     // A thread that is not a candidate now (still running) must not keep a merged PR's quiet entry.
     if (mergedPullRequest !== null) yield* pauseQuietReads();
@@ -484,6 +498,7 @@ export const make = Effect.gen(function* () {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+          // Routine timers need no PR or age lookup either.
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.

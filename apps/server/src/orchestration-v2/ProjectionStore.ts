@@ -302,6 +302,20 @@ export type ProjectionThreadPullRequests = Pick<
   "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pullRequests" | "handoff"
 >;
 
+// Treat the entire response as a receipt. A matching first line of a report is insufficient.
+export function routineScheduledReceipt(text: string): boolean {
+  if (!text || text.length > 320) return false;
+  const line = text.trim().replaceAll("**", "");
+  return (
+    /^(?:ok|healthy|all clear|all (?:systems|checks|services) (?:healthy|ok|passed)|nothing (?:new|to report|to do)|no (?:new (?:items|results|matches|arrivals|yard arrivals|updates|issues)|(?:actionable |material |significant )?(?:changes?|updates?|issues?|delta)|(?:further )?action (?:needed|required))|no[- ]?op|unchanged|up to date|already up to date|check (?:passed|complete)|completed successfully)(?:[.,; —]+(?:no (?:changes?|issues?|action (?:needed|required))|nothing to report))?[.!]?$/i.test(
+      line,
+    ) ||
+    /^Air readiness: database exists; [1-9][0-9,]* vault sources read; [1-9][0-9,]* vault models have predictions; corpus projection and embedding jobs are running[.]?$/.test(
+      line,
+    )
+  );
+}
+
 export type ProjectionSettlementCandidate = Pick<
   OrchestrationV2ThreadShell,
   | "id"
@@ -334,6 +348,7 @@ export type ProjectionSettlementCandidate = Pick<
   | "pendingGuestMessageCount"
 > &
   Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
+    readonly routineSchedule?: boolean;
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
     readonly latestResumingMessageAt: DateTime.Utc | null;
   };
@@ -1964,6 +1979,7 @@ type SettlementThreadRow = Pick<
   | "latest_run_quiet_tools_json"
   | "latest_user_message_at"
 > & {
+  readonly routine_receipt: string | null;
   readonly latest_resuming_message_at: string | null;
 };
 
@@ -13940,6 +13956,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const rows = yield* sql<SettlementThreadRow>`
             SELECT t.thread_id, json_remove(t.payload_json, ${unusedSweepPaths}) AS payload_json,
               t.updated_at,
+              -- Only a timer's first run or the run that reopened a settled thread.
+              -- Never hide an outstanding result when a later timer fires in an open chat.
+              CASE WHEN r.status = 'completed' AND r.completed_at IS NOT NULL
+                AND json_extract(r.payload_json, '$.userMessageId') GLOB 'scheduled-task-message:*:scheduled'
+                AND (r.ordinal = 1 OR json_extract(t.payload_json, '$.unsettledAt') = r.requested_at)
+                AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages origin
+                  WHERE origin.thread_id = t.thread_id AND origin.run_id = r.run_id
+                    AND origin.message_id = json_extract(r.payload_json, '$.userMessageId')
+                    AND origin.role = 'user'
+                    AND json_extract(origin.payload_json, '$.scheduledTaskId') IS NOT NULL
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages human
+                  WHERE human.thread_id = t.thread_id AND human.role = 'user'
+                    AND json_extract(human.payload_json, '$.scheduledTaskId') IS NULL
+                    AND (json_extract(human.payload_json, '$.createdBy') = 'user'
+                         OR human.updated_at >= r.requested_at)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs queued
+                  WHERE queued.thread_id = t.thread_id AND queued.status = 'queued'
+                )
+                THEN (
+                  SELECT CASE WHEN json_extract(reply.payload_json, '$.streaming') = 0
+                    AND json_array_length(reply.payload_json, '$.attachments') = 0
+                    THEN substr(json_extract(reply.payload_json, '$.text'),1,321) END
+                  FROM orchestration_v2_projection_messages reply
+                  WHERE reply.thread_id = t.thread_id AND reply.run_id = r.run_id
+                    AND reply.role = 'assistant'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_messages artifact
+                      WHERE artifact.thread_id = t.thread_id AND artifact.run_id = r.run_id
+                        AND (artifact.streaming = 1 OR json_array_length(artifact.payload_json, '$.attachments') > 0)
+                    )
+                  ORDER BY reply.created_at DESC, reply.updated_at DESC, reply.message_id DESC
+                  LIMIT 1
+                ) END AS routine_receipt,
               r.run_id AS latest_run_id,
               r.status AS latest_run_status,
               r.requested_at AS latest_run_requested_at,
@@ -14082,6 +14136,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 const latestRunId =
                   row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
                 return {
+                  ...(row.routine_receipt && routineScheduledReceipt(row.routine_receipt)
+                    ? { routineSchedule: true }
+                    : {}),
                   ...thread,
                   pinnedAt: thread.pinnedAt ?? null,
 
