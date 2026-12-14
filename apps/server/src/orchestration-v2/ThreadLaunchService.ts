@@ -52,6 +52,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import {
   branchNameFromTitle,
@@ -356,7 +357,15 @@ function failureDetail(error: unknown): string {
   return `Workspace preparation failed: ${error instanceof Error ? error.message : String(error)}`;
 }
 
+// Limit only the short intake phase. Hundreds of launches competing for the same
+// SQLite writer delay user commands long before the provider outbox can pace them.
+export class AgentLaunchConcurrency extends Context.Reference<number>(
+  "t3/orchestration-v2/ThreadLaunchService/AgentLaunchConcurrency",
+  { defaultValue: () => 4 },
+) {}
+
 const make = Effect.gen(function* () {
+  const agentIntake = yield* Semaphore.make(yield* AgentLaunchConcurrency);
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -2144,7 +2153,12 @@ const make = Effect.gen(function* () {
     });
 
   return ThreadLaunchService.of({
-    launch,
+    // Preserve the existing uninterruptible receipt and preparation handoff. The
+    // permit ends with the launch reply, never with the lifetime of the agent.
+    launch: (input) =>
+      input.createdBy === "agent"
+        ? agentIntake.withPermits(1)(launch(input)).pipe(Effect.uninterruptible)
+        : launch(input),
     checkWorktreeBase,
     isNonGitProject,
     childWorktreeRepositories,

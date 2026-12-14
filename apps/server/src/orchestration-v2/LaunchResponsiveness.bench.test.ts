@@ -2,6 +2,7 @@
 /**
  * Opt in with T3_LAUNCH_BENCH=1 and run this file with vp test run from apps/server.
  * T3_LAUNCH_BENCH_OUTPUT names the JSON receipt. T3_LAUNCH_BENCH_LOADS selects a subset.
+ * T3_LAUNCH_BENCH_LIMITS sets agent admission levels (1–100), alternating order on successive loads.
  * The replay adapter, SQLite file, projects, repositories and agent sessions are isolated.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -19,7 +20,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
-import * as Semaphore from "effect/Semaphore";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -49,8 +49,11 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
-import { makeCapturingCodexAdapter, type CapturedTurn } from "./testkit/CapturingCodexAdapter.ts";
-import { layerWithRegistry, makeReplayServerConfig } from "./testkit/ProviderReplayHarness.ts";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import { layerWithRegistry, makeReplayServerConfig } from "../../testkit/ProviderReplayHarness.ts";
 
 const projectId = taskFoldersTestProjectId;
 const modelSelection = {
@@ -58,6 +61,7 @@ const modelSelection = {
   model: "gpt-5.1-codex",
 } as const;
 const standardLoads = [0, 10, 25, 50, 100];
+const requestedLimits = process.env.T3_LAUNCH_BENCH_LIMITS;
 const requestedLoads = process.env.T3_LAUNCH_BENCH_LOADS;
 const outputPath = process.env.T3_LAUNCH_BENCH_OUTPUT;
 const launchProbeDelays = [100, 200, 300, 400, 500, 750, 1000, 1250, 1500, 2000];
@@ -206,6 +210,7 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
   const launch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        Layer.succeed(ThreadLaunch.AgentLaunchConcurrency, intakeLimit),
         projects,
         managedFolders,
         workflow,
@@ -270,7 +275,6 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
       createdBy: background ? ("agent" as const) : ("user" as const),
       creationSource: background ? ("mcp" as const) : ("web" as const),
     });
-    const admit = yield* Semaphore.make(Math.max(1, intakeLimit));
     const launchMessage = (input: ReturnType<typeof inputFor>) =>
       commandGate.enqueueCommand(
         launches.resolveClientWorkspaceStrategy(input).pipe(
@@ -282,11 +286,7 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
             }),
           ),
           Effect.flatMap((workspaceStrategy) =>
-            ThreadMessageIntake.launchThread({ ...input, workspaceStrategy }).pipe((launch) =>
-              intakeLimit > 0 && input.createdBy === "agent"
-                ? admit.withPermits(1)(launch)
-                : launch,
-            ),
+            ThreadMessageIntake.launchThread({ ...input, workspaceStrategy }),
           ),
           Effect.provide(intakeContext),
         ),
@@ -508,8 +508,11 @@ it.live.skipIf(process.env.T3_LAUNCH_BENCH !== "1")(
       const results: Effect.Success<ReturnType<typeof runTrial>>[] = [];
       // An optional limit models an intake change in the lab only. Alternate the order to
       // reduce warmup and load bias. Production admission is always used for the default run.
-      const limits = (process.env.T3_LAUNCH_BENCH_LIMITS ?? "0").split(",").map(Number);
-      assert.isTrue(limits.every((n) => Number.isInteger(n) && n >= 0 && n <= 100));
+      const limits =
+        requestedLimits === undefined
+          ? [yield* ThreadLaunch.AgentLaunchConcurrency]
+          : requestedLimits.split(",").map(Number);
+      assert.isTrue(limits.every((n) => Number.isInteger(n) && n > 0 && n <= 100));
       for (const [index, load] of loads.entries()) {
         for (const limit of index % 2 === 0 ? limits : limits.toReversed()) {
           const result = yield* runTrial(load, limit).pipe(Effect.scoped);
@@ -535,6 +538,6 @@ it.live.skipIf(process.env.T3_LAUNCH_BENCH !== "1")(
           process.stdout.write(JSON.stringify(result) + "\n");
         }
       }
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   600_000,
 );
