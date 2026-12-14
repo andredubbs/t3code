@@ -2077,6 +2077,8 @@ const make = Effect.gen(function* () {
       if (baseRef !== undefined && hasSelectedRepositories) return { ...worktree, baseRef };
       if (yield* isNonGitProject(input.projectId)) {
         if (!hasSelectedRepositories) {
+          // Each managed Scratch thread owns its own folder.
+          if (yield* managedFolders.isScratchProject(input.projectId)) return { type: "root" };
           const taskPlan = yield* taskFolders
             .plan({ projectId: input.projectId })
             .pipe(Effect.orElseSucceed(() => undefined));

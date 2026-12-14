@@ -52,6 +52,7 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 };
 
 interface LaunchFixtureOptions {
+  readonly scratch?: boolean;
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
@@ -129,7 +130,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
           ...service,
           scratchRoot: Effect.succeedNone,
           settledScratchRoot: Effect.succeedNone,
-          isScratchProject: () => Effect.succeed(false),
+          isScratchProject: () => Effect.succeed(options.scratch ?? false),
           folderForThread: () => Effect.succeedNone,
           namedProjectsRoot: "/projects",
         }),
@@ -330,6 +331,20 @@ it.live(
           yield* resolve.pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: plain }).layer)),
           { type: "root" },
         );
+        for (const scratch of [true, false]) {
+          let planned = 0;
+          const taskFolders = Layer.effect(TaskFolders.TaskFolders,
+            Effect.map(TaskFolders.TaskFolders, (service) => TaskFolders.TaskFolders.of({
+              ...service,
+              plan: () => Effect.sync(() => { planned++; return null; }),
+            })),
+          ).pipe(Layer.provide(layerTaskFoldersWithGit({
+            workspaceRoot: plain, trackedFolders: [], thread: null,
+          }).pipe(Layer.orDie)));
+          const fixture = makeLaunchFixture({ workspaceRoot: plain, scratch, taskFolders });
+          assert.deepEqual(yield* resolve.pipe(Effect.provide(fixture.layer)), { type: "root" });
+          assert.equal(planned, scratch ? 0 : 1);
+        }
         const error = yield* resolve.pipe(
           Effect.provide(makeLaunchFixture({ workspaceRoot: repo }).layer),
           Effect.flip,
