@@ -24,6 +24,7 @@ import {
 } from "./components/chat/threadOverlayRetention";
 import { resolveWindowTitleThreadStatus } from "./components/Sidebar.logic";
 import { startSshPasswordPromptQueue } from "./components/desktop/SshPasswordPromptDialog";
+import { startSlowRpcRequestToasts } from "./components/SlowRpcRequestToastCoordinator";
 import { startKeybindingsUpdateToasts } from "./components/KeybindingsUpdateToast";
 import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
 import { startGitHubStarPromptSync } from "./components/GitHubStarPrompt";
@@ -77,7 +78,11 @@ import {
   installIdleThreadPages,
   threadEnvironment,
 } from "./state/threads";
-import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
+import {
+  buildThreadRouteParams,
+  resolveActiveThreadRouteRef,
+  resolveThreadRouteTarget,
+} from "./threadRoutes";
 
 /** Writes appearance settings onto the document, touching only the groups that changed. */
 function startClientAppearance(): void {
@@ -313,6 +318,18 @@ export function startAppServices(): AppRouter {
   }
   void whenLocaleReady().then(() => startDocumentTitle(router));
   startKeybindingsUpdateToasts();
+  startSlowRpcRequestToasts((threadRef) => {
+    const draftId = useComposerDraftStore.getState().getDraftIdByRef(threadRef);
+    if (draftId !== null) {
+      void router.navigate({ to: "/draft/$draftId", params: { draftId } });
+    } else {
+      void router.navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(threadRef),
+      });
+    }
+  });
+
   startThreadNotifications(appAtomRegistry, router);
   startHostEnvironmentLookup();
   appAtomRegistry.subscribe(primaryRelayTracingAllowedAtom, setServerRelayTelemetry, {

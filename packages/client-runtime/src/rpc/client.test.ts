@@ -1,7 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { RelayClientInstallProgressEvent } from "@t3tools/contracts/relayClient";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
-import type { ServerConfig, ServerLifecycleStreamEvent } from "@t3tools/contracts/server";
+import type { ServerConfig, ServerLifecycleStreamEvent, CommandId, ORCHESTRATION_V2_WS_METHODS, ProjectId, ProviderInstanceId, ThreadId, } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -26,7 +26,15 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
-import { runStream, subscribe, refreshVcsBranch } from "./client.ts";
+import {
+  EnvironmentRpcRequestObserver,
+  requestInSession,
+  RpcPermissionGuard,
+  runStream,
+  subscribe,
+  refreshVcsBranch,
+  type EnvironmentRpcRequestObservation,
+} from "./client.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -83,6 +91,50 @@ const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
 });
 
 describe("environment RPC", () => {
+  it.effect("tracks the launch conversation until the launch request settles", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-1");
+      const { supervisor } = yield* makeHarness();
+      const events: Array<EnvironmentRpcRequestObservation | "settled"> = [];
+      const connection = session({
+        [ORCHESTRATION_V2_WS_METHODS.launchThread]: () => Effect.void,
+      } as unknown as WsRpcProtocolClient);
+
+      yield* requestInSession(connection, ORCHESTRATION_V2_WS_METHODS.launchThread, {
+        commandId: CommandId.make("launch-1"),
+        threadId,
+        projectId: ProjectId.make("project-1"),
+        title: "My thread",
+        modelSelection: { instanceId: ProviderInstanceId.make("test"), model: "test" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        Effect.provideService(EnvironmentRpcRequestObserver, {
+          observe: (request) =>
+            Effect.sync(() => {
+              events.push(request);
+              return Effect.sync(() => {
+                events.push("settled");
+              });
+            }),
+        }),
+      );
+
+      expect(events).toEqual([
+        {
+          environmentId: TARGET.environmentId,
+          environmentLabel: TARGET.label,
+          method: ORCHESTRATION_V2_WS_METHODS.launchThread,
+          launchThreadRef: { environmentId: TARGET.environmentId, threadId },
+        },
+        "settled",
+      ]);
+    }),
+  );
+
   it.effect("binds finite streaming commands to one active session", () =>
     Effect.gen(function* () {
       const firstEvents = yield* Queue.unbounded<RelayClientInstallProgressEvent>();

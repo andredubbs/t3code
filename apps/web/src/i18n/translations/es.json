@@ -12997,5 +12997,14 @@
   "4c3315b5d575946b": "Restablecer el orden de la bandeja de entrada",
   "174b12cbc39a09ab": "Agrupa los hilos activos y en seguimiento en la sección En curso. Vuelven a la bandeja de entrada cuando te necesitan. La barra lateral simple (en Experimentos) no tiene sección En curso.",
   "8331fdc3e657285f": "Muestra primero los hilos que más tiempo llevan esperando en la bandeja de entrada. Requiere la sección En curso.",
-  "840bcdce60d5c9df": "ordenar invertir bandeja de entrada barra lateral recientes antiguos espera hilos"
+  "840bcdce60d5c9df": "ordenar invertir bandeja de entrada barra lateral recientes antiguos espera hilos",
+  "aecfa12498cf6ec4": "Open conversation",
+  "d0a22dc573af7b5d": "Check the conversation for your original message before sending again.",
+  "abfe5dff32e4656e": "Waiting for thread launch confirmation",
+  "c247b076819d580f": "Sending your first message…",
+  "43a46987e746fc4a": "Waiting to reconnect and confirm your message…",
+  "7b22da3d34305762": "Message saved. Preparing workspace…",
+  "fbdc6c6dc38160df": "Message saved. Waiting to start…",
+  "da23ca094480148c": "Message saved. Queue paused.",
+  "b8e7bc27e8c5934d": "Message saved. Starting agent…"
 }

@@ -1,3 +1,5 @@
+import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
+import { trackLaunch } from "../rpc/requestLatencyState";
 import { getMessages, msg } from "gt-react";
 import {
   ClientCapabilities,
@@ -915,12 +917,26 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
   }),
 );
 
+const layerRpcRequestObserver = Layer.succeed(
+  EnvironmentRpcRequestObserver,
+  EnvironmentRpcRequestObserver.of({
+    observe: ({ launchThreadRef }) =>
+      launchThreadRef === undefined
+        ? Effect.succeed(Effect.void)
+        : Effect.sync(() => {
+            const acknowledge = trackLaunch(launchThreadRef);
+            return Effect.sync(acknowledge);
+          }),
+  }),
+);
+
 type ConnectionPlatformLayerSource =
   | typeof ConnectionStorage.layer
   | typeof layerConnectivity
   | typeof layerWakeups
   | typeof layerCapabilities
   | typeof layerPlatformConnectionSource
+  | typeof layerRpcRequestObserver
   | typeof layerEnvironmentOwnedDataCleanup;
 
 export const layer: Layer.Layer<
@@ -933,5 +949,6 @@ export const layer: Layer.Layer<
   layerWakeups,
   layerCapabilities,
   layerPlatformConnectionSource,
+  layerRpcRequestObserver,
   layerEnvironmentOwnedDataCleanup,
 );

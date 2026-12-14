@@ -11,6 +11,8 @@ import {
   EnvironmentAuthorizationError,
   authScopeRequiredResponse,
   type AuthEnvironmentScope,
+  type ScopedThreadRef,
+  type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -30,6 +32,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { scopeThreadRef } from "../environment/scoped.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
@@ -43,13 +46,14 @@ export class EnvironmentRpcUnavailableError extends Schema.TaggedError<Environme
   },
 ) {}
 
-interface EnvironmentRpcRequestObservation {
+export interface EnvironmentRpcRequestObservation {
   readonly environmentId: string;
   readonly environmentLabel: string;
   readonly method: string;
+  readonly launchThreadRef?: ScopedThreadRef;
 }
 
-class EnvironmentRpcRequestObserver extends Context.Reference<{
+export class EnvironmentRpcRequestObserver extends Context.Reference<{
   readonly observe: (
     request: EnvironmentRpcRequestObservation,
   ) => Effect.Effect<Effect.Effect<void>>;
@@ -249,10 +253,17 @@ export const requestInSession = Effect.fn("EnvironmentRpc.request", { attributes
     const method = session.client[tag] as (
       input: EnvironmentRpcInput<TTag>,
     ) => Effect.Effect<EnvironmentRpcSuccess<TTag>, EnvironmentRpcFailure<TTag>>;
+    const launchThreadId =
+      tag === ORCHESTRATION_V2_WS_METHODS.launchThread
+        ? (input as OrchestrationV2ThreadLaunchInput).threadId
+        : undefined;
     const completeObservation = yield* observer.observe({
       environmentId: supervisor.target.environmentId,
       environmentLabel: supervisor.target.label,
       method: tag,
+      ...(launchThreadId === undefined
+        ? {}
+        : { launchThreadRef: scopeThreadRef(supervisor.target.environmentId, launchThreadId) }),
     });
     return yield* method(input).pipe(Effect.ensuring(completeObservation));
   },

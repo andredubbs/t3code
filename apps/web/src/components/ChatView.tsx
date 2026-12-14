@@ -487,7 +487,8 @@ import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
-import { ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
+import { ThreadLaunchStatus, ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
+import { deriveThreadLaunchProgress } from "./chat/threadLaunchProgress";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
@@ -3929,6 +3930,14 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
+  const backgroundDraftLaunchPending = useComposerDraftStore(
+    (store) => store.backgroundSubmissionThreadKeys[routeThreadKey] === true,
+  );
+  const launchProgress = deriveThreadLaunchProgress({
+    sendingDraft: isLocalDraftThread && (isSendBusy || backgroundDraftLaunchPending),
+    connected: !activeEnvironmentUnavailable,
+    firstRun: serverProjection?.runs.length === 1 ? serverProjection.runs[0] : undefined,
+  });
   const hasThreadNow = attentionNow !== null || workNow !== null || goalNow !== null;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
@@ -4358,9 +4367,11 @@ export default function ChatView(props: ChatViewProps) {
                   isPreparingWorktree={isPreparingWorktree}
                   footer={timelineFooter}
                   footerStatus={
-                    shownThreadSyncPhase === null ? null : (
+                    shownThreadSyncPhase !== null ? (
                       <ThreadSyncStatus phase={shownThreadSyncPhase} />
-                    )
+                    ) : launchProgress !== null ? (
+                      <ThreadLaunchStatus progress={launchProgress} />
+                    ) : null
                   }
                   listRef={legendListRef}
                   runs={serverProjection?.runs ?? []}

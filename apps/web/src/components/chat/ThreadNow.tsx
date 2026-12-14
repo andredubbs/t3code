@@ -14,7 +14,8 @@ import type { ThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel } from "../../threadSync";
 import { cn } from "~/lib/utils";
-import { useMessages } from "gt-react";
+import { msg, useMessages } from "gt-react";
+import type { ThreadLaunchProgress } from "./threadLaunchProgress";
 
 interface ThreadNowDisclosureState {
   readonly open: boolean;
@@ -108,6 +109,25 @@ function ThreadNowLine({
         {item.details}
       </div>
     </ThreadNowDisclosureContext>
+  );
+}
+
+const launchLabels = {
+  sending: msg("Sending your first message…"),
+  reconnecting: msg("Waiting to reconnect and confirm your message…"),
+  preparing: msg("Message saved. Preparing workspace…"),
+  queued: msg("Message saved. Waiting to start…"),
+  held: msg("Message saved. Queue paused."),
+  starting: msg("Message saved. Starting agent…"),
+} satisfies Record<ThreadLaunchProgress, ReturnType<typeof msg>>;
+
+export function ThreadLaunchStatus({ progress }: { readonly progress: ThreadLaunchProgress }) {
+  const m = useMessages();
+  return (
+    <div className={cn(lineClassName, "pb-0")} role="status" data-thread-launch-status={progress}>
+      <RefreshCwIcon aria-hidden />
+      <span className="min-w-0">{m(launchLabels[progress])}</span>
+    </div>
   );
 }
 

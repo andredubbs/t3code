@@ -12237,5 +12237,14 @@
   "4c3315b5d575946b": "인박스 정렬 순서 초기화",
   "174b12cbc39a09ab": "작업 중이거나 모니터링 중인 스레드를 작업 중 섹션으로 접어 둡니다. 응답이 필요해지면 인박스로 돌아옵니다. 실험 기능의 단순 사이드바에는 작업 중 섹션이 없습니다.",
   "8331fdc3e657285f": "가장 오래 기다린 스레드를 인박스 상단에 표시합니다. 작업 중 섹션이 필요합니다.",
-  "840bcdce60d5c9df": "정렬 역순 인박스 사이드바 최신 오래된 대기 스레드"
+  "840bcdce60d5c9df": "정렬 역순 인박스 사이드바 최신 오래된 대기 스레드",
+  "aecfa12498cf6ec4": "Open conversation",
+  "d0a22dc573af7b5d": "Check the conversation for your original message before sending again.",
+  "abfe5dff32e4656e": "Waiting for thread launch confirmation",
+  "c247b076819d580f": "Sending your first message…",
+  "43a46987e746fc4a": "Waiting to reconnect and confirm your message…",
+  "7b22da3d34305762": "Message saved. Preparing workspace…",
+  "fbdc6c6dc38160df": "Message saved. Waiting to start…",
+  "da23ca094480148c": "Message saved. Queue paused.",
+  "b8e7bc27e8c5934d": "Message saved. Starting agent…"
 }

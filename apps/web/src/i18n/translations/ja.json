@@ -13079,5 +13079,14 @@
   "4c3315b5d575946b": "受信トレイの並び順をリセット",
   "174b12cbc39a09ab": "作業中と監視中のスレッドを「作業中」セクションにまとめます。対応が必要になると受信トレイに戻ります。「試験的機能」のシンプルなサイドバーには「作業中」セクションはありません。",
   "8331fdc3e657285f": "待ち時間の長いスレッドを受信トレイの上部に表示します。「作業中」セクションが必要です。",
-  "840bcdce60d5c9df": "並び替え 逆順 受信トレイ サイドバー 新しい 古い 待機 スレッド"
+  "840bcdce60d5c9df": "並び替え 逆順 受信トレイ サイドバー 新しい 古い 待機 スレッド",
+  "aecfa12498cf6ec4": "Open conversation",
+  "d0a22dc573af7b5d": "Check the conversation for your original message before sending again.",
+  "abfe5dff32e4656e": "Waiting for thread launch confirmation",
+  "c247b076819d580f": "Sending your first message…",
+  "43a46987e746fc4a": "Waiting to reconnect and confirm your message…",
+  "7b22da3d34305762": "Message saved. Preparing workspace…",
+  "fbdc6c6dc38160df": "Message saved. Waiting to start…",
+  "da23ca094480148c": "Message saved. Queue paused.",
+  "b8e7bc27e8c5934d": "Message saved. Starting agent…"
 }

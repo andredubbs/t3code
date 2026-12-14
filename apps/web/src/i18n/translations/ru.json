@@ -13725,5 +13725,14 @@
   "4c3315b5d575946b": "Сбросить порядок входящих",
   "174b12cbc39a09ab": "Сворачивает выполняющиеся и отслеживающие треды в раздел «В работе». Они возвращаются во входящие, когда требуется ваше участие. В простой боковой панели из раздела «Эксперименты» раздела «В работе» нет.",
   "8331fdc3e657285f": "Показывать вверху входящих треды, которые ждут дольше всего. Требуется раздел «В работе».",
-  "840bcdce60d5c9df": "сортировка обратный порядок входящие боковая панель новые старые ожидание треды"
+  "840bcdce60d5c9df": "сортировка обратный порядок входящие боковая панель новые старые ожидание треды",
+  "aecfa12498cf6ec4": "Open conversation",
+  "d0a22dc573af7b5d": "Check the conversation for your original message before sending again.",
+  "abfe5dff32e4656e": "Waiting for thread launch confirmation",
+  "c247b076819d580f": "Sending your first message…",
+  "43a46987e746fc4a": "Waiting to reconnect and confirm your message…",
+  "7b22da3d34305762": "Message saved. Preparing workspace…",
+  "fbdc6c6dc38160df": "Message saved. Waiting to start…",
+  "da23ca094480148c": "Message saved. Queue paused.",
+  "b8e7bc27e8c5934d": "Message saved. Starting agent…"
 }
