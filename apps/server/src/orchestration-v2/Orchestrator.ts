@@ -1,5 +1,5 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
-
+import { canResumeTransport, recoveryPrefix } from "./TransportRecovery.ts";
 import {
   type GuestShareId,
   type ProjectId,
@@ -8918,7 +8918,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source === undefined ||
         (source.status !== "interrupted" &&
           failure?.class !== "usage_limit" &&
-          failure?.code !== WORKSPACE_MISSING_ERROR_CODE) ||
+          failure?.code !== WORKSPACE_MISSING_ERROR_CODE &&
+          !(
+            command.creationSource === "server" &&
+            command.createdBy === "agent" &&
+            command.commandId === recoveryPrefix + source.id &&
+            command.messageId === recoveryPrefix + source.id &&
+            canResumeTransport(projection, source) &&
+            !(yield* stopReachedRun(command, command.threadId, source.id))
+          )) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
@@ -21532,7 +21540,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             );
           if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null) return;
-          const latestRun = projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+          const latestRun = projection.runs.toSorted(
+            (left, right) => right.ordinal - left.ordinal,
+          )[0];
           const runId = latestRun?.id ?? null;
           const nodeId = latestRun?.rootNodeId ?? null;
           const ordinal = yield* projectionStore
@@ -21553,14 +21563,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               threadId: input.threadId,
               ...(runId === null ? {} : { runId }),
               ...(nodeId === null ? {} : { nodeId }),
-              providerInstanceId: latestRun?.providerInstanceId ?? projection.thread.providerInstanceId,
+              providerInstanceId:
+                latestRun?.providerInstanceId ?? projection.thread.providerInstanceId,
               occurredAt: now,
               payload: {
                 id: itemId,
                 threadId: input.threadId,
                 runId,
                 nodeId,
-                providerThreadId: latestRun?.providerThreadId ?? projection.thread.activeProviderThreadId,
+                providerThreadId:
+                  latestRun?.providerThreadId ?? projection.thread.activeProviderThreadId,
                 providerTurnId: null,
                 nativeItemRef: null,
                 parentItemId: null,
@@ -21583,15 +21595,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }),
-    finalizeDelegatedChild: Effect.fn("OrchestratorV2.finalizeDelegatedChild")(function (
-      childThreadId,
-    ) {
-      return finalizeAppOwnedSubagent(childThreadId).pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
-        ),
-      );
-    }),
+    finalizeDelegatedChild: Effect.fn("OrchestratorV2.finalizeDelegatedChild")(
+      function (childThreadId) {
+        return finalizeAppOwnedSubagent(childThreadId).pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+          ),
+        );
+      },
+    ),
     searchThreadStream: (input) =>
       projectionStore
         .searchThreadStream(input)

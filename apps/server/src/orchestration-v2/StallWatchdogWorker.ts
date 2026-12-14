@@ -1,3 +1,4 @@
+import { canResumeTransport, isLostTransport, transportContinuation } from "./TransportRecovery.ts";
 import {
   CommandId,
   MessageId,
@@ -31,7 +32,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { type FailoverChainRun, failoverChainState, MAX_AUTO_FALLBACK_HOPS } from "./UsageLimitRecoveryWorker.ts";
+import {
+  type FailoverChainRun,
+  failoverChainState,
+  MAX_AUTO_FALLBACK_HOPS,
+} from "./UsageLimitRecoveryWorker.ts";
 
 export const DEFAULT_DELEGATED_FIRST_PROGRESS_STALL_MS = 10 * 60 * 1000;
 export const DEFAULT_DELEGATED_NO_PROGRESS_STALL_MS = 15 * 60 * 1000;
@@ -163,11 +168,7 @@ export function evaluateStallWatchdogCandidate(
     const detectedMs = Date.parse(stall.detectedAt);
     const lastProgressMs =
       candidate.lastProgressAt !== null ? DateTime.toEpochMillis(candidate.lastProgressAt) : null;
-    if (
-      lastProgressMs !== null &&
-      Number.isFinite(detectedMs) &&
-      lastProgressMs > detectedMs
-    ) {
+    if (lastProgressMs !== null && Number.isFinite(detectedMs) && lastProgressMs > detectedMs) {
       return { type: "clear_stall" };
     }
     if (candidate.runStatus === "completed" || candidate.runStatus === "failed") {
@@ -204,7 +205,9 @@ export function evaluateStallWatchdogCandidate(
       return { type: "wait", wakeAtMs: deadlineMs };
     }
     const lastActivityMs =
-      candidate.lastProgressAt !== null ? DateTime.toEpochMillis(candidate.lastProgressAt) : anchorMs;
+      candidate.lastProgressAt !== null
+        ? DateTime.toEpochMillis(candidate.lastProgressAt)
+        : anchorMs;
     const deadlineMs = lastActivityMs + thresholds.delegatedNoProgressMs;
     if (nowMs >= deadlineMs) {
       return {
@@ -372,7 +375,11 @@ export function isCurrentSeatUnavailableForNudge(input: {
     if (exhaustedUsageWindow(provider, nowMs, candidate.modelSelection.model)) {
       return true;
     }
-    const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, candidate.modelSelection.model);
+    const bucket = findMatchingBridgeBucket(
+      bridgeBuckets,
+      provider,
+      candidate.modelSelection.model,
+    );
     if (bucket !== undefined) {
       if ((bucket.blockers?.length ?? 0) > 0) return true;
       if (bucket.status != null && bucket.status !== "available") return true;
@@ -428,8 +435,7 @@ export function buildRunIdleNudgeCommand(input: {
       source: { kind: "system" },
       outcome: "updated",
       summary:
-        input.notificationSummary ??
-        `Stall watchdog nudged idle run (${duration} without output)`,
+        input.notificationSummary ?? `Stall watchdog nudged idle run (${duration} without output)`,
     },
   };
 }
@@ -519,9 +525,30 @@ const makeSweep = Effect.gen(function* () {
       !NON_PROGRESS_TURN_ITEM_TYPES.has(event.payload.type));
 
   yield* forkParked(
-    Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-      affectsStallWatchdog(event) ? due.invalidate : Effect.void,
-    ),
+    Stream.runForEach(orchestrator.streamDomainEvents, (event) => {
+      if (
+        event.type !== "turn-item.updated" ||
+        event.payload.type !== "error" ||
+        !event.payload.runId ||
+        !isLostTransport(event.payload.failure)
+      ) {
+        return affectsStallWatchdog(event) ? due.invalidate : Effect.void;
+      }
+      const runId = event.payload.runId;
+      return Effect.gen(function* () {
+        yield* Effect.sleep("3 seconds");
+        const projection = yield* projections.getThreadProjection(event.threadId);
+        const run = projection.runs.find((r) => r.id === runId);
+        if (run && canResumeTransport(projection, run))
+          yield* threads.dispatch(transportContinuation(run));
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("provider reconnect skipped", { runId, cause }),
+        ),
+        Effect.forkScoped,
+        Effect.asVoid,
+      );
+    }),
   );
 
   return Effect.fn("StallWatchdogWorker.sweep", { attributes: routineSpan })(function* () {
@@ -603,7 +630,8 @@ const makeSweep = Effect.gen(function* () {
         });
 
         const sourceLabel = providerLabel(providers, candidate.modelSelection.instanceId);
-        const taskTitle = candidate.delegatedTaskTitle?.trim() || candidate.title || "delegated task";
+        const taskTitle =
+          candidate.delegatedTaskTitle?.trim() || candidate.title || "delegated task";
         const anchorMs = DateTime.toEpochMillis(
           candidate.lastProgressAt ?? candidate.runStartedAt ?? candidate.runRequestedAt,
         );
@@ -661,9 +689,7 @@ const makeSweep = Effect.gen(function* () {
             reroutePending: false,
           },
         });
-        yield* orchestrator
-          .finalizeDelegatedChild(candidate.id)
-          .pipe(Effect.ignoreCause);
+        yield* orchestrator.finalizeDelegatedChild(candidate.id).pipe(Effect.ignoreCause);
         const noticeTargetThreadId = candidate.delegatedParentThreadId ?? candidate.id;
         yield* orchestrator
           .appendSystemNotice({
@@ -711,9 +737,7 @@ const makeSweep = Effect.gen(function* () {
           case "clear_stall": {
             yield* threads.dispatch({
               type: "thread.metadata.update",
-              commandId: CommandId.make(
-                `stall-clear:${candidate.id}:${candidate.runId}:${nowMs}`,
-              ),
+              commandId: CommandId.make(`stall-clear:${candidate.id}:${candidate.runId}:${nowMs}`),
               threadId: candidate.id,
               stallState: null,
             });

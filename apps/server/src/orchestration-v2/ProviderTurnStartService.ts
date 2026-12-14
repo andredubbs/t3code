@@ -1275,7 +1275,10 @@ export const layer: Layer.Layer<
       // Only the usage-limit worker dispatches server-authored continuations onto another seat. Nobody
       // chose that switch, and refusing it would refuse every later message, so it may stop work.
       const limitSwitch =
-        manualResume && message.createdBy === "agent" && message.creationSource === "server";
+        manualResume &&
+        message.createdBy === "agent" &&
+        message.creationSource === "server" &&
+        !message.id.startsWith("provider-reconnect:");
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
@@ -2132,6 +2135,9 @@ export const layer: Layer.Layer<
           ? SERVER_FAILURE_INTERRUPT_NOTE
           : "",
         recoveryContext(run.usageLimitContinuationOfRunId !== undefined, limitSwitch),
+        manualResume && message.id.startsWith("provider-reconnect:")
+          ? "The provider connection dropped. Continue the latest request from verified progress. Check existing results and current state before acting. Never repeat an action with an uncertain outcome. Respect stops and corrections."
+          : "",
         restartCancelledWork.length === 0
         ? ""
         : restartCancelledBackgroundWorkNote(restartCancelledWork),

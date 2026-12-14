@@ -652,6 +652,10 @@ describe("Regressions: Run Execution", () => {
       Story.succeed(Provider.interruptTurn),
       Story.runs(t1, ["failed"]),
       Story.projection(t1, (p) => {
+        assert.equal(
+          p.turnItems.findLast((item) => item.type === "error")?.failure?.code,
+          "provider_stream_lost",
+        );
         assert.equal(p.providerTurns[0]?.tokenUsage?.usedTokens, 125);
         assert.equal(p.providerTurns[0]?.status, "interrupted");
         assert.isTrue(
