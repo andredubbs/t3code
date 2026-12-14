@@ -6,6 +6,7 @@ import {
   buildSidebarProjectPickerEntries,
   buildSidebarProjectSnapshots,
   filterSidebarProjectScopeKeysByEnvironment,
+  localThreadProject,
   resolveSidebarProjectScope,
 } from "./sidebarProjectGrouping";
 import type { Project } from "./types";
@@ -120,6 +121,24 @@ describe("environment grouping", () => {
     expect(scope.scopedProjectKeys).toEqual(new Set(["env-remote:project-1"]));
   });
 
+  it("resolves remote scratch context locally or asks for a target during reconnect", () => {
+    const local = makeProject({ isScratch: true });
+    const remote = makeProject({ environmentId: remoteEnvironmentId, isScratch: true });
+    const ref = { environmentId: remoteEnvironmentId, projectId: remote.id };
+    const resolve = (projects: Project[], id: EnvironmentId | null) =>
+      localThreadProject(projects, ref, id, defaultGroupingSettings);
+    expect(resolve([remote, local], primaryEnvironmentId)).toEqual({
+      environmentId: primaryEnvironmentId,
+      projectId: local.id,
+    });
+    expect(resolve([remote, local], null)).toBeNull();
+    expect(resolve([remote], primaryEnvironmentId)).toBeNull();
+    expect(resolve([remote, makeProject()], primaryEnvironmentId)).toBeNull();
+    expect(
+      resolve([remote, { ...local, archivedAt: "2026-01-02T00:00:00Z" }], primaryEnvironmentId),
+    ).toBeNull();
+  });
+
   it("dedupes stale project rows before logical grouping", () => {
     const staleWithoutRepositoryIdentity = makeProject({
       id: ProjectId.make("project-stale"),
@@ -229,6 +248,31 @@ describe("environment grouping", () => {
       resolveEnvironmentLabel: () => null,
     });
 
+    const viewed = { environmentId: remoteEnvironmentId, projectId: currentRemote.id };
+    const desktop = buildSidebarProjectPickerEntries({
+      groups,
+      preferredProjectRef: viewed,
+      localEnvironmentId: primaryEnvironmentId,
+    });
+    expect(desktop[0]?.targetProject.id).toBe(currentPrimary.id);
+    expect(
+      desktop.find((e) => e.group.projectKey === destinationRepositoryIdentity.canonicalKey)
+        ?.targetProject.id,
+    ).toBe(destinationPrimary.id);
+    expect(
+      localThreadProject(
+        [currentRemote, currentPrimary],
+        viewed,
+        primaryEnvironmentId,
+        defaultGroupingSettings,
+      )?.projectId,
+    ).toBe(currentPrimary.id);
+    expect(
+      localThreadProject([currentRemote, currentPrimary], viewed, primaryEnvironmentId, {
+        ...defaultGroupingSettings,
+        sidebarProjectGroupingMode: "separate",
+      }),
+    ).toBeNull();
     const entries = buildSidebarProjectPickerEntries({
       groups,
       preferredProjectRef: {

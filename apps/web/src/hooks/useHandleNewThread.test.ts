@@ -262,6 +262,8 @@ vi.mock("../state/entities", () => {
   };
 });
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "environment-primary" }));
+vi.mock("../state/primaryEnvironment", () => ({ localEnvironmentIdAtom: "local-environment-id" }));
+vi.mock("../commandPaletteBus", () => ({ openCommandPalette: vi.fn() }));
 vi.mock("../state/projects", () => ({ defaultProjectFallbackReadyAtom: () => true }));
 vi.mock("../state/olderSettledShelf", () => ({ readUnloadedThreadCount: () => 0 }));
 vi.mock("../state/presentation", () => ({
@@ -438,14 +440,7 @@ describe("default project selection", () => {
       ),
     ).toEqual({ environmentId: "first", projectId: "project" });
     expect(
-      resolveDefaultProjectRef(
-        projects,
-        [],
-        null,
-        true,
-        undefined,
-        "last-used" as EnvironmentId,
-      ),
+      resolveDefaultProjectRef(projects, [], null, true, undefined, "last-used" as EnvironmentId),
     ).toEqual({ environmentId: "last-used", projectId: "project" });
   });
 });

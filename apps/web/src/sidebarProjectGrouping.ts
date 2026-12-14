@@ -3,6 +3,7 @@ import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
 import {
   buildProjectGroups,
+  deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKey,
   isPickableProjectMember,
   pickableProjectGroups,
@@ -290,7 +291,32 @@ export function buildSidebarProjectSnapshots(
   });
 }
 
+// A viewed thread supplies project context, not permission to start work on its machine.
+export function localThreadProject(
+  projects: readonly Project[],
+  ref: ScopedProjectRef,
+  local: EnvironmentId | null,
+  settings: ProjectGroupingSettings,
+): ScopedProjectRef | null {
+  if (local === null) return null;
+  if (ref.environmentId === local) return ref;
+  const source = projects.find(
+    (p) => p.environmentId === ref.environmentId && p.id === ref.projectId,
+  );
+  if (!source) return null;
+  const key = (p: Project) =>
+    deriveLogicalProjectKeyFromSettings(p, settings, { groupScratchProjects: true });
+  const group = key(source);
+  const target = selectGroupDefaultProject(
+    projects.filter(
+      (p) => p.environmentId === local && isPickableProjectMember(p) && key(p) === group,
+    ),
+  );
+  return target ? { environmentId: local, projectId: target.id } : null;
+}
+
 export function buildSidebarProjectPickerEntries(input: {
+  localEnvironmentId?: EnvironmentId | null;
   groups: ReadonlyArray<SidebarProjectSnapshot>;
   preferredProjectRef: ScopedProjectRef | null;
   /** Moves an entry off a machine that has no provider when another of its machines has one. */
@@ -316,7 +342,11 @@ export function buildSidebarProjectPickerEntries(input: {
           members.filter((project) => project.environmentId === preferredProjectRef.environmentId),
         ))
       : null;
+    const local = input.localEnvironmentId;
     const defaultProject =
+      (local && preferredProject?.environmentId !== local
+        ? selectGroupDefaultProject(members.filter((project) => project.environmentId === local))
+        : undefined) ??
       preferredProject ??
       members.find(
         (project) => project.environmentId === group.environmentId && project.id === group.id,

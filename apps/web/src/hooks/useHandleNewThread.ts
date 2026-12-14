@@ -19,6 +19,10 @@ import {
 } from "../composerDraftStore";
 import { hasPendingKeys } from "../components/chat/pendingKeys";
 import { countPreparingComposerImages } from "../components/chat/preparingComposerImages";
+import { isElectron } from "../env";
+import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { openCommandPalette } from "../commandPaletteBus";
+import { localThreadProject } from "../sidebarProjectGrouping";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import {
@@ -93,13 +97,14 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
   };
 }
 
-export function useNewThreadHandler() {
-  return createNewThreadHandler(useRouter());
+type ThreadTarget = "exact" | "context";
+export function useNewThreadHandler(target: ThreadTarget = "exact") {
+  return createNewThreadHandler(useRouter(), target);
 }
 
 export type NewThreadHandler = ReturnType<typeof createNewThreadHandler>;
 
-export function createNewThreadHandler(router: AnyRouter) {
+export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget = "exact") {
   const getCurrentRouteTarget = () => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
     return resolveThreadRouteTarget(currentRouteParams);
@@ -124,6 +129,24 @@ export function createNewThreadHandler(router: AnyRouter) {
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
+    if (isElectron && target === "context" && !options?.group) {
+      const local = localThreadProject(
+        projects,
+        projectRef,
+        appAtomRegistry.get(localEnvironmentIdAtom),
+        projectGroupingSettings,
+      );
+      if (!local) {
+        // A remote-only project must be picked deliberately. Never start there during reconnect.
+        openCommandPalette({ open: "new-thread-in" });
+        return Promise.resolve(null);
+      }
+      if (local.environmentId !== projectRef.environmentId) {
+        // Branches and worktrees from the remote checkout cannot seed a local draft.
+        projectRef = local;
+        options = undefined;
+      }
+    }
     // Read at call time; status pushes replace the config map and would recreate every sidebar handler.
     const environmentServerConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
     const targetServerSettings =
@@ -306,7 +329,8 @@ export function createNewThreadHandler(router: AnyRouter) {
       return (async () => {
         const isDraftAlreadyOpen =
           currentRouteTarget?.kind === "draft" &&
-          currentRouteTarget.draftId === emptyStoredDraftThread.draftId;
+          currentRouteTarget.draftId === emptyStoredDraftThread.draftId &&
+          emptyStoredDraftThread.environmentId === projectRef.environmentId;
         const hasExplicitWorkspaceOption =
           hasBranchOption || hasWorktreePathOption || hasEnvModeOption || hasStartFromOriginOption;
         let workspaceContext: NewThreadWorkspaceOptions | null = null;
