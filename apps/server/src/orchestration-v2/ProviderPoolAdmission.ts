@@ -88,6 +88,10 @@ const BridgeDenialRejection = Schema.Struct({
       resetAt: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
       resetsAt: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
       note: Schema.optional(Schema.NullOr(Schema.String)),
+      serialQueue: Schema.optional(Schema.NullOr(Schema.Boolean)),
+      queuePosition: Schema.optional(Schema.NullOr(Schema.Number)),
+      queueDepth: Schema.optional(Schema.NullOr(Schema.Number)),
+      retryAfterMs: Schema.optional(Schema.NullOr(Schema.Number)),
     }),
   ),
 });
@@ -109,6 +113,16 @@ const decodeDenial = Schema.decodeUnknownOption(
     resumeAt: Schema.optional(Schema.NullOr(Schema.String)),
     contractVersion: Schema.optional(Schema.Number),
     classification: Schema.optional(BridgeDenialClassification),
+    queue: Schema.optional(
+      Schema.NullOr(
+        Schema.Struct({
+          bucket: Schema.optional(Schema.String),
+          position: Schema.optional(Schema.Number),
+          depth: Schema.optional(Schema.Number),
+          retryAfterMs: Schema.optional(Schema.Number),
+        }),
+      ),
+    ),
     rejected: Schema.optional(Schema.Array(BridgeDenialRejection)),
     rejectedAlternatives: Schema.optional(Schema.Array(BridgeDenialRejection)),
   }),
@@ -224,6 +238,11 @@ type DeniedAttemptLease = {
   readonly reason: string;
   readonly message: string;
   readonly resetAt: string | null;
+  readonly serialQueueWait?: {
+    readonly retryAfterMs: number;
+    readonly position?: number;
+    readonly depth?: number;
+  };
 };
 
 type AttemptLeaseAdmission =
@@ -523,6 +542,18 @@ const make = Effect.gen(function* () {
           typeof activeCount === "number" && typeof maxCount === "number"
             ? ` (${activeCount}/${maxCount})`
             : "";
+        const isSerialQueue =
+          concurrencyRejection.evidence?.serialQueue === true || denial?.queue != null;
+        const rawRetryAfter =
+          concurrencyRejection.evidence?.retryAfterMs ?? denial?.queue?.retryAfterMs;
+        const retryAfterMs =
+          typeof rawRetryAfter === "number" && Number.isFinite(rawRetryAfter)
+            ? Math.min(10_000, Math.max(500, Math.round(rawRetryAfter)))
+            : 2_000;
+        const position =
+          concurrencyRejection.evidence?.queuePosition ?? denial?.queue?.position ?? undefined;
+        const depth =
+          concurrencyRejection.evidence?.queueDepth ?? denial?.queue?.depth ?? undefined;
         return {
           kind: "denied",
           reason: "concurrency_saturated",
@@ -530,6 +561,15 @@ const make = Effect.gen(function* () {
             denial?.message ??
             `This account is temporarily at its concurrent turn limit${slots}. Retry in a moment.`,
           resetAt: null,
+          ...(isSerialQueue
+            ? {
+                serialQueueWait: {
+                  retryAfterMs,
+                  ...(typeof position === "number" ? { position } : {}),
+                  ...(typeof depth === "number" ? { depth } : {}),
+                },
+              }
+            : {}),
         };
       }
       // A pinned account the router has never heard of is a setup defect, not a
@@ -666,8 +706,20 @@ const make = Effect.gen(function* () {
     return { kind: "acquired", lease };
   });
 
+  const cancelQueuedWaiter = Effect.fnUntraced(function* (attemptId: string) {
+    const key = yield* readKey;
+    if (key === undefined) return;
+    yield* post(key, "release", { attemptId, outcome: "cancelled" }).pipe(
+      Effect.interruptible,
+      Effect.timeout("750 millis"),
+      Effect.ignore,
+    );
+  });
+
   // Status and acquire read the same bridge snapshot. Try a quick recovery,
   // then cross its 20s cache window before treating zero balance as final.
+  // Serial queues (such as single-slot local Metal Pi) poll their FIFO ticket
+  // until the slot opens or the attempt is cancelled/times out.
   const acquireWithBackoff = Effect.fnUntraced(function* (
     request: AcquireAttemptLease,
     stop: Deferred.Deferred<void>,
@@ -675,22 +727,47 @@ const make = Effect.gen(function* () {
     let admission = yield* acquire(request);
     let quotaRetries = 0;
     let slotRetries = 0;
+    let serialWaitedMs = 0;
+    let wasSerialQueued = false;
+    const maxSerialWaitMs = Math.min(
+      3_600_000,
+      Math.max(60_000, (request.ttlSeconds ?? 900) * 1_000),
+    );
     while (admission.kind === "denied") {
-      const delay =
-        admission.reason === "quota_exhausted"
-          ? [500, 20_000][quotaRetries++]
-          : admission.reason === "concurrency_saturated"
-            ? [2_000, 4_000, 8_000, 16_000, 30_000][slotRetries++]
-            : undefined;
-      if (delay === undefined) break;
+      let delay: number | undefined;
+      if (admission.reason === "quota_exhausted") {
+        delay = [500, 20_000][quotaRetries++];
+      } else if (
+        admission.reason === "concurrency_saturated" &&
+        admission.serialQueueWait !== undefined
+      ) {
+        wasSerialQueued = true;
+        const remaining = maxSerialWaitMs - serialWaitedMs;
+        if (remaining > 0) {
+          delay = Math.min(admission.serialQueueWait.retryAfterMs, remaining);
+          serialWaitedMs += delay;
+        }
+      } else if (admission.reason === "concurrency_saturated") {
+        delay = [2_000, 4_000, 8_000, 16_000, 30_000][slotRetries++];
+      }
+      if (delay === undefined) {
+        if (wasSerialQueued) yield* cancelQueuedWaiter(request.attemptId);
+        break;
+      }
       const stopped = yield* Deferred.await(stop).pipe(
         Effect.timeoutOption(delay),
         Effect.interruptible,
       );
-      if (Option.isSome(stopped)) break;
+      if (Option.isSome(stopped)) {
+        if (wasSerialQueued) yield* cancelQueuedWaiter(request.attemptId);
+        break;
+      }
       const next = yield* acquire(request);
       // A bridge outage must never bypass a confirmed refusal.
-      if (next.kind === "bypassed") break;
+      if (next.kind === "bypassed") {
+        if (wasSerialQueued) yield* cancelQueuedWaiter(request.attemptId);
+        break;
+      }
       admission = next;
     }
     return admission;
