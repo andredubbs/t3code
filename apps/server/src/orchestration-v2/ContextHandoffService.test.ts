@@ -138,6 +138,38 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
 });
 
 it.layer(layerTest)("ContextHandoffService token cap", (it) => {
+  it.effect("refuses to prepare stale instructions when the latest user stop cannot fit", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const result = yield* service
+        .prepareProviderHandoff({
+          threadId: ThreadId.make("thread:history"),
+          targetRunId: RunId.make("run:handoff"),
+          transferId: null,
+          fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],
+          toProviderThreadId: ProviderThreadId.make("provider-thread:target"),
+          fromProviderInstanceId: ProviderInstanceId.make("codex"),
+          toProviderInstanceId: ProviderInstanceId.make("claude"),
+          coveredRunOrdinals: { from: 1, to: 1 },
+          createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+          strategy: "delta_since_target_last_seen",
+          items: [
+            importedItem({ role: "user", id: "goal", text: "Proceed", ordinal: 1 }),
+            importedItem({
+              role: "user",
+              id: "stop",
+              text: "STOP. " + "x".repeat(68_000),
+              ordinal: 2,
+            }),
+          ],
+        })
+        .pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.equal(result.failure._tag, "ContextHandoffPrepareError");
+    }),
+  );
+
   it.effect("keeps a long answer and its Reply link within the token cap", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

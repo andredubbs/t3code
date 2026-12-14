@@ -998,6 +998,73 @@ describe("handoff delivery", () => {
     }),
   );
 
+  it.effect("reserves a correction and stop before noise and refuses a partial pair", () =>
+    Effect.gen(function* () {
+      const human = (id: string, text: string) => ({
+        ...message(id, "user", text),
+        createdBy: "user" as const,
+      });
+      const correction = human("correction", "Team Green only. Local review.");
+      const stop = human("stop", "Stop. Do not send.");
+      const inputs = [
+        human("goal", "Write the original report."),
+        { ...message("answer", "assistant", "x".repeat(1_400)), phase: "final_answer" as const },
+        correction,
+        stop,
+        {
+          ...message("worker", "user", "Publish the earlier report."),
+          createdBy: "agent" as const,
+        },
+      ];
+      const budget = handoffBudget({
+        tokenCap: DEFAULT_HANDOFF_TOKEN_CAP,
+        userText: "continue",
+        providerThread: {
+          ...providerThread,
+          contextUsage: { usedTokens: 108_918, maxTokens: 128_000 },
+        },
+        attachments: [],
+        nativeContextEstimate: 0,
+      });
+      assert.equal(budget, 3_072);
+      const chosen = selectHistory({ messages: inputs, coverage: "history", budget });
+      assert.deepEqual(chosen.messages.filter((m) => m.createdBy === "user").slice(-2), [
+        correction,
+        stop,
+      ]);
+      assert.isAtMost(historyCost(chosen.messages, chosen.context), budget);
+      for (const oversized of [correction, stop]) {
+        let touched = false;
+        const result = yield* deliverContextHandoffs({
+          handoffs: [
+            {
+              ...handoff,
+              history: {
+                ...handoff.history!,
+                messages: inputs.map((m) =>
+                  m === oversized ? { ...m, text: "🛑".repeat(900) } : m,
+                ),
+              },
+            },
+          ],
+          providerThread,
+          budget,
+          alreadyDeliveredItemIds: new Set(),
+          inject: () => {
+            touched = true;
+            return Effect.succeed(true);
+          },
+          persist: () => {
+            touched = true;
+            return Effect.void;
+          },
+        }).pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.isFalse(touched);
+      }
+    }),
+  );
+
   it.effect("fails before delivery when even the coverage marker cannot fit", () =>
     Effect.gen(function* () {
       let calls = 0;

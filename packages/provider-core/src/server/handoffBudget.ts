@@ -347,7 +347,15 @@ export function selectHistory(input: {
   // Older handoffs lack provenance, so keep their existing fallback below.
   const isHuman = (message: OrchestrationV2HistoricalMessage) =>
     isInstruction(message) && message.createdBy === "user";
-  tryAdd(messages.findLastIndex(isHuman));
+  // A brief stop or "go ahead" can depend on the preceding correction. Reserve
+  // this pair before older goals, answers, worker prompts or tool output. Both
+  // selection passes must explicitly refuse a transfer if the pair cannot fit.
+  const latest = messages.findLastIndex(isHuman);
+  const previous = messages.findLastIndex((message, index) => index < latest && isHuman(message));
+  tryAdd(latest);
+  tryAdd(previous);
+  const missingRecentHumanInput =
+    (latest >= 0 && !selected.has(latest)) || (previous >= 0 && !selected.has(previous));
   tryAdd(messages.findIndex(isHuman));
   tryAdd(messages.findLastIndex((message) => message.phase === "final_answer"));
   tryAdd(messages.findLastIndex(isInstruction));
@@ -364,14 +372,15 @@ export function selectHistory(input: {
     if (messages[index]!.phase === "final_answer") tryAdd(index);
   }
   for (let index = messages.length - 1; index >= 0; index--) {
-  if (isTurn(messages[index]!)) tryAdd(index);
-}
+    if (isTurn(messages[index]!)) tryAdd(index);
+  }
   for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
   const omittedItemIds = messages
     .filter((_, index) => !selected.has(index))
     .map((message) => message.itemId);
   const omittedItems = maxOmitted - selected.size;
   return {
+    missingRecentHumanInput,
     messages: messages.filter((_, index) => selected.has(index)),
     omittedItemIds,
     context: contextFor(selected.size, omittedItems, [...priorOmittedIds, ...omittedItemIds]),

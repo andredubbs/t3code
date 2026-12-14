@@ -550,6 +550,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           budget: historyBudget,
         });
         observe?.("handoff", input.items, selected.messages);
+        if (selected.missingRecentHumanInput) {
+          return yield* new ContextHandoffPrepareError({
+            threadId: input.threadId,
+            targetRunId: input.targetRunId,
+            fromProviderThreadIds: [],
+            toProviderThreadId: input.toProviderThreadId,
+            cause: new Error("Recent user instructions exceed the handoff budget."),
+          });
+        }
         return {
           id: handoffId,
           transferId: null,
@@ -623,6 +632,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           budget: historyBudget,
         });
         observe?.("handoff", input.deltaItems, selected.messages);
+        if (selected.missingRecentHumanInput) {
+          return yield* new ContextHandoffPrepareError({
+            threadId: input.targetThreadId,
+            targetRunId: input.targetRunId,
+            fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
+            toProviderThreadId: input.toProviderThreadId,
+            cause: new Error("Recent user instructions exceed the handoff budget."),
+          });
+        }
         return {
           id: handoffId,
           transferId: input.transferId,
@@ -718,6 +736,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         budget: historyBudget,
       });
       observe?.("handoff", input.items, selected.messages);
+      if (selected.missingRecentHumanInput) {
+        return yield* new ContextHandoffPrepareError({
+          threadId: input.threadId,
+          targetRunId: input.targetRunId,
+          fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
+          toProviderThreadId: input.toProviderThreadId,
+          cause: new Error("Recent user instructions exceed the handoff budget."),
+        });
+      }
       return {
         id: handoffId,
         transferId: input.transferId,
