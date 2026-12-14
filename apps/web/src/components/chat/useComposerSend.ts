@@ -1,3 +1,4 @@
+import { markDraftLaunch } from "../../observability/launchFrames";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -488,6 +489,7 @@ export function useComposerSend(input: ComposerSendInput) {
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
     },
   ) => {
+    const sendStartedAt = performance.now();
     e?.preventDefault();
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
@@ -1580,6 +1582,9 @@ export function useComposerSend(input: ComposerSendInput) {
       optimisticBlobPreviews.track(optimisticMessage);
     } else {
       optimisticBlobPreviews.release(optimisticMessage);
+    }
+    if (isLocalDraftThread && submissionIntent === "foreground") {
+      markDraftLaunch(messageIdForSend, sendStartedAt);
     }
     setOptimisticUserMessages((existing) => [...existing, optimisticMessage]);
     setThreadError(threadIdForSend, null);

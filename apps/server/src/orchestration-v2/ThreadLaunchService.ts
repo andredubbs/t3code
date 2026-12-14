@@ -1612,6 +1612,7 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const launchStarted = yield* Clock.currentTimeNanos;
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1844,6 +1845,15 @@ const make = Effect.gen(function* () {
         }
       }
 
+        // Measure the durable boundary separately from setup, projection reads and delivery.
+        // A replay confirms a previous write and must not count as another fast acceptance.
+        if (runId !== null && !messageWasAlreadyAccepted) {
+          const elapsed = (yield* Clock.currentTimeNanos) - launchStarted;
+          yield* Effect.annotateCurrentSpan({
+            "launch.accept_ms": Number(elapsed) / 1_000_000,
+            "launch.workspace": workspaceStrategy.type,
+          });
+        }
       // Fork preparation before the full projection read; it is only part of the reply.
       // An empty launch has no run to resume: its retry prepares the worktree again
       // while the thread has none, as an interrupted or cancelled setup leaves it.

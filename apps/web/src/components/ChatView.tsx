@@ -333,6 +333,7 @@ import {
   serverEnvironment,
 } from "../state/server";
 import { holdBrowserTraceUploads } from "../state/browserTraceUpload";
+import { observeLaunchFrames, observeStreamFrame } from "../observability/launchFrames";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
 import { environmentThreadDetails, threadEnvironment } from "../state/threads";
@@ -1978,6 +1979,19 @@ export default function ChatView(props: ChatViewProps) {
   const timelineMessages = timelineEntries.flatMap((entry) =>
     entry.kind === "message" ? [entry.message] : [],
   );
+  const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
+  const lastVisibleMessage = timelineMessages.at(-1);
+  const localStream =
+    lastVisibleMessage?.role === "assistant" &&
+    lastVisibleMessage.streaming &&
+    environmentId === hostEnvironmentId
+      ? lastVisibleMessage
+      : undefined;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure committed foreground updates before the next frame.
+  useLayoutEffect(() => {
+    observeLaunchFrames(optimisticUserMessages, serverAcknowledgedUserMessageIds);
+    observeStreamFrame(localStream?.id ?? "", localStream?.updatedAt ?? "");
+  }, [optimisticUserMessages, serverAcknowledgedUserMessageIds, localStream]);
   const displayedTimelineKey = activeThreadKey ?? routeThreadKey;
   const displayedThreadRef = parseScopedThreadKey(displayedTimelineKey);
   const {
@@ -2070,7 +2084,6 @@ export default function ChatView(props: ChatViewProps) {
   const openInEnvironmentId = activeThread?.environmentId ?? environmentId;
   const availableEditors =
     environmentById.get(openInEnvironmentId)?.serverConfig?.availableEditors ?? [];
-  const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
   const remoteOpenState = useRemoteOpenState(openInEnvironmentId);
   const showOpenInPicker = shouldShowOpenInPicker({
     activeProjectName: activeProject?.title,
