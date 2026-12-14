@@ -13972,8 +13972,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT 1 FROM orchestration_v2_projection_messages human
                   WHERE human.thread_id = t.thread_id AND human.role = 'user'
                     AND json_extract(human.payload_json, '$.scheduledTaskId') IS NULL
-                    AND (json_extract(human.payload_json, '$.createdBy') = 'user'
-                         OR human.updated_at >= r.requested_at)
+                    AND (human.updated_at >= r.requested_at
+                         OR (r.ordinal = 1 AND json_extract(human.payload_json, '$.createdBy') = 'user'))
                 )
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_runs queued

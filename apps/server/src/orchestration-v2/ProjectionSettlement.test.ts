@@ -863,7 +863,7 @@ it.effect("only unattended timer receipts take the immediate settlement path", (
             id: MessageId.make(
               key === "timer" ? `scheduled-task-message:${runId}:scheduled` : `${key}:${runId}`,
             ),
-            createdBy: key === "human" ? "user" : "agent",
+            createdBy: key === "human" || key === "history" ? "user" : "agent",
             creationSource: key === "human" ? "web" : "mcp",
             ...(key === "timer" && name !== "manual"
               ? { scheduledTaskId: ScheduledTaskId.make("test") }
@@ -876,12 +876,13 @@ it.effect("only unattended timer receipts take the immediate settlement path", (
             attachments: [],
             streaming: false,
             createdAt: key === "progress" ? DateTime.subtract(old, { seconds: 1 }) : old,
-            updatedAt: old,
+            updatedAt: key === "history" ? DateTime.subtract(old, { days: 1 }) : old,
           },
         });
       });
       yield* send("timer", "user", "Check status");
       if (name === "human") yield* send("human", "user", "Wait");
+      if (name === "reopened") yield* send("history", "user", "Earlier request");
       if (name === "progress") yield* send("progress", "assistant", "Checking now.");
       if (text) yield* send("final", "assistant", text);
       if (name === "queued") yield* createRun(id, "queued", 2);
