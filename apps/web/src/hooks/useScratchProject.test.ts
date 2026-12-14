@@ -8,10 +8,14 @@ const local = "local" as EnvironmentId;
 const remote = "remote" as EnvironmentId;
 const other = "other" as EnvironmentId;
 
-function scratchEnvironment(environmentId: EnvironmentId, scratchWorkspaceRoot: string | null) {
+function scratchEnvironment(
+  environmentId: EnvironmentId,
+  scratchWorkspaceRoot: string | null,
+  phase = "connected",
+) {
   return {
     environmentId,
-    connection: { phase: "connected" },
+    connection: { phase },
     serverConfig: { scratchWorkspaceRoot },
   } as never;
 }
@@ -28,7 +32,8 @@ function actions(
   ];
   return createScratchProjectActions({
     environments: () => environments,
-    primaryEnvironmentId: () => primary,
+    desktop: false,
+    localEnvironmentId: () => primary,
     registry: AtomRegistry.make(),
     handleNewThread: async () => null,
   });
@@ -38,5 +43,30 @@ describe("scratchEnvironmentId", () => {
   it("prefers the primary environment over the one on screen", () => {
     expect(actions(local, "/local/scratch").scratchEnvironmentId(remote)).toBe(local);
     expect(actions(local, "/local/scratch").scratchEnvironmentId(null)).toBe(local);
+  });
+
+  it("keeps desktop drafts local through discovery, disconnect and recovery", () => {
+    let host: EnvironmentId | null = null;
+    const environments = [scratchEnvironment(remote, "/remote/scratch")];
+    const { scratchEnvironmentId } = createScratchProjectActions({
+      environments: () => environments,
+      desktop: true,
+      localEnvironmentId: () => host,
+      registry: AtomRegistry.make(),
+      handleNewThread: async () => null,
+    });
+    expect(scratchEnvironmentId(null)).toBeNull();
+    expect(scratchEnvironmentId(remote)).toBeNull();
+    host = local;
+    environments.push(scratchEnvironment(local, "/local/scratch", "connecting"));
+    expect(scratchEnvironmentId(null)).toBe(local);
+    expect(scratchEnvironmentId(remote)).toBe(local);
+    environments[1] = scratchEnvironment(local, "/local/scratch");
+    expect(scratchEnvironmentId(remote)).toBe(local);
+  });
+
+  it("preserves remote-only browser sessions", () => {
+    expect(actions(null, null).scratchEnvironmentId(remote)).toBe(remote);
+    expect(actions(null, null, null).scratchEnvironmentId(null)).toBe(other);
   });
 });
