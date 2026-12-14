@@ -1,3 +1,4 @@
+import { isQuietScheduledRun } from "./scheduledSidebar.ts";
 import { mSource, msg, select, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -1255,7 +1256,7 @@ export function createEnvironmentThreadShellAtoms(input: {
   );
 
   const quietThreadShellsAtom = quietRows(
-    visibleThreadShellsAtom,
+    Atom.make((get) => get(visibleThreadShellsAtom).filter((shell) => !isQuietScheduledRun(shell))),
     shellKey,
     sameQuietThreadShell,
   ).pipe(Atom.withLabel("environment-quiet-thread-shell-list"));
