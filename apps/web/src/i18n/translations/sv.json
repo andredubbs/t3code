@@ -10108,7 +10108,6 @@
   "cbf6a6bbc17e75e1": "Visa ett popup-meddelande när en annan tråd blir klar, misslyckas eller behöver indata eller godkännande medan appen har fokus.",
   "83ca942c7163904f": "Slå ihop matchande repon från olika miljöer.",
   "609da998ca13521e": "Ordningen på projekt i sidofältets projektväljare och kommandopaletten.",
-  "b4c541137a76b351": "Fäll in arbetande och övervakande trådar i avsnittet Arbetar. De återvänder överst i inkorgen när de behöver dig. Det enkla sidofältet i Labs har inget avsnitt Arbetar.",
   "e815f49e5abedcfd": "Fråga innan en tråd lossas från avsnittet för fästa trådar.",
   "41210f99adeeba78": "Kräv ett andra klick på arkiveringsåtgärden innan en tråd arkiveras.",
   "84f3d2cefc8d2a74": "Fråga innan en tråd och dess chatthistorik tas bort.",
@@ -12733,5 +12732,10 @@
   "bb1270b2126e33f3": ["På ", ["count"], " miljöer"],
   "7411bdeb7cecff5d": ["Logga ut alla andra klienter på ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Logga ut alla andra klienter på ", ["count"], " miljöer?"],
-  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."]
+  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."],
+  "219407d1e778c4e0": "Längst väntetid först",
+  "4c3315b5d575946b": "Återställ inkorgens standardordning",
+  "174b12cbc39a09ab": "Fäll in arbetande och övervakande trådar i avsnittet Arbetar. De återvänder till inkorgen när de behöver dig. Det enkla sidofältet i Labs har inget avsnitt Arbetar.",
+  "8331fdc3e657285f": "Visa trådarna som väntat längst överst i inkorgen. Kräver avsnittet Arbetar.",
+  "840bcdce60d5c9df": "sortera omvänd inkorg ordning sidofält nyaste äldsta väntande trådar"
 }

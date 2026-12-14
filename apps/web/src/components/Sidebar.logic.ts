@@ -529,10 +529,13 @@ function orderKeysWithin(
   keysById: ReadonlyMap<string, string | null | undefined>,
   count: number,
   section: SidebarDropTarget["section"],
+  inboxOldestFirst = false,
 ): string[] | null {
   const keyOf = (id: string | null) => (id === null ? null : (keysById.get(id) ?? undefined));
-  const before = keyOf(bounds.before);
-  const after = keyOf(bounds.after);
+  // Stored keys always run newest first. Translate visual neighbors and group order together.
+  const reversed = section === "active" && inboxOldestFirst;
+  const before = keyOf(reversed ? bounds.after : bounds.before);
+  const after = keyOf(reversed ? bounds.before : bounds.after);
   if (before === undefined || after === undefined) return null;
   const taken = new Set(keysById.values());
   // Leave space above the first Active row for future returns.
@@ -547,7 +550,7 @@ function orderKeysWithin(
     keys.push(key);
     lower = key;
   }
-  return keys;
+  return reversed ? keys.reverse() : keys;
 }
 
 /**
@@ -555,6 +558,7 @@ function orderKeysWithin(
  * place in the section, in order. They take new keys in a row, so the group stays one block.
  */
 export function planSidebarGroupMove(input: {
+  readonly inboxOldestFirst?: boolean;
   readonly members: readonly string[];
   readonly target: Pick<SidebarDropTarget, "section" | "bounds">;
   readonly keysById: ReadonlyMap<string, string | null | undefined>;
@@ -562,11 +566,18 @@ export function planSidebarGroupMove(input: {
 }): ReadonlyArray<{ readonly id: string; readonly orderKey: string }> | null {
   const { members, target } = input;
   if (!target.bounds || members.some((key) => !input.reorderableKeys.has(key))) return null;
-  const keys = orderKeysWithin(target.bounds, input.keysById, members.length, target.section);
+  const keys = orderKeysWithin(
+    target.bounds,
+    input.keysById,
+    members.length,
+    target.section,
+    input.inboxOldestFirst,
+  );
   return keys && keys.map((orderKey, index) => ({ id: members[index]!, orderKey }));
 }
 
 export function planSidebarThreadDrop(input: {
+  readonly inboxOldestFirst?: boolean;
   readonly activeKey: string;
   readonly activeSection: SidebarSection;
   readonly activePinned?: boolean;
@@ -664,6 +675,7 @@ export function planSidebarThreadDrop(input: {
               placed,
               run.length,
               target.section,
+              input.inboxOldestFirst,
             );
       if (keys) {
         const moved = run.map((id, index) => ({ id, orderKey: keys[index]! }));
@@ -714,7 +726,10 @@ export function planSidebarThreadDrop(input: {
       ) {
         return { kind: "none" };
       }
-      const assignments = arrange(order, activeKeysById);
+      const assignments = arrange(
+        input.inboxOldestFirst ? [...order].reverse() : order,
+        activeKeysById,
+      );
       if (assignments === null) return { kind: "none" };
       return {
         kind: "move-active",

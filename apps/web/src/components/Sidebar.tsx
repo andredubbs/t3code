@@ -152,6 +152,7 @@ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+import { useInboxOldestFirst } from "../hooks/useInboxOldestFirst";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
   useEnvironmentIdentities,
@@ -447,6 +448,7 @@ interface SidebarThreadPartitionInput {
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly workingShelfEnabled: boolean;
+  readonly inboxOldestFirst: boolean;
   /** Boring mode: folders list active threads by the user's latest message. */
   readonly sortActiveBySend: boolean;
   // Snooze wakes and the Working shelf's exit grace depend on the clock, so the
@@ -563,6 +565,8 @@ function useSidebarThreads(input: {
   // Folders already separate the work, so boring mode has no Working shelf.
   const workingShelfEnabled =
     useClientSettings((s) => s.sidebarWorkingShelfEnabled) && folderGroups === null;
+  const [oldestFirst] = useInboxOldestFirst();
+  const inboxOldestFirst = workingShelfEnabled && oldestFirst;
   const inboxReturnsVersion = useSyncExternalStore(
     inboxReturns.subscribe,
     inboxReturns.getSnapshot,
@@ -608,6 +612,7 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
     optimisticDrop,
     workingShelfEnabled,
+    inboxOldestFirst,
     sortActiveBySend: folderGroups !== null,
     clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
@@ -696,6 +701,7 @@ function useSidebarThreads(input: {
   return {
     ...partition,
     workingShelfEnabled,
+    inboxOldestFirst,
     threads,
     searchableThreads:
       optimisticDrop === null
@@ -766,6 +772,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     scopedProjectKeys,
     delegatedUnderParent,
     workingShelfEnabled,
+    inboxOldestFirst: input.inboxOldestFirst,
     sortActiveBySend,
     isWorking: inboxObservation.isWorking,
     inboxReturnAt: inboxObservation.returnedAt,
@@ -1511,6 +1518,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     sectionByThreadKey,
     pinnedKeys,
     activeKeys,
+    inboxOldestFirst,
   } = useSidebarThreads({
     projectScopeKey,
     scopedProjectKeys,
@@ -2693,6 +2701,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const members = outline.members.filter((member) => !pinned || member.pinnedAt != null);
       const assignments = planSidebarGroupMove({
         members: members.map(threadShellKey),
+        inboxOldestFirst,
         target,
         keysById: pinned ? pinnedKeysById : activeKeysById,
         reorderableKeys,
@@ -2732,6 +2741,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       pinnedKeysById,
       reorderableKeys,
       activeOrder: activeKeys,
+      inboxOldestFirst,
       activeKeysById,
     });
     // A pin with no key goes to the top of Pinned, and the thread's group would go with it.

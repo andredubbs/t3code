@@ -540,6 +540,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "inbox-oldest-first",
+    title: msg("Oldest waiting first"),
+    to: "/settings/general",
+    searchTerms: [msg("sort reverse inbox order sidebar newest oldest waiting threads")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

@@ -56,6 +56,7 @@ import {
 } from "../../components/desktopUpdate.logic";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { useInboxOldestFirst } from "../../hooks/useInboxOldestFirst";
 import { isElectron } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
@@ -468,6 +469,7 @@ function AboutVersionSection() {
 export function useSettingsRestore(onRestored?: () => void) {
   const messages = useMessages();
   const gt = useGT();
+  const [inboxOldestFirst, setInboxOldestFirst] = useInboxOldestFirst();
   const [hiddenNavigationEntries, setHiddenNavigationEntries] = useHiddenNavigationEntries();
   const [resizeImageAttachments, setResizeImageAttachments] = useResizeImageAttachments();
   const {
@@ -541,6 +543,7 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.sidebarProjectSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder
       ? [gt`Project order`]
       : []),
+    ...(!inboxOldestFirst ? [gt`Oldest waiting first`] : []),
     ...(settings.sidebarWorkingShelfEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
       ? [gt`Working section`]
       : []),
@@ -810,6 +813,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       pullRequestLinksOpenInApp: DEFAULT_UNIFIED_SETTINGS.pullRequestLinksOpenInApp,
       enableAgentBrowserAccess: DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess,
     });
+    setInboxOldestFirst(true);
     setHiddenNavigationEntries([]);
     setResizeImageAttachments(DEFAULT_RESIZE_IMAGE_ATTACHMENTS);
     onRestored?.();
@@ -875,6 +879,7 @@ function AutoSettleDaysInput({
 }
 
 export function GeneralSettingsPanel() {
+  const [inboxOldestFirst, setInboxOldestFirst] = useInboxOldestFirst();
   const gt = useGT();
   const m = useMessages();
   const setting = useSearchableSetting();
@@ -1028,8 +1033,8 @@ export function GeneralSettingsPanel() {
           {...setting("working-shelf")}
           description={
             <T>
-              Fold working and monitoring threads into a Working section. They return to the top of
-              the inbox when they need you. The boring sidebar in Labs has no Working section.
+              Fold working and monitoring threads into a Working section. They return to the inbox
+              when they need you. The boring sidebar in Labs has no Working section.
             </T>
           }
           resetAction={
@@ -1052,6 +1057,31 @@ export function GeneralSettingsPanel() {
                 updateSettings({ sidebarWorkingShelfEnabled: Boolean(checked) })
               }
               aria-label={gt`Working section`}
+            />
+          }
+        />
+        <SettingsRow
+          {...setting("inbox-oldest-first")}
+          description={
+            <T>
+              Show threads that have waited longest at the top of the inbox. Requires the Working
+              section.
+            </T>
+          }
+          resetAction={
+            inboxOldestFirst ? null : (
+              <SettingResetButton
+                ariaLabel={gt`Reset inbox order to default`}
+                onClick={() => setInboxOldestFirst(true)}
+              />
+            )
+          }
+          control={
+            <Switch
+              checked={inboxOldestFirst}
+              disabled={!settings.sidebarWorkingShelfEnabled || settings.boringSidebarEnabled}
+              onCheckedChange={(checked) => setInboxOldestFirst(Boolean(checked))}
+              aria-label={gt`Oldest waiting first`}
             />
           }
         />

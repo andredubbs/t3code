@@ -1,4 +1,5 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { previewThreads } from "../threadRowPreviewThreads.ts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -42,4 +43,49 @@ describe("partitionThreadList", () => {
       "late",
     ]);
   });
+});
+
+const NOW = "2026-06-02T00:00:00.000Z";
+const [pinned, active, working, settledOpen, settledOther] = previewThreads({
+  environmentId: EnvironmentId.make("environment-1"),
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  now: Date.parse(NOW),
+  random: null,
+}).map((sample) => ({ ...sample.thread, pinnedAt: null, settledOverride: null }));
+
+it("orders the inbox by time waiting, keeping other shelves and the original preference intact", () => {
+  const returned = {
+    ...active!,
+    createdAt: "2025-01-01T00:00:00.000Z",
+    latestRun: null,
+    unsettledAt: null,
+  };
+  const waiting = {
+    ...settledOther!,
+    createdAt: "2026-06-01T01:00:00.000Z",
+    latestRun: null,
+    unsettledAt: null,
+  };
+  const list = (inboxOldestFirst: boolean) =>
+    partitionThreadList({
+      threads: [
+        returned,
+        waiting,
+        working!,
+        { ...pinned!, pinnedAt: NOW },
+        { ...settledOpen!, settledOverride: "settled" as const },
+      ],
+      now: NOW,
+      workingShelfEnabled: true,
+      inboxOldestFirst,
+      isWorking: (thread) => thread.id === working!.id,
+      inboxReturnAt: (thread) => (thread.id === returned.id ? Date.parse(NOW) : undefined),
+    });
+  const oldest = list(true);
+  const newest = list(false);
+  expect(oldest.activeThreads).toEqual([waiting, returned]);
+  expect(newest.activeThreads).toEqual([returned, waiting]);
+  expect(oldest.pinnedThreads).toEqual(newest.pinnedThreads);
+  expect(oldest.workingThreads).toEqual(newest.workingThreads);
+  expect(oldest.settledThreads).toEqual(newest.settledThreads);
 });

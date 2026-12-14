@@ -256,7 +256,8 @@ describe("resolveThreadStatusPill", () => {
     const stalled = {
       ...baseThread,
       runtime: {
-        status: "running" as const,
+        ...baseThread.runtime,
+        updatedAt: "2026-12-06T19:40:00.000Z",
         activeRunId: RunId.make("run:stalled"),
         activeRunStatus: "running" as const,
         providerInstanceId: ProviderInstanceId.make("codex-gmail"),
@@ -600,6 +601,45 @@ describe("Working shelf (beta)", () => {
       ]);
       expect(sorted.map((entry) => entry.id)).toEqual(["old-finished-now", "reopened", "new"]);
     });
+  });
+
+  it("keeps the drop position after reloading an oldest-first inbox", () => {
+    const keys = new Map([
+      ["a", "t"],
+      ["b", "m"],
+      ["c", "d"],
+    ]);
+    const target = { section: "active" as const, pinnedOrder: [], activeOrder: ["b", "a", "c"] };
+    const plan = planSidebarThreadDrop({
+      activeKey: "a",
+      activeSection: "active",
+      inboxOldestFirst: true,
+      target,
+      pinnedOrder: [],
+      activeOrder: ["a", "b", "c"],
+      pinnedKeysById: new Map(),
+      activeKeysById: keys,
+      reorderableKeys: new Set(keys.keys()),
+    });
+    if (plan.kind !== "move-active") throw new Error("Expected a move");
+    expect(plan.order).toEqual(target.activeOrder);
+    for (const { id, orderKey } of plan.assignments) keys.set(id, orderKey);
+    expect([...keys.keys()].sort((a, b) => keys.get(b)!.localeCompare(keys.get(a)!))).toEqual(
+      target.activeOrder,
+    );
+
+    const moved = planSidebarGroupMove({
+      inboxOldestFirst: true,
+      members: ["first", "second"],
+      target: { section: "active", bounds: { before: "b", after: "a" } },
+      keysById: keys,
+      reorderableKeys: new Set(["first", "second"]),
+    })!;
+    expect(
+      keys.get("b")! > moved[0]!.orderKey &&
+        moved[0]!.orderKey > moved[1]!.orderKey &&
+        moved[1]!.orderKey > keys.get("a")!,
+    ).toBe(true);
   });
 
   describe("dragging", () => {
