@@ -31,9 +31,11 @@ import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
+import { providerPressure } from "./ProviderPressure.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -281,12 +283,14 @@ export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(
 const isEffectOutboxError = Schema.is(EffectOutboxError);
 
 export interface ClaimOptions {
-  readonly lane?: EffectLane;
+  readonly lane?: EffectLane | "foreground";
+  readonly paceBackgroundStarts?: boolean;
+  readonly excludeRestartContinuations?: boolean;
   readonly delegateFilter?: "foreground" | readonly [string, string | null][] | undefined;
 }
 
 export interface EffectOutboxV2Shape {
-  readonly awaitAvailable: (lane: EffectLane) => Effect.Effect<void>;
+  readonly awaitAvailable: (lane: EffectLane | "foreground") => Effect.Effect<void>;
   /** Wakes up to `count` idle workers in each given lane (every lane by default). */
   readonly notifyAvailable: (
     lanes?: ReadonlyArray<EffectLane>,
@@ -338,10 +342,7 @@ export interface EffectOutboxV2Shape {
     EffectOutboxError
   >;
   readonly claimNext: (
-    input: ClaimOptions & {
-      readonly workerId: string;
-      readonly excludeRestartContinuations?: boolean;
-    },
+    input: ClaimOptions & { readonly workerId: string },
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly nextClaimableAt: (
     input?: ClaimOptions,
@@ -412,10 +413,18 @@ const rowToEffect = (row: EffectRow) =>
     })),
   );
 
+export class BackgroundStartPressure extends Context.Reference<typeof providerPressure>(
+  "t3/orchestration-v2/EffectOutbox/BackgroundStartPressure",
+  { defaultValue: () => providerPressure },
+) {}
+
 export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = Layer.effect(
   EffectOutboxV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const pressure = yield* BackgroundStartPressure;
+    const pacingClaims = yield* Semaphore.make(1);
+    const foregroundAvailable = yield* Queue.dropping<void>(1);
     const available = {
       control: yield* Queue.dropping<void>(64),
       turns: yield* Queue.dropping<void>(64),
@@ -442,7 +451,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       );
       return Effect.forEach(lanes, (lane) => Queue.offerAll(available[lane], tokens), {
         discard: true,
-      });
+      }).pipe(
+        Effect.andThen(lanes.includes("turns") && tokens.length > 0
+          ? Queue.offer(foregroundAvailable, undefined)
+          : Effect.void),
+        Effect.asVoid,
+      );
     };
     // Claims are atomic, but a continuation worker finishes as soon as it dispatches
     // the run. Count both leases and the work they started, not just worker slots.
@@ -466,11 +480,39 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
            AND json_extract(payload_json, '$.delegatedTaskId') IS NULL)
       ) < 4
     )`;
+    const controls = sql`candidate.effect_type IN (
+  'provider-turn.interrupt', 'provider-turn.steer', 'runtime-request.respond'
+)`;
+    const startPredicates = (returning = false) => {
+      // SQLite RETURNING uses the table name. Candidate selection uses its query alias.
+      const effectType = returning
+        ? sql`orchestration_v2_effect_outbox.effect_type`
+        : sql`candidate.effect_type`;
+      const payload = returning
+        ? sql`orchestration_v2_effect_outbox.payload_json`
+        : sql`candidate.payload_json`;
+      const isStart = sql`${effectType} IN ('provider-turn.start', 'provider-turn.restart')`;
+      // Indexed lookups by run and message ID keep this off the healthy general claim path.
+      // Unknown old rows and automatic continuations cannot use the held foreground slot.
+      const foreground = sql`(${isStart} AND EXISTS (
+    SELECT 1
+    FROM orchestration_v2_projection_runs AS run
+    INNER JOIN orchestration_v2_projection_messages AS message
+      ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+    WHERE run.run_id = json_extract(${payload}, '$.runId')
+      AND json_extract(run.payload_json, '$.restartContinuationOfRunId') IS NULL
+      AND json_extract(message.payload_json, '$.createdBy') = 'user'
+      AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+  ))`;
+      return { foreground, background: sql`(${isStart} AND NOT ${foreground})` };
+    };
+    const { foreground: foregroundStart, background: backgroundStart } = startPredicates();
+    const startWasPaced = startPredicates(true).background;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
       availableBefore?: string,
       excludeRestartContinuations = false,
-      lane?: EffectLane,
+      lane?: ClaimOptions["lane"],
       delegateFilter?: ClaimOptions["delegateFilter"],
     ) =>
       sql`
@@ -514,7 +556,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND ${
           lane === undefined
             ? sql`1 = 1`
-            : lane === "housekeeping"
+            : lane === "foreground" ? foregroundStart : lane === "housekeeping"
               ? // Also claims types this build does not know (after a downgrade) so they fail as unreadable.
                 sql`candidate.effect_type NOT IN ${sql.in(
                   EFFECT_LANES.filter((other) => other !== lane).flatMap(
@@ -564,6 +606,24 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND NOT (
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
+            )
+            -- A provider may publish the started turn before its start request answers.
+            -- Stop can target that exact turn while startup still owns its outbox row.
+            AND NOT (
+              candidate.effect_type = 'provider-turn.interrupt'
+              AND active.status = 'running'
+              AND active.effect_type IN ('provider-turn.start', 'provider-turn.restart')
+              AND EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_provider_turns AS turn
+                INNER JOIN orchestration_v2_projection_run_attempts AS attempt
+                  ON attempt.attempt_id = turn.run_attempt_id
+                INNER JOIN orchestration_v2_projection_runs AS run ON run.run_id = attempt.run_id
+                WHERE turn.provider_turn_id = json_extract(candidate.payload_json, '$.providerTurnId')
+                  AND turn.provider_thread_id = json_extract(candidate.payload_json, '$.providerThreadId')
+                  AND run.run_id = json_extract(active.payload_json, '$.runId')
+                  AND attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+              )
             )
         )
       `;
@@ -696,7 +756,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       notifyAvailable,
-      awaitAvailable: (lane) => Queue.take(available[lane]),
+      awaitAvailable: (lane) => Queue.take(lane === "foreground" ? foregroundAvailable : available[lane]),
       listByCommandId: (commandId) =>
         sql<EffectRow>`
           SELECT *
@@ -851,16 +911,44 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       ),
       // The worker polls for the next effect even when there is no work to claim.
       claimNext: Effect.fnUntraced(
-        function* ({ workerId, lane, excludeRestartContinuations = false, delegateFilter }) {
-          const now = yield* DateTime.now;
-          const nowIso = DateTime.formatIso(now);
-          const eligible = sql`
-            FROM orchestration_v2_effect_outbox AS candidate
-            WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
-              AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
-          `;
-          const first = sql`ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
-          const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
+        function* ({
+          workerId,
+          excludeRestartContinuations = false,
+          delegateFilter,
+          lane,
+          paceBackgroundStarts,
+        }) {
+          const pacing = (lane === undefined || lane === "turns") && paceBackgroundStarts === true && pressure.busy();
+          const claim = Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const nowIso = DateTime.formatIso(now);
+            const eligible = claimableCandidatePredicate(
+              nowIso,
+              excludeRestartContinuations,
+              lane,
+              delegateFilter,
+            );
+            if (lane === "foreground" || lane === "control") {
+              // An idle specialty worker has nothing to write. In particular, do not
+              // ask for a SQLite write lock on each unrelated wakeup.
+              const available = yield* sql`
+                SELECT 1
+                FROM orchestration_v2_effect_outbox AS candidate
+                WHERE ${eligible}
+                LIMIT 1
+              `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+              if (available.length === 0) return undefined;
+            }
+            const order =
+              lane === "control"
+                ? sql`CASE WHEN candidate.effect_type = 'provider-turn.interrupt' THEN 0 ELSE 1 END,`
+                : pacing
+                  ? sql`CASE
+              WHEN candidate.available_at <= ${DateTime.formatIso(DateTime.subtract(now, { seconds: 15 }))} THEN 0
+              WHEN ${controls} OR ${foregroundStart} THEN 1
+              ELSE 2 END,`
+                  : sql``;
+            const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
           const deletedThreadCleanup = sql`
             candidate.effect_type IN (
               'scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup',
@@ -873,8 +961,15 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 AND purge.effect_type = 'thread-content.purge'
             )
           `;
-          // Idle claims return empty; tracing their full SQL on every poll overwhelms useful traces.
-          const claimStatement = sql<EffectRow>`
+            const candidates = sql`
+              FROM orchestration_v2_effect_outbox AS candidate
+              WHERE ${eligible}
+              AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
+              AND ${pacing && pressure.backgroundStartWait() > 0 ? sql`NOT ${backgroundStart}` : sql`1 = 1`}
+            `;
+            const first = sql`ORDER BY ${order} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
+
+            const rows = yield* sql<EffectRow & { readonly paced?: number }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'running',
@@ -889,23 +984,26 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 demoteDeletedThreadCleanup
                   ? sql`
                       SELECT COALESCE((
-                        SELECT candidate.effect_id ${eligible}
+                        SELECT candidate.effect_id ${candidates}
                           AND oldest.cleanup AND NOT (${deletedThreadCleanup})
                         ${first}
                       ), oldest.effect_id)
                       FROM (
                         SELECT candidate.effect_id, (${deletedThreadCleanup}) AS cleanup
-                        ${eligible} ${first}
+                        ${candidates} ${first}
                       ) AS oldest
                     `
-                  : sql`SELECT candidate.effect_id ${eligible} ${first}`
+                  : sql`SELECT candidate.effect_id ${candidates} ${first}`
               }
             )
-            RETURNING *
-          `;
-          while (true) {
-            const rows = yield* claimStatement.pipe(Effect.withTracerEnabled(false));
+          RETURNING *${pacing ? sql`, ${startWasPaced} AS paced` : sql``}
+        `.pipe(Effect.withTracerEnabled(false));
             const row = rows[0];
+            if (row?.paced === 1) pressure.admitBackgroundStart();
+            return row;
+          });
+          while (true) {
+            const row = yield* pacing ? pacingClaims.withPermits(1)(claim) : claim;
             if (row === undefined) return Option.none();
             const decoded = yield* Effect.result(rowToEffect(row));
             if (Result.isSuccess(decoded)) {
@@ -930,21 +1028,36 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         ),
       ),
       nextClaimableAt: Effect.fnUntraced(
-        function* ({ lane, delegateFilter }: ClaimOptions = {}) {
+        function* (options: ClaimOptions = {}) {
+          const { lane, delegateFilter, excludeRestartContinuations = false } = options;
+          const wait =
+            (lane === undefined || lane === "turns") && options.paceBackgroundStarts ? pressure.backgroundStartWait() : 0;
+          const readyAt =
+            wait > 0
+              ? DateTime.formatIso(
+                  DateTime.add(yield* DateTime.now, { milliseconds: Math.ceil(wait) }),
+                )
+              : undefined;
+          const availableAt =
+            readyAt === undefined
+              ? sql`candidate.available_at`
+              : sql`CASE WHEN ${backgroundStart}
+            THEN MAX(candidate.available_at, ${readyAt}) ELSE candidate.available_at END`;
           const rows = yield* sql<{ readonly available_at: string | null }>`
-            SELECT candidate.available_at AS available_at
-            FROM orchestration_v2_effect_outbox AS candidate
-            WHERE ${claimableCandidatePredicate(undefined, false, lane, delegateFilter)}
-            ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
-            LIMIT 1
-          `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
-          const availableAt = rows[0]?.available_at;
-          if (availableAt === undefined || availableAt === null) return Option.none();
-          const parsed = DateTime.make(availableAt);
+        SELECT ${availableAt} AS available_at
+        FROM orchestration_v2_effect_outbox AS candidate
+        WHERE ${claimableCandidatePredicate(undefined, excludeRestartContinuations, lane, delegateFilter)}
+          AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
+        ORDER BY ${availableAt}, candidate.created_at, candidate.effect_id
+        LIMIT 1
+      `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+          const available = rows[0]?.available_at;
+          if (available === undefined || available === null) return Option.none();
+          const parsed = DateTime.make(available);
           if (Option.isNone(parsed)) {
             return yield* new EffectOutboxError({
               operation: "next-claimable",
-              cause: `Invalid available_at timestamp: ${availableAt}`,
+              cause: `Invalid available_at timestamp: ${available}`,
             });
           }
           return parsed;

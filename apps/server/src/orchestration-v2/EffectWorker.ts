@@ -827,7 +827,7 @@ type ClaimFilter = Omit<
 };
 
 export interface OrchestrationEffectWorkerV2Shape {
-  readonly awaitWork: (lane: EffectOutbox.EffectLane) => Effect.Effect<void>;
+  readonly awaitWork: (lane: EffectOutbox.EffectLane | "foreground") => Effect.Effect<void>;
   readonly runOnce: (
     input?: Omit<ClaimFilter, "excludeRestartContinuations">,
   ) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
@@ -1188,7 +1188,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
         });
         let inFlight = 0;
 
-        const runWorker = Effect.gen(function* () {
+        const runWorker = Effect.fnUntraced(function* (workLane: EffectOutbox.EffectLane | "foreground") {
           while (true) {
             // Masked so the permit always passes to the forked attempt, which releases it on exit.
             const outcome = yield* Effect.uninterruptibleMask((restore) =>
@@ -1200,10 +1200,11 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 yield* restore(
                   worker
                     .runOnce({
-                      lane,
+                      lane: workLane,
+                      paceBackgroundStarts: workLane === "turns",
                       delegateFilter: yield* delegateFilter(free),
                       launchSlot:
-                        lane === "turns"
+                        workLane === "turns"
                           ? {
                               capacity: Math.max(
                                 1,
@@ -1257,7 +1258,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
 
             const nextClaimableAt = yield* worker
               .nextClaimableAt({
-                lane,
+                lane: workLane,
+                paceBackgroundStarts: workLane === "turns",
                 delegateFilter: yield* delegateFilter(config.hardCap - inFlight),
               })
               .pipe(
@@ -1277,14 +1279,18 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
               },
             });
             yield* Effect.raceFirst(
-              worker.awaitWork(lane).pipe(Effect.as("notified" as const)),
+              worker.awaitWork(workLane).pipe(Effect.as("notified" as const)),
               Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
             );
           }
         });
 
         return yield* Effect.all(
-          Array.from({ length: config.concurrency }, () => runWorker),
+          [
+            ...Array.from({ length: config.concurrency }, () => runWorker(lane)),
+            // Human starts have a dedicated wakeup and share the turn lane's hard limit.
+            ...(lane === "turns" && config.concurrency > 1 ? [runWorker("foreground")] : []),
+          ],
           {
             concurrency: "unbounded",
             discard: true,
