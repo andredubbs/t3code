@@ -688,6 +688,21 @@ describe("planComposerTurn", () => {
     });
   });
 
+  it("does not request discovery for a Scratch draft once Git status identifies a plain folder", () => {
+    const draft = {
+      ...base,
+      activeThreadBranch: null,
+      projectIsGitRepo: false,
+      isScratchProject: true,
+    };
+    expect(planComposerTurn(draft).baseBranchForWorktree).toBeNull();
+    expect(
+      planComposerTurn({ ...draft, activeThreadBranch: "main" }).baseBranchForWorktree,
+    ).toBeNull();
+    // A pre-created empty thread still needs the reuseExistingThread launch path.
+    expect(planComposerTurn({ ...draft, isServerThread: true }).baseBranchForWorktree).toBe("HEAD");
+  });
+
   it("refuses a new worktree without a base branch", () => {
     expect(planComposerTurn({ ...base, activeThreadBranch: null })).toMatchObject({
       missingWorktreeBaseBranch: true,
