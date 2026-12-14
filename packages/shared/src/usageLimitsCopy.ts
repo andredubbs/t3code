@@ -4,6 +4,7 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { mSource, msg, plural, part, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -80,8 +81,9 @@ export function limitsNotice(
 export function collectLimitNotices(
   presentations: LimitPresentations,
   resolve: M = mSource,
+  shownInline?: ReadonlySet<ServerProvider>,
 ): readonly string[] {
-  return collectLimitNoticesWith(presentations, limitNoticeCopy(resolve));
+  return collectLimitNoticesWith(presentations, limitNoticeCopy(resolve), shownInline);
 }
 
 /** @public */

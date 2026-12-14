@@ -1,8 +1,7 @@
 import {
   CHATGPT_USAGE_URL,
   collectHttpQuotaSources,
-  collectLimitAccounts,
-  collectLimitPools,
+  type LimitPresentations,
   displayLimitWindows,
   type LimitAccount,
   type LimitPool,
@@ -28,6 +27,8 @@ import {
   useState,
 } from "react";
 
+import { Link } from "@tanstack/react-router";
+import { limitCoverage, type MissingReading } from "./limitCoverage";
 import { ensureLocalApi } from "../../localApi";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -48,6 +49,7 @@ import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } fr
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  limitsNotice,
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
@@ -800,11 +802,61 @@ function ExternalUsageInfo({ link }: { readonly link: ExternalUsageLink }) {
   );
 }
 
+function MissingAccounts({
+  rows,
+  reporting,
+}: {
+  readonly rows: readonly MissingReading[];
+  readonly reporting: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  if (!rows.length) return null;
+  return (
+    <div role="status" className="flex flex-col gap-1.5 border-l-2 border-amber-500 pl-3 text-sm">
+      <span className="font-medium">
+        {gt`${{ reporting }} of ${{ total: reporting + rows.length }} accounts reporting`}
+      </span>
+      {rows.map(({ provider, environmentId, environmentLabel }) => {
+        const message = !provider.installed
+          ? gt`Provider is not installed.`
+          : (provider.usageLimits && limitsNotice(provider.usageLimits, m)) ||
+            (provider.auth.status === "unauthenticated"
+              ? gt`Sign in to see limits.`
+              : gt`No current reading. Refresh limits to retry.`);
+        return (
+          <div
+            key={JSON.stringify([environmentId, provider.instanceId])}
+            className="flex flex-wrap items-baseline gap-x-3 gap-y-1"
+          >
+            <span className="min-w-0 break-words font-medium">
+              {environmentLabel ? environmentLabel + " / " : ""}
+              {provider.displayName?.trim() || provider.instanceId}
+            </span>
+            <span className="min-w-0 flex-1 basis-48 break-words text-muted-foreground">
+              {message}
+            </span>
+            <Link
+              className="text-xs font-medium underline underline-offset-4"
+              to="/settings/providers"
+              search={{ environmentId, instanceId: provider.instanceId }}
+            >
+              <T>Manage account</T>
+            </Link>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function PoolSection({
+  missing,
   pool,
   now,
   links,
 }: {
+  readonly missing: readonly MissingReading[];
   readonly pool: LimitPool;
   readonly now: number;
   readonly links: readonly ExternalUsageLink[];
@@ -830,6 +882,7 @@ function PoolSection({
           <ExternalUsageInfo key={`${link.driver}:${link.url}`} link={link} />
         ))}
       </div>
+      <MissingAccounts rows={missing} reporting={pool.accounts.length} />
       {windows.map((window) => {
         const details =
           pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
@@ -860,9 +913,9 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+  const { pools, missing, inline } = limitCoverage(presentations, now);
   const quotaSources = collectHttpQuotaSources(presentations);
-  const notices = collectLimitNotices(presentations, m);
+  const notices = collectLimitNotices(presentations, m, inline);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
     (link) => !pools.some((pool) => pool.driver === link.driver),
@@ -926,6 +979,7 @@ export function UsageLimitsPooled({
         {pools.map((pool) => (
           <Fragment key={pool.driver}>
             <PoolSection
+              missing={missing.get(pool.driver) ?? []}
               pool={pool}
               now={now}
               links={externalLinks.filter((link) => link.driver === pool.driver)}

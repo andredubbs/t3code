@@ -243,7 +243,6 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       ],
       { concurrency: "unbounded" },
     );
-
     // The CLI used a private copy. A session may have replaced the original while it ran,
     // even when neither credential carries an email.
     if (
@@ -267,6 +266,15 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         )?.[1] ?? stored.email;
       lastRead = { token, fingerprint: stored.fingerprint, email };
       return { ...limits, cliEmail: email };
+    }
+    // An eligibility challenge invalidates the previous reading. Never send
+    // CLI stderr (which can contain a one-time Google URL) to the client.
+    if (/verify your account|verification required/i.test(stderr.text)) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Google verification required. Open Antigravity and verify this account.",
+      });
     }
     if (/please sign in/i.test(stderr.text)) {
       lastRead = undefined;

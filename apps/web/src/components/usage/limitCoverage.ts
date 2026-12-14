@@ -1,0 +1,52 @@
+import { isProviderAvailable, type EnvironmentId, type ServerProvider } from "@t3tools/contracts";
+import {
+  collectLimitAccounts,
+  collectLimitPools,
+  type LimitPresentations,
+  type LimitPool,
+} from "@t3tools/shared/usageLimits";
+
+export interface MissingReading {
+  readonly provider: ServerProvider;
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string | null;
+}
+
+// A pool contains measurements only. Keep the roster separate so a failed read
+// can never count as empty quota, unlimited quota, or a reported reset.
+export function limitCoverage(presentations: LimitPresentations, now: number) {
+  const pools = [...collectLimitPools(collectLimitAccounts(presentations), now)];
+  const missing = new Map<LimitPool["driver"], MissingReading[]>();
+  const inline = new Set<ServerProvider>();
+  for (const [environmentId, presentation] of presentations) {
+    for (const provider of presentation.serverConfig?.providers ?? []) {
+      const { driver, enabled, installed, usageLimits: limits } = provider;
+      if (!enabled || limits?.externalUsage) continue;
+      // Most drivers don't offer subscription limits. Antigravity can lose
+      // the entire snapshot during a failed health check or sign-in.
+      if (!limits && driver !== "antigravity") continue;
+      if (limits?.unavailable?.reason === "unsupported" && !limits.unavailable.message) continue;
+      if (
+        installed &&
+        isProviderAvailable(provider) &&
+        limits?.windows.length &&
+        !limits.unavailable
+      )
+        continue;
+      const rows = missing.get(driver) ?? [];
+      rows.push({
+        provider,
+        environmentId,
+        environmentLabel: presentations.size > 1 ? presentation.entry.target.label : null,
+      });
+      missing.set(driver, rows);
+      inline.add(provider);
+    }
+  }
+  for (const driver of missing.keys()) {
+    if (!pools.some((pool) => pool.driver === driver)) {
+      pools.push({ driver, accounts: [], windows: [] });
+    }
+  }
+  return { pools, missing, inline };
+}

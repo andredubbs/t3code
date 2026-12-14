@@ -1,0 +1,69 @@
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { expect, it } from "vite-plus/test";
+import { collectLimitNotices } from "@t3tools/shared/usageLimitsCopy";
+import { limitCoverage } from "./limitCoverage";
+
+const environment = EnvironmentId.make("primary");
+const driver = ProviderDriverKind.make("antigravity");
+const checkedAt = "2026-12-10T00:00:00.000Z";
+function account(name: string, remaining?: number): ServerProvider {
+  return {
+    driver,
+    checkedAt,
+    displayName: name,
+    instanceId: ProviderInstanceId.make(name),
+    models: [],
+    slashCommands: [],
+    skills: [],
+    enabled: true,
+    installed: true,
+    version: null,
+    auth: { status: "authenticated" },
+    status: "ready",
+    usageLimits:
+      remaining === undefined
+        ? {
+            checkedAt,
+            windows: [],
+            unavailable: { reason: "unsupported", message: "Verify with Google" },
+          }
+        : {
+            checkedAt,
+            windows: [
+              { id: "gemini-5h", kind: "session", label: "5 hours", usedPercent: 100 - remaining },
+            ],
+          },
+  };
+}
+function state(...providers: ServerProvider[]) {
+  const presentations = new Map([
+    [environment, { entry: { target: { label: "Home" } }, serverConfig: { providers } }],
+  ]);
+  const coverage = limitCoverage(presentations, Date.parse(checkedAt));
+  return { ...coverage, notices: collectLimitNotices(presentations, undefined, coverage.inline) };
+}
+it("keeps the missing account beside the subset mean, then clears it on recovery", () => {
+  const a = account("one", 64);
+  const b = account("two", 100);
+  const failed = state(a, b, account("three"), { ...account("off"), enabled: false });
+  expect(failed.missing.get(driver)?.map((row) => row.provider.displayName)).toEqual(["three"]);
+  expect(failed.pools[0]?.windows[0]?.remainingPercent).toBe(82);
+  expect(failed.notices).toEqual([]);
+  const recovered = state(a, b, account("three", 10));
+  expect(recovered.missing.size).toBe(0);
+  expect(recovered.pools[0]?.windows[0]?.remainingPercent).toBe(58);
+});
+it("keeps the group without fabricating quota when no account returns data", () => {
+  const failed = state(account("one"), {
+    ...account("two"),
+    usageLimits: undefined,
+    installed: false,
+  });
+  expect(failed.pools).toEqual([{ driver, accounts: [], windows: [] }]);
+  expect(failed.missing.get(driver)).toHaveLength(2);
+});

@@ -325,6 +325,15 @@ describe("Antigravity usage limits", () => {
         expected: { reason: "unsupported", message: expect.stringContaining("1.5.22") },
       },
       {
+        name: "a Google verification challenge with a private continuation link",
+        script:
+          "echo 'Verify your account to continue. https://accounts.google.com/?private' >&2; exit 1",
+        expected: {
+          reason: "unsupported",
+          message: "Google verification required. Open Antigravity and verify this account.",
+        },
+      },
+      {
         name: "a signed-out CLI",
         script: "echo 'Error: Please sign in to view account usage.' >&2; exit 1",
         expected: { reason: "unsupported", message: expect.stringContaining("Sign in") },
