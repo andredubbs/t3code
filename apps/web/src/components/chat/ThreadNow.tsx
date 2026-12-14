@@ -14,7 +14,7 @@ import type { ThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel } from "../../threadSync";
 import { cn } from "~/lib/utils";
-import { msg, useMessages, type Msg } from "gt-react";
+import { msg, useMessages } from "gt-react";
 import type { ThreadLaunchProgress } from "./threadLaunchProgress";
 
 interface ThreadNowDisclosureState {
@@ -119,7 +119,7 @@ const launchLabels = {
   queued: msg("Message saved. Waiting to start…"),
   held: msg("Message saved. Queue paused."),
   starting: msg("Message saved. Starting agent…"),
-} satisfies Record<ThreadLaunchProgress, Msg>;
+};
 
 export function ThreadLaunchStatus({ progress }: { readonly progress: ThreadLaunchProgress }) {
   const m = useMessages();
