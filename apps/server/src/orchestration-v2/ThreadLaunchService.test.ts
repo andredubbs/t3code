@@ -1,3 +1,5 @@
+import * as Ref from "effect/Ref";
+import * as Fiber from "effect/Fiber";
 import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -51,7 +53,9 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
 };
 
+type LaunchDispatch = ThreadManagement.ThreadManagementService["Service"]["dispatch"];
 interface LaunchFixtureOptions {
+  readonly dispatch?: (command: Parameters<LaunchDispatch>[0], dispatch: LaunchDispatch) => ReturnType<LaunchDispatch>;
   readonly scratch?: boolean;
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
@@ -87,6 +91,13 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
+    Layer.effect(ThreadManagement.ThreadManagementService,
+      Effect.map(ThreadManagement.ThreadManagementService, (service) =>
+        ThreadManagement.ThreadManagementService.of({
+          ...service,
+          dispatch: (command) => options.dispatch ? options.dispatch(command, service.dispatch) : service.dispatch(command),
+        })),
+    ),
     Layer.effect(
       ProjectService.ProjectService,
       Effect.map(ProjectService.ProjectService, (service) =>
@@ -1150,4 +1161,62 @@ it.live(
         }).pipe(Effect.provide(layerTaskFolders));
       }),
     ),
+);
+
+it.effect("keeps a human launch available while agent intake is full and drains every waiter", () =>
+  Effect.gen(function* () {
+    const entered = yield* Ref.make(0);
+    const full = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const harness = makeLaunchFixture({
+      workspaceRoot: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
+      dispatch: (command, dispatch) => {
+        if (command.type !== "thread.create" || command.createdBy !== "agent")
+          return dispatch(command);
+        return Ref.updateAndGet(entered, (n) => n + 1).pipe(
+          Effect.tap((n) => (n === 2 ? Deferred.succeed(full, undefined) : Effect.void)),
+          Effect.andThen(Deferred.await(release)),
+          Effect.andThen(dispatch(command)),
+        );
+      },
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const agents = yield* Effect.forkChild(
+        Effect.forEach(
+          [1, 2, 3, 4, 5],
+          (id) =>
+            launches.launch({
+              ...launchInput({ command: `command:burst:${id}`, thread: `thread:burst:${id}` }),
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          { concurrency: "unbounded" },
+        ),
+      );
+      yield* Deferred.await(full);
+      const [human, atReply] = yield* launches
+        .launch(
+          launchInput({
+            command: "command:interactive",
+            thread: "thread:interactive",
+            message: "Hello",
+          }),
+        )
+        .pipe(
+          Effect.flatMap((result) =>
+            Ref.get(entered).pipe(Effect.map((n) => [result, n] as const)),
+          ),
+          Effect.ensuring(Deferred.succeed(release, undefined)),
+        );
+      const finished = yield* Fiber.join(agents);
+      assert.equal(atReply, 2);
+      assert.lengthOf(human.projection.runs, 1);
+      assert.equal(new Set(finished.map((item) => item.threadId)).size, 5);
+      assert.equal(yield* Ref.get(entered), 5);
+    }).pipe(
+      Effect.provide(harness.layer),
+      Effect.provideService(ThreadLaunch.AgentLaunchConcurrency, 2),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
