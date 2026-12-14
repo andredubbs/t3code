@@ -674,7 +674,12 @@ function wakeWorkStartedAt(
       (left, right) =>
         DateTime.Order(right.startedAt, left.startedAt) || right.run.ordinal - left.run.ordinal,
     )[0]?.run;
-  return previous === undefined ? {} : { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
+  // A notification can arrive long after a foreground answer. Its idle gap
+  // is not work. Keep continuity only for genuinely interrupted restarts.
+  if (previous === undefined || previous.status === "completed" || previous.status === "waiting") {
+    return {};
+  }
+  return { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));

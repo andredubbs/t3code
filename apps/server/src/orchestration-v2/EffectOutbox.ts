@@ -352,6 +352,28 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         available,
         Array.from({ length: Math.min(64, Math.max(0, Math.floor(count))) }, () => undefined),
       ).pipe(Effect.asVoid);
+    // Claims are atomic, but a continuation worker finishes as soon as it dispatches
+    // the run. Count both leases and the work they started, not just worker slots.
+    // Keep user input and child results runnable even when all recovery slots are full.
+    const restartCapacity = sql`(
+      candidate.effect_type != 'provider-runtime.continue'
+      OR json_extract(candidate.payload_json, '$.cause') = 'provider_exit'
+      OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs AS source
+        WHERE source.run_id = json_extract(candidate.payload_json, '$.sourceRunId')
+          AND json_extract(source.payload_json, '$.delegatedTaskId') IS NOT NULL
+      )
+      OR (
+        (SELECT COUNT(*) FROM orchestration_v2_effect_outbox
+         WHERE status = 'running' AND effect_type = 'provider-runtime.continue')
+        +
+        (SELECT COUNT(*) FROM orchestration_v2_projection_runs
+         WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+           AND status IN ('preparing', 'starting', 'running')
+           AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL
+           AND json_extract(payload_json, '$.delegatedTaskId') IS NULL)
+      ) < 4
+    )`;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
       availableBefore?: string,
@@ -365,6 +387,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             : sql`candidate.available_at <= ${availableBefore}`
         }
         AND candidate.status = 'pending'
+        AND ${restartCapacity}
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
