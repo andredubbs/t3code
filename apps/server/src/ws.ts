@@ -3300,6 +3300,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
             "orchestration_v2.command_type": command.type,
+            ...(command.type === "message.dispatch"
+              ? { "orchestration_v2.dispatch_mode": command.dispatchMode.type }
+              : {}),
             "orchestration_v2.thread_id":
               command.type === "thread.fork" || command.type === "thread.merge_back"
                 ? command.targetThreadId

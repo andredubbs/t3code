@@ -1861,6 +1861,7 @@ const make = Effect.gen(function* () {
           yield* Effect.annotateCurrentSpan({
             "launch.accept_ms": Number(elapsed) / 1_000_000,
             "launch.workspace": workspaceStrategy.type,
+            "launch.actor": input.createdBy,
           });
         }
       // Fork preparation before the full projection read; it is only part of the reply.
@@ -2155,10 +2156,10 @@ const make = Effect.gen(function* () {
   return ThreadLaunchService.of({
     // Preserve the existing uninterruptible receipt and preparation handoff. The
     // permit ends with the launch reply, never with the lifetime of the agent.
-    launch: (input) =>
-      input.createdBy === "agent"
-        ? agentIntake.withPermits(1)(launch(input)).pipe(Effect.uninterruptible)
-        : launch(input),
+    launch: Effect.fnUntraced(function* (input) {
+      if (input.createdBy !== "agent") return yield* launch(input);
+      return yield* agentIntake.withPermits(1)(launch(input)).pipe(Effect.uninterruptible);
+    }),
     checkWorktreeBase,
     isNonGitProject,
     childWorktreeRepositories,
