@@ -45,6 +45,7 @@ export const MAX_AUTO_FALLBACK_HOPS = 4;
 export const MIN_AUTO_FALLBACK_RETURN_MS = 60 * 1000;
 export const AUTO_FALLBACK_RETURN_POLL_MS = 5 * 60 * 1000;
 export const AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT = 5;
+export const AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT = 5;
 
 const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "preparing",
@@ -81,6 +82,67 @@ function isSameSeatSelection(
   b: { readonly instanceId: string; readonly model: string },
 ): boolean {
   return a.instanceId === b.instanceId && a.model === b.model;
+}
+
+function hasOriginWindowRolledOverEarly(input: {
+  readonly originSelection: ModelSelection;
+  readonly originResetAtMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+}): boolean {
+  const provider = input.providers.find(
+    (entry) => entry.instanceId === input.originSelection.instanceId,
+  );
+  if (provider === undefined) return false;
+  const model = input.originSelection.model;
+  const antigravityFamily =
+    provider.driver === "antigravity" ? model.match(/^(gemini|claude|gpt)-/)?.[1] : undefined;
+  const providerRolledOver = (provider.usageLimits?.windows ?? []).some((window) => {
+    if (window.modelIds !== undefined && !window.modelIds.includes(model)) return false;
+    if (
+      window.providerIds !== undefined &&
+      !window.providerIds.includes(model.split("/")[0] ?? "")
+    ) {
+      return false;
+    }
+    if (antigravityFamily !== undefined) {
+      const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+      if (pool !== undefined && (pool === "gemini") !== (antigravityFamily === "gemini")) {
+        return false;
+      }
+    }
+    if (window.usedPercent == null || window.usedPercent > AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT) {
+      return false;
+    }
+    if (!window.resetsAt) return false;
+    const resetsAtMs = Date.parse(window.resetsAt);
+    return Number.isFinite(resetsAtMs) && resetsAtMs > input.originResetAtMs;
+  });
+  if (providerRolledOver) return true;
+  return (input.bridgeBuckets ?? []).some((bucket) => {
+    if (bucket.providerInstanceId !== input.originSelection.instanceId) return false;
+    if (bucket.models !== undefined && bucket.models.length > 0 && !bucket.models.includes(model)) {
+      return false;
+    }
+    const bucketResetMs = bucket.resetAt ? Date.parse(bucket.resetAt) : Number.NaN;
+    if (
+      Number.isFinite(bucketResetMs) &&
+      bucketResetMs > input.originResetAtMs &&
+      bucket.remainingPercent != null &&
+      bucket.remainingPercent >= 100 - AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT
+    ) {
+      return true;
+    }
+    return (bucket.windows ?? []).some((window) => {
+      if (!window.resetAt) return false;
+      const resetsAtMs = Date.parse(window.resetAt);
+      if (!Number.isFinite(resetsAtMs) || resetsAtMs <= input.originResetAtMs) return false;
+      const usedPct =
+        window.usedPercent ??
+        (window.remainingPercent != null ? 100 - window.remainingPercent : null);
+      return usedPct !== null && usedPct <= AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT;
+    });
+  });
 }
 
 export function limitFallbackReturnDecision(input: {
@@ -124,8 +186,19 @@ export function limitFallbackReturnDecision(input: {
     return { action: "keep" };
   }
   // The provider named when the exhausted window reopens. Returning earlier bets on a seat that
-  // said no (Muse Code, 2026-12-08: a 5-hour window read 0% used while the weekly one ran to Dec 13).
-  if (record.originResetAtMs !== undefined && nowMs < record.originResetAtMs) {
+  // said no (Muse Code, 2026-12-08: a 5-hour window read 0% used while the weekly one ran to Dec 13),
+  // unless a live quota window has genuinely rolled over to a later reset period with fresh headroom
+  // (e.g. an account/seat reset early before the originally reported reset timestamp).
+  if (
+    record.originResetAtMs !== undefined &&
+    nowMs < record.originResetAtMs &&
+    !hasOriginWindowRolledOverEarly({
+      originSelection: record.originSelection,
+      originResetAtMs: record.originResetAtMs,
+      providers,
+      ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
+    })
+  ) {
     return { action: "keep" };
   }
   const recovered = isPrimaryModelSelectionRecovered({

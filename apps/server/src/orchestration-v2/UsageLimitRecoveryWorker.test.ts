@@ -1454,4 +1454,106 @@ describe("auto-fallback return holds until the origin's named reset", () => {
       "restore",
     );
   });
+
+  it("restores before originResetAtMs when the origin window genuinely rolls over early to a later reset", () => {
+    const nowMs = Date.parse("2026-12-14T16:35:00.000Z");
+    const oldResetMs = Date.parse("2026-12-20T01:40:20.000Z");
+    const newResetIso = "2026-12-21T16:23:36.000Z";
+    const originSelection = {
+      instanceId: ProviderInstanceId.make("codex-gmail"),
+      model: "gpt-6.3-astra",
+    };
+    const fallbackSelection = {
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      model: "gemini-4-neon",
+    };
+    const codexResetEarly: ServerProvider = {
+      instanceId: originSelection.instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex — gmail",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      models: [{ slug: originSelection.model, name: "GPT-6.3 Astra", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 0,
+            resetsAt: newResetIso,
+          },
+        ],
+      },
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoFallbackLimitedThreads: true,
+      providerInstances: {
+        [codexResetEarly.instanceId]: { driver: codexResetEarly.driver, enabled: true, config: {} },
+      },
+    };
+    const projection = {
+      thread: {
+        id: ThreadId.make("thread:codex-early-reset"),
+        projectId: "proj:1",
+        providerInstanceId: fallbackSelection.instanceId,
+        modelSelection: fallbackSelection,
+        archivedAt: null,
+        settledOverride: null,
+      },
+      runs: [{ id: RunId.make("run:1"), status: "completed" }],
+    } as never;
+    const record = {
+      threadId: ThreadId.make("thread:codex-early-reset"),
+      projectId: null,
+      originSelection,
+      fallbackSelection,
+      switchedAtMs: nowMs - 10 * MIN_AUTO_FALLBACK_RETURN_MS,
+      originResetAtMs: oldResetMs,
+    };
+    assert.equal(
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [codexResetEarly],
+        settings,
+      }).action,
+      "restore",
+    );
+    // Still holds if the rolled-over window is already heavily used (> 5% used)
+    const heavilyUsedCodex: ServerProvider = {
+      ...codexResetEarly,
+      usageLimits: {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 40,
+            resetsAt: newResetIso,
+          },
+        ],
+      },
+    };
+    assert.equal(
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [heavilyUsedCodex],
+        settings,
+      }).action,
+      "keep",
+    );
+  });
 });

@@ -177,6 +177,16 @@ export interface BridgePoolBucketStatus {
   readonly windows?: readonly BridgePoolWindowStatus[] | undefined;
   /** Headroom the bridge keeps for typed turns; batch admissions at or below it are refused. */
   readonly interactiveReservePct?: number | null | undefined;
+  /** Active rollover credit balance (e.g. Codex Work+Codex credits spent past 0% weekly). */
+  readonly creditOverflow?:
+    | {
+        readonly available: boolean;
+        readonly unlimited?: boolean | undefined;
+        readonly remaining?: number | null | undefined;
+        readonly unit?: string | null | undefined;
+      }
+    | null
+    | undefined;
   readonly blockers?:
     | readonly {
         readonly gate?: string | null | undefined;
@@ -212,6 +222,16 @@ function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
   return (bucket.blockers ?? []).some((blocker) => blocker.gate === "G3");
 }
 
+function hasActiveBridgeCreditOverflow(bucket: BridgePoolBucketStatus | undefined): boolean {
+  return (
+    bucket?.creditOverflow?.available === true &&
+    (bucket.creditOverflow.unlimited === true ||
+      (bucket.creditOverflow.remaining != null &&
+        Number.isFinite(bucket.creditOverflow.remaining) &&
+        bucket.creditOverflow.remaining > 0))
+  );
+}
+
 function isBridgeBucketUnavailable(
   bucket: BridgePoolBucketStatus,
   now: number,
@@ -224,6 +244,7 @@ function isBridgeBucketUnavailable(
     const untilMs = Date.parse(bucket.t3CooldownUntil);
     if (Number.isFinite(untilMs) && untilMs > now) return true;
   }
+  if (hasActiveBridgeCreditOverflow(bucket)) return false;
   const remaining = bucket.remainingPercent;
   if (remaining == null || !Number.isFinite(remaining)) return false;
   if (remaining <= 0) return true;
@@ -419,9 +440,11 @@ function isUsableFallbackCandidate(input: {
     return false;
   }
   if (!providerSupportsModel(provider, model)) return false;
-  if (exhaustedUsageWindow(provider, now, model)) return false;
-  if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) return false;
   const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
+  const codexCreditRollover =
+    provider.driver === "codex" && hasActiveBridgeCreditOverflow(bucket);
+  if (!codexCreditRollover && exhaustedUsageWindow(provider, now, model)) return false;
+  if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) return false;
   if (bucket && isBridgeBucketUnavailable(bucket, now, input.lane)) return false;
   if (
     provider.driver === "antigravity" &&
@@ -788,10 +811,14 @@ export function resolveNewThreadModelSelection(input: {
   const unchanged = { selection, fallback: null };
   if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window = exhaustedUsageWindow(provider, input.now, selection.model);
   const bridgeBucket = provider
     ? findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model)
     : undefined;
+  const codexCreditRollover =
+    provider?.driver === "codex" && hasActiveBridgeCreditOverflow(bridgeBucket);
+  const window = codexCreditRollover
+    ? undefined
+    : exhaustedUsageWindow(provider, input.now, selection.model);
   const bridgeExhausted =
     bridgeBucket !== undefined && isBridgeBucketUnavailable(bridgeBucket, input.now);
   const antigravityNearEmpty =

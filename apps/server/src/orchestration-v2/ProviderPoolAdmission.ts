@@ -114,6 +114,16 @@ const decodePoolBucket = Schema.decodeUnknownOption(
     chargeType: Schema.optional(Schema.NullOr(Schema.String)),
     status: Schema.optional(Schema.NullOr(Schema.String)),
     t3CooldownUntil: Schema.optional(Schema.NullOr(Schema.String)),
+    creditOverflow: Schema.optional(
+      Schema.NullOr(
+        Schema.Struct({
+          available: Schema.Boolean,
+          unlimited: Schema.optional(Schema.Boolean),
+          remaining: Schema.optional(Schema.NullOr(Schema.Number)),
+          unit: Schema.optional(Schema.NullOr(Schema.String)),
+        }),
+      ),
+    ),
     windows: Schema.optional(
       Schema.Array(
         Schema.Struct({
@@ -361,6 +371,9 @@ const make = Effect.gen(function* () {
             ...(bucket.t3CooldownUntil === undefined
               ? {}
               : { t3CooldownUntil: bucket.t3CooldownUntil }),
+            ...(bucket.creditOverflow === undefined
+              ? {}
+              : { creditOverflow: bucket.creditOverflow }),
             ...(bucket.windows === undefined ? {} : { windows: bucket.windows }),
             ...(bucket.availability?.remainingPercent === undefined
               ? {}

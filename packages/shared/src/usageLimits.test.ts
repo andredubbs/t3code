@@ -1858,4 +1858,88 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
       recovered(muse(undefined), [openBucket({ blockers: [{ gate: "G7", summary: "cooldown" }] })]),
     ).toBe(false);
   });
+
+  it("keeps codex-gmail eligible at 100% weekly when bridge reports active creditOverflow", () => {
+    const codexGmail: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codex-gmail"),
+      driver: "codex",
+      displayName: "Codex — gmail",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: new Date(now).toISOString(),
+      models: [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: new Date(now).toISOString(),
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: iso(5 * 86_400_000),
+          },
+        ],
+      },
+    };
+    const neon: ServerProvider = {
+      ...codexGmail,
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      driver: "antigravity",
+      displayName: "stunkcandy",
+      models: [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
+      usageLimits: {
+        checkedAt: new Date(now).toISOString(),
+        windows: [{ id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 4, resetsAt: iso(5 * 86_400_000) }],
+      },
+    };
+    const defaultSelection = {
+      instanceId: ProviderInstanceId.make("codex-gmail"),
+      model: "gpt-6.3-astra",
+    };
+    const fallbackSelection = {
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      model: "gemini-4-neon",
+    };
+    const withCredits = resolveNewThreadModelSelection({
+      defaultSelection,
+      fallbackSelection,
+      providers: [codexGmail, neon],
+      now,
+      bridgeBuckets: [
+        {
+          id: "codex-gmail",
+          seat: "codex-gmail",
+          providerInstanceId: "codex-gmail",
+          status: "available",
+          remainingPercent: 0,
+          creditOverflow: { available: true, unlimited: false, remaining: 13258, unit: "credits" },
+        },
+      ],
+    });
+    expect(withCredits.selection.instanceId).toBe("codex-gmail");
+    expect(withCredits.fallback).toBeNull();
+
+    const withoutCredits = resolveNewThreadModelSelection({
+      defaultSelection,
+      fallbackSelection,
+      providers: [codexGmail, neon],
+      now,
+      bridgeBuckets: [
+        {
+          id: "codex-gmail",
+          seat: "codex-gmail",
+          providerInstanceId: "codex-gmail",
+          status: "available",
+          remainingPercent: 0,
+          creditOverflow: { available: true, unlimited: false, remaining: 0, unit: "credits" },
+        },
+      ],
+    });
+    expect(withoutCredits.selection.instanceId).toBe("antigravity-stunkcandy");
+  });
 });
