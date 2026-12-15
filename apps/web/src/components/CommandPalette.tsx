@@ -140,6 +140,8 @@ import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { projectDraft } from "../portfolioPicker";
+import { PORTFOLIO_GROUP, usePortfolioGroups, usePortfolioIndex } from "./CommandPalettePortfolio";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
 import { useStartTriage } from "../hooks/useStartTriage";
@@ -563,7 +565,8 @@ function OpenCommandPaletteDialog(props: {
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
-  const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
+  const { scratchEnvironmentId, scratchWorkspaceRootFor, openScratchProject, startScratchThread } =
+    useScratchProject();
   const startTriage = useStartTriage();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
@@ -2260,7 +2263,11 @@ function OpenCommandPaletteDialog(props: {
 
   const isLinkedThreadSearch =
     linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
-  const searchedGroups = filterCommandPaletteGroups(
+  const pickerGroup = currentView?.groups[0]?.value;
+  const inProjectPicker = pickerGroup === NEW_THREAD_IN_GROUP || pickerGroup === PORTFOLIO_GROUP;
+  const portfolioId = isElectron && inProjectPicker ? primaryEnvironmentId : null;
+  const portfolio = usePortfolioIndex(portfolioId, scratchWorkspaceRootFor(portfolioId));
+  const nativeGroups = filterCommandPaletteGroups(
     {
       activeGroups,
       query: deferredQuery,
@@ -2305,6 +2312,21 @@ function OpenCommandPaletteDialog(props: {
     },
     messages,
   );
+  const searchedGroups = usePortfolioGroups({
+    entries: portfolio,
+    browse: pickerGroup === PORTFOLIO_GROUP,
+    query: deferredQuery,
+    groups: nativeGroups,
+    projects: pickerProjects.filter((project) => project.environmentId === portfolioId),
+    open: async (entry, owner) => {
+      if (!portfolioId) return;
+      const project = owner ?? (await openScratchProject(portfolioId));
+      if (!project) return;
+      await handleNewThread(scopeProjectRef(project.environmentId, project.id), {
+        prompt: projectDraft(entry.row, gt`Project`),
+      });
+    },
+  });
   // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
   const filteredGroups = searchedGroups.map((group) => {
     if (group.value !== NEW_THREAD_IN_GROUP) return group;
@@ -3111,12 +3133,14 @@ function OpenCommandPaletteDialog(props: {
     !isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null;
 
   const inputPlaceholder =
-    workspaceFolder !== null
-      ? gt`Choose a workspace folder`
-      : newProjectFlow !== null
-        ? gt`Project name`
-        : (remoteProjectInputPlaceholder(addProjectCloneFlow, messages) ??
-          getCommandPaletteInputPlaceholder(paletteMode, messages));
+    portfolio.length && inProjectPicker
+      ? `${gt`Search projects`} · ${portfolio.length}`
+      : workspaceFolder !== null
+        ? gt`Choose a workspace folder`
+        : newProjectFlow !== null
+          ? gt`Project name`
+          : (remoteProjectInputPlaceholder(addProjectCloneFlow, messages) ??
+            getCommandPaletteInputPlaceholder(paletteMode, messages));
   const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
   const handleSubmenuEscape = useStableCallback((): boolean => {
     if (!isSubmenu) return false;

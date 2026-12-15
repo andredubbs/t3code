@@ -1,3 +1,4 @@
+import { indexPortfolio, projectDraft, searchPortfolio } from "../portfolioPicker";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -413,5 +414,42 @@ describe("command palette search return", () => {
     state = reduceCommandPaletteSearchState(state, { type: "back" });
     expect(state.query).toBe(">new thread");
     expect(state.views).toHaveLength(0);
+  });
+});
+
+describe("New thread portfolio", () => {
+  const row = {
+    id: "project:orchard",
+    title: "Orchard",
+    target: "orchard",
+    kind: "project",
+    area: "Agriculture",
+    domain: "Home",
+    status: "active",
+    destination: "",
+    aliases: ["Apple trees"],
+    purpose: "Track bloom dates",
+    related: [],
+  };
+  const index = indexPortfolio(
+    JSON.stringify({
+      rows: [
+        { ...row, id: "project:archive", title: "Old orchard", status: "archived" },
+        { ...row, id: "project:notes", title: "Orchard notes" },
+        row,
+      ],
+    }),
+  );
+  it("finds active identities ahead of overlapping titles, aliases and descriptions", () => {
+    for (const term of ["orchard", "apple-trees", "bloom agriculture", "project:orchard"]) {
+      expect(searchPortfolio(index, term)[0]?.row.id).toBe(row.id);
+    }
+    expect(searchPortfolio(index, "project:archive")[0]?.row.status).toBe("archived");
+    expect(searchPortfolio(index, "")).toHaveLength(3);
+  });
+  it("keeps malformed records out of the picker and free text out of the composer", () => {
+    expect(indexPortfolio('{"rows":[')).toEqual([]);
+    expect(indexPortfolio(JSON.stringify({ rows: [{ ...row, id: "bad id" }] }))).toEqual([]);
+    expect(projectDraft(row, "Project")).toBe('Project "Orchard" · project:orchard\n\n');
   });
 });
