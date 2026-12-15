@@ -435,18 +435,88 @@ describe("New thread portfolio", () => {
     JSON.stringify({
       rows: [
         { ...row, id: "project:archive", title: "Old orchard", status: "archived" },
-        { ...row, id: "project:notes", title: "Orchard notes" },
+        {
+          ...row,
+          id: "project:notes",
+          title: "Orchard notes",
+          aliases: ["Apple trees", "Orchard"],
+        },
         row,
       ],
     }),
   );
   it("finds active identities ahead of overlapping titles, aliases and descriptions", () => {
-    for (const term of ["orchard", "apple-trees", "bloom agriculture", "project:orchard"]) {
-      expect(searchPortfolio(index, term)[0]?.row.id).toBe(row.id);
+    for (const [term, rank] of [
+      ["orchard", 0],
+      ["apple-trees", 1],
+      ["project:orchard", 0],
+    ] as const) {
+      expect(searchPortfolio(index, term)[0]).toMatchObject({ row, rank });
     }
-    expect(searchPortfolio(index, "project:archive")[0]?.row.status).toBe("archived");
-    expect(searchPortfolio(index, "")).toHaveLength(3);
+    expect(searchPortfolio(index, "project:archive")[0]).toMatchObject({
+      row: { id: "project:archive", status: "archived" },
+      rank: 0,
+    });
+    expect(searchPortfolio(index, "bloom agriculture")[0]?.row.id).toBe(row.id);
+    expect(searchPortfolio(index, "archived agriculture").map((match) => match.row.id)).toEqual([
+      "project:archive",
+    ]);
+    expect(searchPortfolio(index, "").map((match) => match.row.id)).toEqual([
+      row.id,
+      "project:notes",
+      "project:archive",
+    ]);
   });
+
+  it("finds task requests through titles, aliases and purpose without weak substring matches", () => {
+    const fertilizerPractice = {
+      ...row,
+      id: "project:fertilizer-practice",
+      title: "Fertilizer Practice",
+      purpose: "Work through a nutrient calculation",
+      aliases: [],
+    };
+    const taskIndex = indexPortfolio(
+      JSON.stringify({
+        rows: [
+          {
+            ...fertilizerPractice,
+            id: "project:retired",
+            title: "Early Fertilizer Practice",
+            status: "archived",
+          },
+          fertilizerPractice,
+          {
+            ...row,
+            id: "project:trips",
+            title: "Trail Planner",
+            aliases: ["Camping Gear"],
+            purpose: "Track equipment",
+          },
+          {
+            ...row,
+            id: "project:field-notes",
+            title: "Field Notes",
+            aliases: ["Camping Gearboxes"],
+            purpose: "Review fertilizer practices and farm gearboxes",
+          },
+        ],
+      }),
+    );
+
+    const practice = searchPortfolio(taskIndex, "I want to practice fertilizer calculations");
+    expect(practice.map((match) => match.row.id)).toEqual([
+      fertilizerPractice.id,
+      "project:retired",
+    ]);
+    expect(practice[0]?.rank).toBeGreaterThanOrEqual(2);
+    expect(
+      searchPortfolio(taskIndex, "help me find camping gear").map((match) => match.row.id),
+    ).toEqual(["project:trips"]);
+    expect(searchPortfolio(taskIndex, "fertilizer gear")).toEqual([]);
+    expect(searchPortfolio(taskIndex, "camping gearb")[0]?.row.id).toBe("project:field-notes");
+  });
+
   it("keeps malformed records out of the picker and free text out of the composer", () => {
     expect(indexPortfolio('{"rows":[')).toEqual([]);
     expect(indexPortfolio(JSON.stringify({ rows: [{ ...row, id: "bad id" }] }))).toEqual([]);
