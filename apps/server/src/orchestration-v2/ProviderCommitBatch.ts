@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -160,6 +161,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
   /** Whether a client has the thread open; its streams rank first. */
   isViewed: (threadId: string) => boolean = () => false,
 ) {
+  const groupBursts = (yield* HostProcess.Environment)["T3CODE_STORAGE_COALESCE"] === "true";
   const wake = yield* Queue.sliding<void>(1);
   const backlog = yield* Semaphore.make(MAX_QUEUED);
   const streams = new Set<StreamState>();
@@ -386,7 +388,12 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     yield* Effect.forever(
       Effect.gen(function* () {
         const batch = nextBatch(yield* Clock.currentTimeMillis);
-        if (batch === undefined) return yield* Queue.take(wake);
+        if (batch === undefined) {
+          yield* Queue.take(wake);
+          // Wait once on idle-to-busy transitions, never under a SQLite lock.
+          if (groupBursts && pending.size > 0) yield* Effect.sleep("20 millis");
+          return;
+        }
         yield* backlog.release(batch.dequeued);
         let units = batch.units;
         while (units.length > 0) units = units.slice(yield* commitPrefix(units, batch.reason));

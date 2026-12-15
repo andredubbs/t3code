@@ -314,6 +314,9 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const httpClient = yield* HttpClient.HttpClient;
   const hostEnvironment = yield* HostProcess.Environment;
+  // Keep shutdown's awaitPersisted flush. Only extend automatic dirty writes.
+  const persistDelay =
+    hostEnvironment["T3CODE_STORAGE_COALESCE"] === "true" ? 60_000 : PERSIST_DEBOUNCE_MS;
   const hostPlatform = yield* HostProcess.Platform;
   const hostScope = hostEnvironment[DESKTOP_HOST_SCOPE_ENV]?.trim();
   // A mount or a directory's on-disk name does not change under a running server.
@@ -1177,7 +1180,7 @@ export const make = Effect.gen(function* () {
     if ((!cacheDirty && !summaryCacheDirty) || persistDebounceFiber !== undefined)
       return Effect.void;
     return Effect.forkDetach(
-      Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(
+      Effect.sleep(Duration.millis(persistDelay)).pipe(
         Effect.ensuring(
           Effect.sync(() => {
             persistDebounceFiber = undefined;
