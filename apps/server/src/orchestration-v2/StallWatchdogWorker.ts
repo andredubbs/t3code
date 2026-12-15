@@ -1,3 +1,4 @@
+import { codexProgressAt } from "./CodexProgress.ts";
 import {
   CommandId,
   MessageId,
@@ -192,7 +193,8 @@ export function evaluateStallWatchdogCandidate(
     if (stall?.runId === candidate.runId) {
       return null;
     }
-    if (candidate.progressItemCount === 0) {
+    const native = codexProgressAt(candidate.runId, anchorMs, nowMs);
+    if (candidate.progressItemCount === 0 && native === undefined) {
       const deadlineMs = anchorMs + thresholds.delegatedFirstProgressMs;
       if (nowMs >= deadlineMs) {
         return {
@@ -203,8 +205,10 @@ export function evaluateStallWatchdogCandidate(
       }
       return { type: "wait", wakeAtMs: deadlineMs };
     }
-    const lastActivityMs =
-      candidate.lastProgressAt !== null ? DateTime.toEpochMillis(candidate.lastProgressAt) : anchorMs;
+    const lastActivityMs = Math.max(
+      native ?? Number.NEGATIVE_INFINITY,
+      candidate.lastProgressAt !== null ? DateTime.toEpochMillis(candidate.lastProgressAt) : anchorMs,
+    );
     const deadlineMs = lastActivityMs + thresholds.delegatedNoProgressMs;
     if (nowMs >= deadlineMs) {
       return {
@@ -754,10 +758,27 @@ const makeSweep = Effect.gen(function* () {
             stalledThreadIds.add(candidate.id);
             yield* threads.dispatch({
               type: "thread.metadata.update",
-              commandId: CommandId.make(`stall-mark:${candidate.id}:${candidate.runId}`),
+              commandId: CommandId.make(`stall-mark:${candidate.id}:${candidate.runId}:${nowMs}`),
               threadId: candidate.id,
               stallState,
             });
+            // The metadata write itself may have waited behind provider updates.
+            // Drop the pending reroute if the worker made progress meanwhile.
+            const beforeCancel = DateTime.toEpochMillis(yield* DateTime.now);
+            if (
+              evaluateStallWatchdogCandidate(candidate, beforeCancel, thresholds)?.type === "wait"
+            ) {
+              yield* threads.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(
+                  `stall-resumed:${candidate.id}:${candidate.runId}:${nowMs}`,
+                ),
+                threadId: candidate.id,
+                stallState: null,
+              });
+              stalledThreadIds.delete(candidate.id);
+              break;
+            }
             if (!interruptedRunIds.has(candidate.runId)) {
               interruptedRunIds.add(candidate.runId);
               yield* threads

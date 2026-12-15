@@ -1,4 +1,5 @@
 import { pipe } from "effect/Function";
+import { recordCodexProgress } from "../CodexProgress.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
@@ -6101,6 +6102,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
 
+            recordCodexProgress(context.projectionRunId, payload.item.type, payload.startedAtMs);
+
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
                 context,
@@ -6279,6 +6282,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
+
+            if (!settled) {
+              recordCodexProgress(
+                context.projectionRunId,
+                payload.item.type,
+                payload.completedAtMs,
+              );
+            }
 
             if (payload.item.type === "reasoning") {
               yield* completeReasoning(payload.turnId, payload.item);

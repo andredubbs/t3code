@@ -1,3 +1,4 @@
+import { recordCodexProgress } from "./CodexProgress.ts";
 import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -141,6 +142,24 @@ const makeProvider = (input: {
 };
 
 describe("evaluateStallWatchdogCandidate", () => {
+  it("uses exact native work during projection lag and still expires after inactivity", () => {
+    const runId = RunId.make("run:delayed-projection");
+    const candidate = makeCandidate({ runId });
+    const check = (at = nowMs) => evaluateStallWatchdogCandidate(candidate, at, thresholds);
+    recordCodexProgress(runId, "userMessage", nowMs - MINUTE_MS);
+    recordCodexProgress(runId, "commandExecution", nowMs - 12 * MINUTE_MS);
+    recordCodexProgress(RunId.make("run:different"), "agentMessage", nowMs);
+    assert.equal(check()?.type, "trigger_delegated_stall");
+    recordCodexProgress(runId, "commandExecution", nowMs - 4 * MINUTE_MS);
+    recordCodexProgress(runId, "reasoning", nowMs - 6 * MINUTE_MS);
+    assert.deepEqual(check(), { type: "wait", wakeAtMs: nowMs + 11 * MINUTE_MS });
+    assert.deepEqual(check(nowMs + 11 * MINUTE_MS), {
+      type: "trigger_delegated_stall",
+      kind: "delegated_no_progress",
+      elapsedMs: 15 * MINUTE_MS,
+    });
+  });
+
   it("triggers delegated_no_first_progress after 10 minutes with zero progress items", () => {
     const before = evaluateStallWatchdogCandidate(
       makeCandidate({
