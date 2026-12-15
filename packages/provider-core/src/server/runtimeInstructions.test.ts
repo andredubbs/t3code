@@ -3,9 +3,24 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   buildRuntimeInstructions,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
+  TASK_COMPLETION_INSTRUCTIONS,
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("keeps completion guidance once even when the session owns PR linking", () => {
+    for (const pullRequestLinking of [true, false]) {
+      const text = buildRuntimeInstructions({
+        harness: "ACP",
+        pullRequestLinking,
+        agentFeedback: "off",
+      });
+      assert.lengthOf(text.split(TASK_COMPLETION_INSTRUCTIONS), 2);
+      assert.include(text, "Stay within scope for reads as well as writes");
+      assert.include(text, "Verify each requested result");
+      assert.equal(text.includes(PULL_REQUEST_LINKING_INSTRUCTIONS), pullRequestLinking);
+    }
+  });
+
   it("lists a multi-folder thread's folders and leaves single-folder text unchanged", () => {
     const base = { runtimeMode: "full-access", interactionMode: "default" } as const;
     const single = buildRuntimeInstructions({ harness: "Codex" });
