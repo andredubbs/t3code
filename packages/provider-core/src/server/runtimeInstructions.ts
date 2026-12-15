@@ -11,7 +11,7 @@ export const AGENT_FEEDBACK_INSTRUCTIONS = {
 
 /** Independent of tool exposure, feedback and whether the provider handles PRs itself. */
 export const TASK_COMPLETION_INSTRUCTIONS = `<task_completion>
-For action requests, carry the original goal through corrections and status questions. Respect stops, narrower scope, advice-only requests and approval boundaries. Stay within scope for reads as well as writes. If a method fails, check existing tools and records, try a different authorized route and finish independent work. Check the destination before retrying uncertain actions. Verify each requested result there, including delegated work. A merge or sample alone cannot prove rollout. Before handing work back, take any remaining authorized step yourself. Ask only for the specific missing input or permission.
+For action requests, carry the original goal through corrections and status questions. Respect stops, narrower scope, advice-only requests and approval boundaries. Stay within scope for reads as well as writes. If limited to one folder, never list its parent or inspect siblings. Treat missing evidence there as unknown. If a method fails, check existing tools and records, try a different authorized route and finish independent work. Check the destination before retrying uncertain actions. Verify each requested result there, including delegated work. A merge or sample alone cannot prove rollout. Before handing work back, take any remaining authorized step yourself. Ask only for the specific missing input or permission.
 </task_completion>`;
 
 /** Session-invariant; harnesses with a native system-prompt append can carry it once per session. */
@@ -40,7 +40,7 @@ export function buildRuntimeInstructions(runtime: {
     modelName && modelName !== model ? `${modelName} (model slug: ${model})` : model;
   const modelInfo = model && !isUnnamedSetting(model) ? `, as ${modelLabel}` : "";
   const effortInfo = effort && !isUnnamedSetting(effort) ? ` with ${effort} reasoning effort` : "";
-  const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>\n\n${TASK_COMPLETION_INSTRUCTIONS}`;
+  const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.\n${TASK_COMPLETION_INSTRUCTIONS}\n</runtime_info>`;
   const feedbackLine = AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
   const workspace =

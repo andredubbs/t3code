@@ -7,6 +7,13 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("keeps the native Antigravity request boundary parseable by Stop hooks", () => {
+    const text = buildRuntimeInstructions({ harness: "Antigravity", pullRequestLinking: false });
+    assert.isTrue(text.startsWith("<runtime_info>"));
+    assert.isTrue(text.endsWith("</runtime_info>"));
+    assert.include(text, "never list its parent or inspect siblings");
+  });
+
   it("keeps completion guidance once even when the session owns PR linking", () => {
     for (const pullRequestLinking of [true, false]) {
       const text = buildRuntimeInstructions({
