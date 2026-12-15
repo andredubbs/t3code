@@ -738,3 +738,32 @@ it("slows only partial output and new background starts during shared writer con
   assert.equal(pressure.interval(50), 50);
   assert.equal(pressure.backgroundStartWait(), 0);
 });
+
+it("uses new pacing intervals for the last admission without restarting the pressure window", () => {
+  let time = 0;
+  const pressure = makeProviderPressure(
+    () => time,
+    () => false,
+  );
+  const settings = {
+    backgroundStartSevereIntervalMs: 3_000,
+    backgroundStartModerateIntervalMs: 700,
+    backgroundStartRecoveryIntervalMs: 300,
+  };
+
+  pressure.observe(1_500, 4);
+  pressure.admitBackgroundStart();
+  time = 1_000;
+  assert.equal(pressure.backgroundStartWait(), 1_000);
+  assert.equal(pressure.backgroundStartWait(settings), 2_000);
+  assert.equal(pressure.interval(50), 400);
+
+  time = 4_000;
+  pressure.admitBackgroundStart();
+  assert.equal(pressure.backgroundStartWait(settings), 700);
+  time = 8_000;
+  pressure.admitBackgroundStart();
+  assert.equal(pressure.backgroundStartWait(settings), 300);
+  time = 10_001;
+  assert.equal(pressure.backgroundStartWait(settings), 0);
+});

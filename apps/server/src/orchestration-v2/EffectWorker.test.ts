@@ -580,3 +580,42 @@ it.effect("terminalizes a process-bound claim when success settlement fails", ()
     }
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
+
+it.effect("drains timed-out control attempts even after their slot is reused", () =>
+  Effect.gen(function* () {
+    const retirement = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const drained = yield* Deferred.make<void>();
+    let controls = 0;
+    let completed = false;
+    const worker = Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+      awaitWork: () => Effect.never,
+      nextClaimableAt: () => Effect.succeedNone,
+      runOnce: (filter) =>
+        Effect.gen(function* () {
+          if (filter?.lane !== "control" || ++controls > 1) return false;
+          yield* Deferred.await(release);
+          completed = true;
+          return true;
+        }),
+    });
+    const daemon = yield* EffectWorker.runDaemonWithOptions({
+      lanes: { control: { concurrency: 1 } },
+      retired: () => Deferred.isDoneUnsafe(retirement),
+      awaitRetired: Deferred.await(retirement),
+    }).pipe(
+      Effect.provide(worker),
+      Effect.ensuring(Deferred.succeed(drained, undefined)),
+      Effect.forkScoped,
+    );
+    yield* TestClock.adjust("31 seconds");
+    assert.equal(controls, 2);
+    yield* Deferred.succeed(retirement, undefined);
+    yield* TestClock.adjust("31 seconds");
+    assert.isFalse(yield* Deferred.isDone(drained));
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(daemon);
+    assert.isTrue(completed);
+    assert.equal(controls, 2);
+  }),
+);

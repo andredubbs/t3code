@@ -74,6 +74,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
+import * as LaunchTuning from "./LaunchTuning.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -365,7 +366,21 @@ export class AgentLaunchConcurrency extends Context.Reference<number>(
 ) {}
 
 const make = Effect.gen(function* () {
-  const agentIntake = yield* Semaphore.make(yield* AgentLaunchConcurrency);
+  const tuning = yield* LaunchTuning.LaunchTuning;
+  const defaultIntakeConcurrency = yield* AgentLaunchConcurrency;
+  let intakeSnapshot = tuning.snapshot();
+  const agentIntake = yield* Semaphore.make(
+    intakeSnapshot.settings.agentIntakeConcurrency ?? defaultIntakeConcurrency,
+  );
+  yield* Effect.gen(function* () {
+    while (true) {
+      yield* intakeSnapshot.changed;
+      intakeSnapshot = tuning.snapshot();
+      yield* agentIntake.resize(
+        intakeSnapshot.settings.agentIntakeConcurrency ?? defaultIntakeConcurrency,
+      );
+    }
+  }).pipe(Effect.forkScoped);
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -1854,16 +1869,16 @@ const make = Effect.gen(function* () {
         }
       }
 
-        // Measure the durable boundary separately from setup, projection reads and delivery.
-        // A replay confirms a previous write and must not count as another fast acceptance.
-        if (runId !== null && !messageWasAlreadyAccepted) {
-          const elapsed = (yield* Clock.currentTimeNanos) - launchStarted;
-          yield* Effect.annotateCurrentSpan({
-            "launch.accept_ms": Number(elapsed) / 1_000_000,
-            "launch.workspace": workspaceStrategy.type,
-            "launch.actor": input.createdBy,
-          });
-        }
+      // Measure the durable boundary separately from setup, projection reads and delivery.
+      // A replay confirms a previous write and must not count as another fast acceptance.
+      if (runId !== null && !messageWasAlreadyAccepted) {
+        const elapsed = (yield* Clock.currentTimeNanos) - launchStarted;
+        yield* Effect.annotateCurrentSpan({
+          "launch.accept_ms": Number(elapsed) / 1_000_000,
+          "launch.workspace": workspaceStrategy.type,
+          "launch.actor": input.createdBy,
+        });
+      }
       // Fork preparation before the full projection read; it is only part of the reply.
       // An empty launch has no run to resume: its retry prepares the worktree again
       // while the thread has none, as an interrupted or cancelled setup leaves it.
@@ -2169,4 +2184,6 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(ThreadLaunchService, make);
+export const layer = Layer.effect(ThreadLaunchService, make).pipe(
+  Layer.provide(LaunchTuning.layer),
+);

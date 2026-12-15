@@ -33,6 +33,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerSettings from "../serverSettings.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as LaunchTuning from "./LaunchTuning.ts";
+import * as ServerConfig from "../config.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
@@ -103,7 +105,6 @@ it.layer(layerTest)("Restart continuation claims", (it) => {
       yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run:resumed'`;
     }),
   );
-
 });
 
 it.effect("keeps human starts and a late Stop claimable while background starts are paced", () => {
@@ -117,6 +118,18 @@ it.effect("keeps human starts and a late Stop claimable while background starts 
     Layer.provideMerge(layerDatabase),
   );
   return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const tuning = yield* LaunchTuning.LaunchTuning;
+    const tuningFile = path.join(config.stateDir, LaunchTuning.filename);
+    const reload = (settings: LaunchTuning.Settings) =>
+      Effect.gen(function* () {
+        const snapshot = tuning.snapshot();
+        yield* fs.writeFileString(tuningFile, JSON.stringify(settings));
+        yield* TestClock.adjust(LaunchTuning.reloadInterval);
+        yield* snapshot.changed;
+      });
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     const sql = yield* SqlClient.SqlClient;
     const now = yield* DateTime.now;
@@ -232,18 +245,102 @@ it.effect("keeps human starts and a late Stop claimable while background starts 
     assert.equal(Option.getOrThrow(yield* outbox.get("b-timer")).status, "cancelled");
     assert.equal(Option.getOrThrow(yield* outbox.get("b-timer")).attemptCount, 0);
 
-    // The general queue admits older background work when a slot opens. The
-    // foreground worker remains available to newer human starts.
     yield* start("d-aged", "agent", undefined, DateTime.subtract(now, { seconds: 18 }));
-    yield* start("new-human", "user");
-    clock = 2000;
-    assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "d-aged");
-    assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "new-human");
+    yield* reload({ backgroundPriorityAgingMs: 60_000, backgroundStartSevereIntervalMs: 3_500 });
+    clock = 2_000;
+    const newDeadline = Option.getOrThrow(yield* outbox.nextClaimableAt(normal));
+    const currentTime = yield* DateTime.now;
+    assert.equal(DateTime.toEpochMillis(newDeadline) - DateTime.toEpochMillis(currentTime), 1_500);
     assert.isTrue(Option.isNone(yield* outbox.claimNext(normal)));
-    clock = 10001;
+
+    clock = 3_500;
+    yield* start("new-human", "user");
+    assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "new-human");
+
+    yield* reload({ backgroundPriorityAgingMs: 1_000, backgroundStartSevereIntervalMs: 3_500 });
+    yield* start("newer-human", "user", undefined, yield* DateTime.now);
+    assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "d-aged");
+    assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "newer-human");
+    assert.isTrue(Option.isNone(yield* outbox.claimNext(normal)));
+    clock = 10_001;
     assert.equal(Option.getOrThrow(yield* outbox.claimNext(normal)).id, "c-background");
-  }).pipe(Effect.provide(layers));
+  }).pipe(
+    Effect.provide(
+      Layer.merge(layers, LaunchTuning.layer).pipe(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "launch-priority-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
 });
+
+it.effect("wakes idle effect workers on edits and uses the new liveness interval", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sleeping = yield* Queue.unbounded<void>();
+    const executions = yield* Queue.unbounded<string>();
+    const layerWorker = EffectWorker.layer.pipe(
+      Layer.provide(
+        Layer.merge(
+          Layer.succeed(EffectOutbox.EffectOutboxV2, {
+            ...outbox,
+            // Exercise the liveness fallback with missed outbox notifications.
+            awaitAvailable: (lane) => lane === "housekeeping"
+              ? Queue.offer(sleeping, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.never,
+          }),
+          Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+            execute: (effect) => Queue.offer(executions, effect.id).pipe(Effect.asVoid),
+          }),
+        ),
+      ),
+    );
+    const enqueue = (id: string) =>
+      outbox.enqueue([
+        {
+          id,
+          commandId: CommandId.make(`command:${id}`),
+          threadId: ThreadId.make(`thread:${id}`),
+          request: { type: "terminal.cleanup" },
+        },
+      ]);
+
+    yield* Effect.gen(function* () {
+      yield* EffectWorker.runDaemonWithOptions({ lanes: { housekeeping: { concurrency: 1 } } }).pipe(Effect.forkScoped);
+      yield* Queue.take(sleeping);
+      yield* enqueue("woken-by-reload");
+      yield* fs.writeFileString(
+        path.join(config.stateDir, LaunchTuning.filename),
+        '{"workerLivenessPollMs":1000}',
+      );
+      yield* TestClock.adjust(LaunchTuning.reloadInterval);
+      assert.equal(yield* Queue.take(executions), "woken-by-reload");
+
+      yield* Queue.take(sleeping);
+      yield* enqueue("woken-by-new-interval");
+      yield* TestClock.adjust(999);
+      assert.equal(yield* Queue.size(executions), 0);
+      yield* TestClock.adjust(1);
+      assert.equal(yield* Queue.take(executions), "woken-by-new-interval");
+    }).pipe(Effect.provide(layerWorker));
+  }).pipe(
+    Effect.provide(
+      layerEffectOutbox.pipe(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "launch-worker-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
 
 it.effect("keeps empty foreground and control probes off the writer connection", () =>
   Effect.gen(function* () {

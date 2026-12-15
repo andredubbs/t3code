@@ -1,3 +1,6 @@
+import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
+import * as LaunchTuning from "./LaunchTuning.ts";
 import * as Ref from "effect/Ref";
 import * as Fiber from "effect/Fiber";
 import { assert, it } from "@effect/vitest";
@@ -55,11 +58,19 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 
 type LaunchDispatch = ThreadManagement.ThreadManagementService["Service"]["dispatch"];
 interface LaunchFixtureOptions {
-  readonly dispatch?: (command: Parameters<LaunchDispatch>[0], dispatch: LaunchDispatch) => ReturnType<LaunchDispatch>;
+  readonly dispatch?: (
+    command: Parameters<LaunchDispatch>[0],
+    dispatch: LaunchDispatch,
+  ) => ReturnType<LaunchDispatch>;
   readonly scratch?: boolean;
+  readonly launchConfig?: ServerConfig.ServerConfig["Service"];
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
-  readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
+  readonly taskFolders?: Layer.Layer<
+    TaskFolders.TaskFolders,
+    never,
+    Layer.Services<ReturnType<typeof layerTaskFoldersWithGit>>
+  >;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
 }
@@ -91,12 +102,17 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
-    Layer.effect(ThreadManagement.ThreadManagementService,
+    Layer.effect(
+      ThreadManagement.ThreadManagementService,
       Effect.map(ThreadManagement.ThreadManagementService, (service) =>
         ThreadManagement.ThreadManagementService.of({
           ...service,
-          dispatch: (command) => options.dispatch ? options.dispatch(command, service.dispatch) : service.dispatch(command),
-        })),
+          dispatch: (command) =>
+            options.dispatch
+              ? options.dispatch(command, service.dispatch)
+              : service.dispatch(command),
+        }),
+      ),
     ),
     Layer.effect(
       ProjectService.ProjectService,
@@ -148,7 +164,12 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       ),
     ),
   ).pipe(Layer.provideMerge(base));
-  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
+  const launchDependencies = options.launchConfig
+    ? Layer.merge(overrides, Layer.succeed(ServerConfig.ServerConfig, options.launchConfig))
+    : overrides;
+  const layerLaunch = Layer.fresh(
+    ThreadLaunch.layer.pipe(Layer.provideMerge(LaunchTuning.layer)),
+  ).pipe(Layer.provideMerge(launchDependencies));
   return {
     setupCalls,
     layer: Layer.merge(layerLaunch, EffectOutbox.layer.pipe(Layer.provide(overrides))),
@@ -344,14 +365,27 @@ it.live(
         );
         for (const scratch of [true, false]) {
           let planned = 0;
-          const taskFolders = Layer.effect(TaskFolders.TaskFolders,
-            Effect.map(TaskFolders.TaskFolders, (service) => TaskFolders.TaskFolders.of({
-              ...service,
-              plan: () => Effect.sync(() => { planned++; return null; }),
-            })),
-          ).pipe(Layer.provide(layerTaskFoldersWithGit({
-            workspaceRoot: plain, trackedFolders: [], thread: null,
-          }).pipe(Layer.orDie)));
+          const taskFolders = Layer.effect(
+            TaskFolders.TaskFolders,
+            Effect.map(TaskFolders.TaskFolders, (service) =>
+              TaskFolders.TaskFolders.of({
+                ...service,
+                plan: () =>
+                  Effect.sync(() => {
+                    planned++;
+                    return null;
+                  }),
+              }),
+            ),
+          ).pipe(
+            Layer.provide(
+              layerTaskFoldersWithGit({
+                workspaceRoot: plain,
+                trackedFolders: [],
+                thread: null,
+              }).pipe(Layer.orDie),
+            ),
+          );
           const fixture = makeLaunchFixture({ workspaceRoot: plain, scratch, taskFolders });
           assert.deepEqual(yield* resolve.pipe(Effect.provide(fixture.layer)), { type: "root" });
           assert.equal(planned, scratch ? 0 : 1);
@@ -1219,4 +1253,95 @@ it.effect("keeps a human launch available while agent intake is full and drains 
       Effect.provideService(ThreadLaunch.AgentLaunchConcurrency, 2),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("resizes live agent intake while launch writes hold permits", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tuningFile = path.join(config.stateDir, LaunchTuning.filename);
+    const setLimit = (agentIntakeConcurrency: number) =>
+      fs.writeFileString(tuningFile, JSON.stringify({ agentIntakeConcurrency }));
+    yield* setLimit(2);
+
+    const entered = yield* Queue.unbounded<ThreadId>();
+    const a = ThreadId.make("thread:resize:a");
+    const b = ThreadId.make("thread:resize:b");
+    const c = ThreadId.make("thread:resize:c");
+    const d = ThreadId.make("thread:resize:d");
+    const ids: ReadonlyArray<ThreadId> = [a, b, c, d];
+    const gates = yield* Effect.forEach(ids, () => Deferred.make<void>());
+    const releaseOne = (threadId: ThreadId) =>
+      Deferred.succeed(gates[ids.indexOf(threadId)]!, undefined);
+    const harness = makeLaunchFixture({
+      workspaceRoot: config.stateDir,
+      launchConfig: config,
+      dispatch: (command, dispatch) => {
+        if (command.type !== "thread.create" || command.createdBy !== "agent") {
+          return dispatch(command);
+        }
+        return Queue.offer(entered, command.threadId).pipe(
+          Effect.andThen(Deferred.await(gates[ids.indexOf(command.threadId)]!)),
+          Effect.andThen(dispatch(command)),
+        );
+      },
+    });
+
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tuning = yield* LaunchTuning.LaunchTuning;
+      const agent = (threadId: ThreadId) =>
+        launches.launch({
+          ...launchInput({ command: `launch:${threadId}`, thread: threadId, message: threadId }),
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      const first = yield* agent(a).pipe(Effect.forkChild);
+      assert.equal(yield* Queue.take(entered), a);
+      const second = yield* agent(b).pipe(Effect.forkChild);
+      assert.equal(yield* Queue.take(entered), b);
+      const third = yield* agent(c).pipe(Effect.forkChild);
+      const fourth = yield* agent(d).pipe(Effect.forkChild);
+
+      const resize = (limit: number) =>
+        Effect.gen(function* () {
+          const before = tuning.snapshot();
+          yield* setLimit(limit);
+          yield* TestClock.adjust(LaunchTuning.reloadInterval);
+          yield* before.changed;
+          yield* TestClock.adjust(0);
+        });
+      yield* resize(1);
+
+      const human = yield* launches.launch(
+        launchInput({ command: "launch:resize:human", thread: "thread:resize:human" }),
+      );
+      assert.equal(human.threadId, "thread:resize:human");
+      yield* releaseOne(a);
+      const writtenFirst = yield* Fiber.join(first);
+      assert.lengthOf(writtenFirst.projection.runs, 1);
+      yield* TestClock.adjust(0);
+      assert.equal(yield* Queue.size(entered), 0);
+
+      yield* resize(3);
+      const admitted = yield* Effect.all([Queue.take(entered), Queue.take(entered)]);
+      assert.sameMembers(admitted, [c, d]);
+      for (const id of [b, c, d]) yield* releaseOne(id);
+
+      for (const fiber of [second, third, fourth]) {
+        const written = yield* Fiber.join(fiber);
+        assert.lengthOf(written.projection.runs, 1);
+      }
+    }).pipe(
+      Effect.ensuring(Effect.forEach(gates, (gate) => Deferred.succeed(gate, undefined))),
+      Effect.provide(harness.layer),
+    );
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "launch-resize-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
 );

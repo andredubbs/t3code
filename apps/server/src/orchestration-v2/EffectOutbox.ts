@@ -36,6 +36,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
 import { providerPressure } from "./ProviderPressure.ts";
+import * as LaunchTuning from "./LaunchTuning.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -423,6 +424,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const pressure = yield* BackgroundStartPressure;
+    const tuning = yield* LaunchTuning.LaunchTuning;
     const pacingClaims = yield* Semaphore.make(1);
     const foregroundAvailable = yield* Queue.dropping<void>(1);
     const available = {
@@ -922,6 +924,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const claim = Effect.gen(function* () {
             const now = yield* DateTime.now;
             const nowIso = DateTime.formatIso(now);
+            const settings = tuning.snapshot().settings;
             const eligible = claimableCandidatePredicate(
               nowIso,
               excludeRestartContinuations,
@@ -944,12 +947,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 ? sql`CASE WHEN candidate.effect_type = 'provider-turn.interrupt' THEN 0 ELSE 1 END,`
                 : pacing
                   ? sql`CASE
-              WHEN candidate.available_at <= ${DateTime.formatIso(DateTime.subtract(now, { seconds: 15 }))} THEN 0
+              WHEN candidate.available_at <= ${DateTime.formatIso(DateTime.subtract(now, { milliseconds: settings.backgroundPriorityAgingMs ?? 15_000 }))} THEN 0
               WHEN ${controls} OR ${foregroundStart} THEN 1
               ELSE 2 END,`
                   : sql``;
             const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
-          const deletedThreadCleanup = sql`
+            const deletedThreadCleanup = sql`
             candidate.effect_type IN (
               'scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup',
               'attachment.cleanup', 'thread-content.purge'
@@ -965,7 +968,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               FROM orchestration_v2_effect_outbox AS candidate
               WHERE ${eligible}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
-              AND ${pacing && pressure.backgroundStartWait() > 0 ? sql`NOT ${backgroundStart}` : sql`1 = 1`}
+              AND ${pacing && pressure.backgroundStartWait(settings) > 0 ? sql`NOT ${backgroundStart}` : sql`1 = 1`}
             `;
             const first = sql`ORDER BY ${order} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
 
@@ -1031,7 +1034,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* (options: ClaimOptions = {}) {
           const { lane, delegateFilter, excludeRestartContinuations = false } = options;
           const wait =
-            (lane === undefined || lane === "turns") && options.paceBackgroundStarts ? pressure.backgroundStartWait() : 0;
+            (lane === undefined || lane === "turns") && options.paceBackgroundStarts
+              ? pressure.backgroundStartWait(tuning.snapshot().settings)
+              : 0;
           const readyAt =
             wait > 0
               ? DateTime.formatIso(
@@ -1222,7 +1227,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
 
     return service;
   }),
-);
+).pipe(Layer.provide(LaunchTuning.layer));
 
 export const layerPruneWorker = Layer.effectDiscard(
   Effect.gen(function* () {

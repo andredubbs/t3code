@@ -25,6 +25,8 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import { DelegateLaunches, type LaunchSlot } from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as LaunchTuning from "./LaunchTuning.ts";
+import * as WorkerGenerations from "./WorkerGenerations.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -851,7 +853,7 @@ export interface OrchestrationEffectWorkerOptions {
 export const layerWithOptions = (
   options: OrchestrationEffectWorkerOptions = {},
 ): Layer.Layer<
-  OrchestrationEffectWorkerV2,
+  OrchestrationEffectWorkerV2 | LaunchTuning.LaunchTuning,
   never,
   EffectOutbox.EffectOutboxV2 | OrchestrationEffectExecutorV2
 > =>
@@ -1132,7 +1134,7 @@ export const layerWithOptions = (
         }),
       });
     }),
-  );
+  ).pipe(Layer.provideMerge(LaunchTuning.layer));
 
 export const layer = layerWithOptions();
 
@@ -1143,6 +1145,9 @@ export interface OrchestrationEffectLaneOptions {
 }
 
 export interface OrchestrationEffectDaemonOptions {
+  readonly retired?: () => boolean;
+  readonly awaitRetired?: Effect.Effect<void>;
+  readonly concurrency?: number;
   readonly livenessPollIntervalMs?: number;
   readonly lanes?: Partial<
     Record<EffectOutbox.EffectLane, Partial<OrchestrationEffectLaneOptions>>
@@ -1159,17 +1164,19 @@ const DEFAULT_EFFECT_LANE_OPTIONS: Record<EffectOutbox.EffectLane, Orchestration
     titles: { concurrency: 3, hardCap: 3, slotWait: Duration.seconds(30) },
     housekeeping: { concurrency: 4, hardCap: 8, slotWait: Duration.seconds(30) },
   };
+const DEFAULT_EFFECT_WORKER_CONCURRENCY = 4;
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 
 export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
+      const tuning = Option.getOrUndefined(yield* Effect.serviceOption(LaunchTuning.LaunchTuning));
       const launches = Option.getOrUndefined(yield* Effect.serviceOption(DelegateLaunches));
       const scope = yield* Effect.scope;
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
-      const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
+      const defaultLivenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
         ? Math.max(1, Math.floor(requestedLivenessPollIntervalMs))
         : DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
 
@@ -1178,7 +1185,13 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // Long-lived daemon loop: untraced so every worker claim starts its own span cleanly.
       const runLane = Effect.fnUntraced(function* (lane: EffectOutbox.EffectLane) {
         const override = options.lanes?.[lane];
-        const config = { ...DEFAULT_EFFECT_LANE_OPTIONS[lane], ...override };
+        const config = {
+          ...DEFAULT_EFFECT_LANE_OPTIONS[lane],
+          ...(lane === "turns" && options.concurrency !== undefined
+            ? { concurrency: options.concurrency }
+            : {}),
+          ...override,
+        };
         const hardSemaphore = yield* Semaphore.make(config.hardCap);
         // Parked starts keep a hard permit. Leave room for other providers and a foreground turn.
         const delegateFilter = Effect.fnUntraced(function* (free: number) {
@@ -1189,11 +1202,15 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
         let inFlight = 0;
 
         const runWorker = Effect.fnUntraced(function* (workLane: EffectOutbox.EffectLane | "foreground") {
-          while (true) {
+          while (!options.retired?.()) {
             // Masked so the permit always passes to the forked attempt, which releases it on exit.
             const outcome = yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 yield* restore(hardSemaphore.take(1));
+                if (options.retired?.()) {
+                  yield* hardSemaphore.release(1);
+                  return "idle" as const;
+                }
                 const free = config.hardCap - inFlight;
                 inFlight++;
                 const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
@@ -1250,6 +1267,9 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
               yield* Effect.yieldNow;
               continue;
             }
+            const snapshot = tuning?.snapshot() ?? LaunchTuning.defaultSnapshot;
+            const livenessPollIntervalMs =
+              snapshot.settings.workerLivenessPollMs ?? defaultLivenessPollIntervalMs;
             if (outcome === "failed") {
               // Failed claims can leave overdue rows; cool off instead of rescheduling at the one-millisecond floor.
               yield* Effect.sleep(Duration.millis(Math.min(1_000, livenessPollIntervalMs)));
@@ -1278,14 +1298,16 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
               },
             });
-            yield* Effect.raceFirst(
-              worker.awaitWork(workLane).pipe(Effect.as("notified" as const)),
-              Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
-            );
+            yield* Effect.raceAllFirst([
+              worker.awaitWork(workLane),
+              Effect.sleep(Duration.millis(sleepMs)),
+              snapshot.changed,
+              ...(options.awaitRetired ? [options.awaitRetired] : []),
+            ]);
           }
         });
 
-        return yield* Effect.all(
+        yield* Effect.all(
           [
             ...Array.from({ length: config.concurrency }, () => runWorker(lane)),
             // Human starts have a dedicated wakeup and share the turn lane's hard limit.
@@ -1296,6 +1318,9 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             discard: true,
           },
         );
+        // A reused soft slot may still own a running attempt. Its hard permit
+        // is released only once the attempt has finished settling its row.
+        yield* hardSemaphore.take(config.hardCap);
       });
 
       return yield* Effect.forEach(EffectOutbox.EFFECT_LANES, runLane, {
@@ -1305,4 +1330,26 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
     }),
   );
 
-export const runDaemon = runDaemonWithOptions();
+// One host owns the database and provider sessions for every worker generation.
+// Only admission changes. Retiring workers settle their own existing leases.
+export const runDaemon = Effect.scoped(
+  Effect.gen(function* () {
+    yield* OrchestrationEffectWorkerV2;
+    const tuning = Option.getOrUndefined(yield* Effect.serviceOption(LaunchTuning.LaunchTuning));
+    let revision = 0;
+    let snapshot = tuning?.snapshot() ?? LaunchTuning.defaultSnapshot;
+    let concurrency = snapshot.settings.workerConcurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
+    const generations = yield* WorkerGenerations.make({ revision, concurrency }, (options) =>
+      Effect.succeed(runDaemonWithOptions(options)),
+    );
+    while (true) {
+      yield* snapshot.changed;
+      snapshot = tuning?.snapshot() ?? LaunchTuning.defaultSnapshot;
+      const next = snapshot.settings.workerConcurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
+      if (next === concurrency) continue;
+      yield* generations.replace({ revision: ++revision, concurrency: next });
+      concurrency = next;
+      yield* Effect.logInfo("Activated orchestration workers", { revision, concurrency });
+    }
+  }),
+);
