@@ -1,3 +1,4 @@
+import { recordCodexProgress } from "./CodexProgress.ts";
 import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -141,6 +142,24 @@ const makeProvider = (input: {
 };
 
 describe("evaluateStallWatchdogCandidate", () => {
+  it("uses exact native work during projection lag and still expires after inactivity", () => {
+    const runId = RunId.make("run:delayed-projection");
+    const candidate = makeCandidate({ runId });
+    const check = (at = nowMs) => evaluateStallWatchdogCandidate(candidate, at, thresholds);
+    recordCodexProgress(runId, "userMessage", nowMs - MINUTE_MS);
+    recordCodexProgress(runId, "commandExecution", nowMs - 12 * MINUTE_MS);
+    recordCodexProgress(RunId.make("run:different"), "agentMessage", nowMs);
+    assert.equal(check()?.type, "trigger_delegated_stall");
+    recordCodexProgress(runId, "commandExecution", nowMs - 4 * MINUTE_MS);
+    recordCodexProgress(runId, "reasoning", nowMs - 6 * MINUTE_MS);
+    assert.deepEqual(check(), { type: "wait", wakeAtMs: nowMs + 11 * MINUTE_MS });
+    assert.deepEqual(check(nowMs + 11 * MINUTE_MS), {
+      type: "trigger_delegated_stall",
+      kind: "delegated_no_progress",
+      elapsedMs: 15 * MINUTE_MS,
+    });
+  });
+
   it("triggers delegated_no_first_progress after 10 minutes with zero progress items", () => {
     const before = evaluateStallWatchdogCandidate(
       makeCandidate({
@@ -267,7 +286,8 @@ describe("evaluateStallWatchdogCandidate", () => {
       { blockedOnThreadWait: true },
       {
         progressItemCount: 3,
-        latestAssistantText: "Waiting on the Colab ModernBERT training run to finish before scoring.",
+        latestAssistantText:
+          "Waiting on the Colab ModernBERT training run to finish before scoring.",
       },
     ];
     for (const overrides of waitingCases) {
@@ -376,452 +396,469 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
   });
 });
 
-it.effect("worker cancels a stalled delegated task, re-routes to free OpenCode, and notifies parent in one line", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(nowMs);
-    const dispatched: Array<OrchestrationV2Command> = [];
-    const notices: Array<{ readonly threadId: ThreadId; readonly message: string }> = [];
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+it.effect(
+  "worker cancels a stalled delegated task, re-routes to free OpenCode, and notifies parent in one line",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched: Array<OrchestrationV2Command> = [];
+      const notices: Array<{ readonly threadId: ThreadId; readonly message: string }> = [];
+      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
 
-    let currentCandidate = makeCandidate({
-      runStartedAt: DateTime.makeUnsafe(nowMs - 11 * MINUTE_MS),
-      runRequestedAt: DateTime.makeUnsafe(nowMs - 11 * MINUTE_MS),
-    });
-    let currentRunStatus: "running" | "interrupted" = "running";
+      let currentCandidate = makeCandidate({
+        runStartedAt: DateTime.makeUnsafe(nowMs - 11 * MINUTE_MS),
+        runRequestedAt: DateTime.makeUnsafe(nowMs - 11 * MINUTE_MS),
+      });
+      let currentRunStatus: "running" | "interrupted" = "running";
 
-    const codexGmail = makeProvider({
-      instanceId: "codex-gmail",
-      driver: "codex",
-      displayName: "Codex — gmail",
-      models: ["gpt-6.2-sol"],
-      usedPercent: 100,
-    });
-    const opencode = makeProvider({
-      instanceId: "opencode",
-      driver: "opencode",
-      displayName: "OpenCode",
-      models: ["opencode/deepseek-v4.1-flash-free"],
-    });
+      const codexGmail = makeProvider({
+        instanceId: "codex-gmail",
+        driver: "codex",
+        displayName: "Codex — gmail",
+        models: ["gpt-6.2-sol"],
+        usedPercent: 100,
+      });
+      const opencode = makeProvider({
+        instanceId: "opencode",
+        driver: "opencode",
+        displayName: "OpenCode",
+        models: ["opencode/deepseek-v4.1-flash-free"],
+      });
 
-    const layer = StallWatchdogWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
-            getRuntimeRecoveryProjection: () =>
-              Effect.succeed({
-                runs: [
+      const layer = StallWatchdogWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
+              getRuntimeRecoveryProjection: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: currentCandidate.runId,
+                      providerInstanceId: currentCandidate.modelSelection.instanceId,
+                      status: currentRunStatus,
+                    },
+                  ],
+                } as never),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as OrchestrationV2Command);
+                  if (
+                    command.type === "thread.metadata.update" &&
+                    command.stallState !== undefined
+                  ) {
+                    currentCandidate = { ...currentCandidate, stallState: command.stallState };
+                  }
+                  if (command.type === "run.interrupt") {
+                    currentRunStatus = "interrupted";
+                    currentCandidate = { ...currentCandidate, runStatus: "interrupted" };
+                  }
+                }) as never,
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events),
+              appendSystemNotice: (input) =>
+                Effect.sync(() => {
+                  notices.push({ threadId: input.threadId, message: input.message });
+                }),
+              finalizeDelegatedChild: () => Effect.void,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(testSettings),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([codexGmail, opencode]),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () =>
+                Effect.succeed([
                   {
-                    id: currentCandidate.runId,
-                    providerInstanceId: currentCandidate.modelSelection.instanceId,
-                    status: currentRunStatus,
+                    id: "opencode-go:free",
+                    seat: "opencode-go",
+                    providerInstanceId: "opencode",
+                    funding: "F0",
+                    status: "available",
+                    remainingPercent: 100,
+                    models: ["opencode/deepseek-v4.1-flash-free"],
+                    blockers: [],
                   },
-                ],
-              } as never),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            dispatch: (command) =>
-              Effect.sync(() => {
-                dispatched.push(command as OrchestrationV2Command);
-                if (command.type === "thread.metadata.update" && command.stallState !== undefined) {
-                  currentCandidate = { ...currentCandidate, stallState: command.stallState };
-                }
-                if (command.type === "run.interrupt") {
-                  currentRunStatus = "interrupted";
-                  currentCandidate = { ...currentCandidate, runStatus: "interrupted" };
-                }
-              }) as never,
-          }),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-            appendSystemNotice: (input) =>
-              Effect.sync(() => {
-                notices.push({ threadId: input.threadId, message: input.message });
-              }),
-            finalizeDelegatedChild: () => Effect.void,
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed(testSettings),
-            streamChanges: Stream.never,
-          }),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([codexGmail, opencode]),
-          }),
-          Layer.mock(ProviderPoolLeaseService)({
-            getPoolStatus: () =>
-              Effect.succeed([
-                {
-                  id: "opencode-go:free",
-                  seat: "opencode-go",
-                  providerInstanceId: "opencode",
-                  funding: "F0",
-                  status: "available",
-                  remainingPercent: 100,
-                  models: ["opencode/deepseek-v4.1-flash-free"],
-                  blockers: [],
-                },
-              ]),
-          }),
+                ]),
+            }),
+          ),
         ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      yield* TestClock.adjust("5 seconds");
-      assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
-      const fallback = dispatched.find(
-        (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
-          cmd.type === "message.dispatch",
       );
-      assert.isDefined(fallback);
-      assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("opencode"));
-      assert.equal(fallback!.modelSelection?.model, "opencode/deepseek-v4.1-flash-free");
-      assert.equal(notices.length, 1);
-      assert.equal(notices[0]!.threadId, ThreadId.make("thread:parent"));
-      assert.include(notices[0]!.message, "re-routed to OpenCode");
-    }).pipe(Effect.provide(layer));
-  }),
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+        const fallback = dispatched.find(
+          (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
+            cmd.type === "message.dispatch",
+        );
+        assert.isDefined(fallback);
+        assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("opencode"));
+        assert.equal(fallback!.modelSelection?.model, "opencode/deepseek-v4.1-flash-free");
+        assert.equal(notices.length, 1);
+        assert.equal(notices[0]!.threadId, ThreadId.make("thread:parent"));
+        assert.include(notices[0]!.message, "re-routed to OpenCode");
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
-it.effect("worker routes idle nudge onto a fallback seat when the current seat is exhausted (AND-2487)", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(nowMs);
-    const dispatched: Array<OrchestrationV2Command> = [];
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+it.effect(
+  "worker routes idle nudge onto a fallback seat when the current seat is exhausted (AND-2487)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched: Array<OrchestrationV2Command> = [];
+      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
 
-    let currentCandidate = makeCandidate({
-      id: ThreadId.make("thread:idle-empty-seat"),
-      isDelegatedTask: false,
-      delegatedParentThreadId: null,
-      delegatedTaskId: null,
-      delegatedTaskTitle: null,
-      modelSelection: {
-        instanceId: ProviderInstanceId.make("antigravity"),
-        model: "gemini-4-neon",
-      },
-      runId: RunId.make("run:idle-20"),
-      progressItemCount: 2,
-      lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
-    });
-
-    const emptyNeon = makeProvider({
-      instanceId: "antigravity",
-      driver: "antigravity",
-      displayName: "Antigravity — personal",
-      models: ["gemini-4-neon"],
-      usedPercent: 100,
-    });
-    const healthyOpus = makeProvider({
-      instanceId: "claudeAgent",
-      driver: "claudeAgent",
-      displayName: "Claude",
-      models: ["claude-opus-5-5"],
-      usedPercent: 25,
-    });
-
-    const settingsWithFallback = {
-      ...testSettings,
-      providerInstances: {
-        ...testSettings.providerInstances,
-        [ProviderInstanceId.make("antigravity")]: {
-          driver: ProviderDriverKind.make("antigravity"),
-          enabled: true,
+      let currentCandidate = makeCandidate({
+        id: ThreadId.make("thread:idle-empty-seat"),
+        isDelegatedTask: false,
+        delegatedParentThreadId: null,
+        delegatedTaskId: null,
+        delegatedTaskTitle: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
         },
-      },
-      fallbackModelSelections: [
-        {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-5-5",
-          options: [{ id: "effort", value: "xhigh" }],
-        },
-      ],
-    };
+        runId: RunId.make("run:idle-20"),
+        progressItemCount: 2,
+        lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
+      });
 
-    assert.isTrue(
-      isCurrentSeatUnavailableForNudge({
+      const emptyNeon = makeProvider({
+        instanceId: "antigravity",
+        driver: "antigravity",
+        displayName: "Antigravity — personal",
+        models: ["gemini-4-neon"],
+        usedPercent: 100,
+      });
+      const healthyOpus = makeProvider({
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude",
+        models: ["claude-opus-5-5"],
+        usedPercent: 25,
+      });
+
+      const settingsWithFallback = {
+        ...testSettings,
+        providerInstances: {
+          ...testSettings.providerInstances,
+          [ProviderInstanceId.make("antigravity")]: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+          },
+        },
+        fallbackModelSelections: [
+          {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "xhigh" }],
+          },
+        ],
+      };
+
+      assert.isTrue(
+        isCurrentSeatUnavailableForNudge({
+          candidate: currentCandidate,
+          nowMs,
+          providers: [emptyNeon, healthyOpus],
+        }),
+      );
+      const planned = buildRunIdleNudgeFallbackCommand({
         candidate: currentCandidate,
+        elapsedMs: 25 * MINUTE_MS,
         nowMs,
         providers: [emptyNeon, healthyOpus],
-      }),
-    );
-    const planned = buildRunIdleNudgeFallbackCommand({
-      candidate: currentCandidate,
-      elapsedMs: 25 * MINUTE_MS,
-      nowMs,
-      providers: [emptyNeon, healthyOpus],
-      settings: settingsWithFallback,
-    });
-    assert.isNotNull(planned);
-    assert.equal(planned!.command.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
-    assert.equal(planned!.command.modelSelection?.model, "claude-opus-5-5");
+        settings: settingsWithFallback,
+      });
+      assert.isNotNull(planned);
+      assert.equal(
+        planned!.command.modelSelection?.instanceId,
+        ProviderInstanceId.make("claudeAgent"),
+      );
+      assert.equal(planned!.command.modelSelection?.model, "claude-opus-5-5");
 
-    const layer = StallWatchdogWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
-            getRuntimeRecoveryProjection: () =>
-              Effect.succeed({
-                runs: [
-                  {
-                    id: currentCandidate.runId,
-                    providerInstanceId: currentCandidate.modelSelection.instanceId,
-                    status: "running",
+      const layer = StallWatchdogWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
+              getRuntimeRecoveryProjection: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: currentCandidate.runId,
+                      providerInstanceId: currentCandidate.modelSelection.instanceId,
+                      status: "running",
+                    },
+                  ],
+                } as never),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as OrchestrationV2Command);
+                  if (
+                    command.type === "thread.metadata.update" &&
+                    command.stallState !== undefined
+                  ) {
+                    currentCandidate = { ...currentCandidate, stallState: command.stallState };
+                  }
+                }) as never,
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events),
+              appendSystemNotice: () => Effect.void,
+              finalizeDelegatedChild: () => Effect.void,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(settingsWithFallback),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([emptyNeon, healthyOpus]),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () => Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+        const fallback = dispatched.find(
+          (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
+            cmd.type === "message.dispatch",
+        );
+        assert.isDefined(fallback);
+        assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
+        assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");
+        assert.equal(fallback!.manualContinuationOfRunId, currentCandidate.runId);
+        assert.deepEqual(fallback!.dispatchMode, { type: "start_immediately" });
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "worker skips interrupting an idle run when current seat is exhausted and no fallback has capacity (AND-2487)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched: Array<OrchestrationV2Command> = [];
+      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+
+      const currentCandidate = makeCandidate({
+        id: ThreadId.make("thread:idle-no-fallback"),
+        isDelegatedTask: false,
+        delegatedParentThreadId: null,
+        delegatedTaskId: null,
+        delegatedTaskTitle: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        runId: RunId.make("run:idle-21"),
+        progressItemCount: 2,
+        lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
+      });
+
+      const emptyNeon = makeProvider({
+        instanceId: "antigravity",
+        driver: "antigravity",
+        displayName: "Antigravity — personal",
+        models: ["gemini-4-neon"],
+        usedPercent: 100,
+      });
+
+      const layer = StallWatchdogWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
+              getRuntimeRecoveryProjection: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: currentCandidate.runId,
+                      providerInstanceId: currentCandidate.modelSelection.instanceId,
+                      status: "running",
+                    },
+                  ],
+                } as never),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as OrchestrationV2Command);
+                }) as never,
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events),
+              appendSystemNotice: () => Effect.void,
+              finalizeDelegatedChild: () => Effect.void,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                ...testSettings,
+                providerInstances: {
+                  [ProviderInstanceId.make("antigravity")]: {
+                    driver: ProviderDriverKind.make("antigravity"),
+                    enabled: true,
                   },
-                ],
-              } as never),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            dispatch: (command) =>
-              Effect.sync(() => {
+                },
+                fallbackModelSelection: null,
+                fallbackModelSelections: [],
+              }),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([emptyNeon]),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () => Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+        assert.isFalse(dispatched.some((cmd) => cmd.type === "message.dispatch"));
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "worker falls back when restart_active and same-seat start_immediately are both refused (AND-2487)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const dispatched: Array<OrchestrationV2Command> = [];
+      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+
+      let currentCandidate = makeCandidate({
+        id: ThreadId.make("thread:idle-runtime-refused"),
+        isDelegatedTask: false,
+        delegatedParentThreadId: null,
+        delegatedTaskId: null,
+        delegatedTaskTitle: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        runId: RunId.make("run:idle-22"),
+        progressItemCount: 2,
+        lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
+      });
+
+      const staleOkNeon = makeProvider({
+        instanceId: "antigravity",
+        driver: "antigravity",
+        displayName: "Antigravity — personal",
+        models: ["gemini-4-neon"],
+        usedPercent: 85,
+      });
+      const healthyOpus = makeProvider({
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude",
+        models: ["claude-opus-5-5"],
+        usedPercent: 25,
+      });
+
+      const settingsWithFallback = {
+        ...testSettings,
+        providerInstances: {
+          ...testSettings.providerInstances,
+          [ProviderInstanceId.make("antigravity")]: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+          },
+        },
+        fallbackModelSelections: [
+          {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "xhigh" }],
+          },
+        ],
+      };
+
+      const layer = StallWatchdogWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
+              getRuntimeRecoveryProjection: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: currentCandidate.runId,
+                      providerInstanceId: currentCandidate.modelSelection.instanceId,
+                      status: "running",
+                    },
+                  ],
+                } as never),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) => {
                 dispatched.push(command as OrchestrationV2Command);
+                if (
+                  command.type === "message.dispatch" &&
+                  (command.modelSelection === undefined ||
+                    command.modelSelection.instanceId === ProviderInstanceId.make("antigravity"))
+                ) {
+                  return Effect.fail(new Error("seat rejected by admission") as never);
+                }
                 if (command.type === "thread.metadata.update" && command.stallState !== undefined) {
                   currentCandidate = { ...currentCandidate, stallState: command.stallState };
                 }
-              }) as never,
-          }),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-            appendSystemNotice: () => Effect.void,
-            finalizeDelegatedChild: () => Effect.void,
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed(settingsWithFallback),
-            streamChanges: Stream.never,
-          }),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([emptyNeon, healthyOpus]),
-          }),
-          Layer.mock(ProviderPoolLeaseService)({
-            getPoolStatus: () => Effect.succeed([]),
-          }),
-        ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      yield* TestClock.adjust("5 seconds");
-      assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
-      const fallback = dispatched.find(
-        (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
-          cmd.type === "message.dispatch",
-      );
-      assert.isDefined(fallback);
-      assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
-      assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");
-      assert.equal(fallback!.manualContinuationOfRunId, currentCandidate.runId);
-      assert.deepEqual(fallback!.dispatchMode, { type: "start_immediately" });
-    }).pipe(Effect.provide(layer));
-  }),
-);
-
-it.effect("worker skips interrupting an idle run when current seat is exhausted and no fallback has capacity (AND-2487)", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(nowMs);
-    const dispatched: Array<OrchestrationV2Command> = [];
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-
-    const currentCandidate = makeCandidate({
-      id: ThreadId.make("thread:idle-no-fallback"),
-      isDelegatedTask: false,
-      delegatedParentThreadId: null,
-      delegatedTaskId: null,
-      delegatedTaskTitle: null,
-      modelSelection: {
-        instanceId: ProviderInstanceId.make("antigravity"),
-        model: "gemini-4-neon",
-      },
-      runId: RunId.make("run:idle-21"),
-      progressItemCount: 2,
-      lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
-    });
-
-    const emptyNeon = makeProvider({
-      instanceId: "antigravity",
-      driver: "antigravity",
-      displayName: "Antigravity — personal",
-      models: ["gemini-4-neon"],
-      usedPercent: 100,
-    });
-
-    const layer = StallWatchdogWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
-            getRuntimeRecoveryProjection: () =>
-              Effect.succeed({
-                runs: [
-                  {
-                    id: currentCandidate.runId,
-                    providerInstanceId: currentCandidate.modelSelection.instanceId,
-                    status: "running",
-                  },
-                ],
-              } as never),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            dispatch: (command) =>
-              Effect.sync(() => {
-                dispatched.push(command as OrchestrationV2Command);
-              }) as never,
-          }),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-            appendSystemNotice: () => Effect.void,
-            finalizeDelegatedChild: () => Effect.void,
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed({
-              ...testSettings,
-              providerInstances: {
-                [ProviderInstanceId.make("antigravity")]: {
-                  driver: ProviderDriverKind.make("antigravity"),
-                  enabled: true,
-                },
+                return Effect.void as never;
               },
-              fallbackModelSelection: null,
-              fallbackModelSelections: [],
             }),
-            streamChanges: Stream.never,
-          }),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([emptyNeon]),
-          }),
-          Layer.mock(ProviderPoolLeaseService)({
-            getPoolStatus: () => Effect.succeed([]),
-          }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events),
+              appendSystemNotice: () => Effect.void,
+              finalizeDelegatedChild: () => Effect.void,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(settingsWithFallback),
+              streamChanges: Stream.never,
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([staleOkNeon, healthyOpus]),
+            }),
+            Layer.mock(ProviderPoolLeaseService)({
+              getPoolStatus: () => Effect.succeed([]),
+            }),
+          ),
         ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      yield* TestClock.adjust("5 seconds");
-      assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
-      assert.isFalse(dispatched.some((cmd) => cmd.type === "message.dispatch"));
-    }).pipe(Effect.provide(layer));
-  }),
-);
-
-it.effect("worker falls back when restart_active and same-seat start_immediately are both refused (AND-2487)", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(nowMs);
-    const dispatched: Array<OrchestrationV2Command> = [];
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-
-    let currentCandidate = makeCandidate({
-      id: ThreadId.make("thread:idle-runtime-refused"),
-      isDelegatedTask: false,
-      delegatedParentThreadId: null,
-      delegatedTaskId: null,
-      delegatedTaskTitle: null,
-      modelSelection: {
-        instanceId: ProviderInstanceId.make("antigravity"),
-        model: "gemini-4-neon",
-      },
-      runId: RunId.make("run:idle-22"),
-      progressItemCount: 2,
-      lastProgressAt: DateTime.makeUnsafe(nowMs - 25 * MINUTE_MS),
-    });
-
-    const staleOkNeon = makeProvider({
-      instanceId: "antigravity",
-      driver: "antigravity",
-      displayName: "Antigravity — personal",
-      models: ["gemini-4-neon"],
-      usedPercent: 85,
-    });
-    const healthyOpus = makeProvider({
-      instanceId: "claudeAgent",
-      driver: "claudeAgent",
-      displayName: "Claude",
-      models: ["claude-opus-5-5"],
-      usedPercent: 25,
-    });
-
-    const settingsWithFallback = {
-      ...testSettings,
-      providerInstances: {
-        ...testSettings.providerInstances,
-        [ProviderInstanceId.make("antigravity")]: {
-          driver: ProviderDriverKind.make("antigravity"),
-          enabled: true,
-        },
-      },
-      fallbackModelSelections: [
-        {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-5-5",
-          options: [{ id: "effort", value: "xhigh" }],
-        },
-      ],
-    };
-
-    const layer = StallWatchdogWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getStallWatchdogCandidates: () => Effect.succeed([currentCandidate]),
-            getRuntimeRecoveryProjection: () =>
-              Effect.succeed({
-                runs: [
-                  {
-                    id: currentCandidate.runId,
-                    providerInstanceId: currentCandidate.modelSelection.instanceId,
-                    status: "running",
-                  },
-                ],
-              } as never),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            dispatch: (command) => {
-              dispatched.push(command as OrchestrationV2Command);
-              if (
-                command.type === "message.dispatch" &&
-                (command.modelSelection === undefined ||
-                  command.modelSelection.instanceId === ProviderInstanceId.make("antigravity"))
-              ) {
-                return Effect.fail(new Error("seat rejected by admission") as never);
-              }
-              if (command.type === "thread.metadata.update" && command.stallState !== undefined) {
-                currentCandidate = { ...currentCandidate, stallState: command.stallState };
-              }
-              return Effect.void as never;
-            },
-          }),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-            appendSystemNotice: () => Effect.void,
-            finalizeDelegatedChild: () => Effect.void,
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed(settingsWithFallback),
-            streamChanges: Stream.never,
-          }),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([staleOkNeon, healthyOpus]),
-          }),
-          Layer.mock(ProviderPoolLeaseService)({
-            getPoolStatus: () => Effect.succeed([]),
-          }),
-        ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      yield* TestClock.adjust("5 seconds");
-      const fallback = dispatched.find(
-        (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
-          cmd.type === "message.dispatch" &&
-          cmd.modelSelection?.instanceId === ProviderInstanceId.make("claudeAgent"),
       );
-      assert.isDefined(fallback);
-      assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");
-      assert.equal(fallback!.manualContinuationOfRunId, currentCandidate.runId);
-    }).pipe(Effect.provide(layer));
-  }),
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        const fallback = dispatched.find(
+          (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
+            cmd.type === "message.dispatch" &&
+            cmd.modelSelection?.instanceId === ProviderInstanceId.make("claudeAgent"),
+        );
+        assert.isDefined(fallback);
+        assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");
+        assert.equal(fallback!.manualContinuationOfRunId, currentCandidate.runId);
+      }).pipe(Effect.provide(layer));
+    }),
 );

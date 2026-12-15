@@ -4,6 +4,7 @@ import {
   type CodexSteerState,
   type CodexSteerUpdate,
 } from "./CodexSteerReceipts.ts";
+import { recordCodexProgress } from "../CodexProgress.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
@@ -6972,6 +6973,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
 
+            recordCodexProgress(context.projectionRunId, payload.item.type, payload.startedAtMs);
+
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
                 context,
@@ -7177,6 +7180,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             const { context, settled } = resolved;
 
+            if (!settled) {
+              recordCodexProgress(
+                context.projectionRunId,
+                payload.item.type,
+                payload.completedAtMs,
+              );
+            }
             // A non-streaming reply may carry its first text only on completion.
             if (
               !settled &&
