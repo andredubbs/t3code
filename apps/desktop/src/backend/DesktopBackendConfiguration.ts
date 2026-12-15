@@ -27,6 +27,7 @@ import { msg } from "gt-i18n";
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
+import * as DesktopContinuity from "./DesktopContinuity.ts";
 import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
@@ -64,6 +65,9 @@ export class DesktopBackendConfiguration extends Context.Service<
       PlatformError.PlatformError
     >;
     readonly resolvePrimaryLabel: Effect.Effect<string>;
+    readonly setContinuityResolver?: (
+      resolve: DesktopContinuity.ResolveLaunchSecret,
+    ) => Effect.Effect<void>;
     readonly currentBootstrapToken: Effect.Effect<string, PlatformError.PlatformError>;
   }
 >()("@t3tools/desktop/backend/DesktopBackendConfiguration") {}
@@ -537,6 +541,8 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
       readonly desktopAppUpdate: boolean;
+      readonly useContinuityBridge: boolean;
+      readonly attachOnly: boolean;
     },
   ): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
@@ -577,6 +583,8 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       args: [
         ...(environment.isPackaged ? ["--require", environment.compileCachePath] : []),
         environment.backendEntryPath,
+        ...(input.useContinuityBridge ? ["__desktop-bridge"] : []),
+        ...(input.attachOnly ? ["--attach-only"] : []),
         "--bootstrap-fd",
         "3",
       ],
@@ -816,6 +824,10 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   // Random generation yields; serialize it so concurrent backends cannot capture distinct bootstrap secrets.
   const secretRef = yield* SynchronizedRef.make(Option.none<string>());
+  const continuityResolver = yield* Ref.make<DesktopContinuity.ResolveLaunchSecret | undefined>(
+    undefined,
+  );
+  const activeContinuitySecret = yield* Ref.make<string | undefined>(undefined);
   const hostScope = yield* Effect.cached(
     readOrCreateHostScope.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -852,8 +864,10 @@ export const make = Effect.gen(function* () {
     return { secret, probe } satisfies LaunchReadiness;
   });
 
-  const sharedInputs = Effect.gen(function* () {
-    const bootstrapSecret = yield* getOrCreateBootstrapSecret;
+  const sharedInputs = Effect.fn("DesktopBackendConfiguration.sharedInputs")(function* (
+    secret?: string,
+  ) {
+    const bootstrapSecret = secret ?? (yield* getOrCreateBootstrapSecret);
     const bootstrapToken = yield* currentDesktopBootstrapToken(
       bootstrapSecret,
       yield* Clock.currentTimeMillis,
@@ -873,7 +887,7 @@ export const make = Effect.gen(function* () {
   const buildWslPrimaryConfig = Effect.gen(function* () {
     const backendExposure = yield* serverExposure.backendConfig;
     const persistedSettings = yield* settings.get;
-    const shared = yield* sharedInputs;
+    const shared = yield* sharedInputs();
     if (yield* wslEnvironment.recheckAvailability) {
       yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
     }
@@ -894,8 +908,18 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const buildWindowsPrimaryConfig = Effect.gen(function* () {
-    const shared = yield* sharedInputs;
+  const buildNativePrimaryConfig = Effect.gen(function* () {
+    const resolve = yield* Ref.get(continuityResolver);
+    let attachOnly = false;
+    const secret =
+      resolve === undefined
+        ? undefined
+        : yield* Effect.flatMap(serverExposure.backendConfig, ({ port }) =>
+            resolve(port, () => {
+              attachOnly = true;
+            }),
+          );
+    const shared = yield* sharedInputs(secret);
     const resourceMonitorPath = yield* resolveResourceMonitorPath().pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
@@ -905,16 +929,20 @@ export const make = Effect.gen(function* () {
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     );
     const shellEnvironmentPrepared = yield* shellEnvironment.installIntoProcess;
-    return yield* resolvePrimaryStartConfig({
+    const config = yield* resolvePrimaryStartConfig({
       ...shared,
       resourceMonitorPath,
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
+      useContinuityBridge: secret !== undefined,
+      attachOnly,
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),
     );
+    yield* Ref.set(activeContinuitySecret, secret);
+    return config;
   });
 
   // Resolve on each restart so toggling wsl-only takes effect without recreating the pool.
@@ -927,7 +955,7 @@ export const make = Effect.gen(function* () {
   });
 
   const currentBootstrapToken = Effect.gen(function* () {
-    const secret = yield* getOrCreateBootstrapSecret;
+    const secret = (yield* Ref.get(activeContinuitySecret)) ?? (yield* getOrCreateBootstrapSecret);
     return yield* currentDesktopBootstrapToken(secret, yield* Clock.currentTimeMillis).pipe(
       Effect.provideService(Mac.Mac, mac),
     );
@@ -935,6 +963,12 @@ export const make = Effect.gen(function* () {
 
   return DesktopBackendConfiguration.of({
     currentBootstrapToken,
+    ...(DesktopContinuity.supported(environment)
+      ? {
+          setContinuityResolver: (resolve: DesktopContinuity.ResolveLaunchSecret) =>
+            Ref.set(continuityResolver, resolve),
+        }
+      : {}),
     resolvePrimary: Effect.gen(function* () {
       const { useWsl, wslRequested } = yield* describePrimary;
       if (useWsl) {
@@ -945,7 +979,7 @@ export const make = Effect.gen(function* () {
           "WSL-only backend requested but WSL is unavailable; starting the Windows primary instead.",
         );
       }
-      return yield* buildWindowsPrimaryConfig;
+      return yield* buildNativePrimaryConfig;
     }).pipe(Effect.withSpan("desktop.backendConfiguration.resolvePrimary")),
     resolvePrimaryLabel: Effect.gen(function* () {
       const { useWsl, distro } = yield* describePrimary;
@@ -957,7 +991,7 @@ export const make = Effect.gen(function* () {
     // The span options depend on each request's port and distro.
     resolveWsl: Effect.fnUntraced(
       function* (input) {
-        const shared = yield* sharedInputs;
+        const shared = yield* sharedInputs();
         const readiness = yield* makeLaunchReadiness;
         return yield* resolveWslStartConfig({ ...shared, ...input, readiness }).pipe(
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),

@@ -1,3 +1,4 @@
+import * as DesktopContinuityRecord from "./DesktopContinuityRecord.ts";
 import * as Brand from "effect/Brand";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -1184,7 +1185,18 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 
                   yield* Ref.set(migrationProgress, null);
                   yield* spec.onMigrationProgress?.(null) ?? Effect.void;
-                  yield* spec.onReady?.(config.value.httpBaseUrl, pid) ?? Effect.void;
+                  const { bootstrap, args } = config.value;
+                  const servingPid =
+                    args.includes("__desktop-bridge") &&
+                    bootstrap.t3Home &&
+                    bootstrap.desktopBootstrapSecret
+                      ? yield* DesktopContinuityRecord.servingPid(
+                          bootstrap.t3Home + "/runtime/desktop-continuity/host.json",
+                          bootstrap.port,
+                          bootstrap.desktopBootstrapSecret,
+                        )
+                      : undefined;
+                  yield* spec.onReady?.(config.value.httpBaseUrl, servingPid ?? pid) ?? Effect.void;
                   return true;
                 }),
               );
