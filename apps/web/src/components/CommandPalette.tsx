@@ -2369,7 +2369,7 @@ function OpenCommandPaletteDialog(props: {
             },
           });
           if (result._tag === "Failure") {
-            reportProjectFailure(gt`Could not open the package folder`, result);
+            reportProjectFailure(gt`Could not open the package folder`, result, messages);
             return false;
           }
           await waitForProject(ref);
