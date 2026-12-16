@@ -6,7 +6,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
-import { selectUpgradeHistory } from "./upgradeAssignment";
+import { resumeEvaluation, selectUpgradeHistory } from "./upgradeAssignment";
 import { generatorInstructions, pressure, stop } from "./strategicBrief";
 import { requestUpgrade } from "./upgradeClient";
 
@@ -128,19 +128,22 @@ export function PromptUpgradeButton({
     active.current = { source: prompt, controller };
     setPending(true);
     try {
-      const text = await requestUpgrade(
+      const candidate = await requestUpgrade(
         { draft, history },
         AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]),
       );
       if (controller.signal.aborted) return;
-      if (
-        !text.trim() ||
-        text === "NO_CHANGE" ||
-        text === draft ||
-        generatorInstructions.test(text) ||
-        pressure.test(text) ||
-        containsCredential.test(text)
-      ) {
+      // Never insert filtered output. A clearly unfinished comparison can be
+      // resumed using safe, local wording drawn from the original context.
+      const rejected =
+        !candidate.trim() ||
+        candidate === "NO_CHANGE" ||
+        candidate === draft ||
+        generatorInstructions.test(candidate) ||
+        pressure.test(candidate) ||
+        containsCredential.test(candidate);
+      const text = rejected ? resumeEvaluation(draft, history) : candidate;
+      if (text === "NO_CHANGE") {
         toastManager.add({ type: "info", title: gt`No clear improvement. Kept your draft.` });
         return;
       }
