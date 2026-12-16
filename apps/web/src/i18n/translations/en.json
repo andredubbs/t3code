@@ -12508,5 +12508,15 @@
   "fe6c1ddd6ef9248e": "This draft needs local editing. Nothing was sent.",
   "ff9c910cd4e02e46": "No clear improvement. Kept your draft.",
   "ce4baf6e33ba91f3": "Upgrade unavailable. Your draft is unchanged.",
-  "0459ac65d41500da": "Restore edit"
+  "0459ac65d41500da": "Restore edit",
+  "3fcd91d4669f4d76": "Prove a counterexample",
+  "6f864e068214d651": "Trace the mechanism",
+  "9315d6ab6f3dce9b": "Change the default",
+  "5fefb07a3af0c01c": "Prove the missing step",
+  "c1b5cb20ff36f7f9": "Recover the missing cases",
+  "87b1550daf5d144b": "Show the choice",
+  "d80168eca9e76559": "Remove the interruption",
+  "f44c03eee62bbef0": "Trace the failed action",
+  "f20a036604afb6ff": "Test a different experience",
+  "b451a9f322d30c33": "Replace a proxy"
 }

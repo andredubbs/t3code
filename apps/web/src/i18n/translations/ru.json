@@ -13770,5 +13770,15 @@
   "fe6c1ddd6ef9248e": "This draft needs local editing. Nothing was sent.",
   "ff9c910cd4e02e46": "No clear improvement. Kept your draft.",
   "ce4baf6e33ba91f3": "Upgrade unavailable. Your draft is unchanged.",
-  "0459ac65d41500da": "Restore edit"
+  "0459ac65d41500da": "Restore edit",
+  "3fcd91d4669f4d76": "Проверить контрпример",
+  "6f864e068214d651": "Проследить механизм",
+  "9315d6ab6f3dce9b": "Изменить поведение по умолчанию",
+  "5fefb07a3af0c01c": "Проверить пропущенный шаг",
+  "c1b5cb20ff36f7f9": "Найти пропущенные случаи",
+  "87b1550daf5d144b": "Показать варианты",
+  "d80168eca9e76559": "Устранить прерывание",
+  "f44c03eee62bbef0": "Проследить неудачное действие",
+  "f20a036604afb6ff": "Испытать другой сценарий",
+  "b451a9f322d30c33": "Заменить косвенный показатель"
 }

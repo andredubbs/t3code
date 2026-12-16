@@ -13002,5 +13002,15 @@
   "fe6c1ddd6ef9248e": "This draft needs local editing. Nothing was sent.",
   "ff9c910cd4e02e46": "No clear improvement. Kept your draft.",
   "ce4baf6e33ba91f3": "Upgrade unavailable. Your draft is unchanged.",
-  "0459ac65d41500da": "Restore edit"
+  "0459ac65d41500da": "Restore edit",
+  "3fcd91d4669f4d76": "Verificar um contraexemplo",
+  "6f864e068214d651": "Rastrear o mecanismo",
+  "9315d6ab6f3dce9b": "Mudar o padrão",
+  "5fefb07a3af0c01c": "Verificar a etapa ausente",
+  "c1b5cb20ff36f7f9": "Recuperar os casos ausentes",
+  "87b1550daf5d144b": "Mostrar as opções",
+  "d80168eca9e76559": "Evitar a interrupção",
+  "f44c03eee62bbef0": "Rastrear a ação que falhou",
+  "f20a036604afb6ff": "Testar outra experiência",
+  "b451a9f322d30c33": "Substituir a métrica indireta"
 }

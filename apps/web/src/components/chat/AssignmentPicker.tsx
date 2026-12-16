@@ -1,7 +1,7 @@
 import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { desktopEditor } from "./upgradeClient";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../ui/button";
@@ -30,6 +30,7 @@ export function AssignmentPicker({
   ) => boolean;
 }) {
   const gt = useGT();
+  const translate = useMessages();
   // A new run invalidates a pending preview or rewrite. Undo belongs to
   // the exact text still in this thread's editor, even while another run starts.
   const [preview, setPreview] = useState<{
@@ -142,10 +143,10 @@ export function AssignmentPicker({
                   size="sm"
                   variant={index === preview.index ? "secondary" : "ghost"}
                   aria-pressed={index === preview.index}
-                  key={choice.label}
+                  key={translate(choice.label)}
                   onClick={() => setPreview({ ...preview, index })}
                 >
-                  {choice.label}
+                  {translate(choice.label)}
                 </Button>
               ))}
             </div>

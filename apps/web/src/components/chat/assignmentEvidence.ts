@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import { echoes, gap, pressure, privateText, stop } from "./strategicBrief";
 import type { Assignment } from "./assignmentSelection";
 
@@ -42,7 +43,7 @@ type Check = {
 
 const checks: Check[] = [
   {
-    label: "Prove a counterexample",
+    label: msg("Prove a counterexample"),
     goal: /\b(?:where|which|how many|count\w*|how much)\b/i,
     evidence:
       /\b(?:dashboard|table|tracker|records?|rows?|database|status|done|completed|counts?|total)\b/i,
@@ -53,7 +54,7 @@ const checks: Check[] = [
       "Choose the least convincing completion and the strongest one. Follow both back to the request and forward to a result I can inspect. If the same status hides different outcomes, recompute the count using that distinction and let me open the exceptions directly.",
   },
   {
-    label: "Trace the mechanism",
+    label: msg("Trace the mechanism"),
     goal: /\b(?:learn from|research|investigate|study|open.?source|examples? of|borrow|inspir\w*)\b/i,
     evidence:
       /\b(?:source|repos?\b|code|files?|tools?|examples?|patterns?|references?|designs?|screens?|libraries|docs|papers?)\b/i,
@@ -64,7 +65,7 @@ const checks: Check[] = [
       "Pick the example with the clearest advantage over our current approach. Trace that advantage to the original implementation or observation, isolate one mechanism and compare the same difficult case with it present and absent. Include the case where the mechanism makes things worse. Drop recommendations that survive only as a resemblance.",
   },
   {
-    label: "Change the default",
+    label: msg("Change the default"),
     goal: /\b(?:system|keep doing|every time|constantly|keeps? happening|default\w*|repeated\w*|across the board)\b/i,
     evidence:
       /\b(?:fixed|wired|changed|updated|corrected|resolved|removed|patched|repaired|replaced|implemented|done)\b/i,
@@ -76,7 +77,7 @@ const checks: Check[] = [
       "Start from a fresh input that never received the manual correction. Compare the repaired example with the rule that produces the next one. Follow the first divergence back to its owner. Test one exception where the original behavior must survive, then show whether the fix generalizes beyond the example.",
   },
   {
-    label: "Prove the missing step",
+    label: msg("Prove the missing step"),
     goal: /\b(?:ship|usable|live|installed?|app|site|device|phone|desktop|browser|integrat\w*|embed\w*|launch|release|deploy|rollout|actually work\w*)\b/i,
     evidence:
       /\b(?:tests? passed|simulat\w*|fixture\w*|mock\w*|merged|prototype|build|local only|unverified|not yet deployed)\b/i,
@@ -88,7 +89,7 @@ const checks: Check[] = [
       "Follow one saved item from my usual entry point through a change and a second visit. Compare that with the path the last check exercised. Trace the first discrepancy back to the version, account or stored state responsible. A clean install can hide a returning user’s failure.",
   },
   {
-    label: "Recover the missing cases",
+    label: msg("Recover the missing cases"),
     goal: /\b(?:every\w*|entire|across|both|whole|how many|where\b.{0,30}done|all (?:the |our |of |my )?\w+s|\d+ [\w-]+ (?:are|were) done)\b/i,
     evidence:
       /\b(?:one|only|sample|examples?|partial|pilot|subset|pending|missing|count\w*|unverified|remainder|remaining|some|unconfirmed|unknown)\b/i,
@@ -99,7 +100,7 @@ const checks: Check[] = [
       "Reconstruct the expected set from its original owner and match each entry to something I can open or use. Separate a working result from a record marked done. Start with the least typical unmatched case. Test whether correcting its cause accounts for the others, and leave the exceptions visible.",
   },
   {
-    label: "Show the choice",
+    label: msg("Show the choice"),
     goal: /\b(?:show|see|review|look at|photos?|images?|visual\w*|compare|designs?|covers?|artwork)\b/i,
     evidence:
       /\b(?:links?|photos?|listings?|files?|folder|paths?|dashboard|report|rank\w*|list|gallery|queue|open|preview|references?|examples?|html|pick|choose|click)\b/i,
@@ -110,7 +111,7 @@ const checks: Check[] = [
       "Use the strongest candidate and the closest alternative that would lead to a different decision. Hold the framing and scale constant. Make the decisive difference visible before the explanation, with a direct route back to each original. If I still have to reconstruct the comparison from a list of links, the handoff failed.",
   },
   {
-    label: "Remove the interruption",
+    label: msg("Remove the interruption"),
     goal: /\b(?:keep stopping|stop\w*|continue|autonom\w*|initiative|stalled|agents?|harness|automation|workflow|handoffs?|system|manual\w*)\b/i,
     evidence:
       /\b(?:waiting|blocked|you (?:can|need to)|if you want|next step|manual|handoff|remind\w*|stopped|pending|unmeasured|still|investigat\w*|unfinished)\b/i,
@@ -122,7 +123,7 @@ const checks: Check[] = [
       "Reconstruct that moment from the recorded state. Remove my reminder from a replay and compare a continuation from the last durable result with fixing the rule that declared the job finished. Test a genuine stop or missing permission as the control. Count follow-ups and duplicate actions, including any work merely shifted to another agent.",
   },
   {
-    label: "Trace the failed action",
+    label: msg("Trace the failed action"),
     goal: /\b(?:connect\w*|call\w*|responsive|not work\w*|unreachable|crash\w*|broken|fail\w*|unavailable|timed? out)\b/i,
     evidence:
       /\b(?:failed|unreachable|timeout|responding|connected|logs?|healthy|running|latency|error|unavailable|unverified)\b/i,
@@ -134,7 +135,7 @@ const checks: Check[] = [
       "Pair a successful attempt with the reported failure. Walk backward from the observable result to the last event they share. Compare repairing that break with bypassing the dependency on an isolated copy. Include a second attempt after reconnection and check that the original intent completes once.",
   },
   {
-    label: "Test a different experience",
+    label: msg("Test a different experience"),
     goal: /\b(?:nois\w*|stress\w*|exhaust\w*|clutter\w*|overwhelm\w*|generic|format|readability|interface|ux|ui|style|taste|aesthetic|design)\b/i,
     evidence:
       /\b(?:list|layout|components?|style|design|screens?|color\w*|typography|recommend\w*|proposal|could|should|would|mockup|concept|template\w*|plan)\b/i,
@@ -145,7 +146,7 @@ const checks: Check[] = [
       "Take the most crowded real example. Compare the proposed polish with removing everything that cannot change the first decision. Preserve a way to recover the details. Show both with the same content, then introduce one exception that must be noticed. Reject the quieter version if it hides that exception.",
   },
   {
-    label: "Replace a proxy",
+    label: msg("Replace a proxy"),
     goal: /\b(?:quality|think\w*|performance|intelligen\w*|effective\w*|better|improve\w*|reasoning|ambition|agent\w*|model\w*|how well|measur\w*)\b/i,
     evidence:
       /\b(?:tokens?|effort|quota|models?|benchmarks?|tier|configured|synthetic|scores?|settings?|unmeasured|estimat\w*|latency|costs?)\b/i,

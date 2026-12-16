@@ -12282,5 +12282,15 @@
   "fe6c1ddd6ef9248e": "This draft needs local editing. Nothing was sent.",
   "ff9c910cd4e02e46": "No clear improvement. Kept your draft.",
   "ce4baf6e33ba91f3": "Upgrade unavailable. Your draft is unchanged.",
-  "0459ac65d41500da": "Restore edit"
+  "0459ac65d41500da": "Restore edit",
+  "3fcd91d4669f4d76": "반례 검증",
+  "6f864e068214d651": "작동 원리 추적",
+  "9315d6ab6f3dce9b": "기본 동작 변경",
+  "5fefb07a3af0c01c": "누락된 단계 검증",
+  "c1b5cb20ff36f7f9": "누락된 사례 찾기",
+  "87b1550daf5d144b": "선택지 표시",
+  "d80168eca9e76559": "중단 방지",
+  "f44c03eee62bbef0": "실패한 작업 추적",
+  "f20a036604afb6ff": "다른 경험 테스트",
+  "b451a9f322d30c33": "대리 지표 교체"
 }
