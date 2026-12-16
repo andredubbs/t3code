@@ -32,6 +32,8 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
+  activeRunDetail,
+  quietMinutes,
   formatWorkingDurationLabel,
   resolveThreadWorkingStartedAt,
   workingDurationShownMs,
@@ -288,6 +290,7 @@ const TABULAR_DURATION_STYLE = {
 function ThreadListDuration(props: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: string | null;
+  readonly updatedAt?: string | undefined;
   readonly leadingSpace: boolean;
 }) {
   const messages = useMessages();
@@ -296,12 +299,18 @@ function ThreadListDuration(props: {
   const shownMs = useVisibleSecondClock(active, (nowMs) =>
     active ? workingDurationShownMs(toServerClock(props.environmentId, nowMs) - startedAtMs) : 0,
   );
+  const updatedMs = Date.parse(props.updatedAt ?? "");
+  const quiet = useVisibleSecondClock(active && Number.isFinite(updatedMs), (now) =>
+    quietMinutes(startedAtMs, updatedMs, toServerClock(props.environmentId, now)),
+  );
+  const gt = useGT();
   if (!active) return null;
   return (
     <>
       {props.leadingSpace ? " " : null}
       <RNText style={TABULAR_DURATION_STYLE}>
         {formatWorkingDurationLabel(shownMs, messages)}
+        {quiet ? " " + gt`quiet ${{ quiet }}m` : null}
       </RNText>
     </>
   );
@@ -325,6 +334,7 @@ export type ThreadRowStatusValue =
       readonly kind: "run";
       readonly label: StatusLabel;
       /** When the timer after the label started, or null for no timer. */
+      readonly updatedAt?: string | undefined;
       readonly timerStartedAt: string | null;
     };
 
@@ -390,6 +400,7 @@ export function ThreadRowStatus(props: {
           <ThreadListDuration
             environmentId={props.environmentId}
             startedAt={value.timerStartedAt}
+            updatedAt={value.updatedAt}
             leadingSpace={label.label !== null}
           />
         )}
@@ -1604,11 +1615,28 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     ids.has(thread.environmentId),
   );
   const syncing = !props.preview && liveSyncing;
-  const statusEntry = threadRowStatusLabel(status, {
+  const baseStatusEntry = threadRowStatusLabel(status, {
     goalActive: thread.goal?.status === "active",
     // A completion read from rows that are still checking in can be old news.
     unread: isUnread && !syncing,
   });
+  const detail = status === "working" || status === "preparing" ? activeRunDetail(thread) : null;
+  const detailLabel =
+    detail === "checks"
+      ? msg`Checks`
+      : detail === "agents"
+        ? msg`Agents`
+        : detail === "queued"
+          ? msg`Queued`
+          : detail === "starting"
+            ? msg`Starting`
+            : detail === "background"
+              ? msg`Background`
+              : detail === "waiting"
+                ? msg`Waiting`
+                : null;
+  const statusEntry =
+    baseStatusEntry && detailLabel ? { ...baseStatusEntry, label: detailLabel } : baseStatusEntry;
   const statusLabel = statusEntry && {
     ...statusEntry,
     label: statusEntry.label === null ? null : m(statusEntry.label),
@@ -2410,6 +2438,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       value={{
         kind: "run",
         label: statusEntry,
+        updatedAt: status === "working" ? thread.updatedAt : undefined,
         timerStartedAt:
           status === "preparing" || status === "working"
             ? resolveThreadWorkingStartedAt(thread)

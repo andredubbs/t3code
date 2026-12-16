@@ -513,6 +513,46 @@ export function resolveThreadWorkingStartedAt(input: {
   return null;
 }
 
+/** Use the list snapshot only. Opening every active thread to label it would add load. */
+export function activeRunDetail(thread: {
+  runtime?: { status: string } | null | undefined;
+  runningSubagentCount?: number | undefined;
+  pendingBackgroundTasks?:
+    | ReadonlyArray<{
+        awaited?: boolean | undefined;
+        needsUserAction?: boolean | undefined;
+        command?: string | undefined;
+      }>
+    | undefined;
+}) {
+  if (thread.runtime?.status === "queued") return "queued";
+  if (thread.runtime?.status === "starting") return "starting";
+  const waiting = thread.pendingBackgroundTasks?.filter(
+    (task) => task.awaited && !task.needsUserAction,
+  );
+  if (waiting?.length) {
+    if (
+      waiting.every((task) =>
+        /^(?:\S+\/)?(?:land|astra-finish|launch-gate lead (?:check|wait|batch))(?:\s|$)/u.test(
+          task.command?.trim() ?? "",
+        ),
+      )
+    )
+      return "checks";
+    return "background";
+  }
+  if ((thread.runningSubagentCount ?? 0) > 0) return "agents";
+  if (thread.runtime?.status === "waiting") return "waiting";
+  return null;
+}
+
+/** Clamp to this run. A quiet row is not evidence of failure. */
+export function quietMinutes(start: number, update: number, now: number) {
+  if (![start, update, now].every(Number.isFinite) || update < start) return 0;
+  const minutes = Math.floor((now - update) / 60_000);
+  return minutes >= 3 ? minutes : 0;
+}
+
 /**
  * The part of `elapsedMs` that `formatWorkingDurationLabel` shows: whole seconds for the first
  * minute, whole minutes after. A ticking label redraws only when this changes.

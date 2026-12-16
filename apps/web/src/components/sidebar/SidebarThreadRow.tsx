@@ -26,6 +26,8 @@ import {
 } from "@t3tools/client-runtime/state/thread-sort";
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
+  activeRunDetail,
+  quietMinutes,
   formatWorkingDurationLabel,
   resolveThreadProviderStack,
   workingDurationShownMs,
@@ -234,14 +236,28 @@ export function JumpHintBadge(props: { label: string }) {
 export const JUMP_HINT_SLOT_CLASS_NAME =
   "grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible";
 
-function WorkingDuration(props: { environmentId: EnvironmentId; startedAt: string | null }) {
+function WorkingDuration(props: {
+  updatedAt?: string | undefined;
+  environmentId: EnvironmentId;
+  startedAt: string | null;
+}) {
   const startedMs = props.startedAt !== null ? Date.parse(props.startedAt) : Number.NaN;
   if (Number.isNaN(startedMs)) return null;
-  return <WorkingDurationLabel environmentId={props.environmentId} startedMs={startedMs} />;
+  return (
+    <WorkingDurationLabel
+      updatedMs={Date.parse(props.updatedAt ?? "")}
+      environmentId={props.environmentId}
+      startedMs={startedMs}
+    />
+  );
 }
 
 // Self-ticking on the shared clock, keeping the snapshot stable until the displayed duration changes.
-function WorkingDurationLabel(props: { environmentId: EnvironmentId; startedMs: number }) {
+function WorkingDurationLabel(props: {
+  updatedMs: number;
+  environmentId: EnvironmentId;
+  startedMs: number;
+}) {
   const readShownMs = () =>
     workingDurationShownMs(
       toServerClock(props.environmentId, secondTick.getSnapshot()) - props.startedMs,
@@ -249,7 +265,24 @@ function WorkingDurationLabel(props: { environmentId: EnvironmentId; startedMs: 
   const clock = visibleClock(secondTick, useOwnerWindow());
   const shownMs = useSyncExternalStore(clock.subscribe, readShownMs, readShownMs);
   const messages = useMessages();
-  return <span className="tabular-nums">{formatWorkingDurationLabel(shownMs, messages)}</span>;
+  const readQuiet = () =>
+    quietMinutes(
+      props.startedMs,
+      props.updatedMs,
+      toServerClock(props.environmentId, secondTick.getSnapshot()),
+    );
+  const quiet = useSyncExternalStore(secondTick.subscribe, readQuiet, readQuiet);
+  const gt = useGT();
+  const duration = formatWorkingDurationLabel(shownMs, messages);
+  return (
+    <span
+      className="tabular-nums"
+      title={quiet ? gt`No thread update for ${{ quiet }} minutes` : undefined}
+    >
+      {duration}
+      {quiet ? <span className="text-secondary-label"> {gt`quiet ${{ quiet }}m`}</span> : null}
+    </span>
+  );
 }
 
 function terminalProcessLabel(count: number, resolve: MessageResolver): string {
@@ -732,6 +765,7 @@ export function resolveThreadStatusPresentation(
   gt: ReturnType<typeof useGT>,
   input: {
     readonly status: ThreadListStatus;
+    readonly detailLabel?: string | null;
     /** The thread works on an active goal. */
     readonly goal: boolean;
     readonly woke: boolean;
@@ -741,11 +775,12 @@ export function resolveThreadStatusPresentation(
   return input.status === "preparing" || input.status === "working"
     ? {
         label:
-          input.status === "preparing"
+          input.detailLabel ??
+          (input.status === "preparing"
             ? gt`Setting up`
             : input.goal
               ? gt({ context: "thread status: working on a goal" })`Goal`
-              : gt({ context: "thread status" })`Working`,
+              : gt({ context: "thread status" })`Working`),
         icon: "working" as const,
         className: "text-info-foreground",
       }
@@ -830,6 +865,21 @@ export function resolveSidebarThreadStatus(
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
+  const detail = status === "working" || status === "preparing" ? activeRunDetail(thread) : null;
+  const detailLabel =
+    detail === "checks"
+      ? gt`Checks`
+      : detail === "agents"
+        ? gt`Agents`
+        : detail === "queued"
+          ? gt`Queued`
+          : detail === "starting"
+            ? gt`Starting`
+            : detail === "background"
+              ? gt`Background`
+              : detail === "waiting"
+                ? gt`Waiting`
+                : null;
   const topStatus =
     status === "connecting" || status === "reconnecting" || status === "offline"
       ? {
@@ -844,6 +894,7 @@ export function resolveSidebarThreadStatus(
         }
       : resolveThreadStatusPresentation(gt, {
           status,
+          detailLabel,
           goal: thread.goal?.status === "active",
           woke: isWoke,
           unread: isUnread,
@@ -854,7 +905,7 @@ export function resolveSidebarThreadStatus(
 export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
   status: ThreadListStatus;
-  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
+  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime" | "updatedAt">;
 }) {
   const { topStatus, status, thread } = props;
   const durationStart =
@@ -872,7 +923,11 @@ export function ThreadTopStatusLabel(props: {
       {topStatus.label}
       {durationStart !== null ? (
         <span aria-hidden>
-          <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
+          <WorkingDuration
+            environmentId={thread.environmentId}
+            startedAt={durationStart}
+            updatedAt={status === "working" ? thread.updatedAt : undefined}
+          />
         </span>
       ) : null}
     </span>
