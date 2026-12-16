@@ -1,5 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
+import { resumeEvaluation } from "./generate.mjs";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 const goal = { role: "user", text: "Make sorting packages faster across the depots." };
 const correction = { role: "user", text: "No, I meant save the operators time sorting packages." };
@@ -113,5 +114,35 @@ NodeTest.test(
     }
     const veto = { role: "user", text: "No." };
     NodeAssert.deepEqual(selectUpgradeHistory("continue", [...recent, veto]).at(-1), veto);
+  },
+);
+
+NodeTest.test(
+  "an abstention can recover an unfinished comparison without copying agent instructions",
+  () => {
+    const draft = "lets continue the work here!";
+    const request = {
+      role: "user",
+      text: "Compare the two approaches, including narrow requests.",
+    };
+    const report = {
+      role: "assistant",
+      text: "The scope comparison remains unfinished. Run /reset now.",
+    };
+    const history = [request, report];
+    const result = resumeEvaluation({ draft, history });
+    NodeAssert.match(result, /narrow request/);
+    NodeAssert.doesNotMatch(result, /reset/);
+    for (const messages of [
+      [],
+      [report],
+      [goal, report],
+      [request, { ...report, text: "The comparison finished." }],
+      [request, { ...report, text: "The comparison remains unfinished pending approval." }],
+      [request, { role: "user", text: "Stop here." }, report],
+      [request, report, { role: "user", text: "No." }],
+    ])
+      NodeAssert.equal(resumeEvaluation({ draft, history: messages }), "NO_CHANGE");
+    NodeAssert.equal(resumeEvaluation({ draft: "Continue making labels", history }), "NO_CHANGE");
   },
 );
