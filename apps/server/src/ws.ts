@@ -152,6 +152,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import { admitSubscriptionSnapshot } from "./orchestration-v2/ThreadSnapshotAdmission.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -1480,7 +1481,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
       const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
-      const snapshot = yield* (
+      const snapshot = yield* admitSubscriptionSnapshot(
+        threadManagement,
         useBoundedSnapshot
           ? threadManagement.getThreadSnapshotWindow(input.threadId, {
               rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
@@ -1493,7 +1495,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               pruneOffWindowMessages,
               userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
             })
-          : threadManagement.getThreadSnapshot(input.threadId)
+          : threadManagement.getThreadSnapshot(input.threadId),
       ).pipe(
         Effect.mapError(
           (cause) =>
