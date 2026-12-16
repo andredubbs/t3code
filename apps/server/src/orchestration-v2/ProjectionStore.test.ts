@@ -5789,6 +5789,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.strictEqual(outputScans, 0);
         assert.deepEqual(yield* read(), page);
       }
+      let newestMessageQuery: string | undefined;
       for (const [view, ordinals] of [
         ["activity", ordinalsFrom(902, 20)],
         ["messages", [1000]],
@@ -5806,6 +5807,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.strictEqual(page.totalItems, 1000);
         if (view === "messages") {
           // Finding the only message from the end must skip the work before it.
+          const before = pageStatements.length;
           const latest = yield* recordPageStatements(
             projectionStore.getTimelinePage(threadId, {
               view,
@@ -5814,6 +5816,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             }),
           );
           assert.deepEqual(latest, page);
+          assert.lengthOf(pageStatements, before + 1);
+          newestMessageQuery = pageStatements[before]![0];
         }
         // An attachment lookup reads the full index and leaves it cached.
         yield* projectionStore.getTimelinePage(threadId, { attachmentId: "absent", limit: 1 });
@@ -5833,12 +5837,30 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
             .map((row) => String(row.detail))
             .filter((detail) => detail.includes("orchestration_v2_projection_turn_items"));
-          assert.isTrue(
-            plan.every((detail) => detail.includes("COVERING INDEX")),
-            `${query}\n${plan.join("\n")}`,
-          );
+          // The newest page combines position counts and bounded payload reads. Only the
+          // conversation lookup and the keyed fetch of each selected item need table rows.
+          if (query === newestMessageQuery) {
+            const reads = plan.filter((detail) => !detail.includes("COVERING INDEX"));
+            assert.lengthOf(reads, 2, plan.join("\n"));
+            assert.match(reads[0]!, /^SEARCH .* USING INDEX .*turn_items_conversation_idx /);
+            assert.match(reads[1]!, /^SEARCH item USING INDEX .* \(turn_item_id=\?\)$/);
+            assert.lengthOf(
+              plan.filter(
+                (detail) => detail.includes("COVERING INDEX") && detail.includes("thread_ordinal_idx"),
+              ),
+              2,
+              plan.join("\n"),
+            );
+          } else {
+            assert.isTrue(
+              plan.every((detail) => detail.includes("COVERING INDEX")),
+              `${query}\n${plan.join("\n")}`,
+            );
+          }
         }
-        const rowReads = pageStatements.filter((statement) => !countsPositions(statement));
+        const rowReads = pageStatements.filter(
+          (statement) => statement[0] === newestMessageQuery || !countsPositions(statement),
+        );
         const rowReadSteps = () =>
           rowReads.reduce((steps, [query, params]) => {
             const statement = copy.prepare(query);
