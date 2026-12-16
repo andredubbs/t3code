@@ -1298,6 +1298,17 @@ function groupAdjacentActivities(
     const entry = entries[entryIndex]!;
     if (entry.type === "activity") {
       const item = entry.activity.projectedItem.item;
+      // Passing checks may still require a delivery action. Leave the wake in history for
+      // the agent, without displaying it as an outcome. Keep terminal and mixed notices.
+      if (
+        item.type === "notification" &&
+        item.outcome === "completed" &&
+        item.source.kind === "monitor" &&
+        item.source.pullRequest !== undefined &&
+        !item.source.pullRequest.watchEnded &&
+        !item.source.otherPullRequests?.some((stamp) => stamp.watchEnded)
+      )
+        continue;
       if (
         item.type === "dynamic_tool" &&
         item.runId !== null &&

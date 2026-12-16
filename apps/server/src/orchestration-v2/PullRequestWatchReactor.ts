@@ -56,6 +56,7 @@ import { isTerminalRunStatus } from "./ThreadManagementService.ts";
 import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,
+  AUTO_MERGE_GRACE_MS,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
@@ -234,6 +235,9 @@ function planRead(
   const checksDue = group.targets.some(
     ({ watch }) =>
       watch.checksPending === undefined ||
+      (watch.autoMergeAwaitedSince !== undefined &&
+        now - Date.parse(watch.autoMergeAwaitedSince) >= AUTO_MERGE_GRACE_MS &&
+        now - last.at >= 60_000) ||
       (watch.checksAwaitedSince != null &&
         now - Date.parse(watch.checksAwaitedSince) >= PULL_REQUEST_WATCH_NO_CHECKS_MS),
   );
@@ -286,6 +290,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
     left.checksExpected === right.checksExpected &&
+    left.autoMergeAwaitedSince === right.autoMergeAwaitedSince &&
     left.until === right.until
   );
 }

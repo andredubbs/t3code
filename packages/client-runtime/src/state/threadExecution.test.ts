@@ -524,6 +524,25 @@ describe("deriveThreadPendingBackgroundTasks", () => {
   const projection = (overrides: object) =>
     ({ ...v2Projection, ...overrides }) as unknown as typeof v2Projection;
 
+  it("keeps watches out of old server rosters and live follow-ups", () => {
+    const watch = { taskId: "pull-request-watch:github.com/o/r#500", kind: "monitor" as const };
+    const task = { taskId: "real", kind: "command" as const };
+    const detail = projection({
+      runs: [runOf(1, "completed"), runOf(2, "running")],
+      thread: {
+        ...v2Projection.thread,
+        pullRequests: [{ host: "github.com", repository: "o/r", number: 500, watch: {} }],
+      },
+    });
+    expect(
+      deriveThreadPendingBackgroundTasks(detail, {
+        pendingBackgroundTasks: [watch, task],
+        runtime: null,
+      }),
+    ).toEqual([task]);
+    expect(deriveThreadPendingBackgroundTasks(detail)).toEqual([]);
+  });
+
   it("uses the shell's full roster when older subagent rows are outside loaded history", () => {
     const pendingBackgroundTasks = [
       { taskId: "older-child-1", kind: "subagent" },

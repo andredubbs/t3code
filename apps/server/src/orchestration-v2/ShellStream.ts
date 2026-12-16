@@ -19,6 +19,7 @@ import {
   isOlderSettledThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { turnItemCanChangeUserWait } from "@t3tools/shared/agentAwareness";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- a synchronous digest of a few project rows.
 import * as NodeCrypto from "node:crypto";
@@ -959,6 +960,40 @@ function rememberSentThread(
   }
 }
 
+// Watches belong to the linked PR. Keep their holds in server-side settlement, waits and
+// recovery, but don't give clients a running task or a thread-wide Stop button for a subscription.
+function clientActivity<T extends Pick<OrchestrationV2ThreadShell, "pendingBackgroundTasks">>(
+  row: T,
+): T {
+  const tasks = row.pendingBackgroundTasks;
+  if (!tasks?.some(isPullRequestWatchTask)) return row;
+  return { ...row, pendingBackgroundTasks: tasks.filter((task) => !isPullRequestWatchTask(task)) };
+}
+
+function clientShellItem(item: OrchestrationV2ShellStreamItem): OrchestrationV2ShellStreamItem {
+  switch (item.kind) {
+    case "snapshot": {
+      const { snapshot } = item;
+      return {
+        ...item,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map(clientActivity),
+          archivedThreads: snapshot.archivedThreads.map(clientActivity),
+        },
+      };
+    }
+    case "thread.updated": {
+      const thread = clientActivity(item.thread);
+      return thread === item.thread ? item : { ...item, thread };
+    }
+    case "thread.patched":
+      return { ...item, patch: clientActivity(item.patch) };
+    default:
+      return item;
+  }
+}
+
 interface ShellStreamWireOptions {
   readonly compactShell?: boolean;
   readonly compactIds?: boolean;
@@ -977,7 +1012,9 @@ export function applyShellStreamWireOptions<E, R>(
   const compactShell = options.compactShell === true;
   const compactIds = options.compactIds === true;
   const acceptShellDeltas = options.acceptShellDeltas === true;
-  if (!compactShell && !compactIds && !acceptShellDeltas) return stream;
+  // Filter before recording delta baselines. Reconnects and older mobile clients use full rows.
+  if (!compactShell && !compactIds && !acceptShellDeltas)
+    return Stream.map(stream, clientShellItem);
   // Transform per chunk so rechunked replay+synchronized batches stay in one RPC frame.
   return stream.pipe(
     Stream.mapAccumArrayEffect(
@@ -985,7 +1022,8 @@ export function applyShellStreamWireOptions<E, R>(
       (lastSent, items) =>
         Effect.map(Clock.currentTimeMillis, (now) => {
           const sent: Array<OrchestrationV2ShellStreamItem> = [];
-          for (const item of items) {
+          for (const raw of items) {
+            const item = clientShellItem(raw);
             switch (item.kind) {
               case "snapshot": {
                 if (acceptShellDeltas && item.resolvedRepositoryIdentityRoots === undefined) {

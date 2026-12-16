@@ -2219,6 +2219,29 @@ describe("buildThreadFeed", () => {
 });
 
 describe("retained v2 feed presentation", () => {
+  it("omits a successful intermediate PR wake but keeps failure and merge outcomes", () => {
+    const stamp = {
+      host: "github.com",
+      repository: "o/r",
+      number: 500,
+      watchStartedAt: "2026-06-20T00:01:00.000Z",
+      headSha: null,
+    };
+    const notice = (
+      outcome: "failed" | "completed" | "updated",
+      watchEnded = false,
+    ): OrchestrationV2TurnItem => ({
+      ...base("wake", "2026-06-20T00:01:00.000Z", 1),
+      type: "notification",
+      source: { kind: "monitor", pullRequest: { ...stamp, watchEnded } },
+      outcome,
+      summary: "PR update",
+    });
+    expect(buildThreadFeed([projected(notice("completed"), 0)])).toHaveLength(0);
+    for (const item of [notice("completed", true), notice("failed"), notice("updated")]) {
+      expect(buildThreadFeed([projected(item, 0)])).toHaveLength(1);
+    }
+  });
   it("retains unchanged rows while the assistant streams", () => {
     const rows = [
       projected(userMessage(), 0),

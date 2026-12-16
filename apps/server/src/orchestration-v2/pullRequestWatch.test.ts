@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 
 import {
+  AUTO_MERGE_GRACE_MS,
   PULL_REQUEST_WATCH_WAKE_LIMIT,
   evaluatePullRequestWatch as evaluate,
   pullRequestWatchMessage,
@@ -686,6 +687,39 @@ describe("evaluatePullRequestWatch", () => {
   );
 
   // regression: #23712 required checks woke the agent early and the rest finishing never did
+  it("only defers green checks for a host-owned merge and recovers once", () => {
+    const green = detail({ autoMergeEnabled: true, checks: [check("review", "success")] });
+    const pending = watch({ until: "merged", checksPending: true });
+    const deferred = evaluate(pending, green, noRemarks, 0);
+    assert.deepEqual(deferred.changes, []);
+    assert.deepEqual(evaluate(deferred.next, green, noRemarks, 1000).changes, []);
+    const due = evaluate(deferred.next, green, noRemarks, AUTO_MERGE_GRACE_MS);
+    assert.equal(due.changes[0]?.kind, "checks-passed");
+    assert.deepEqual(evaluate(due.next, green, noRemarks, AUTO_MERGE_GRACE_MS + 1).changes, []);
+    assert.equal(
+      evaluate(deferred.next, { ...green, autoMergeEnabled: false }, noRemarks, 1).changes[0]?.kind,
+      "checks-passed",
+    );
+    assert.equal(
+      evaluate(pending, detail({ checks: green.checks }), noRemarks, 1).changes[0]?.kind,
+      "checks-passed",
+    );
+    assert.equal(evaluate(watch(), green, noRemarks, 1).changes[0]?.kind, "checks-passed");
+    assert.equal(
+      evaluate(deferred.next, { ...green, checks: [check("review", "failure")] }, noRemarks, 1)
+        .changes[0]?.kind,
+      "checks-failed",
+    );
+    assert.ok(
+      evaluate(
+        deferred.next,
+        green,
+        [remark("reviewer", "2026-10-02T13:01:00.000Z")],
+        1,
+      ).changes.some((c) => c.kind === "remarks"),
+    );
+  });
+
   it("wakes again when the other checks finish after the required ones passed", () => {
     const required = (name: string, status: PullRequestCheck["status"]) => ({
       ...check(name, status),

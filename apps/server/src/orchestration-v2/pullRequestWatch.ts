@@ -26,6 +26,7 @@ import * as Schema from "effect/Schema";
 export const PULL_REQUEST_WATCH_WAKE_LIMIT = 10;
 /** How long a head may go without any check before the agent is told none reported. */
 export const PULL_REQUEST_WATCH_NO_CHECKS_MS = 15 * 60_000;
+export const AUTO_MERGE_GRACE_MS = 10 * 60_000;
 const LISTED_ITEMS = 10;
 const SNIPPET_LENGTH = 200;
 
@@ -152,6 +153,7 @@ export function evaluatePullRequestWatch(
     | "author"
     | "rebaseRequired"
     | "mergeQueueRemoval"
+    | "autoMergeEnabled"
   >,
   remarks: ReadonlyArray<PullRequestComment> | null,
   now: number,
@@ -409,6 +411,30 @@ export function evaluatePullRequestWatch(
   // Null records an empty baseline; historical IDs are saved without waking the watch.
   const mergeQueueRemovalId = removal?.id ?? watch.mergeQueueRemovalId ?? null;
 
+  // A host already merging a green head needs no agent to submit it again. Leave that
+  // pass owed until merge, cancellation or timeout. Never defer a manual merge or a
+  // checks-only request, and never discard simultaneous review or failure events.
+  let autoMergeAwaitedSince: string | undefined;
+  const since = !headMoved ? watch.autoMergeAwaitedSince : undefined;
+  if (
+    watch.until === "merged" &&
+    detail.autoMergeEnabled === true &&
+    detail.headSha !== undefined &&
+    detail.mergeability === "mergeable" &&
+    !detail.rebaseRequired &&
+    failedChecks.length === 0 &&
+    changes.length === 1 &&
+    changes[0]?.kind === "checks-passed" &&
+    (since === undefined || now - Date.parse(since) < AUTO_MERGE_GRACE_MS)
+  ) {
+    changes.pop();
+    autoMergeAwaitedSince = since ?? DateTime.formatIso(DateTime.makeUnsafe(now));
+    passed = false;
+    passedChecks = [];
+  } else if (since !== undefined && changes.length === 0 && (unread || checks.length === 0)) {
+    // A transient incomplete read cannot restart the grace period.
+    autoMergeAwaitedSince = since;
+  }
   const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
   const progress = headMoved || (changes.length > 0 && !commentsOnly);
   const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
@@ -428,6 +454,7 @@ export function evaluatePullRequestWatch(
       conflicting,
       rebaseRequired,
       mergeQueueRemovalId,
+      ...(autoMergeAwaitedSince !== undefined && { autoMergeAwaitedSince }),
       wakes,
       // Only a read that cannot be trusted to show the checks leaves the baseline to the next one.
       ...(checksBaseline &&
@@ -636,9 +663,13 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   "merge-queue-removed": "removed from merge queue",
 };
 
+const QUIET_DELIVERY =
+  "Continue authorized delivery without narrating routine checks, watches or queue progress. Report a concrete blocker, a decision needed from the user, or the verified outcome. Preserve explicit reporting requests. ";
 const WATCHING_CLOSING =
+  QUIET_DELIVERY +
   "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.";
 const WATCHING_CLOSING_PLURAL =
+  QUIET_DELIVERY +
   "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.";
 
 /** Only the agent knows whether its reply leaves something open once the thread can settle. */

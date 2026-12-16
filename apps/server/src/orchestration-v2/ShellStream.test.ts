@@ -1028,6 +1028,51 @@ describe("diffThreadShell and applyShellStreamWireOptions", () => {
       Effect.map((items) => Array.from(items)),
     );
 
+  it.effect("keeps PR watches off phone and desktop activity without hiding real work", () =>
+    Effect.gen(function* () {
+      const watch = {
+        kind: "monitor" as const,
+        taskId: "pull-request-watch:github.com/o/r#500",
+        description: "Watching pull request #500",
+      };
+      const other = {
+        kind: "monitor" as const,
+        taskId: "command:logs",
+        description: "Checking logs",
+      };
+      const idle = fullShell("a", { status: "completed", pendingBackgroundTasks: [watch] });
+      const mixed = fullShell("b", {
+        pendingBackgroundTasks: [{ ...watch, awaited: true }, other],
+      });
+      for (const options of [
+        {},
+        { compactShell: true, compactIds: true, acceptShellDeltas: true },
+      ]) {
+        const [first, update] = yield* runWithOptions(
+          [
+            {
+              kind: "snapshot",
+              snapshot: {
+                ...emptyShellSnapshot,
+                snapshotSequence: 1,
+                threads: [idle],
+                archivedThreads: [mixed],
+              },
+            },
+            { kind: "thread.updated", sequence: 2, location: "active", thread: mixed },
+          ],
+          options,
+        );
+        if (first?.kind !== "snapshot" || update?.kind !== "thread.updated")
+          throw new Error("expected full rows");
+        expect(first.snapshot.threads[0]?.pendingBackgroundTasks).toEqual([]);
+        expect(first.snapshot.archivedThreads[0]?.pendingBackgroundTasks).toEqual([other]);
+        expect(update.thread.pendingBackgroundTasks).toEqual([other]);
+        expect(idle.pendingBackgroundTasks).toEqual([watch]);
+      }
+    }),
+  );
+
   it.effect(
     "emits thread.patched (>80% smaller), updatedAt-only patches, and cursor heartbeats after an authoritative snapshot",
     () =>

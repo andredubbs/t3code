@@ -954,7 +954,11 @@ export function deriveThreadPendingBackgroundTasks(
   shell: Pick<EnvironmentThreadShell, "pendingBackgroundTasks" | "runtime"> | null = null,
 ) {
   const tracked = shellPendingBackgroundTasks(shell);
-  if (tracked !== null) return tracked;
+  if (tracked !== null) {
+    return tracked.some(isPullRequestWatchTask)
+      ? tracked.filter((task) => !isPullRequestWatchTask(task))
+      : tracked;
+  }
   if (projection === null) return [];
   const sessionError =
     projection.providerSessions.findLast(
@@ -985,7 +989,7 @@ export function deriveThreadPendingBackgroundTasks(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     hasActiveRun: false,
     runs: projection.runs,
-    pullRequests: projection.thread.pullRequests,
+    // A follow-up can rebuild this roster before the shell arrives. PR subscriptions stay on the PR.
   });
 }
 
