@@ -81,12 +81,65 @@ function excerpt(text: string, limit: number): string {
   );
 }
 
+// Preserve separate findings in source order. Clipping just the ends of a long
+// report often kept the launch announcement and discarded the measured result.
+function reportExcerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const parts = text
+    .split(/\n+|(?<=[.!?])\s+/u)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 3 || limit < 400) return excerpt(text, limit);
+  const ranked = parts
+    .map((part, index) => {
+      const measured = /\d/.test(part.replace(/https?:\/\/\S+/g, ""));
+      const unresolved =
+        /\b(?:still|yet|but|however|despite|remain\w*|miss\w*|unproven|unverified|manual\w*|no|not|cannot|without|blocked|failed|shortfall|by hand)\b/i.test(
+          part,
+        );
+      return {
+        part,
+        index,
+        score:
+          (index === 0 ? 9 : 0) +
+          (unresolved ? 4 : 0) +
+          (measured ? 3 : 0) +
+          (index === parts.length - 1 ? 2 : 0),
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.index - a.index);
+  const selected = new Map<number, string>();
+  const seen = new Set<string>();
+  let left = limit;
+  for (const { part, index } of ranked) {
+    if (left < 65) break;
+    if (seen.has(part)) continue;
+    seen.add(part);
+    const clipped = excerpt(part, Math.min(left, Math.max(125, Math.floor(limit / 4))));
+    selected.set(index, clipped);
+    left -= clipped.length + 3;
+  }
+  return [...selected]
+    .sort(([a], [b]) => a - b)
+    .map(
+      ([index, part], i, all) =>
+        (i === 0 ? "" : all[i - 1]![0] + 1 === index ? "\n" : "\n…\n") + part,
+    )
+    .join("");
+}
+
 export function selectUpgradeHistory(
   draft: string,
   messages: readonly { role: string; text: string }[],
 ): UpgradeHistoryMessage[] {
   const draftText = plainHistoryText(draft);
-  if (!draftText) return [];
+  if (
+    !draftText ||
+    /^(?:(?:please|only|just)\s+)*(?:rename|relabel|replace|change the (?:label|name|title|word))\b[^.!?\n]{1,160}\b(?:to|with)\b[^.!?\n]+[.!]?$/i.test(
+      draftText,
+    )
+  )
+    return [];
 
   const turns: { user: number; attempts: number[]; correction: boolean; followsUser: boolean }[] =
     [];
@@ -137,7 +190,8 @@ export function selectUpgradeHistory(
 
   const hasUserOverlap = turns.some((candidate) => overlap(history[candidate.user]!.words) > 0);
   const latestUserTurn = turns.at(-1)!;
-  if (!hasUserOverlap && CONTINUATION.test(draftText)) {
+  const followLatest = !hasUserOverlap && CONTINUATION.test(draftText);
+  if (followLatest) {
     // A continuation with no distinct topic can borrow the topic of the current exchange.
     const latestUser = history[latestUserTurn.user]!;
     const latestTopic =
@@ -155,7 +209,8 @@ export function selectUpgradeHistory(
   for (const [index, candidate] of turns.entries()) {
     const user = history[candidate.user]!;
     relevant.push(
-      scores[index]! >= bestScore * 0.5 ||
+      (followLatest && candidate === latestUserTurn) ||
+        scores[index]! >= bestScore * 0.5 ||
         (candidate.followsUser &&
           relevant[index - 1] === true &&
           candidate.correction &&
@@ -171,11 +226,14 @@ export function selectUpgradeHistory(
   const selectedText = new Set<string>();
   let remaining = HISTORY_BUDGET;
   const add = (index: number, limit: number) => {
-    if (selected.has(index) || remaining < 100) return;
+    if (selected.has(index) || remaining < 100 || selected.size >= 60) return;
     const { role, text } = history[index]!;
     const key = `${role}: ${text}`;
     if (selectedText.has(key)) return;
-    const clipped = excerpt(text, Math.min(limit, remaining));
+    const clipped = (role === "assistant" ? reportExcerpt : excerpt)(
+      text,
+      Math.min(limit, remaining),
+    );
     selected.set(index, { role, text: clipped });
     selectedText.add(key);
     remaining -= clipped.length;
@@ -183,20 +241,21 @@ export function selectUpgradeHistory(
   if (goal) add(goal.user, GOAL_BUDGET);
 
   const newestFirst = Array.from(turns.entries()).reverse();
-  const addAttempt = (candidate: (typeof turns)[number]) => {
+  const addAttempt = (candidate: (typeof turns)[number], limit = ATTEMPT_BUDGET) => {
     const attempt =
       candidate.attempts.findLast((id) => overlap(history[id]!.words) > 0) ??
       candidate.attempts.at(-1);
-    if (attempt !== undefined) add(attempt, ATTEMPT_BUDGET);
+    if (attempt !== undefined) add(attempt, limit);
   };
   const newestAttempt = newestFirst.find(
     ([index, candidate]) => relevant[index] && candidate.attempts.length > 0,
   );
-  if (newestAttempt) addAttempt(newestAttempt[1]);
 
   for (const [index, candidate] of newestFirst) {
-    if (relevant[index] && candidate.correction) add(candidate.user, CORRECTION_BUDGET);
+    if (relevant[index] && candidate.correction && remaining > ATTEMPT_BUDGET + 100)
+      add(candidate.user, Math.min(CORRECTION_BUDGET, remaining - ATTEMPT_BUDGET));
   }
+  if (newestAttempt) addAttempt(newestAttempt[1], Math.min(1_700, remaining));
   for (const [index, candidate] of newestFirst) {
     if (!relevant[index]) continue;
     add(candidate.user, ATTEMPT_BUDGET);
