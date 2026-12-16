@@ -488,8 +488,20 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   await page.getByRole("button", { name: "Undo prompt upgrade" }).click();
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
-  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Tab}");
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("Hide my next correction"));
+  expect(editor.element().textContent).not.toContain("Resume the turn");
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await userEvent.keyboard("draft stays mine{Tab}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe("draft stays mine"));
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).toBeVisible();
   await userEvent.keyboard("{Escape}");
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await expect
     .element(page.getByRole("button", { name: "Use suggested prompt" }))
     .not.toBeInTheDocument();
