@@ -115,6 +115,7 @@ import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTar
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { copyActiveReference, resolveActiveReferenceCopyTarget } from "../lib/copyThreadReference";
 import { isElectron } from "../env";
+import { requiresPrimaryDraftTarget } from "../localEnvironment";
 import { useHandleNewThread, useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { moveDraftToProject } from "../lib/moveDraftToProject";
 import {
@@ -810,7 +811,7 @@ function OpenCommandPaletteDialog(props: {
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups),
     preferredProjectRef: contextualProjectRef,
-    localEnvironmentId: isElectron ? primaryEnvironmentId : null,
+    localEnvironmentId: requiresPrimaryDraftTarget() ? primaryEnvironmentId : null,
     hasReadyProvider: ({ environmentId, id }) => {
       const providers = providersByEnvironment.get(environmentId);
       return projectHasReadyProvider(

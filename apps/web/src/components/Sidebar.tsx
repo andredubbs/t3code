@@ -107,6 +107,7 @@ import {
 import { filingSearch } from "../portfolioPicker";
 import { isElectron } from "../env";
 import { groupIconColor } from "../projectIconColors";
+import { requiresPrimaryDraftTarget } from "../localEnvironment";
 import {
   resolveShortcutCommand,
   shortcutLabelForCommand,
@@ -1427,7 +1428,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) setOpenMobile(false);
     const [entry] = buildSidebarProjectPickerEntries({
       groups: [group],
-      localEnvironmentId: isElectron ? primaryEnvironmentId : null,
+      localEnvironmentId: requiresPrimaryDraftTarget() ? primaryEnvironmentId : null,
       preferredProjectRef: resolveThreadActionProjectRef({
         ...newThreadContext,
         activeThread: newThreadContext.activeThread ?? undefined,

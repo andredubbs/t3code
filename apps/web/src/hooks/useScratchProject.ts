@@ -15,7 +15,7 @@ import { useContext } from "react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { type EnvironmentPresentation, useEnvironments } from "~/state/environments";
-import { isElectron } from "~/env";
+import { requiresPrimaryDraftTarget } from "../localEnvironment";
 import { localEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { projectEnvironment } from "~/state/projects";
 import { type NewThreadHandler, useNewThreadHandler } from "./useHandleNewThread";
@@ -37,7 +37,7 @@ type ScratchEnvironment = Pick<EnvironmentPresentation, "connection" | "serverCo
 
 export function createScratchProjectActions(input: {
   readonly environments: () => Iterable<ScratchEnvironment>;
-  readonly desktop: boolean;
+  readonly primaryRequired: boolean;
   readonly localEnvironmentId: () => EnvironmentId | null;
   readonly registry: AtomRegistry.AtomRegistry;
   readonly handleNewThread: NewThreadHandler;
@@ -52,11 +52,9 @@ export function createScratchProjectActions(input: {
 
   const scratchEnvironmentId = (fallback: EnvironmentId | null): EnvironmentId | null => {
     const local = input.localEnvironmentId();
-    // While desktop is discovering or reconnecting to this computer, the only ready
-    // scratch root may belong to a linked machine. Never implicitly target it.
-    if (input.desktop) return local;
-    if (local !== null && scratchWorkspaceRootFor(local) !== null) return local;
-    if (fallback !== null && scratchWorkspaceRootFor(fallback) !== null) return fallback;
+    // Neither discovery nor reconnect grants permission to move a draft.
+    if (input.primaryRequired || local !== null) return local;
+    if (fallback !== null) return scratchWorkspaceRootFor(fallback) === null ? null : fallback;
     const offering = [...input.environments()].filter(
       (entry) => scratchWorkspaceRootFor(entry.environmentId) !== null,
     );
@@ -100,7 +98,7 @@ export function useScratchProject() {
   const handleNewThread = useNewThreadHandler();
   return createScratchProjectActions({
     environments: () => environments,
-    desktop: isElectron,
+    primaryRequired: requiresPrimaryDraftTarget(),
     localEnvironmentId: () => localEnvironmentId,
     registry,
     handleNewThread,

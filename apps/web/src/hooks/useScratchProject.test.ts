@@ -32,7 +32,7 @@ function actions(
   ];
   return createScratchProjectActions({
     environments: () => environments,
-    desktop: false,
+    primaryRequired: false,
     localEnvironmentId: () => primary,
     registry: AtomRegistry.make(),
     handleNewThread: async () => null,
@@ -45,12 +45,12 @@ describe("scratchEnvironmentId", () => {
     expect(actions(local, "/local/scratch").scratchEnvironmentId(null)).toBe(local);
   });
 
-  it("keeps desktop drafts local through discovery, disconnect and recovery", () => {
+  it("keeps desktop and server-hosted browser drafts local through discovery, disconnect and recovery", () => {
     let host: EnvironmentId | null = null;
     const environments = [scratchEnvironment(remote, "/remote/scratch")];
     const { scratchEnvironmentId } = createScratchProjectActions({
       environments: () => environments,
-      desktop: true,
+      primaryRequired: true,
       localEnvironmentId: () => host,
       registry: AtomRegistry.make(),
       handleNewThread: async () => null,
@@ -63,6 +63,11 @@ describe("scratchEnvironmentId", () => {
     expect(scratchEnvironmentId(remote)).toBe(local);
     environments[1] = scratchEnvironment(local, "/local/scratch");
     expect(scratchEnvironmentId(remote)).toBe(local);
+  });
+
+  it("never substitutes the only reachable server for an unavailable selected host", () => {
+    expect(actions(local, null).scratchEnvironmentId(remote)).toBe(local);
+    expect(actions(null, null, null).scratchEnvironmentId(remote)).toBeNull();
   });
 
   it("preserves remote-only browser sessions", () => {

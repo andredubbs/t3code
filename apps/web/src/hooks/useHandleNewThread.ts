@@ -19,7 +19,7 @@ import {
 } from "../composerDraftStore";
 import { hasPendingKeys } from "../components/chat/pendingKeys";
 import { countPreparingComposerImages } from "../components/chat/preparingComposerImages";
-import { isElectron } from "../env";
+import { requiresPrimaryDraftTarget } from "../localEnvironment";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { openCommandPalette } from "../commandPaletteBus";
 import { localThreadProject } from "../sidebarProjectGrouping";
@@ -129,7 +129,7 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
-    if (isElectron && target === "context" && !options?.group) {
+    if (target === "context" && !options?.group && requiresPrimaryDraftTarget()) {
       const local = localThreadProject(
         projects,
         projectRef,

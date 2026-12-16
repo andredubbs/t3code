@@ -1,3 +1,4 @@
+import { draftLaunchIdentity } from "./draftLaunchIdentity";
 import { markDraftLaunch } from "../../observability/launchFrames";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
@@ -1231,7 +1232,6 @@ export function useComposerSend(input: ComposerSendInput) {
     const outgoingMessageContext = buildOutgoingMessageContext(
       composerAttachmentsSnapshot.map((attachment) => attachment.id),
     );
-    const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
@@ -1555,6 +1555,30 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
+    const firstSend =
+      isLocalDraftThread &&
+      composerAttachmentsSnapshot.length === 0 &&
+      composerFilesSnapshot.length === 0
+        ? draftLaunchIdentity({
+            environmentId,
+            threadId: threadIdForSend,
+            projectId: activeProject.id,
+            text: outgoingMessageText,
+            model: ctxSelectedModelSelection,
+            context: outgoingMessageContext,
+            runtimeMode,
+            workspace: [
+              sendEnvMode,
+              activeThreadBranch,
+              activeThread.worktreePath,
+              baseBranchForWorktree,
+              startFromOrigin,
+              worktreeRepositories,
+              draftThread?.group,
+            ],
+          })
+        : undefined;
+    const messageIdForSend = firstSend?.messageId ?? newMessageId();
     const optimisticAttachments = optimisticMessageAttachments(composerAttachmentsSnapshot);
     if (!shouldQueueBehindActiveRun) {
       anchorNewTurn(
@@ -1740,6 +1764,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const launch = startThreadTurn({
         environmentId,
         input: {
+          ...(firstSend ? { commandId: firstSend.commandId } : {}),
           threadId: threadIdForSend,
           message: {
             messageId: messageIdForSend,
