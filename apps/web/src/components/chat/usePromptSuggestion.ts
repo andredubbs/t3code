@@ -1,12 +1,17 @@
-import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
+import type {
+  EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { strategicBrief } from "./strategicBrief";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
-import { offeredPromptSuggestion } from "@t3tools/client-runtime/state/thread-activity-announcement";
+import {
+  announcedRun,
+  offeredPromptSuggestion,
+} from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
 // across remounts. Run ids derive from thread ids, which can repeat across environments.
@@ -28,13 +33,14 @@ export function promptSuggestionToAccept(suggestion: string | null, draft: strin
 }
 
 /**
- * The provider's predicted next prompt, while the run that produced it is the thread's latest
+ * A native brief or a locally composed follow-up, while the run that produced it is the thread's latest
  * completed run and Escape has not dismissed it.
  */
 export function usePromptSuggestion(
   environmentId: EnvironmentId,
   thread: Thread | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
 ): { readonly suggestion: string | null; readonly dismiss: () => void } {
   // Older servers decode the missing setting as false, so true also proves the method exists.
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
@@ -48,13 +54,27 @@ export function usePromptSuggestion(
       : null,
   );
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
-  const offered = offeredPromptSuggestion(data, thread?.latestRun, runs);
+  const candidate = enabled ? announcedRun(thread?.latestRun ?? null, runs) : null;
+  const runId = offeredPromptSuggestion(candidate, thread?.latestRun, runs)?.runId ?? null;
+  const key = runId ? dismissKey(environmentId, runId) : null;
+  const run =
+    key && !dismissed.has(key)
+      ? runs.findLast(
+          (candidate) =>
+            candidate.id === runId &&
+            candidate.threadId === thread?.id &&
+            candidate.status === "completed",
+        )
+      : undefined;
+  const suggestion =
+    run && thread && messages
+      ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null)
+      : null;
   return {
-    suggestion:
-      offered && !dismissed.has(dismissKey(environmentId, offered.runId)) ? offered.text : null,
+    suggestion,
     dismiss: () => {
-      if (offered === null) return;
-      dismissedKeys = new Set(dismissedKeys).add(dismissKey(environmentId, offered.runId));
+      if (!key || !suggestion) return;
+      dismissedKeys = new Set(dismissedKeys).add(key);
       for (const listener of listeners) listener();
     },
   };

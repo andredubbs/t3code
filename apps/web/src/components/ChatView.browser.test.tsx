@@ -69,6 +69,7 @@ import {
   rejectPendingCommand,
   threadWithHistory,
   type FakeDriver,
+  type FakeThread,
 } from "../../test/fakeEnvironment";
 import { openApp } from "../../test/openApp";
 import { act, stubGlobal } from "../../test/render";
@@ -862,59 +863,103 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   await expect.element(editor).toHaveTextContent("Run the checks");
 });
 
-it("shows and accepts a suggested prompt on touch-only iPad and collapsed phone composers", async () => {
-  const viewport = { width: window.innerWidth, height: window.innerHeight };
-  await using _viewport = {
-    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
-  };
-  const thread = threadWithHistory("thread-touch-suggestion", 1);
-  const runId = thread.runs[0]!.id;
-  using _environment = installFakeEnvironment([thread], {
-    settings: { promptSuggestionsEnabled: true },
-  });
-  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-    Stream.make({ runId, text: "Check the touch composer tests" }).pipe(
-      Stream.concat(Stream.never),
-    ),
-  );
-  const realMatchMedia = window.matchMedia.bind(window);
-  using _touchOnly = vi.spyOn(window, "matchMedia").mockImplementation((query) => {
-    if (query === "(any-pointer: fine)" || query === "(pointer: coarse)") {
-      return {
-        matches: query === "(pointer: coarse)",
-        media: query,
-        onchange: null,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-        addListener: () => {},
-        removeListener: () => {},
-        dispatchEvent: () => false,
-      } as MediaQueryList;
-    }
-    return realMatchMedia(query);
-  });
-  await page.viewport(390, 844);
-  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+it.each([true, false])(
+  "accepts full briefs on touch composers (native suggestion: %s)",
+  async (native) => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    const thread = threadWithHistory(native ? "thread-touch-native" : "thread-touch-local", 1);
+    const run = thread.runs[0]!;
+    const runId = run.id;
+    const base = {
+      threadId: thread.id,
+      runId,
+      nodeId: null,
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    };
+    const messages: FakeThread["messages"] = [
+      {
+        ...base,
+        id: run.userMessageId,
+        role: "user",
+        createdBy: "user",
+        creationSource: "web",
+        text: "Fix the slow search.",
+      },
+      {
+        ...base,
+        id: MessageId.make("reply"),
+        role: "assistant",
+        createdBy: "agent",
+        creationSource: "provider",
+        text: "Tail latency remains unverified.",
+      },
+    ];
+    const preview = native
+      ? "Check the touch composer tests with the keyboard hidden and with the keyboard shown. …"
+      : "Start with the unresolved point you raised. “Tail latency remains unverified.” …";
+    const detail = native ? "after reopening the same thread" : "ten times the concurrency";
+    using _environment = installFakeEnvironment([{ ...thread, messages }], {
+      settings: { promptSuggestionsEnabled: true },
+    });
+    using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+      native
+        ? Stream.make({
+            runId,
+            text: "Check the touch composer tests with the keyboard hidden and with the keyboard shown. Compare the proposed fix with eliminating the extra tap. Verify that the original draft survives a resize, then test a second time after reopening the same thread.",
+          }).pipe(Stream.concat(Stream.never))
+        : Stream.make(null).pipe(Stream.concat(Stream.never)),
+    );
+    const realMatchMedia = window.matchMedia.bind(window);
+    using _touchOnly = vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+      if (query === "(any-pointer: fine)" || query === "(pointer: coarse)") {
+        return {
+          matches: query === "(pointer: coarse)",
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        } as MediaQueryList;
+      }
+      return realMatchMedia(query);
+    });
+    await page.viewport(390, 844);
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  
+      await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    // Collapsed phone composer surfaces the suggestion before expanding.
+    await expect
+      .element(page.getByRole("button", { name: "Expand composer" }))
+      .toHaveTextContent(preview);
+    await page.getByRole("button", { name: "Expand composer" }).click();
+    await page.getByRole("button", { name: "Use suggested prompt" }).click();
+    const editor = page.getByTestId("composer-editor");
+    await vi.waitFor(() => expect(editor.element().textContent).toContain(detail));
+    await userEvent.click(editor);
+    await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+    await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
 
-  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
-  // Collapsed phone composer surfaces the suggestion before expanding.
-  await expect
-    .element(page.getByRole("button", { name: "Expand composer" }))
-    .toHaveTextContent("Check the touch composer tests");
-  await page.getByRole("button", { name: "Expand composer" }).click();
-  await page.getByRole("button", { name: "Use suggested prompt" }).click();
-  const editor = page.getByTestId("composer-editor");
-  await expect.element(editor).toHaveTextContent("Check the touch composer tests");
-  await userEvent.click(editor);
-  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
-  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
-
-  // At iPad width with no fine pointer, the expanded composer shows and accepts the suggestion.
-  await page.viewport(820, 1180);
-  await expect.element(page.getByText(/Check the touch composer tests/)).toBeVisible();
-  await page.getByRole("button", { name: "Use suggested prompt" }).click();
-  await expect.element(editor).toHaveTextContent("Check the touch composer tests");
-});
+    // At iPad width with no fine pointer, the expanded composer shows and accepts the suggestion.
+    await page.viewport(820, 1180);
+    await expect
+      .element(
+        page.getByText(
+          native ? /Check the touch composer tests/ : /Start with the unresolved point you raised/,
+        ),
+      )
+      .toBeVisible();
+    await page.getByRole("button", { name: "Use suggested prompt" }).click();
+    await vi.waitFor(() => expect(editor.element().textContent).toContain(detail));
+  },
+);
 
 it("pastes oversized local files as path chips in full access and keeps the limit error otherwise", async () => {
   const thread = threadWithHistory("oversized-local-paste", 1);
