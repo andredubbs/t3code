@@ -137,24 +137,29 @@ export function usePortfolioGroups(input: {
     );
     const owner = roots.length === 1 ? roots[0] : undefined;
     const historical = ["archived", "done", "canceled"].includes(row.status);
-    const hint =
-      (packagePath(row) ? gt`Open local folder ${{ path: packagePath(row) }}` : "") ||
-      (row.purpose && row.purpose !== row.title ? row.purpose : row.area);
+    const folder = packagePath(row);
+    const location = folder
+      ? owner
+        ? gt`Open local folder ${{ path: folder }}`
+        : gt`Estate folder unavailable on this computer`
+      : [
+          owner?.displayName ?? scratch,
+          row.purpose && row.purpose !== row.title ? row.purpose : row.area,
+        ].join(" — ");
     return {
       kind: "action",
       value: `portfolio:${row.id}`,
       searchTerms: [],
       title: row.id === estate?.row.id ? gt`Estate monorepo` : row.title,
-      icon: owner ? (
-        <FolderIcon className={ITEM_ICON_CLASS} />
-      ) : (
-        <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />
-      ),
+      icon:
+        owner || folder ? (
+          <FolderIcon className={ITEM_ICON_CLASS} />
+        ) : (
+          <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />
+        ),
       description: (
         <span className="block truncate">
-          {[historical ? row.status : "", owner?.displayName ?? scratch, hint]
-            .filter(Boolean)
-            .join(" · ")}
+          {[historical ? row.status : "", location].filter(Boolean).join(" — ")}
         </span>
       ),
       run: async () => {
