@@ -408,6 +408,46 @@ it.each(["new", "existing"] as const)(
   },
 );
 
+it("upgrades a follow-up or an existing draft without sending or losing edits", async () => {
+  const thread = threadWithHistory("prompt-upgrade-existing", 1);
+  using _environment = installFakeEnvironment([thread], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
+  const undo = page.getByRole("button", { name: "Undo prompt upgrade" });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await expect.element(upgrade).toBeVisible();
+  await upgrade.click();
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toContain("original goal and latest corrections"),
+  );
+  await undo.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await userEvent.click(editor);
+  await userEvent.keyboard("Detect when an old skill stops working.");
+  await upgrade.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("Use prompt-upgrade"));
+  expect(editor.element().textContent).toContain("Detect when an old skill stops working.");
+  await userEvent.keyboard(" Keep it private.");
+  await undo.click();
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toBe(
+      "Detect when an old skill stops working. Keep it private.",
+    ),
+  );
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+});
+
 it("a file picked after the phone composer collapses still attaches", async () => {
   const thread = threadWithHistory("thread-40993", 1);
   using _environment = installFakeEnvironment([thread]);

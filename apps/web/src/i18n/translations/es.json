@@ -13019,5 +13019,12 @@
   "746d67b9ce4bbba7": "work backwards from the result I should have in hand. Find the first place where the evidence stops short of that result. Check the GOV.UK Service Standard on solving a whole problem and find a working analogue in a different field that removes this handoff entirely. Explain what would have to be true for that to work here.\n\nCompare the strongest improvement to today’s approach with a version that removes most of the steps. Try the case most likely to break each one. At ten times the scale, measure the effort still falling to me and the cost of getting it wrong.",
   "212e6d7655adc944": "Apply Strategic Imagination and Estate Rethink within the original scope. Open the primary sources, check where the closest analogy breaks, and use only evidence that changes the choice. Keep the analysis behind the work.",
   "9c4d2d4c656cbc16": "Carry the winning change through the original scope and show the result in use. Keep existing approval boundaries.",
-  "7b6d5bfda8dd8075": "Show the evidence that changes the decision and flag what remains uncertain."
+  "7b6d5bfda8dd8075": "Show the evidence that changes the decision and flag what remains uncertain.",
+  "e9d9ce18f6174d17": "Undo prompt upgrade",
+  "d642ada6725a6216": "Upgrade prompt",
+  "6e4d98f1fa9f6876": "Remove the upgrade instructions and keep your draft",
+  "623c8d84965e48cc": "Ask for a researched follow-up to this conversation when you send",
+  "0ed460f411809593": "Ask for a researched rewrite of your idea when you send",
+  "529d99d964a06237": "Undo upgrade",
+  "bdc8c8e734d18736": "Upgrade prompt"
 }

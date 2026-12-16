@@ -417,6 +417,7 @@ import {
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
+import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { briefPreview } from "./strategicBrief";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -5521,6 +5522,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       ? gt`Secure key`
                       : gt`Secure all (${{ count: keys.length }})`}
                   </Button>
+                ) : null}
+                {keys.length === 0 && canOperateThread &&
+                speechInput.state.phase === "idle" &&
+                !isComposerApprovalState &&
+                !activePendingProgress &&
+                !isEditingQueuedMessage &&
+                incomingPendingUserInputs.length === 0 &&
+                !speechInput.freezesEditor &&
+                !projectSelectionRequired &&
+                !showProviderUnavailable &&
+                !prompt.trimStart().startsWith("/") ? (
+                  <PromptUpgradeButton
+                    key={composerDraftTargetKey}
+                    prompt={prompt}
+                    hasHistory={!freshSessionArmed && Boolean(activeThread?.latestRun)}
+                    onReplace={(expected, length, replacement) => {
+                      if (promptRef.current !== expected) return;
+                      applyPromptReplacementStable(0, length, replacement, {
+                        expectedText: expected.slice(0, length),
+                        expandedCursorAfterReplace: expected.length - length + replacement.length,
+                        focusEditorAfterReplace: true,
+                      });
+                    }}
+                  />
                 ) : null}
                 <div
                   data-chat-composer-actions="right"
