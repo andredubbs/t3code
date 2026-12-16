@@ -305,7 +305,7 @@ export function strategicBrief(
     draft.length <= 4200 &&
     !pressure.test(draft) &&
     !privateText.test(draft) &&
-    !/^(?:[\/`#]|NONE\b)|[\u202a-\u202e\u2066-\u2069]/i.test(draft) &&
+    !/^(?:[/`#]|NONE\b)|[\u202a-\u202e\u2066-\u2069]/i.test(draft) &&
     draft.split(/\s+/).length >= 30 &&
     /[.?!。？！)]$/.test(draft) &&
     !echoes(draft, history)
