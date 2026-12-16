@@ -1,6 +1,8 @@
+import { evidenceOptions, isContinuation } from "./assignmentEvidence";
 import {
   echoes,
   existingMove,
+  generatorInstructions as meta,
   gap,
   pressure,
   privateText,
@@ -189,12 +191,10 @@ const routes: Route[] = [
   ],
 ];
 
-const meta =
-  /prompt[- ]upgrade|rewrite (?:my|the|this) (?:idea|prompt)|return only (?:a |the )?prompt|generator instructions|use strategic imagination/i;
 const restricted =
   /\b(?:only|advice|without changing|plan|propose|don[’']t|do not|how|should|would|can we|explain|recommend|no edits?|read.only)\b|\?/i;
 const exact =
-  /\b(?:verbatim|exactly|typo|spelling|nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
+  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
 
 // Only controlled tests can cross from an agent's account of a gap into the draft.
 // A quoted response may itself contain instructions, private paths or credentials.
@@ -336,7 +336,18 @@ function rank(
     )
   )
     return [];
-  if (existing)
+  const grounded = answer
+    ? evidenceOptions(request, answer, history, restricted.test(request))
+    : [];
+  if (
+    existing &&
+    !(
+      restricted.test(request) &&
+      /change the environment in response|implement the better path|deliver the better result/i.test(
+        existing,
+      )
+    )
+  )
     add(
       "Test the current path",
       "trial",
@@ -360,7 +371,14 @@ function rank(
   }
   // On replay, a plausible mismatch alone was a poor predictor. It can
   // compete as an alternative only after a real, relevant gap is identified.
-  if (answer && (!rows.length || !reply)) return [];
+  if (answer && (!rows.length || !reply)) {
+    if (!grounded.length) return [];
+    rows.length = 0;
+  }
+  // In paired replay the new checks filled gaps, but frequently displaced
+  // a better first suggestion. Keep that choice and offer the best distinct
+  // evidence-backed check directly beside it.
+  const leader = rows.toSorted((a, b) => b.score - a.score)[0];
   for (const [want, observed, complete, ref, label, body] of checks) {
     if (
       want.test(request) &&
@@ -383,13 +401,20 @@ function rank(
     "Take the strongest proposed solution and construct two almost identical real examples where it should give different results. Identify the missing distinction, verify it against the original evidence and compare with the simplest existing approach. Show which failure the extra complexity prevents and where it would be harmful.",
     1,
   );
-  const sorted = rows.sort((a, b) => b.score - a.score);
+  const sorted = [
+    ...(leader ? [leader] : []),
+    ...grounded,
+    ...rows.filter((row) => row !== leader).sort((a, b) => b.score - a.score),
+  ];
   return sorted
     .filter((row, i) => !sorted.slice(0, i).some((other) => echoes(row.text, [other.text])))
     .slice(0, 3);
 }
 
-export function assignmentsForDraft(prompt: string): Assignment[] {
+export function assignmentsForDraft(
+  prompt: string,
+  followUp: readonly Assignment[] = [],
+): Assignment[] {
   const request = prompt.trim();
   if (
     !request ||
@@ -398,10 +423,12 @@ export function assignmentsForDraft(prompt: string): Assignment[] {
     stop.test(request) ||
     exact.test(request) ||
     meta.test(request) ||
-    privateText.test(request)
+    privateText.test(request) ||
+    /^(?:yes|no|ok|go ahead|approved|i agree|proceed)[.! ]*$/i.test(request)
   )
     return [];
-  return rank(request, "", [request], []).map((row) => ({
+  const rows = isContinuation(request) ? followUp : rank(request, "", [request], []);
+  return rows.map((row) => ({
     ...row,
     text: prompt + "\n\n" + row.text,
   }));
@@ -437,16 +464,25 @@ export function assignmentsForTurn(
     )
     .slice(-3)
     .map((m) => m.text.slice(0, 800));
+  // Bare continuations borrow a prior goal only when that goal is still in scope.
+  // Never revive a request from the other side of a stop or a context reset.
+  if (
+    isContinuation(request) &&
+    (!previous.length ||
+      previous.some((t) => stop.test(t) || exact.test(t) || meta.test(t) || privateText.test(t)))
+  )
+    return [];
+  const goal = isContinuation(request) ? previous.at(-1)! : request;
   const observations = reply
     .split(/(?<=[.!?])\s+|\n/)
     .filter((l) => gap.test(l))
     .join(" ");
   return rank(
-    request,
+    goal,
     observations,
     recent.map((m) => m.text.slice(-4000)),
     previous,
-    existingMove(title, context),
+    isContinuation(request) ? null : existingMove(meta.test(title) ? "" : title, context),
     reply,
   );
 }

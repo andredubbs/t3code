@@ -7,11 +7,17 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
 import { selectUpgradeHistory } from "./upgradeAssignment";
+import { generatorInstructions, pressure, stop } from "./strategicBrief";
 import { requestUpgrade } from "./upgradeClient";
 
 type Revision = { original: string; upgraded: string; restored?: string };
-const restricted =
-  /\b(?:local[- ]only|on[- ]device only|do not (?:send|upload|share)|no (?:cloud|remote) (?:models?|providers?)|(?:password|secret|api[_ -]?key|access[_ -]?token)\s*[:=])|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}/i;
+const containsCredential =
+  /\b(?:password|secret|api[_ -]?key|(?:access|auth)[_ -]?token)\s*[:=]|\bbearer\s+[\w.-]+|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}/i;
+const restricted = (text: string) =>
+  containsCredential.test(text) ||
+  /\b(?:local[- ]only|on[- ]device only|do not (?:send|upload|share)|no (?:cloud|remote) (?:models?|providers?))/i.test(
+    text,
+  );
 const reference = /!?\[[^\]\n]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
 
 export function PromptUpgradeButton({
@@ -104,9 +110,11 @@ export function PromptUpgradeButton({
       return;
     }
     if (
-      restricted.test(draft) ||
-      human.some((m) => m.role === "user" && restricted.test(m.text)) ||
-      history.some((m) => restricted.test(m.text)) ||
+      generatorInstructions.test(draft) ||
+      stop.test(draft) ||
+      restricted(draft) ||
+      human.some((m) => m.role === "user" && restricted(m.text)) ||
+      history.some((m) => restricted(m.text)) ||
       draft.length > 8000 ||
       draft.includes("t3-context:")
     ) {
@@ -125,7 +133,14 @@ export function PromptUpgradeButton({
         AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]),
       );
       if (controller.signal.aborted) return;
-      if (!text.trim() || text === "NO_CHANGE" || text === draft) {
+      if (
+        !text.trim() ||
+        text === "NO_CHANGE" ||
+        text === draft ||
+        generatorInstructions.test(text) ||
+        pressure.test(text) ||
+        containsCredential.test(text)
+      ) {
         toastManager.add({ type: "info", title: gt`No clear improvement. Kept your draft.` });
         return;
       }

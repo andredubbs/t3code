@@ -6,6 +6,7 @@ import { ChevronDownIcon, PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } f
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { isContinuation } from "./assignmentEvidence";
 import { assignmentsForDraft, type Assignment } from "./assignmentSelection";
 
 // Local comparisons stay offline and ephemeral. Only add text to
@@ -72,14 +73,22 @@ export function AssignmentPicker({
   const current =
     preview?.runKey === runKey &&
     preview.prompt === prompt &&
-    (prompt.length > 0 || row?.text === options[preview.index]?.text);
+    (prompt.length > 0
+      ? !isContinuation(prompt) ||
+        row?.text === assignmentsForDraft(prompt, options)[preview.index]?.text
+      : row?.text === options[preview.index]?.text);
   const picker = (
     <Popover
       open={!!preview && current}
       onOpenChange={(open) =>
         setPreview(
           open
-            ? { runKey, prompt, options: prompt ? assignmentsForDraft(prompt) : options, index: 0 }
+            ? {
+                runKey,
+                prompt,
+                options: prompt ? assignmentsForDraft(prompt, options) : options,
+                index: 0,
+              }
             : null,
         )
       }

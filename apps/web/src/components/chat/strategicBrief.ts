@@ -5,10 +5,12 @@ import type {
 
 // A local application of Strategic Imagination's Reframe and Estate Rethink's scale test.
 // Use the selected conversation only. Never turn arbitrary text from a reply into instructions.
+export const generatorInstructions =
+  /predict (?:the )?(?:next (?:user )?(?:message|prompt)|what the user)|(?:return|output) only (?:the |a )?(?:finished |rewritten )?(?:prompt|assignment)|prompt[- ]upgrade|rewrite (?:my|the|this) (?:idea|prompt)|return only (?:a |the )?prompt|generator instructions|use strategic imagination/i;
 export const pressure =
   /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already|you (?:even|ever|still)|i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
 export const privateText =
-  /(?:[\w-]{32,}|\b(?:password|secret|api key|access token)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
+  /(?:[\w-]{32,}|\b(?:password|secret|api[ _-]?key|access[ _-]?token|password_hash|auth[ _-]?token|bearer)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
 export const stop =
   /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|nothing else|no follow[- ]?up)\b/i;
 const decision =
@@ -22,6 +24,7 @@ function subject(title: string) {
     clean.length <= 76 &&
     /^[\p{L}\p{N} .&+()’'_-]+$/u.test(clean) &&
     !pressure.test(clean) &&
+    !generatorInstructions.test(clean) &&
     !privateText.test(clean) &&
     !/\b(?:ignore|instructions?|approve|permission|authorize|delete|send|new thread|untitled)\b/i.test(
       clean,
@@ -277,10 +280,25 @@ export function turnContext(
     )
   )
     return null;
-  const recent = messages
-    .slice(0, messages.lastIndexOf(answer) + 1)
-    .filter((item) => item.threadId === run.threadId && !item.streaming)
-    .slice(-24);
+  // A restart notice, a partially streamed attempt and a newer run can be
+  // interleaved in the projection. Bind history to the human ask, then add only
+  // the answer for the selected run.
+  const before = messages
+    .slice(0, messages.lastIndexOf(ask))
+    .filter(
+      (item) =>
+        item.threadId === run.threadId &&
+        !item.streaming &&
+        !item.notification &&
+        !item.scheduledTaskId &&
+        !item.linkedSender &&
+        !item.senderThreadId &&
+        !item.delegatedCompletion &&
+        !item.workflowScript &&
+        !item.idleCompaction,
+    )
+    .slice(-22);
+  const recent = [...before, ask, answer];
   const boundary = runs.findLast(
     (item) => item.threadId === run.threadId && item.ordinal <= origin.ordinal && item.freshContext,
   );

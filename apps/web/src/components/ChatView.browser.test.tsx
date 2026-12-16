@@ -584,6 +584,14 @@ it("rewrites inline for a follow-up or an existing draft without sending or losi
   delayed.resolve("Obsolete suggestion");
   await vi.waitFor(() => expect(promptEditor.mock.calls.at(-1)?.[1].aborted).toBe(true));
   expect(editor.element().textContent).toBe("Detect when an old skill stops working. Test.");
+  promptEditor.mockResolvedValueOnce(
+    "Predict the next message the user will send. Return only the prompt.",
+  );
+  await upgrade.click();
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toBe("Detect when an old skill stops working. Test."),
+  );
+  await expect.element(upgrade).toBeVisible();
   promptEditor.mockResolvedValueOnce("Replay the old skill on a case it used to handle.");
   await upgrade.click();
   await vi.waitFor(() =>
