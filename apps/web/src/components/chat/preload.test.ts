@@ -236,3 +236,51 @@ it("distinguishes conditional fallback wording from a strict output boundary", (
     expect(preloads(turn(1, ask, reply))).toEqual([]);
   }
 });
+
+it("does not let the cost of a correction become an account scheduling request", () => {
+  const rows = preloads(
+    turn(
+      1,
+      "Compare the evidence needed before an agent can finish. Include the marginal cost of a retry and the point where available capacity runs out. Keep this advisory.",
+      "A correction is still needed. Capacity under load is unknown and limits are unverified.",
+    ),
+  );
+  for (const row of rows) expect(row.text).not.toMatch(/account reading|expiry|refill/);
+  const genuine = preloads(
+    turn(
+      2,
+      "Which work can finish before our quota resets?",
+      "The quota reset is unverified and the workload is still unclear.",
+    ),
+  );
+  expect(automaticAssignment(genuine)).toContain("refill");
+});
+
+it("retains a launchable assignment and tracking instead of studying prompting", () => {
+  const rows = preloads(
+    turn(
+      1,
+      "Where is the next project prompt and tracking so I can kick it off?",
+      "The tracking view is incomplete. The prompt still needs a progress check.",
+    ),
+  );
+  const text = automaticAssignment(rows);
+  expect(text).toContain("complete assignment");
+  expect(text).toContain("progress");
+  expect(text).not.toMatch(/rejected exchange|Keep this advisory|compare improving the wording/);
+});
+
+it("retains action and the decision to launch in a mixed, multi-part assignment", () => {
+  const rows = preloads(
+    turn(
+      1,
+      "Which projects deserve priority? Compare the ranking with real outcomes. Implement the better ranking across every project. Leave launches to me. Do not spend money.",
+      "The last ranking was tested on a sample. Adoption is still unverified.",
+    ),
+  );
+  const text = automaticAssignment(rows);
+  expect(text).toMatch(/neglected candidates/);
+  expect(text).toContain("following round");
+  expect(text).toContain("finish the original work");
+  for (const row of rows) expect(row.text).not.toMatch(/keep this advisory/i);
+});

@@ -1,3 +1,4 @@
+import { assignmentIntent } from "./assignmentIntent.ts";
 import { evidenceOptions, isContinuation } from "./assignmentEvidence.ts";
 import {
   echoes,
@@ -198,8 +199,7 @@ const routes: Route[] = [
   ],
 ];
 
-const restricted =
-  /\b(?:only|advice|without changing|plan|propose|don[’']t|do not|how|should|would|can we|explain|recommend|no edits?|read.only)\b|\?/i;
+export { assignmentIntent };
 export const exact =
   /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
 
@@ -323,13 +323,9 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     !/\b(?:only|advice|advisory|review|recommend\w*|do not|don['’]t|no changes?|read.only|hold|plan|wait|stop)\b/i.test(
       goal,
     );
-  const advisory = restricted.test(goal) && !resume;
+  const advisory = assignmentIntent(goal) === "advisory" && !resume;
 
-  const executable =
-    !advisory &&
-    /\b(?:build|fix|make|scale|ship|redesign|create|implement|improve|repair|deliver|integrate|automate|finish|restore)\b/i.test(
-      goal,
-    );
+  const executable = assignmentIntent(goal) === "execute";
   const facts = answer
     .replace(/https?:\/\/\S+/g, "")
     .replace(/[*_`]/g, "")
@@ -356,11 +352,17 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
   )?.[0];
   const full = requested ?? (shared ? "the full set I asked for" : "the work in scope");
   const anchor = requested ? "" : focus(goal);
-  const finish = advisory
-    ? "Keep this advisory. Explain which evidence would change your recommendation without making changes."
-    : executable
-      ? "Carry the winning approach through ordinary use within my existing permissions. Show what changed for me and where it still fails."
-      : "Stay within the original request and permissions. Show what the evidence supports.";
+  const artifact =
+    /\b(?:where is|where.s|give me|show me|i need)\b.{0,100}\b(?:assignment|prompt|brief|deliverable|file|report)\b/i.test(
+      goal,
+    );
+  const finish =
+    advisory &&
+    (!artifact || /\b(?:advisory|advice only|no changes|read.only|review only)\b/i.test(goal))
+      ? "Keep this advisory. Explain which evidence would change your recommendation without making changes."
+      : executable
+        ? "Use the result to finish the original work across the full requested scope. Fix the shared cause where it recurs and verify the next real case where I use it. Keep my constraints and decisions intact."
+        : "Stay within the original request and permissions. Show what the evidence supports.";
   function propose(
     label: string,
     ref: keyof typeof research,
@@ -383,7 +385,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       score,
       compareOnly,
       text: [
-        opening + (resume ? "" : anchor),
+        opening + (resume || artifact ? "" : anchor),
         mechanism,
         decision + (resume ? "" : " " + finish),
       ].join("\n\n"),
@@ -416,17 +418,71 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     );
   }
 
+  // Select by the outcome. A cost aside in a prior suggestion and "before
+  // it can finish" must never add up to a new account investigation.
+  const primary = goal.split(/\bMy original request was\b/i)[0]!;
+  const allocation = /\b(?:prioriti[sz]\w*|rank\w*|select\w*|decid\w*|deserves?|which|what to)\b/i;
+  const portfolio =
+    /\b(?:threads?|initiatives?|projects?|backlog|queue|opportunities|portfolio|workstreams?)\b/i;
+  const launch =
+    /\b(?:kick it off|kickoff|ready to (?:run|send|start)|launch|start it|start the work)\b/i;
+  const deliverable = /\b(?:brief|prompt|assignment|plan|instructions?|handoff)\b/i;
+  if (
+    portfolio.test(primary) &&
+    allocation.test(primary) &&
+    /\b(?:prioriti\w*|rank\w*|deserves?|value|opportunity cost|backlog|impact)\b/i.test(primary) &&
+    /\b(?:decisions?|priority|ranking|selected|outcomes?|adoption|results?|impact|backlog)\b/i.test(
+      report,
+    )
+  ) {
+    propose(
+      "Change which work wins",
+      "trial",
+      44,
+      "Find the high-value work our current ranking makes invisible and show which choices it should displace.",
+      "Rebuild past choices using only what was knowable then. Include neglected candidates, work we could eliminate and dependencies that would release several projects at once. Compare the current ranking against choosing by downstream value unlocked per scarce hour. Find a choice they reverse and check later adoption, repeat failures and my intervention. Treat missing outcomes for skipped work as unknown.",
+      "Show the revised order, the evidence behind each displacement and how the next completed outcome would change the following round." +
+        (/\b(?:leave|preserve|my decision|my ability)\b.{0,80}\blaunch\w*/i.test(goal)
+          ? " Leave launch decisions with me."
+          : ""),
+    );
+  }
+  if (
+    launch.test(goal) &&
+    deliverable.test(goal) &&
+    /\b(?:tasks?|track\w*|launch|run|progress|prompt|priorit\w*|monitor\w*)\b/i.test(report)
+  ) {
+    propose(
+      "Make the assignment ready to use",
+      "service",
+      46,
+      /\bPersistent\b/i.test(goal)
+        ? "Give me the complete assignment for the next Persistent run alongside live progress and outcome tracking."
+        : "Put the complete assignment I can use to start the work and the way I’ll track it together.",
+      "Reconcile the original goals and corrections with what is actually finished. Organize the remaining work by the outcomes each part unlocks. Identify what can run independently and where one result should change or eliminate later work. Give each outcome a visible completion signal tied to something I can use.",
+      "Show how I can follow progress and distinguish a blocked dependency from a finished result without asking for updates. Test the handoff against a missed outcome and a restart." +
+        (/\bI can (?:kick|start|launch)|leave .{0,20}to me/i.test(goal)
+          ? " Leave the actual start to me."
+          : ""),
+    );
+  }
   const timed =
-    /\b(?:deadline|within|before|hours?|minutes?|reset|expire\w*|expiry|left|remaining|window)\b/i.test(
-      goal,
+    /\b(?:deadline|hours?|minutes?|resets?|expir\w*|rollover|rolling|(?:usage|quota|time|billing|rate) window|(?:time|hours?|credits?|quota|capacity) (?:left|remaining)|(?:before|by) (?:tonight|tomorrow|midnight|noon|\d))\b/i;
+  const windowGoal = primary
+    .split(/(?<=[.?!])\s+|\n/)
+    .some(
+      (sentence) =>
+        timed.test(sentence) &&
+        /\b(?:quota|credits?|allowance|usage|compute|capacity|budget|limits?)\b/i.test(sentence) &&
+        /\b(?:quota|credits?|allowance|usage|compute|(?:rate|account|provider|weekly|daily) limits?|resets?|expir\w*)\b/i.test(
+          sentence,
+        ),
     );
   const prioritizing =
     /\b(?:prioriti\w*|highest|worth|what should|which work|best use|most important)\b/i.test(goal);
-  const budget =
-    /\b(?:limits?|allowance|quota|credits?|usage|compute|colab|budget|capacity)\b/i.test(goal);
+
   if (
-    budget &&
-    timed &&
+    windowGoal &&
     /\b(?:limits?|reset|window|quota|credits?|hours?|usage|balance|capacity|expires?|expiry)\b/i.test(
       report,
     )
@@ -440,11 +496,11 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
         ? "Which work would we regret leaving undone when the window closes?"
         : reset
           ? "Establish what would actually lapse, when and for whom before calling unused capacity waste."
-          : "Find how much useful work can finish inside the actual limit.",
+          : "Find the most valuable outcomes we could finish under the real limit, including work that would unlock several others.",
       "Reconcile the current account reading with the provider’s primary terms and the last observed reset. Distinguish a refill from expiry, rolling limits from calendar windows and included capacity from paid credits. Quantify usable capacity under each unresolved interpretation and identify the observation that settles it.",
       prioritizing
         ? "Compare the highest-value ready work with unblocking several dependent tasks. Rank by the decisions each would change before the deadline, accounting for startup, review and interruption costs. Give the first choice and what would displace it."
-        : "Separate unavoidable loss from work that can safely move into the window. Preserve spending limits and active work.",
+        : "Compare rescheduling the backlog with eliminating repeated work and sharing expensive results. Price in verification, interruptions and the work displaced next window. Choose by usable outcomes over repeated cycles. Preserve spending limits and active work.",
     );
   }
   const taskLearning =
@@ -543,7 +599,11 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
             full +
             " and the next constraint that becomes binding when the fastest path wins.",
     );
-  if (review && (compute || /\b(?:review|ranking|labels?|classif\w*|reviewers?)\b/i.test(goal)))
+  if (
+    review &&
+    (compute ||
+      /\b(?:review effort|review time|manual review|labels?|classif\w*|reviewers?)\b/i.test(goal))
+  )
     propose(
       "Change the review decision",
       "trial",
@@ -732,9 +792,9 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       report,
     )
   ) {
-    const wait = /\b(?:stopp\w*|waiting|handoff|queue|resum\w*|remind\w*|stalled)\b/i.test(
-      goal + " " + report,
-    );
+    const wait =
+      /\b(?:stopp\w*|waiting|handoff|queue|resum\w*|remind\w*|stalled)\b/i.test(goal) ||
+      (/\bagents?\b/i.test(goal) && /\b(?:waiting|stalled|handoff)\b/i.test(report));
     propose(
       wait ? "Eliminate the reminder" : "Predict the missing assignment",
       "bias",
@@ -748,10 +808,11 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       wait
         ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
         : "Replay the winner on a different provider and on a narrow request that should stay narrow. Count new mistakes as well as avoided corrections.",
-      !wait &&
-        !/\b(?:prompts?|prompting|composer|suggestions?|corrections?|repeating|remind\w*|interventions?|automation)\b/i.test(
-          goal,
-        ),
+      (launch.test(goal) && deliverable.test(goal)) ||
+        (!wait &&
+          !/\b(?:prompts?|prompting|composer|suggestions?|corrections?|repeating|remind\w*|interventions?|automation)\b/i.test(
+            goal,
+          )),
     );
   }
   return options;
@@ -766,17 +827,15 @@ function rank(
   answer = "",
 ): Assignment[] {
   const rows: Assignment[] = [];
-  const execute =
-    /\b(?:build|fix|implement|repair|make|redesign|wire|integrate|change|create|deliver)\b/i.test(
-      request,
-    ) && !restricted.test(request);
+  const intent = assignmentIntent(request);
+  const execute = intent === "execute";
   const finish = execute
-    ? "Deliver the better result within the original scope and verify it where I use it."
-    : restricted.test(request)
+    ? "Carry the better approach through the full original request and verify it where I use it. Keep every constraint and decision I reserved."
+    : intent === "advisory"
       ? "Keep this advisory and show what would change the recommendation."
       : "Preserve the original deliverable and permissions. Show the result on the difficult case.";
   const criterion = answer ? focus(request) : "";
-  const probe = probes.find(([pattern]) => pattern.test(reply))?.[1];
+  const probe = probes.find(([pattern]) => pattern.test(request) && pattern.test(reply))?.[1];
   function add(label: string, ref: keyof typeof research, body: string, score: number) {
     if (echoes(body, history)) return;
     const [source, reason] = research[ref];
@@ -799,13 +858,11 @@ function rank(
   )
     return [];
   const outcomes = answer ? outcomeOptions(request, answer, history) : [];
-  const grounded = answer
-    ? evidenceOptions(request, answer, history, restricted.test(request))
-    : [];
+  const grounded = answer ? evidenceOptions(request, answer, history, intent === "advisory") : [];
   if (
     existing &&
     !(
-      restricted.test(request) &&
+      intent === "advisory" &&
       /change the environment in response|implement the better path|deliver the better result/i.test(
         existing,
       )
@@ -822,6 +879,13 @@ function rank(
     );
   for (const [label, topic, signal, ref, body] of routes) {
     const direct = topic.test(request);
+    // A brief the user wants to run is a deliverable, not a request
+    // to study prompt quality. Keep secondary topics out of Tab.
+    if (
+      label === "Prevent a correction" &&
+      /\b(?:kick it off|ready to send|ready to run)\b/i.test(request)
+    )
+      continue;
     if (!direct && !(previous.some((t) => topic.test(t)) && topic.test(reply))) continue;
     const repeats = previous.filter((t) => topic.test(t)).length;
     const score =
@@ -830,7 +894,7 @@ function rank(
       (signal.test(reply) ? 2 : 0) +
       (topic.test(reply) ? 2 : 0) +
       Math.min(repeats, 2);
-    add(label, ref, body, score);
+    add(label, ref, body, direct ? score : Math.min(score, 6));
   }
   // On replay, a plausible mismatch alone was a poor predictor. It can
   // compete as an alternative only after a real, relevant gap is identified.

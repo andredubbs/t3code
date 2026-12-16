@@ -324,10 +324,9 @@ export function evidenceOptions(
       )
       .at(-1);
     const anchor = quantity || (goalClause ? " My goal was “" + goalClause + "”." : subject);
-    const finish =
-      advisory || /\b(?:why|how|advice|review only|no changes|what|should|would)\b|\?/i.test(goal)
-        ? "Keep this advisory. Do not change anything."
-        : "Preserve my original scope and permissions. Verify the result where I use it.";
+    const finish = advisory
+      ? "Keep this advisory. Do not change anything."
+      : "Preserve my original scope and permissions. Verify the result where I use it.";
     const [source, principle] = sources[check.source];
     candidates.push({
       label: check.label,

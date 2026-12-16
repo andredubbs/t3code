@@ -6,6 +6,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import {
+  assignmentIntent,
   assignmentsForTurn,
   automaticAssignment,
   exact,
@@ -79,6 +80,14 @@ function authoredFor(
   )
     return null;
   const { request, reply } = ctx;
+  const intent = assignmentIntent(request);
+  if (
+    intent === "execute" &&
+    /\b(?:keep this advisory|advice only|this is advisory|no changes|do not change anything)\b/i.test(
+      entry.text,
+    )
+  )
+    return null;
   if (
     exact.test(request) ||
     generatorInstructions.test(request) ||
@@ -95,9 +104,11 @@ function authoredFor(
   )
     return null;
   if (
-    /\?|^(?:why|how|can|should|what|explain|review|recommend|where|is|do|would|plan|propose)\b/i.test(
-      request,
-    ) &&
+    intent !== "execute" &&
+    (intent === "advisory" ||
+      /\?|^(?:why|how|can|should|what|explain|review|recommend|where|is|do|would|plan|propose)\b/i.test(
+        request,
+      )) &&
     (!/^(?:how|why|what|compare|explain|recommend|evaluate|which|assess)\b/i.test(entry.text) ||
       /\b(?:build|install|implement|ship|modify|run|execute|create|write|change|replace|start|enable|remove|apply)\b/i.test(
         entry.text,

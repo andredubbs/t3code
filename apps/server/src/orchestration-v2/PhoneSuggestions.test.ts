@@ -286,6 +286,13 @@ describe("optional assignment from the working agent", () => {
       ],
       [115, "Describe the composer suggestions in 10 words.", proposal, false],
       [116, proposal, proposal, false],
+      [
+        117,
+        "How useful are composer suggestions? Implement the fix across clients.",
+        proposal + " Then implement the winner.",
+        true,
+      ],
+      [118, "Implement better composer suggestions.", proposal + " Keep this advisory.", false],
     ] as const) {
       const { run, ask, answer } = turn(index);
       expect(rememberAssignment({ ...run, status: "running" }, draft)).toBe(true);
