@@ -239,7 +239,7 @@ it("offers a prompt upgrade on a new draft without sending it", async () => {
   expect(editor.element().textContent).toBe("");
   await userEvent.click(editor);
   await userEvent.keyboard("Make this work offline.");
-  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await expect.element(page.getByText(/Let me finish the next edit/)).toBeVisible();
   expect(editor.element().textContent).toBe("Make this work offline.");
   await page.getByRole("button", { name: "Use assignment" }).click();
@@ -478,7 +478,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   await expect.element(page.getByText(/earliest moment a better decision/)).not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
   await expect.element(page.getByText(/earliest moment a better decision/)).toBeVisible();
-  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await page.getByRole("button", { name: "Use assignment" }).click();
   const editor = page.getByTestId("composer-editor");
   await vi.waitFor(() =>
@@ -494,7 +494,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
     .element(page.getByRole("button", { name: "Use suggested prompt" }))
     .not.toBeInTheDocument();
   await expect
-    .element(page.getByRole("button", { name: "Upgrade prompt", exact: true }))
+    .element(page.getByRole("button", { name: "Compare assignments", exact: true }))
     .toBeVisible();
 });
 
@@ -513,7 +513,7 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
   const editor = page.getByTestId("composer-editor");
-  const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
+  const upgrade = page.getByRole("button", { name: "Compare assignments", exact: true });
   const undo = page.getByRole("button", { name: "Undo prompt upgrade" });
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
   await expect.element(upgrade).toBeVisible();
@@ -540,6 +540,60 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
   await vi.waitFor(() =>
     expect(editor.element().textContent).toBe(
       "Detect when an old skill stops working. Keep it private.",
+    ),
+  );
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+});
+
+const promptEditor = vi.hoisted(() =>
+  vi.fn<(input: { draft: string }, signal: AbortSignal) => Promise<string>>(),
+);
+vi.mock("./chat/upgradeClient", () => ({ requestUpgrade: promptEditor, desktopEditor: true }));
+
+it("rewrites inline for a follow-up or an existing draft without sending or losing edits", async () => {
+  const thread = threadWithHistory("prompt-upgrade-inline", 1);
+  using _environment = installFakeEnvironment([thread], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
+  const undo = page.getByRole("button", { name: "Undo prompt upgrade" });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await expect.element(upgrade).toBeVisible();
+  promptEditor.mockResolvedValueOnce("Recover the unfinished goal from this test.");
+  await upgrade.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("unfinished goal"));
+  expect(promptEditor.mock.calls[0]?.[0]).toMatchObject({ draft: "", history: expect.any(Array) });
+  await undo.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await userEvent.click(editor);
+  await userEvent.keyboard("Detect when an old skill stops working.");
+  const delayed = Promise.withResolvers<string>();
+  promptEditor.mockReturnValueOnce(delayed.promise);
+  await upgrade.click();
+  await userEvent.keyboard(" Test.");
+  delayed.resolve("Obsolete suggestion");
+  await vi.waitFor(() => expect(promptEditor.mock.calls.at(-1)?.[1].aborted).toBe(true));
+  expect(editor.element().textContent).toBe("Detect when an old skill stops working. Test.");
+  promptEditor.mockResolvedValueOnce("Replay the old skill on a case it used to handle.");
+  await upgrade.click();
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toBe("Replay the old skill on a case it used to handle."),
+  );
+  await userEvent.keyboard(" Keep it private.");
+  await undo.click();
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toBe(
+      "Detect when an old skill stops working. Test. Keep it private.",
     ),
   );
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");

@@ -5532,6 +5532,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 !showProviderUnavailable &&
                 !prompt.trimStart().startsWith("/") ? (
                   <AssignmentPicker
+                    messages={freshSessionArmed ? undefined : activeThreadMessages}
                     key={JSON.stringify([
                       environmentId,
                       composerDraftTargetKey,

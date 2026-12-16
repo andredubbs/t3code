@@ -12771,5 +12771,16 @@
   "e7df637a0df77ab6": "Local preview. You choose when to send.",
   "7186f525af47a277": "Use assignment",
   "49d1c38815680488": "This request is best kept as written.",
-  "1b914992b378633f": "Type the outcome you want, then compare approaches here."
+  "1b914992b378633f": "Type the outcome you want, then compare approaches here.",
+  "7c64670e16494bab": "Cancel upgrade",
+  "0f8b991e781adf83": "Restore edited upgrade",
+  "e2975ea027287975": "Write an idea first",
+  "2b1e01d359b088a3": "Cancel and keep my draft",
+  "29f9635167937376": "Restore the upgraded draft with my edits",
+  "9ea1a9d9b112c091": "Return to my original draft",
+  "abbf32765ac14127": "Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.",
+  "fe6c1ddd6ef9248e": "This draft needs local editing. Nothing was sent.",
+  "ff9c910cd4e02e46": "No clear improvement. Kept your draft.",
+  "ce4baf6e33ba91f3": "Upgrade unavailable. Your draft is unchanged.",
+  "0459ac65d41500da": "Restore edit"
 }

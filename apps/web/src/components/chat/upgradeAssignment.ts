@@ -1,0 +1,206 @@
+type UpgradeHistoryMessage = { role: "user" | "assistant"; text: string };
+
+const HISTORY_BUDGET = 3_500;
+const GOAL_BUDGET = 1_100;
+const CORRECTION_BUDGET = 650;
+const ATTEMPT_BUDGET = 475;
+const MATCH_TEXT_LIMIT = 8_000;
+
+const STOP_WORDS = new Set(
+  `a about actually again all also am an and any are as at be been before better build but by can
+  change could create design did do does done else fix for from get go good had has have how i if
+  improve in instead is it its just know let make me more most my need no not now of on only or
+  other our out plan please really same should so some still than that the their them then there
+  these they thing this those to too try up update use very want was we well were what when where
+  which who will with work would yes you your`.split(/\s+/),
+);
+const ACKNOWLEDGEMENT =
+  /^(?:yes|no|ok(?:ay)?|sure|thanks|thank you|got it|go ahead|done|sounds good|great|proceed|agreed)[.!\s]*$/i;
+const CONTINUATION = /\b(?:it|that|this|same|again|above|earlier|previous|continue|retry)\b/i;
+const CORRECTION =
+  /^(?:(?:actually|no|instead|wait)[,\s:]|i (?:meant|said|asked|wanted)\b|(?:you|we) (?:missed|already|forgot)\b|(?:only|keep|preserve|don't|do not|rather than)\b)|\b(?:instead of|i meant|not what i|rather than)\b/i;
+const CORRECTION_WITHOUT_TOPIC =
+  /^(?:(?:actually|no|instead|wait)[,\s:]+)*(?:i (?:meant|said|asked|wanted)\b|(?:only|keep|preserve|don't|do not)\b)/i;
+const INJECTED_SENDER =
+  /^\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through )/i;
+const INJECTED_BLOCK =
+  /<(environment_context|terminal_context|element_context|preview_annotation|system-reminder|system_reminder|ide_opened_file|ide_selection|injected_context|thread_context|tool_result)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const COMPOSER_CONTEXT_LINK = /!?\[[^[\]\n]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
+
+function plainHistoryText(text: string): string {
+  const trimmed = text.trim().replace(/^Ultrathink:\s*/i, "");
+  if (
+    INJECTED_SENDER.test(trimmed) ||
+    trimmed.startsWith("[User attached one or more files without additional text.")
+  ) {
+    return "";
+  }
+  return trimmed
+    .replace(/^# AGENTS\.md instructions[^\n]*\s*<INSTRUCTIONS>[\s\S]*?(?:<\/INSTRUCTIONS>|$)/i, "")
+    .replace(
+      /={5,}\s*MEMORY_SUMMARY BEGINS\s*={5,}[\s\S]*?(?:={5,}\s*MEMORY_SUMMARY ENDS\s*={5,}|$)/gi,
+      "",
+    )
+    .replace(INJECTED_BLOCK, " ")
+    .replace(/<review_comment\b[^>]*>(?:[\s\S]*?<\/review_comment\s*>)?/gi, " ")
+    .replace(COMPOSER_CONTEXT_LINK, " ")
+    .trim();
+}
+
+function topicWords(text: string): Set<string> {
+  const textToMatch =
+    text.length > MATCH_TEXT_LIMIT
+      ? `${text.slice(0, MATCH_TEXT_LIMIT / 2)} ${text.slice(-MATCH_TEXT_LIMIT / 2)}`
+      : text;
+  const words =
+    textToMatch
+      .replace(/(\p{Ll}|\d)(\p{Lu})/gu, "$1 $2")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]+/gu) ?? [];
+  return new Set(
+    words
+      .filter((word) => !STOP_WORDS.has(word))
+      .map((word) => word.replace(/([^aeiou])ies$/u, "$1y").replace(/([^suia])s$/u, "$1")),
+  );
+}
+
+function excerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const separator = "\n…\n";
+  const tail = Math.floor(limit / 4);
+  return (
+    text
+      .slice(0, limit - tail - separator.length)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trimEnd() +
+    separator +
+    text
+      .slice(-tail)
+      .replace(/^[\uDC00-\uDFFF]/, "")
+      .trimStart()
+  );
+}
+
+export function selectUpgradeHistory(
+  draft: string,
+  messages: readonly { role: string; text: string }[],
+): UpgradeHistoryMessage[] {
+  const draftText = plainHistoryText(draft);
+  if (!draftText) return [];
+
+  const turns: { user: number; attempts: number[]; correction: boolean; followsUser: boolean }[] =
+    [];
+  const history: (UpgradeHistoryMessage & { words: Set<string> })[] = [];
+  let turn: (typeof turns)[number] | undefined;
+  for (const message of messages) {
+    const { role } = message;
+    if (role !== "user" && role !== "assistant") continue;
+    const text = plainHistoryText(message.text);
+    if (!text) {
+      if (role === "user") turn = undefined;
+      continue;
+    }
+    if (ACKNOWLEDGEMENT.test(text)) continue;
+    const index = history.length;
+    if (role === "user") {
+      turn = {
+        user: index,
+        attempts: [],
+        correction: CORRECTION.test(text),
+        followsUser: turn !== undefined,
+      };
+      turns.push(turn);
+    } else {
+      if (!turn) continue;
+      turn.attempts.push(index);
+    }
+    history.push({ role, text, words: topicWords(text) });
+  }
+  if (turns.length === 0) return [];
+
+  const query = topicWords(draftText);
+  const overlap = (words: Set<string>) => {
+    let score = 0;
+    for (const word of query) {
+      if (words.has(word)) score += 1;
+    }
+    return score;
+  };
+  const turnScore = (candidate: (typeof turns)[number]) => {
+    const userScore = overlap(history[candidate.user]!.words);
+    const attemptScore = candidate.attempts.reduce(
+      (best, index) => Math.max(best, overlap(history[index]!.words)),
+      0,
+    );
+    return Math.max(userScore, attemptScore * 0.75);
+  };
+
+  const hasUserOverlap = turns.some((candidate) => overlap(history[candidate.user]!.words) > 0);
+  const latestUserTurn = turns.at(-1)!;
+  if (!hasUserOverlap && CONTINUATION.test(draftText)) {
+    // A continuation with no distinct topic can borrow the topic of the current exchange.
+    const latestUser = history[latestUserTurn.user]!;
+    const latestTopic =
+      latestUserTurn.correction &&
+      latestUserTurn.followsUser &&
+      (CONTINUATION.test(latestUser.text) || CORRECTION_WITHOUT_TOPIC.test(latestUser.text))
+        ? turns.at(-2)!
+        : latestUserTurn;
+    for (const word of history[latestTopic.user]!.words) query.add(word);
+  }
+  const scores = turns.map(turnScore);
+  const bestScore = scores.reduce((best, score) => Math.max(best, score), 0);
+  if (bestScore === 0) return [];
+  const relevant: boolean[] = [];
+  for (const [index, candidate] of turns.entries()) {
+    const user = history[candidate.user]!;
+    relevant.push(
+      scores[index]! >= bestScore * 0.5 ||
+        (candidate.followsUser &&
+          relevant[index - 1] === true &&
+          candidate.correction &&
+          (CONTINUATION.test(user.text) ||
+            (user.words.size <= 4 && CORRECTION_WITHOUT_TOPIC.test(user.text)))),
+    );
+  }
+  const goal =
+    turns.find((candidate, index) => relevant[index] && !candidate.correction) ??
+    turns.find((_, index) => relevant[index]);
+
+  const selected = new Map<number, UpgradeHistoryMessage>();
+  const selectedText = new Set<string>();
+  let remaining = HISTORY_BUDGET;
+  const add = (index: number, limit: number) => {
+    if (selected.has(index) || remaining < 100) return;
+    const { role, text } = history[index]!;
+    const key = `${role}: ${text}`;
+    if (selectedText.has(key)) return;
+    const clipped = excerpt(text, Math.min(limit, remaining));
+    selected.set(index, { role, text: clipped });
+    selectedText.add(key);
+    remaining -= clipped.length;
+  };
+  if (goal) add(goal.user, GOAL_BUDGET);
+
+  const newestFirst = Array.from(turns.entries()).reverse();
+  const addAttempt = (candidate: (typeof turns)[number]) => {
+    const attempt =
+      candidate.attempts.findLast((id) => overlap(history[id]!.words) > 0) ??
+      candidate.attempts.at(-1);
+    if (attempt !== undefined) add(attempt, ATTEMPT_BUDGET);
+  };
+  const newestAttempt = newestFirst.find(
+    ([index, candidate]) => relevant[index] && candidate.attempts.length > 0,
+  );
+  if (newestAttempt) addAttempt(newestAttempt[1]);
+
+  for (const [index, candidate] of newestFirst) {
+    if (relevant[index] && candidate.correction) add(candidate.user, CORRECTION_BUDGET);
+  }
+  for (const [index, candidate] of newestFirst) {
+    if (!relevant[index]) continue;
+    add(candidate.user, ATTEMPT_BUDGET);
+    addAttempt(candidate);
+  }
+  return [...selected.entries()].sort(([a], [b]) => a - b).map(([, message]) => message);
+}

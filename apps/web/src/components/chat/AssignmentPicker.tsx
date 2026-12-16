@@ -1,18 +1,23 @@
+import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
+import { PromptUpgradeButton } from "./PromptUpgradeButton";
+import { desktopEditor } from "./upgradeClient";
 import { T, useGT } from "gt-react";
-import { PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } from "lucide-react";
+import { ChevronDownIcon, PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { assignmentsForDraft, type Assignment } from "./assignmentSelection";
 
-// No dispatch or network capabilities. Preview is ephemeral. Only add text to
+// Local comparisons stay offline and ephemeral. Only add text to
 // the end so even a draft containing inline context chips stays intact.
 export function AssignmentPicker({
   prompt,
   options,
+  messages,
   onReplace,
 }: {
   readonly prompt: string;
+  readonly messages: readonly Message[] | undefined;
   readonly options: readonly Assignment[];
   readonly onReplace: (
     expected: string,
@@ -28,7 +33,7 @@ export function AssignmentPicker({
     index: number;
   } | null>(null);
   const [insert, setInsert] = useState<{ original: string; extra: string } | null>(null);
-  const label = gt`Upgrade prompt`;
+  const label = desktopEditor ? gt`Compare assignments` : gt`Upgrade prompt`;
   const offset = insert ? prompt.indexOf(insert.original + insert.extra) : -1;
   if (insert && offset >= 0 && offset === prompt.lastIndexOf(insert.original + insert.extra)) {
     return (
@@ -61,7 +66,7 @@ export function AssignmentPicker({
   const row = preview?.options[preview.index];
   const current =
     preview?.prompt === prompt && (prompt.length > 0 || row?.text === options[preview.index]?.text);
-  return (
+  const picker = (
     <Popover
       open={!!preview && current}
       onOpenChange={(open) =>
@@ -74,13 +79,27 @@ export function AssignmentPicker({
     >
       <PopoverTrigger
         render={
-          <Button type="button" size="sm" variant="ghost" aria-label={label} className="me-1" />
+          <Button
+            type="button"
+            size={desktopEditor ? "icon-sm" : "sm"}
+            variant="ghost"
+            aria-label={label}
+            title={label}
+            className="me-1"
+          />
         }
       >
-        <PencilLineIcon aria-hidden="true" />
-        <span className="hidden sm:inline">
-          <T>Upgrade prompt</T>
-        </span>
+        {desktopEditor ? (
+          <ChevronDownIcon aria-hidden="true" />
+        ) : (
+          <>
+            {" "}
+            <PencilLineIcon aria-hidden="true" />
+            <span className="hidden sm:inline">
+              <T>Upgrade prompt</T>
+            </span>
+          </>
+        )}
       </PopoverTrigger>
       <PopoverPopup
         align="start"
@@ -165,5 +184,16 @@ export function AssignmentPicker({
         )}
       </PopoverPopup>
     </Popover>
+  );
+  return desktopEditor ? (
+    <PromptUpgradeButton
+      prompt={prompt}
+      messages={messages}
+      onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
+    >
+      {picker}
+    </PromptUpgradeButton>
+  ) : (
+    picker
   );
 }
