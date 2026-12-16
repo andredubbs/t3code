@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
@@ -6,14 +6,11 @@ import { requestUpgrade } from "./upgradeClient";
 
 vi.mock("./upgradeClient", () => ({ requestUpgrade: vi.fn() }));
 
-beforeEach(() => {
-  vi.clearAllMocks();
-});
-
 it("undo restores the draft and another upgrade requests a fresh assignment", async () => {
   const draft = "Make field sorting faster.";
   const first = "Group the records by when collectors need to act.";
   const second = "Capture observations once and reuse them across stations.";
+  vi.clearAllMocks();
   const replace = vi.fn(() => true);
   const button = (prompt: string) => (
     <PromptUpgradeButton prompt={prompt} messages={undefined} onReplace={replace}>
@@ -37,6 +34,7 @@ it("undo restores the draft and another upgrade requests a fresh assignment", as
 });
 
 it("ignores a late rewrite if the draft changed during the request", async () => {
+  vi.clearAllMocks();
   const replace = vi.fn(() => true);
   const pending = Promise.withResolvers<string>();
   vi.mocked(requestUpgrade).mockReturnValueOnce(pending.promise);
@@ -66,11 +64,12 @@ it.each([
 ])(
   "automatically retries after $reason and applies only the second rewrite",
   async ({ firstResponse }) => {
+    vi.clearAllMocks();
     const replace = vi.fn(() => true);
     vi.mocked(requestUpgrade)
       .mockResolvedValueOnce(firstResponse)
       .mockResolvedValueOnce(sortingRewrite);
-    await using screen = await render(
+    await using _screen = await render(
       <PromptUpgradeButton prompt={sortingDraft} messages={undefined} onReplace={replace}>
         <span>Compare</span>
       </PromptUpgradeButton>,
@@ -85,6 +84,7 @@ it.each([
 );
 
 it("ignores a late retry rewrite if the draft changed during the retry", async () => {
+  vi.clearAllMocks();
   const replace = vi.fn(() => true);
   const pendingRetry = Promise.withResolvers<string>();
   vi.mocked(requestUpgrade)
@@ -111,6 +111,7 @@ it("ignores a late retry rewrite if the draft changed during the retry", async (
 });
 
 it("offers a direction inline when neither result is safe and dismisses it on edit", async () => {
+  vi.clearAllMocks();
   const replace = vi.fn(() => true);
   vi.mocked(requestUpgrade)
     .mockResolvedValueOnce("NO_CHANGE")
