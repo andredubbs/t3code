@@ -7,7 +7,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadProjectionFixture } from "../../test-fixtures";
-import { assignmentsForTurn } from "./assignmentSelection";
+import { assignmentsForTurn, automaticAssignment } from "./assignmentSelection";
 
 const { thread, updatedAt } = makeThreadProjectionFixture();
 
@@ -207,4 +207,13 @@ it("does not interpret a screenshot by itself as design work", () => {
   expect(
     preloads(turn(1, "![Image](t3-context://v1/image/local)", "The design is still unverified.")),
   ).toEqual([]);
+});
+
+it("keeps a broad match available for comparison without putting it on Tab", () => {
+  const reply = "The visual design is installed but the missing interactions are unverified.";
+  const options = preloads(turn(1, "Make artwork available inside the editor.", reply));
+  expect(options[0]?.label).toEqual("Test competing directions");
+  expect(automaticAssignment(options)).toBeNull();
+  const direct = preloads(turn(1, "Compare alternative artwork directions.", reply));
+  expect(automaticAssignment(direct)).toContain("different ways");
 });

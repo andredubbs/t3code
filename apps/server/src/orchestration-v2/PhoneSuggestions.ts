@@ -5,7 +5,11 @@ import type {
   OrchestrationV2Run,
   ThreadId,
 } from "@t3tools/contracts";
-import { assignmentsForTurn, exact } from "@t3tools/shared/assignmentSelection";
+import {
+  assignmentsForTurn,
+  automaticAssignment,
+  exact,
+} from "@t3tools/shared/assignmentSelection";
 import {
   echoes,
   generatorInstructions,
@@ -129,8 +133,8 @@ export function phoneSuggestion({
     return null;
   const proposal = authoredFor(run, messages, runs);
   if (proposal) return proposal;
-  const choice = assignmentsForTurn(thread.title, run, messages, runs)[0];
-  return choice ? { runId: run.id, text: choice.text } : null;
+  const choice = automaticAssignment(assignmentsForTurn(thread.title, run, messages, runs));
+  return choice ? { runId: run.id, text: choice } : null;
 }
 
 export function subscribePhoneSuggestions(

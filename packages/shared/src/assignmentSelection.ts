@@ -17,6 +17,8 @@ export type Assignment = {
   readonly source: string;
   readonly reason: string;
   readonly score: number;
+  /** A plausible alternative can be useful in Compare without taking over Tab. */
+  readonly compareOnly?: boolean;
 };
 
 const research = {
@@ -366,6 +368,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     opening: string,
     mechanism: string,
     decision: string,
+    compareOnly = false,
   ) {
     if (
       history.some((t) => t.includes(opening) || t.includes(mechanism)) ||
@@ -378,6 +381,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       source,
       reason,
       score,
+      compareOnly,
       text: [
         opening + (resume ? "" : anchor),
         mechanism,
@@ -614,6 +618,8 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       "Use the result to distinguish a delivery problem from a product defect. Check the affected paths across " +
         full +
         " and mark any physical step that remains unobserved.",
+      !channels.length &&
+        !/\b(?:device|offline|sync|reopen|drafts?|install|testflight)\b/i.test(goal),
     );
   }
   const designSystem =
@@ -661,6 +667,11 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
         : "Check the strongest direction on unfamiliar material and identify where it breaks before carrying it across " +
             full +
             ".",
+      !motion &&
+        !reading &&
+        !/\b(?:directions?|alternatives?|variants?|compare|references?|redesign|explore)\b/i.test(
+          goal,
+        ),
     );
   }
   const partial =
@@ -707,6 +718,10 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       wait
         ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
         : "Replay the winner on a different provider and on a narrow request that should stay narrow. Count new mistakes as well as avoided corrections.",
+      !wait &&
+        !/\b(?:prompts?|prompting|composer|suggestions?|corrections?|repeating|remind\w*|interventions?|automation)\b/i.test(
+          goal,
+        ),
     );
   }
   return options;
@@ -829,8 +844,25 @@ function rank(
   // Don't fill Tab with a generic exercise when the thread provides no evidence.
   if (answer && sorted.every((row) => row.score < 4)) return [];
   return sorted
+    .map((row) => {
+      if (!answer || outcomes.includes(row)) return row;
+      // Evidence checks earn 11 for an unresolved observation alone. Ask
+      // for a shared or missing subject as well before interrupting.
+      const anchored = grounded.includes(row)
+        ? row.score >= 12
+        : row.label === "Test the current path" || row.score >= 8;
+      return anchored ? row : { ...row, compareOnly: true };
+    })
     .filter((row, i) => !sorted.slice(0, i).some((other) => echoes(row.text, [other.text])))
     .slice(0, 3);
+}
+
+// Never promote a weaker runner-up when the best match itself is uncertain.
+export function automaticAssignment(options: readonly Assignment[]) {
+  const best = options[0];
+  return !best || best.compareOnly || /\b[A-Z]{2,}(?:\s+[A-Z]{2,}){2,}\b/.test(best.text)
+    ? null
+    : best.text;
 }
 
 export function assignmentsForDraft(

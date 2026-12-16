@@ -1,7 +1,7 @@
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { assignmentsForTurn } from "./assignmentSelection";
+import { assignmentsForTurn, automaticAssignment } from "./assignmentSelection";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
@@ -101,7 +101,7 @@ export function usePromptSuggestion(
       ? data.text
       : null;
   const suggestion =
-    enabled && key && !dismissed.has(key) ? (authored ?? options[0]?.text ?? null) : null;
+    enabled && key && !dismissed.has(key) ? (authored ?? automaticAssignment(options)) : null;
   return {
     suggestion,
     options,
