@@ -95,7 +95,7 @@ import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { ThreadEnvironmentIcon } from "../ThreadEnvironmentIcon";
 import {
   AlarmClockFilledIcon,
   CircleAlertFilledIcon,
@@ -264,8 +264,6 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
 // The compact provider's account tab ring reaches past the icon's right edge, and the tab hangs
 // below it. A clipped line ending in it keeps room past its right edge without moving its items.
 const LINE_BADGE_ROOM_CLASS_NAME = "-mr-0.75 pr-0.75";
-const DIMMED_PROJECT_ICON_CLASS_NAME =
-  "opacity-40 grayscale group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:grayscale-0 group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0";
 
 export function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
@@ -383,7 +381,7 @@ function SidebarThreadTooltip({
               <ProjectFavicon
                 project={project}
                 fallbackProjects={projectIconFallbacks}
-                className="size-3 shrink-0"
+                className="size-4 shrink-0"
               />
             ) : null}
             <div
@@ -396,10 +394,7 @@ function SidebarThreadTooltip({
         ) : null}
         {environmentLabel ? (
           <div className="flex min-w-0 items-center gap-2">
-            <EnvironmentMachineIcon
-              kind={environmentMachine}
-              className="size-3 shrink-0 stroke-muted-foreground"
-            />
+            <ThreadEnvironmentIcon kind={environmentMachine} label={environmentLabel} />
             <div
               className="min-w-0 truncate text-foreground/75"
               dir={textDirection(environmentLabel)}
@@ -1374,6 +1369,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     title: thread.title,
     statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
+    environmentLabel: props.environmentLabel,
     isActive: props.isActive,
   });
 
@@ -1560,25 +1556,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
   );
 
-  const environmentIcon = (
-    <EnvironmentMachineIcon
-      aria-hidden
-      kind={props.environmentMachine}
-      className="size-3.5 shrink-0 text-icon-muted"
-    />
-  );
+  const environmentIcon = props.environmentLabel ? (
+    <ThreadEnvironmentIcon kind={props.environmentMachine} label={props.environmentLabel} />
+  ) : null;
   // Components are created here rather than in itemNode, where the compiler cannot cache them:
   // a fresh element would re-render each one whenever the row does.
   const projectFavicon = props.project ? (
     <ProjectFavicon
       project={props.project}
       fallbackProjects={projectIconFallbacks}
-      className={cn(
-        "size-4 shrink-0",
-        variant === "outline" &&
-          variantAction === "unsettle" &&
-          `transition-opacity ${DIMMED_PROJECT_ICON_CLASS_NAME}`,
-      )}
+      className="size-4.5 shrink-0 [&>.lucide]:brightness-80 dark:[&>.lucide]:brightness-100"
     />
   ) : null;
   const compactEnvironment =
@@ -1992,24 +1979,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         >
           {/* `contents` keeps one-line rows a single flex row. */}
           <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
-            {inFolder || !shows("projectIcon") ? null : (
-              <span
-                className={cn(
-                  "flex shrink-0 items-center transition-opacity",
-                  (!props.isActive || variantAction === "unsettle") &&
-                    DIMMED_PROJECT_ICON_CLASS_NAME,
-                )}
-              >
-                {props.project ? (
-                  <ProjectFavicon
-                    project={props.project}
-                    fallbackProjects={projectIconFallbacks}
-                    className="size-4"
-                  />
-                ) : null}
-              </span>
-            )}
-            {outline && shows("projectIcon") ? projectFavicon : null}
+            {(!inFolder || outline) && shows("projectIcon") ? projectFavicon : null}
             {draftIndicator}
             {title}
             {outline ? (
@@ -2407,6 +2377,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
     title: thread.title,
     statusLabel: null,
     projectDisplayName: props.projectDisplayName,
+    environmentLabel: props.environmentLabel,
     isActive: props.isRouteActive,
   });
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
@@ -2547,14 +2518,11 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
           <ProjectFavicon
             project={props.project}
             fallbackProjects={projectIconFallbacks}
-            className={cn(
-              "size-4 shrink-0 transition-opacity",
-              props.isSettled &&
-                !props.isRouteActive &&
-                !props.isHighlighted &&
-                "opacity-40 grayscale group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0",
-            )}
+            className="size-4.5 shrink-0 [&>.lucide]:brightness-80 dark:[&>.lucide]:brightness-100"
           />
+        ) : null}
+        {props.environmentLabel ? (
+          <ThreadEnvironmentIcon kind={props.environmentMachine} label={props.environmentLabel} />
         ) : null}
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-2.5">

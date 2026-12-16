@@ -20,6 +20,7 @@ import {
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
   resolveSidebarFolderDot,
+  resolveSidebarRowAccessibility,
   resolveThreadStatusPill,
   resolveWindowTitleThreadStatus,
   resolveSidebarDropTarget,
@@ -56,6 +57,15 @@ import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures
 import { resolveSidebarRouteReveal } from "./sidebar/routeReveal";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
+
+it("distinguishes same-title threads on different machines without changing the title", () => {
+  const row = { title: "Build", projectDisplayName: "Studio", statusLabel: null, isActive: true };
+  const label = (environmentLabel: string | null) =>
+    resolveSidebarRowAccessibility({ ...row, environmentLabel }).label;
+  expect(label("MacBook Air")).toBe("Build, Studio, MacBook Air");
+  expect(label("MacBook Pro")).toBe("Build, Studio, MacBook Pro");
+  expect(label(null)).toBe("Build, Studio");
+});
 
 describe("deleteSelectedThreadEntries", () => {
   const entries = [{ threadKey: "one" }, { threadKey: "two" }, { threadKey: "three" }] as const;
