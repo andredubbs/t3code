@@ -19,7 +19,6 @@ import {
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   type OrchestrationV2AppThread,
-  type OrchestrationV2PromptSuggestion,
   type OrchestrationV2RestartCancelledBackgroundWork as Work,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
@@ -49,7 +48,6 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { normalizeModelMetricLabel } from "../observability/Attributes.ts";
 import {
@@ -137,8 +135,6 @@ type ProviderRetryItem = ProviderErrorItem & {
   readonly providerThreadId: ProviderThreadId;
   readonly retry: NonNullable<ProviderErrorItem["retry"]>;
 };
-/** Suggestions outlive their sessions, so keep only the most recently updated threads. */
-const MAX_PROMPT_SUGGESTIONS = 256;
 const EXTENSION_STATUS_PERSIST_INTERVAL_MS = 1_000;
 const sameSessionExceptExtensionStatuses = (
   a: OrchestrationV2ProviderSession,
@@ -382,10 +378,6 @@ export interface ProviderSessionManagerV2Shape {
     readonly modelSelection: ModelSelection;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
   }) => Effect.Effect<void>;
-  /** The thread's latest predicted next prompt, then each replacement. */
-  readonly subscribePromptSuggestion: (
-    threadId: ThreadId,
-  ) => Stream.Stream<OrchestrationV2PromptSuggestion>;
 }
 
 export class ProviderSessionManagerV2 extends Context.Service<
@@ -597,9 +589,6 @@ export const layerWithOptions = (
       });
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
-      const promptSuggestionStore = yield* SubscriptionRef.make<
-        ReadonlyMap<ThreadId, NonNullable<OrchestrationV2PromptSuggestion>>
-      >(new Map());
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -616,14 +605,6 @@ export const layerWithOptions = (
               .hasAgentServerForThreads(threadIds)
               .pipe(Effect.catchCause(() => Effect.succeed(false)));
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
-      // Read live: Codex per turn (its shared session outlives a toggle), Claude per query.
-      // Unreadable settings keep it off.
-      const promptSuggestionsEnabled = Option.isNone(serverSettings)
-        ? Effect.succeed(false)
-        : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => settings.promptSuggestionsEnabled),
-            Effect.orElseSucceed(() => false),
-          );
       // Labs flag, read live: Codex picks it up when a thread loads, the others at once.
       const backgroundCompactionEnabled = Option.isNone(serverSettings)
         ? Effect.succeed(false)
@@ -3701,22 +3682,8 @@ export const layerWithOptions = (
                 ),
               );
             }
-            if (nativeEvent.type === "prompt_suggestion.updated") {
-              return SubscriptionRef.update(promptSuggestionStore, (current) => {
-                const next = new Map(current);
-                next.delete(nativeEvent.threadId);
-                if (nativeEvent.text === "") return next;
-                next.set(nativeEvent.threadId, {
-                  runId: nativeEvent.runId,
-                  text: nativeEvent.text,
-                });
-                for (const threadId of next.keys()) {
-                  if (next.size <= MAX_PROMPT_SUGGESTIONS) break;
-                  next.delete(threadId);
-                }
-                return next;
-              });
-            }
+            // The shared selector uses committed messages. Never forward raw model output.
+            if (nativeEvent.type === "prompt_suggestion.updated") return Effect.void;
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
             const armRetryStall = retryStalls.update(tracked);
@@ -4135,7 +4102,7 @@ export const layerWithOptions = (
                     runtimePolicy: input.runtimePolicy,
                     initialTurnAllowsPromptSuggestions:
                       input.initialTurnAllowsPromptSuggestions === true,
-                    promptSuggestions: promptSuggestionsEnabled,
+                    promptSuggestions: Effect.succeed(false),
                     backgroundCompaction: backgroundCompactionEnabled,
                     ...(input.resumeFromSession === undefined
                       ? {}
@@ -4641,21 +4608,6 @@ export const layerWithOptions = (
             loadedProviderThreadKeyByThread.delete(input.threadId);
             return new Map(current).set(key, { ...entry, loadedProviderThreadKeyByThread });
           }),
-        // Stored suggestions can outlive a deleted thread, so check the thread before serving one.
-        subscribePromptSuggestion: (threadId) =>
-          SubscriptionRef.changes(promptSuggestionStore).pipe(
-            Stream.map((suggestions) => suggestions.get(threadId) ?? null),
-            Stream.changes,
-            Stream.mapEffect((suggestion) =>
-              suggestion === null
-                ? Effect.succeed(null)
-                : projectionStore.getThread(threadId).pipe(
-                    Effect.map((thread) => (thread.deletedAt === null ? suggestion : null)),
-                    Effect.orElseSucceed(() => null),
-                  ),
-            ),
-            Stream.changes,
-          ),
       } satisfies ProviderSessionManagerV2Shape);
     }),
   );

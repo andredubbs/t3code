@@ -188,6 +188,7 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
+import { subscribePhoneSuggestions } from "./orchestration-v2/PhoneSuggestions.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
@@ -4045,7 +4046,12 @@ const layerWsRpc = (
               ),
             ),
           [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
-            providerSessionManager.subscribePromptSuggestion(input.threadId),
+            subscribePhoneSuggestions(
+              input.threadId,
+              threadManagement,
+              applicationEvents,
+              serverSettings,
+            ),
           [WS_METHODS.workflowsSubscribe]: (input) =>
             input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
           [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,

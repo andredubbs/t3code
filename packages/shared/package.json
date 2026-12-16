@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./strategicBrief": "./src/strategicBrief.ts",
+    "./assignmentEvidence": "./src/assignmentEvidence.ts",
+    "./assignmentSelection": "./src/assignmentSelection.ts",
     "./directoryEntries": "./src/directoryEntries.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": "./src/formatBytes.ts",
