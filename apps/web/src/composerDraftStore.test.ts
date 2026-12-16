@@ -1095,18 +1095,50 @@ describe("composerDraftStore project draft thread mapping", () => {
     );
   });
 
-  it("keeps invested composer drafts alive unmapped when remapping a project to a new draft thread", () => {
-    const store = useComposerDraftStore.getState();
-    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
-    store.setPrompt(draftId, "keep me around");
+  it("restores unfinished drafts after opening fresh drafts in the same workspace and another environment", async () => {
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    try {
+      const { useComposerDraftStore: session } = await import("./composerDraftStore");
+      const store = session.getState();
+      const logicalKey = scopedProjectKey(projectRef);
+      const firstThreadRef = scopeThreadRef(projectRef.environmentId, threadId);
+      const remoteWorkspace = scopeProjectRef(OTHER_TEST_ENVIRONMENT_ID, otherProjectId);
+      store.setProjectDraftThreadId(projectRef, draftId, { threadId, branch: "first-branch" });
+      store.setPrompt(draftId, "Keep this unfinished message.");
+      window.dispatchEvent(new Event("beforeunload"));
 
-    store.setProjectDraftThreadId(projectRef, otherDraftId, { threadId: otherThreadId });
+      store.setProjectDraftThreadId(projectRef, otherDraftId, { threadId: otherThreadId });
+      expect(store.getDraftThreadByProjectRef(projectRef)?.draftId).toBe(otherDraftId);
+      expect(store.getComposerDraft(otherDraftId)?.prompt ?? "").toBe("");
+      store.setPrompt(otherDraftId, "Second unfinished message.");
+      store.setLogicalProjectDraftThreadId(logicalKey, remoteWorkspace, remoteDraftId);
+      expect(store.getComposerDraft(remoteDraftId)?.prompt ?? "").toBe("");
+      window.dispatchEvent(new Event("beforeunload"));
 
-    expect(useComposerDraftStore.getState().getDraftThreadByProjectRef(projectRef)?.threadId).toBe(
-      otherThreadId,
-    );
-    expect(useComposerDraftStore.getState().getDraftThread(draftId)?.threadId).toBe(threadId);
-    expect(draftByKey(draftId)?.prompt).toBe("keep me around");
+      vi.resetModules();
+      const { useComposerDraftStore: reopened } = await import("./composerDraftStore");
+      const restored = reopened.getState();
+      expect(restored.getDraftIdByRef(firstThreadRef)).toBe(draftId);
+      expect(restored.getDraftThread(firstThreadRef)).toMatchObject({
+        ...projectRef,
+        branch: "first-branch",
+      });
+      expect(restored.getComposerDraft(firstThreadRef)?.prompt).toBe(
+        "Keep this unfinished message.",
+      );
+      expect(restored.getDraftThread(otherDraftId)).toMatchObject(projectRef);
+      expect(restored.getComposerDraft(otherDraftId)?.prompt).toBe("Second unfinished message.");
+      expect(restored.getDraftSessionByLogicalProjectKey(logicalKey)).toMatchObject({
+        draftId: remoteDraftId,
+        ...remoteWorkspace,
+      });
+      expect(restored.getComposerDraft(remoteDraftId)?.prompt ?? "").toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 
   it("does not clear composer drafts for existing server threads during promotion cleanup", () => {

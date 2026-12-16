@@ -190,6 +190,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
           return;
         }
         if (
+          isElectron ||
           !shouldCreateNewThreadInCurrentProject(
             hasEnvironmentFilter,
             visibleGroups.length,

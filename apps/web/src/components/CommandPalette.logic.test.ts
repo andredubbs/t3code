@@ -8,7 +8,6 @@ import {
   assignedProject,
   packagePath,
   indexPortfolio,
-  projectDraft,
   searchPortfolio,
 } from "../portfolioPicker";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -553,7 +552,7 @@ describe("New thread portfolio", () => {
     const tag = projectTag(pkg);
     expect(packagePath({ ...pkg, destination: "estate/packages/../client" })).toBe("");
     expect(packagePath({ ...pkg, id: row.id })).toBe("");
-    expect(projectDraft(pkg, "Project")).toContain("packages/python/orchard");
+    expect(packagePath(pkg)).toBe("packages/python/orchard");
     expect(projectTag({ ...row, title: "X".repeat(100) }).length).toBeLessThanOrEqual(64);
     expect(assignedProject(["foreign", tag])).toBe("Estate / Orchard");
     expect(assignmentChanges(["foreign", tag], tag)).toEqual([]);
@@ -565,10 +564,13 @@ describe("New thread portfolio", () => {
     expect(
       projectSuggestions(index, "Prune Orchard trees", ["project:archive"]).map((e) => e.row.id),
     ).toEqual([row.id]);
+    // Only a previously saved legacy draft can still have an explicit pending assignment.
+    const legacy =
+      'Project "Orchard" · urn:estate:package:python/orchard\npackages/python/orchard\n\n';
     rememberDraftProject("env", "draft", pkg);
-    expect(takeDraftProject("other", "draft", projectDraft(pkg, "Project"))).toBeNull();
-    expect(takeDraftProject("env", "draft", projectDraft(pkg, "Project"))).toBe(tag);
-    expect(takeDraftProject("env", "draft", projectDraft(pkg, "Project"))).toBeNull();
+    expect(takeDraftProject("other", "draft", legacy)).toBeNull();
+    expect(takeDraftProject("env", "draft", legacy)).toBe(tag);
+    expect(takeDraftProject("env", "draft", legacy)).toBeNull();
     rememberDraftProject("env", "existing", pkg);
     expect(takeDraftProject("env", "existing", "Existing instructions")).toBeNull();
   });
@@ -576,6 +578,5 @@ describe("New thread portfolio", () => {
   it("keeps malformed records out of the picker and free text out of the composer", () => {
     expect(indexPortfolio('{"rows":[')).toEqual([]);
     expect(indexPortfolio(JSON.stringify({ rows: [{ ...row, id: "bad id" }] }))).toEqual([]);
-    expect(projectDraft(row, "Project")).toBe('Project "Orchard" · project:orchard\n\n');
   });
 });

@@ -140,8 +140,7 @@ import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
-import { rememberDraftProject } from "../draftProject";
-import { projectDraft } from "../portfolioPicker";
+import { packagePath } from "../portfolioPicker";
 import {
   PORTFOLIO_GROUP,
   WORKSPACES,
@@ -1165,23 +1164,25 @@ function OpenCommandPaletteDialog(props: {
       });
       if (scratchTargetEnvironmentId === null) return projectItems;
 
-      const noProjectIndex = newThreadNoProjectIndex(
-        projectPickerEntries.map(({ group, targetProject, isPreferred }) => ({
-          isScratch: isScratchProject(
-            targetProject,
-            scratchWorkspaceRootFor(targetProject.environmentId),
-          ),
-          pinned: group.pinned,
-          isPreferred,
-        })),
-      );
+      const noProjectIndex = isElectron
+        ? 0
+        : newThreadNoProjectIndex(
+            projectPickerEntries.map(({ group, targetProject, isPreferred }) => ({
+              isScratch: isScratchProject(
+                targetProject,
+                scratchWorkspaceRootFor(targetProject.environmentId),
+              ),
+              pinned: group.pinned,
+              isPreferred,
+            })),
+          );
       return [
         ...projectItems.slice(0, noProjectIndex),
         {
           kind: "action" as const,
           value: NEW_THREAD_NO_PROJECT_VALUE,
           searchTerms: ["no project", "without project", "none"],
-          title: gt`No project`,
+          title: isElectron ? gt`Blank thread` : gt`No project`,
           icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
           shortcutCommand: "chat.newWithoutProject" as const,
           run: () => startScratchThread(scratchTargetEnvironmentId),
@@ -2325,16 +2326,71 @@ function OpenCommandPaletteDialog(props: {
     now: searchNow,
     query: deferredQuery,
     groups: nativeGroups,
-    projects: pickerProjects.filter((project) => project.environmentId === portfolioId),
+    projects: projects
+      .filter(
+        (project) => project.environmentId === portfolioId && isPickableProjectMember(project),
+      )
+      .map((project) => ({ ...project, displayName: project.title })),
     open: async (entry, prompt, owner) => {
       if (!portfolioId) return false;
+      const relative = entry && packagePath(entry.row);
+      if (relative) {
+        // A package is a folder, never a prompt or an assignment. Do not create a
+        // missing directory or silently substitute the repository root.
+        if (!owner) {
+          toastManager.add({
+            type: "error",
+            title: gt`Open the Estate repository on this computer first`,
+          });
+          return false;
+        }
+        const cwd = owner.workspaceRoot.replace(/\/+$/, "") + "/" + relative;
+        const existing = findProjectByPath(
+          projects.filter((p) => p.environmentId === portfolioId),
+          cwd,
+        );
+        if (existing?.archivedAt != null) {
+          toastManager.add({
+            type: "error",
+            title: gt`This folder is archived. Restore it before opening it.`,
+          });
+          return false;
+        }
+        const ref = scopeProjectRef(portfolioId, existing?.id ?? newProjectId());
+        if (!existing) {
+          const result = await createProject({
+            environmentId: portfolioId,
+            input: {
+              projectId: ref.projectId,
+              title: inferProjectTitleFromPath(cwd),
+              workspaceRoot: cwd,
+              createWorkspaceRootIfMissing: false,
+              defaultModelSelection: null,
+            },
+          });
+          if (result._tag === "Failure") {
+            reportProjectFailure(gt`Could not open the package folder`, result);
+            return false;
+          }
+          await waitForProject(ref);
+        }
+        return (
+          (await handleNewThread(ref, {
+            envMode: "local",
+            branch: null,
+            worktreePath: null,
+            startFromOrigin: false,
+          })) !== null
+        );
+      }
       const project = owner ?? (await openScratchProject(portfolioId));
       if (!project) return false;
-      const draft = await handleNewThread(scopeProjectRef(project.environmentId, project.id), {
-        prompt: entry ? projectDraft(entry.row, gt`Project`) + prompt : prompt,
-      });
-      if (draft && entry) rememberDraftProject(project.environmentId, draft.threadId, entry.row);
-      return draft !== null;
+      return (
+        (await handleNewThread(
+          scopeProjectRef(project.environmentId, project.id),
+          prompt ? { prompt } : undefined,
+        )) !== null
+      );
     },
   });
   // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
@@ -3144,7 +3200,7 @@ function OpenCommandPaletteDialog(props: {
 
   const inputPlaceholder =
     portfolio.entries.length && inProjectPicker
-      ? gt`What do you want to work on?`
+      ? gt`Choose a folder or start blank`
       : workspaceFolder !== null
         ? gt`Choose a workspace folder`
         : newProjectFlow !== null

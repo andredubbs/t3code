@@ -132,10 +132,14 @@ export function usePortfolioGroups(input: {
           url: `https://github.com/${path}`,
         })
       : [];
-    const owner = owners.length === 1 ? owners[0] : undefined;
+    const roots = owners.filter(
+      (p) => !/\/packages\/(?:python\/|typescript\/|swift\/)?[^/]+\/?$/.test(p.workspaceRoot),
+    );
+    const owner = roots.length === 1 ? roots[0] : undefined;
     const historical = ["archived", "done", "canceled"].includes(row.status);
     const hint =
-      packagePath(row) || (row.purpose && row.purpose !== row.title ? row.purpose : row.area);
+      (packagePath(row) ? gt`Open local folder ${{ path: packagePath(row) }}` : "") ||
+      (row.purpose && row.purpose !== row.title ? row.purpose : row.area);
     return {
       kind: "action",
       value: `portfolio:${row.id}`,
@@ -154,15 +158,7 @@ export function usePortfolioGroups(input: {
         </span>
       ),
       run: async () => {
-        const typed = projectWords(query);
-        const request =
-          typed.split(" ").length >= 3 &&
-          typed !== entry.name &&
-          !entry.aliases.includes(typed) &&
-          query !== entry.row.id
-            ? input.query
-            : "";
-        if (await open(entry, request, owner))
+        if (await open(entry, "", owner))
           setChosen((old) => [row.id, ...old.filter((id) => id !== row.id)].slice(0, 4));
       },
     };
@@ -205,13 +201,13 @@ export function usePortfolioGroups(input: {
         ? gt`Last synced ${{ time: new Date(updated).toLocaleString() }}`
         : "";
     return [
+      ...(noProject ? [group("new-thread-blank", "", [noProject])] : []),
       group("projects", gt`Suggestions`, [...suggestions, ...fallback]),
       group("browse-portfolio", "", [
         ...(estate && !seen.has(estate.name) ? [projectItem(estate)] : []),
         ...(packages.length
           ? [submenu(AREA + "Shared packages", gt`Shared packages`, String(packages.length))]
           : []),
-        ...(noProject ? [noProject] : []),
         submenu(AREAS, gt`Browse by area`, syncLabel),
         ...(workspaces.length
           ? [submenu(WORKSPACES, gt`Project folders`, String(workspaces.length), workspaces)]
@@ -264,7 +260,7 @@ export function usePortfolioGroups(input: {
           title: gt`Start with this request`,
           description: (
             <span className="block truncate">
-              {scratch} · {query}
+              {scratch} — {query}
             </span>
           ),
           icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,

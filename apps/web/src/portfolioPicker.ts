@@ -164,12 +164,6 @@ export function searchPortfolio(entries: PortfolioEntry[], input: string) {
   );
 }
 
-export function projectDraft(row: ProjectRecord, label: string) {
-  const title = row.title.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 130);
-  const path = packagePath(row);
-  return `${label} ${JSON.stringify(title)} · ${row.id}${path ? "\n" + path : ""}\n\n`;
-}
-
 // T3 tags survive reconnects and do not change a thread's checkout, order or group.
 // The identifier separates projects with identical titles. Keep a readable fallback
 // for older conversations even while the private directory is unavailable.
