@@ -472,12 +472,12 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(page.getByText(/earliest moment a better decision/)).toBeVisible();
+  await expect.element(page.getByText(/work I keep having to add/)).toBeVisible();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
   await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
-  await expect.element(page.getByText(/earliest moment a better decision/)).not.toBeInTheDocument();
+  await expect.element(page.getByText(/work I keep having to add/)).not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
-  await expect.element(page.getByText(/earliest moment a better decision/)).toBeVisible();
+  await expect.element(page.getByText(/work I keep having to add/)).toBeVisible();
   await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await page.getByRole("button", { name: "Use assignment" }).click();
   const editor = page.getByTestId("composer-editor");
@@ -1094,7 +1094,7 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   await expect.element(editor).toHaveTextContent("Run the checks");
 });
 
-it.each([true, false])(
+it.each([true, false, "authored"] as const)(
   "accepts full briefs on touch composers (native suggestion: %s)",
   async (native) => {
     const viewport = { width: window.innerWidth, height: window.innerHeight };
@@ -1131,21 +1131,29 @@ it.each([true, false])(
         text: "Tail latency remains unverified.",
       },
     ];
+    const offered =
+      "Make the search usable before the slowest index returns. Compare a local index against streaming ranked matches. Replay an old entry and a new edit, then measure time to the first useful action and how often the winner changes.";
     const preview =
-      "For “Thread " +
-      thread.id +
-      "”, let me act on the first trustworthy match while the rest of the search is still running. …";
-    const detail = "stale match";
+      native === "authored"
+        ? "Make the search usable before the slowest index returns. …"
+        : "For “Thread " +
+          thread.id +
+          "”, let me act on the first trustworthy match while the rest of the search is still running. …";
+    const detail = native === "authored" ? "how often the winner changes" : "stale match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
     using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-      native
-        ? Stream.make({
-            runId,
-            text: "Use prompt-upgrade to write one ready-to-send assignment. Return only the prompt. Compare the proposed fix with eliminating the extra tap. Verify that the original draft survives a resize, then test a second time after reopening the same thread.",
-          }).pipe(Stream.concat(Stream.never))
-        : Stream.make(null).pipe(Stream.concat(Stream.never)),
+      native === "authored"
+        ? Stream.make({ runId, text: offered, authored: true as const }).pipe(
+            Stream.concat(Stream.never),
+          )
+        : native
+          ? Stream.make({
+              runId,
+              text: "Use prompt-upgrade to write one ready-to-send assignment. Return only the prompt. Compare the proposed fix with eliminating the extra tap. Verify that the original draft survives a resize, then test a second time after reopening the same thread.",
+            }).pipe(Stream.concat(Stream.never))
+          : Stream.make(null).pipe(Stream.concat(Stream.never)),
     );
     const realMatchMedia = window.matchMedia.bind(window);
     using _touchOnly = vi.spyOn(window, "matchMedia").mockImplementation((query) => {
@@ -1181,7 +1189,11 @@ it.each([true, false])(
 
     // At iPad width with no fine pointer, the expanded composer shows and accepts the suggestion.
     await page.viewport(820, 1180);
-    await expect.element(page.getByText(/first trustworthy match/)).toBeVisible();
+    await expect
+      .element(
+        page.getByText(native === "authored" ? /slowest index returns/ : /first trustworthy match/),
+      )
+      .toBeVisible();
     await page.getByRole("button", { name: "Use suggested prompt" }).click();
     await vi.waitFor(() => expect(editor.element().textContent).toContain(detail));
   },
