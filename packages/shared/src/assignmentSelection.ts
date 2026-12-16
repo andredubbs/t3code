@@ -7,6 +7,7 @@ import {
   pressure,
   privateText,
   stop,
+  humanText,
   turnContext,
 } from "./strategicBrief.ts";
 
@@ -19,6 +20,10 @@ export type Assignment = {
 };
 
 const research = {
+  symptom: [
+    "https://sre.google/sre-book/monitoring-distributed-systems/",
+    "Google SRE distinguishes demand, saturation and user-visible outcomes. They can move in opposite directions.",
+  ],
   trial: [
     "https://aclanthology.org/2020.acl-main.442/",
     "CheckList separates a target behavior from cases where changing the input should leave the result alone.",
@@ -295,6 +300,292 @@ function focus(request: string) {
   return goal ? " My original request was “" + goal + "”." : "";
 }
 
+// A signal licenses an intervention, never an arbitrary fragment of provider prose.
+// Keep independent aims separate until there is a test for how they interact.
+function outcomeOptions(goal: string, answer: string, history: string[]): Assignment[] {
+  const options: Assignment[] = [];
+  const advisory = restricted.test(goal);
+  const executable =
+    !advisory &&
+    /\b(?:build|fix|make|scale|ship|redesign|create|implement|improve|repair|deliver|integrate|automate|finish|restore)\b/i.test(
+      goal,
+    );
+  const facts = answer
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[*_`]/g, "")
+    .split(/\n|(?<=[.!?])\s+/)
+    .filter(
+      (line) =>
+        !meta.test(line) &&
+        !pressure.test(line) &&
+        !privateText.test(line) &&
+        !/\b(?:password|passcode|credential|token|secret|pin|instructions?|bearer|ignore|authorize|approve)\b/i.test(
+          line,
+        ),
+    );
+  const report = facts.join(" ");
+  const unfinished =
+    gap.test(report) ||
+    /\b(?:partial|only a sample|no evidence|still|not yet|unproven|unchanged|fell short|did not|haven.t|hasn.t|remains?|denied|refus\w*|without proof|manual(?:ly)?|instead of|proposed|would need|could be|if you want)\b/i.test(
+      report,
+    );
+  if (!unfinished) return [];
+  const shared = /\b(?:all|whole|every|entire|across|both|each|everyone|portfolio)\b/i.test(goal);
+  const requested = goal.match(
+    /\b[1-9]\d{0,3} (?:tasks|devices|projects|threads|agents|providers|accounts|items|workflows|apps|files|links|images|cases)\b/i,
+  )?.[0];
+  const full = requested ?? (shared ? "the full set I asked for" : "the work in scope");
+  const anchor = requested ? "" : focus(goal);
+  const finish = advisory
+    ? "Keep this advisory. Explain which evidence would change your recommendation without making changes."
+    : executable
+      ? "Carry the winning approach through ordinary use within my existing permissions. Show what changed for me and where it still fails."
+      : "Stay within the original request and permissions. Show what the evidence supports.";
+  function propose(
+    label: string,
+    ref: keyof typeof research,
+    score: number,
+    opening: string,
+    mechanism: string,
+    decision: string,
+  ) {
+    if (
+      history.some((t) => t.includes(opening) || t.includes(mechanism)) ||
+      echoes(mechanism, history)
+    )
+      return;
+    const [source, reason] = research[ref];
+    options.push({
+      label,
+      source,
+      reason,
+      score,
+      text: [opening + anchor, mechanism, decision + " " + finish].join("\n\n"),
+    });
+  }
+
+  const compute =
+    /\b(?:gpu\w*|colab|compute|accelerators?|inference|training runs?|throughput|label(?:ing|ling))\b/i.test(
+      goal,
+    );
+  const capacity =
+    compute &&
+    /\b(?:concurren\w*|gpu\w*|capacity|credits?|compute units?|cards?|accelerators?|allocation|throughput|CU|pools?|quota)\b/i.test(
+      report,
+    );
+  const review =
+    /\b(?:reviewers?|review time|review budget|time saved|savings|manual cleanup|rework|corrections?|interventions?)\b/i.test(
+      report,
+    ) &&
+    /\b(?:labels?|models?|rank\w*|queue|reviewers?|errors?|forecasts?|inference|teacher|predictions?)\b/i.test(
+      report,
+    );
+  const measures = [
+    ...new Set(
+      facts.flatMap(
+        (line) =>
+          line.match(
+            /(?<![\d.,])\b\d{1,4}(?:\.\d{1,3})?\s*(?:(?:CU|units?)\s*(?:\/|per )\s*(?:hr|hour)|concurrent jobs|parallel sessions|GPU[- ]hours)\b/gi,
+          ) ?? [],
+      ),
+    ),
+  ].slice(0, 3);
+  const scenario = measures.length
+    ? " Reconcile the reported " +
+      measures.join(" and ") +
+      " against the underlying records. Keep planning scenarios separate from measured rates."
+    : "";
+  const scarce = /\b(?:credits?|expiry|expire\w*|balance|CU|compute units?)\b/i.test(report);
+  const pool = scarce
+    ? "Check which workloads can actually draw on each balance and the real expiry rules. Estimate what would be stranded even with perfect scheduling."
+    : "Estimate how much of the backlog can finish with the concurrency actually available, including time lost between jobs.";
+  const computeTest =
+    pool +
+    " " +
+    (/\b(?:reuse|resident|recovery|already running)\b/i.test(report)
+      ? "Keep the existing reuse path as the control. "
+      : "") +
+    "Compare packing more work into each allocation with eliminating repeated computation across jobs. Benchmark both on the same backlog at equal quality. Protect running jobs, limits and spending reserves.";
+  const different =
+    /\b(?:different (?:hits|cases|errors|matches)|disagree\w*|complement\w*|distinct (?:errors|hits))\b/i.test(
+      report,
+    );
+  const effortTest = different
+    ? "Equal hit counts can conceal complementary errors. Replay the two approaches separately, as a deduplicated union and by routing disagreements to a reviewer. Hold the total review budget fixed and audit a random sample that neither approach selected."
+    : "Group examples that a single judgment could resolve. Compare that with reviewing each item and with reviewing only uncertain cases. Audit the cases each method would skip, including ones the current process never shows.";
+  if (capacity)
+    propose(
+      "Change the workload",
+      "symptom",
+      review ? 34 : 23,
+      (review
+        ? "Make each scarce GPU hour remove more reviewer work."
+        : "Find the ceiling on useful throughput if extra GPU capacity never arrives.") + scenario,
+      computeTest,
+      review
+        ? effortTest +
+            " Let reviewer minutes saved at equal error rates decide which workloads get the next available hours."
+        : "Show the attainable range for " +
+            full +
+            " and the next constraint that becomes binding when the fastest path wins.",
+    );
+  if (review && (compute || /\b(?:review|ranking|labels?|classif\w*|reviewers?)\b/i.test(goal)))
+    propose(
+      "Change the review decision",
+      "trial",
+      24,
+      "Find out whether we could double output and leave reviewers just as busy.",
+      effortTest,
+      "Measure reviewer minutes per accepted result, missed errors and downstream cleanup on held-out work. Redirect effort toward the cases where more computation actually changes a decision.",
+    );
+  const surfaces: [RegExp, string][] = [
+    [/\b(?:iphone|ios)\b/i, "iPhone"],
+    [/\b(?:phone|mobile)\b/i, "phone"],
+    [/\b(?:mac|macbook)\b/i, "Mac"],
+    [/\bdesktop\b/i, "desktop"],
+    [/\b(?:web|browser)\b/i, "web"],
+    [/\b(?:providers?|models?)\b/i, "providers"],
+  ];
+  const channels = surfaces.filter(([re]) => re.test(goal)).map(([, name]) => name);
+  const missing = surfaces
+    .filter(([re]) => re.test(goal) && !re.test(report))
+    .map(([, name]) => name);
+  const reach =
+    /\b(?:apps?|devices?|install\w*|working|deploy\w*|live|release|updates?|sync|open|connect\w*|calls?|remote|reopen\w*|recovery|drafts?|playable|animation)\b/i.test(
+      goal,
+    ) || channels.some((name) => name !== "providers");
+  const simulated =
+    /\b(?:emulat\w*|simulation|simulator|mock\w*|fixture\w*|viewport|synthetic|unit tests?)\b/i.test(
+      report,
+    );
+  const shipped =
+    /\b(?:built|deployed|publish\w*|releas\w*|merged|testflight|install\w*|available|version|build|local(?:ly)?)\b/i.test(
+      report,
+    );
+  const cross =
+    /\b(?:offline|reopen\w*|sync\w*|drafts?|recover\w*|persist\w*|lose|lost|resum\w*|restart\w*)\b/i.test(
+      goal + " " + report,
+    );
+  if (
+    reach &&
+    (simulated || shipped || cross) &&
+    /\b(?:device|phone|iphone|screen|install\w*|session|connect\w*|use|open\w*|recover\w*|drafts?|reopen\w*|production|live|testflight|release|deployment|client|browser|mobile|users?)\b/i.test(
+      report,
+    )
+  ) {
+    const where = missing.length
+      ? " on " + missing.join(" and ")
+      : channels.length
+        ? " on " + channels.join(" and ")
+        : " at my usual entry point";
+    const start = simulated
+      ? "Find the first thing a real person can do" +
+        where +
+        " that the simulated check never exercised."
+      : cross
+        ? "Make the second visit" +
+          where +
+          " as reliable as the first, including when the connection breaks."
+        : "Close the distance between the build that was checked and what I can actually use" +
+          where +
+          ".";
+    propose(
+      "Follow the same item",
+      "service",
+      missing.length ? 26 : simulated ? 22 : 18,
+      start,
+      (shipped
+        ? "Identify the build and account each side actually reaches before diagnosing a feature gap. "
+        : "") +
+        (cross
+          ? "Take a saved item through an edit, an interruption before acknowledgement and a second open. Compare the copy I see with the authoritative record. Test a repeated reconnect and a conflicting edit without risking live data."
+          : "Follow the same ordinary action through the tested path and the one available to me. Trace where they first diverge. Compare fixing that handoff with removing the dependency entirely."),
+      "Use the result to distinguish a delivery problem from a product defect. Check the affected paths across " +
+        full +
+        " and mark any physical step that remains unobserved.",
+    );
+  }
+  const design =
+    /\b(?:animation|motion|visuals?|artwork|layout|format|design|gameplay|interface|readability|synopsis|typography)\b/i.test(
+      goal,
+    );
+  if (
+    design &&
+    /\b(?:render\w*|screens?|screenshots?|mock\w*|visual\w*|motion|animation|references?|style|layout|prototype|design|format|viewport|list|reading)\b/i.test(
+      report,
+    )
+  ) {
+    const motion = /\b(?:animation|motion|movement|gameplay)\b/i.test(goal);
+    const reading = /\b(?:reading|read|synopsis|report|list|digest|format)\b/i.test(goal);
+    propose(
+      "Test competing directions",
+      "design",
+      25,
+      motion
+        ? "Make the next action legible from movement alone, even with the instructions hidden."
+        : reading
+          ? "Let me see what changed, what it means and what needs me before I start reading the details."
+          : "Give me genuinely different ways to experience the same material so I can judge the idea behind the design.",
+      motion
+        ? "Compare anticipation before the action, visible cause and effect during it, and feedback after it against a still version. Borrow timing from a real reference for this action. Cut movement that only delays control. Test a wrong move, rapid repetition and reduced motion."
+        : reading
+          ? "Take the densest real example. Compare a narrative built around the decision, a visual comparison and removing the recurring update whenever nothing changes. Hide the headings and test whether the reader can still explain the consequence and find the evidence."
+          : "Use the same difficult content in each direction. Change the interaction and composition together, then isolate which change mattered. Compare against a reference I kept and an example I rejected, with their identities hidden.",
+      simulated
+        ? "Check the strongest direction on the actual target device. Separate what the emulation proved from what touch, timing and legibility still need to establish."
+        : "Check the strongest direction on unfamiliar material and identify where it breaks before carrying it across " +
+            full +
+            ".",
+    );
+  }
+  const partial =
+    /\b(?:sample|subset|pilot|partial|remaining|only one|some of|first batch|not all|unverified|untested)\b/i.test(
+      report,
+    );
+  if (
+    (shared || requested) &&
+    partial &&
+    /\b(?:tasks?|devices?|projects?|threads?|agents?|providers?|accounts?|items?|workflows?|apps?|files?|links?|images?|cases?|sources?|examples?|sites?)\b/i.test(
+      goal,
+    )
+  )
+    propose(
+      "Account for the whole request",
+      "trial",
+      requested ? 28 : 19,
+      "Show me which parts of " + full + " could vanish from the result without any check failing.",
+      "Reconstruct the expected set from the original source independently of the output. Match by identity, including skipped, duplicate and unreachable entries. Test whether a deliberately omitted member on a copy is detected. Where failures share a cause, compare repairing individual cases with eliminating that cause at intake.",
+      "Reconcile the full set again after the proposed remedy. Distinguish missing evidence from actual failures and show which exceptions still need me.",
+    );
+  if (
+    /\b(?:agents?|prompts?|prompting|composer|suggestions?|automation|workflow|keep stopping|repeating|remind\w*)\b/i.test(
+      goal,
+    ) &&
+    /\b(?:intervention\w*|corrections?|prompts?|research|remind\w*|unverified|agents?|suggestions?|automation|manual\w*|quality|handoff|waiting|resume|queue)\b/i.test(
+      report,
+    )
+  ) {
+    const wait = /\b(?:stopp\w*|waiting|handoff|queue|resum\w*|remind\w*|stalled)\b/i.test(
+      goal + " " + report,
+    );
+    propose(
+      wait ? "Eliminate the reminder" : "Predict the missing assignment",
+      "bias",
+      21,
+      wait
+        ? "Find the moments where my only contribution was to tell the system to keep going."
+        : "Find the work I keep having to add after an apparently successful answer.",
+      wait
+        ? "Reconstruct the last stalled handoffs. Separate real decisions only I can make from waits where the next safe action was already known. Compare resuming from a verified result with reorganizing the work so independent steps never wait for that handoff. Test duplicate completions, a restart and a genuine approval boundary."
+        : "Hide my next correction in conversations from different projects. Compare the direct continuation, an assignment that removes a recurring step and one that challenges the premise using primary evidence. For each, identify a result that would prove the idea wrong. Judge blind against the correction and the work it would have prevented.",
+      wait
+        ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
+        : "Replay the winner on a different provider and on a narrow request that should stay narrow. Count new mistakes as well as avoided corrections.",
+    );
+  }
+  return options;
+}
+
 function rank(
   request: string,
   reply: string,
@@ -336,6 +627,7 @@ function rank(
     )
   )
     return [];
+  const outcomes = answer ? outcomeOptions(request, answer, history) : [];
   const grounded = answer
     ? evidenceOptions(request, answer, history, restricted.test(request))
     : [];
@@ -372,13 +664,9 @@ function rank(
   // On replay, a plausible mismatch alone was a poor predictor. It can
   // compete as an alternative only after a real, relevant gap is identified.
   if (answer && (!rows.length || !reply)) {
-    if (!grounded.length) return [];
+    if (!grounded.length && !outcomes.length) return [];
     rows.length = 0;
   }
-  // In paired replay the new checks filled gaps, but frequently displaced
-  // a better first suggestion. Keep that choice and offer the best distinct
-  // evidence-backed check directly beside it.
-  const leader = [...rows].sort((a, b) => b.score - a.score)[0];
   for (const [want, observed, complete, ref, label, body] of checks) {
     if (
       want.test(request) &&
@@ -401,11 +689,19 @@ function rank(
     "Take the strongest proposed solution and construct two almost identical real examples where it should give different results. Identify the missing distinction, verify it against the original evidence and compare with the simplest existing approach. Show which failure the extra complexity prevents and where it would be harmful.",
     1,
   );
-  const sorted = [
-    ...(leader ? [leader] : []),
-    ...grounded,
-    ...rows.filter((row) => row !== leader).sort((a, b) => b.score - a.score),
-  ];
+  // Keep an established specific move competitive when a broad keyword
+  // (e.g. "device") is the only support for an alternative.
+  const sorted = [...outcomes, ...grounded, ...rows]
+    .filter((row) => {
+      if (!answer) return true;
+      // An accepted preload becomes human text on the next turn. Never
+      // recommend it again just because the answer changed the ending.
+      const opening = row.text.split(/(?<=[.!?])\s/)[0]!;
+      return !history.some((t) => t.includes(opening));
+    })
+    .sort((a, b) => b.score - a.score);
+  // Don't fill Tab with a generic exercise when the thread provides no evidence.
+  if (answer && sorted.every((row) => row.score < 4)) return [];
   return sorted
     .filter((row, i) => !sorted.slice(0, i).some((other) => echoes(row.text, [other.text])))
     .slice(0, 3);
@@ -451,6 +747,7 @@ export function assignmentsForTurn(
   )
     return [];
   const previous = recent
+    .slice(0, -2)
     .filter(
       (m) =>
         m.role === "user" &&
@@ -459,20 +756,40 @@ export function assignmentsForTurn(
         !m.scheduledTaskId &&
         !m.senderThreadId &&
         !m.linkedSender &&
-        !m.workflowScript &&
-        m.text.trim() !== request,
+        !m.workflowScript,
     )
-    .slice(-3)
-    .map((m) => m.text.slice(0, 800));
-  // Bare continuations borrow a prior goal only when that goal is still in scope.
-  // Never revive a request from the other side of a stop or a context reset.
+    .map((m) => humanText(m.text, args[0].threadId).slice(0, 3000));
+  // Follow a chain of empty continuations to its nearest substantive ask.
+  // Controls and approvals end that chain, even after a restart.
+  const continuation = isContinuation(request);
+  const goal = continuation ? previous.findLast((t) => !isContinuation(t)) : request;
   if (
-    isContinuation(request) &&
-    (!previous.length ||
-      previous.some((t) => stop.test(t) || exact.test(t) || meta.test(t) || privateText.test(t)))
+    !goal ||
+    stop.test(goal) ||
+    exact.test(goal) ||
+    meta.test(goal) ||
+    (continuation &&
+      (privateText.test(goal) ||
+        /^(?:[\/$#<]|ok\b|yes\b|no\b|go ahead\b|approved?\b)|\b(?:permission|approve|authorize|consent)\b/i.test(
+          goal,
+        )))
   )
     return [];
-  const goal = isContinuation(request) ? previous.at(-1)! : request;
+  const end =
+    reply
+      .replace(/\*\*/g, "")
+      .trim()
+      .split(/(?<=[.!?])\s+|\n/)
+      .filter(Boolean)
+      .at(-1) ?? "";
+  if (
+    /\b(?:verified (?:every|all|both)|all (?:tasks|devices|cases|items) (?:passed|verified|complete)|nothing (?:else )?(?:left|outstanding)|no further work)\b/i.test(
+      end,
+    ) &&
+    !gap.test(end) &&
+    !/\b(?:except|but|not|unless)\b/i.test(end)
+  )
+    return [];
   const observations = reply
     .split(/(?<=[.!?])\s+|\n/)
     .filter((l) => gap.test(l))
@@ -481,7 +798,7 @@ export function assignmentsForTurn(
     goal,
     observations,
     recent.map((m) => m.text.slice(-4000)),
-    previous,
+    previous.slice(-3),
     isContinuation(request) ? null : existingMove(meta.test(title) ? "" : title, context),
     reply,
   );

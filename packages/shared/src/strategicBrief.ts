@@ -1,3 +1,4 @@
+import { collectAssistantCitations } from "./assistantCitations.ts";
 import type {
   OrchestrationV2ConversationMessage as Message,
   OrchestrationV2Run,
@@ -214,6 +215,22 @@ type Turn = Pick<
   | "freshContext"
 >;
 
+// Only the human comment can set the assignment. The cited passage may
+// include previous assistant instructions, an obsolete objective or a secret.
+export function humanText(text: string, threadId: string) {
+  if (!text.includes("t3-citation:")) return text.trim();
+  const citations = collectAssistantCitations(text);
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const { citation, start, end } of citations) {
+    parts.push(text.slice(cursor, start));
+    if (citation.threadId === threadId) parts.push(citation.comment ?? "");
+    cursor = end;
+  }
+  const result = [...parts, text.slice(cursor)].join(" ").trim();
+  return result.includes("t3-citation:") ? "" : result;
+}
+
 export function turnContext(
   run: Turn,
   messages: readonly Message[],
@@ -252,8 +269,8 @@ export function turnContext(
   )
     return null;
 
-  const request = ask.text.trim().slice(-3000);
-  const reply = answer.text.trim().slice(-4000);
+  const request = humanText(ask.text, run.threadId).slice(-3000);
+  const reply = answer.text.trim().slice(-8000);
   if (
     !request ||
     !reply ||
@@ -333,7 +350,7 @@ export function existingMove(title: string, context: NonNullable<ReturnType<type
     request.length <= 300 ? request : "",
     title,
     request,
-    original?.text.slice(0, 600) ?? "",
+    original ? humanText(original.text, original.threadId).slice(0, 600) : "",
   ];
   const intent = scopes.find((text) =>
     moves.some((move) => move.topic.test(text) && open.some((line) => move.signal.test(line))),
