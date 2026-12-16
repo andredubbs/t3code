@@ -29,6 +29,7 @@ describe("DesktopCustomFrontend", () => {
       yield* realFs.writeFileString(path.join(dist, "assets", "chunk.js"), "export {}");
 
       // Windows reports an NTFS last-access update after a read as a change event.
+      const watches: Array<string> = [];
       const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const reloads = yield* Ref.make(0);
       const reloaded = yield* Queue.unbounded<void>();
@@ -45,8 +46,10 @@ describe("DesktopCustomFrontend", () => {
           Layer.mergeAll(
             Layer.succeed(FileSystem.FileSystem, {
               ...realFs,
-              watch: (watched, options) =>
-                options?.recursive ? Stream.fromQueue(events) : Stream.never,
+              watch: (watched, options) => {
+                watches.push(watched);
+                return options?.recursive ? Stream.fromQueue(events) : Stream.never;
+              },
             }),
             DesktopAppSettings.layerTest(),
             Layer.succeed(ElectronDialog.ElectronDialog, {
@@ -89,6 +92,22 @@ describe("DesktopCustomFrontend", () => {
         yield* testClock.adjust("1 second");
         yield* Queue.take(reloaded);
         assert.strictEqual(yield* Ref.get(reloads), 2);
+
+        // A managed release can change its index while someone is typing.
+        const builds = path.join(root, ".local", "share", "t3-mods", "frontends");
+        const managed = path.join(builds, "release");
+        yield* realFs.makeDirectory(managed, { recursive: true });
+        yield* realFs.writeFileString(path.join(managed, "index.html"), "v1");
+        watches.length = 0;
+        yield* frontend.choose({ directory: managed }, () => Effect.succeed(true));
+        assert.strictEqual(yield* Ref.get(reloads), 3);
+        yield* realFs.writeFileString(path.join(managed, "index.html"), "version 2");
+        yield* testClock.adjust("1 second");
+        assert.deepStrictEqual(watches, []);
+        assert.strictEqual(yield* Ref.get(reloads), 3);
+        yield* frontend.choose({ directory: dist }, () => Effect.succeed(true));
+        assert.isTrue(watches.includes(yield* realFs.realPath(dist)));
+        assert.strictEqual(yield* Ref.get(reloads), 4);
       }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, clock));
     }).pipe(Effect.provide(NodeServices.layer)),
   );

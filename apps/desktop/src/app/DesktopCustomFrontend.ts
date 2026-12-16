@@ -72,6 +72,18 @@ const make = Effect.gen(function* () {
       let loadedVersion = yield* indexVersion;
       if (loadedVersion === undefined) return;
 
+      // Managed releases retain the previous chunks. Let an explicit reload or the
+      // next window pick up the new index without interrupting a live composer.
+      const managedRoot = path.join(".local", "share", "t3-mods", "frontends");
+      if (path.dirname(assetDirectory).endsWith(path.sep + managedRoot)) {
+        return {
+          source: { assetDirectory },
+          selection: { directory: assetDirectory },
+          cancel: Effect.void,
+          watch: Effect.never,
+        };
+      }
+
       // Some builds replace dist itself. Its old watcher follows the old inode.
       const replacements = fileSystem
         .watch(path.dirname(assetDirectory))
