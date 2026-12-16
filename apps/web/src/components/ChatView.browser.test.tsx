@@ -564,7 +564,26 @@ vi.mock("./chat/upgradeClient", () => ({ requestUpgrade: promptEditor, desktopEd
 
 it("rewrites inline for a follow-up or an existing draft without sending or losing edits", async () => {
   const thread = threadWithHistory("prompt-upgrade-inline", 1);
-  using _environment = installFakeEnvironment([thread], {
+  const run = thread.runs[0]!;
+  // The timeline uses turn items, but the editor only reads projected conversation messages.
+  const goal = "Detect when an old skill stops working.";
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: thread.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: goal,
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+  ];
+  using _environment = installFakeEnvironment([{ ...thread, messages }], {
     settings: { promptSuggestionsEnabled: true },
   });
   __setClientSettingsForTests({
@@ -584,7 +603,10 @@ it("rewrites inline for a follow-up or an existing draft without sending or losi
   promptEditor.mockResolvedValueOnce("Recover the unfinished goal from this test.");
   await upgrade.click();
   await vi.waitFor(() => expect(editor.element().textContent).toContain("unfinished goal"));
-  expect(promptEditor.mock.calls[0]?.[0]).toMatchObject({ draft: "", history: expect.any(Array) });
+  expect(promptEditor.mock.calls[0]?.[0]).toMatchObject({
+    draft: "",
+    history: [{ role: "user", text: goal }],
+  });
   await undo.click();
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
   await userEvent.click(editor);
