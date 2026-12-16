@@ -24,3 +24,15 @@ NodeTest.test("a question and a launch boundary do not erase explicit action", (
     NodeAssert.match(editInstructions(input, mode), /next cycle without another reminder/);
   }
 });
+
+NodeTest.test("implementation alone does not authorize releasing the result", () => {
+  const draft = "GO GO GO GO implement ambitiously!!!!";
+  NodeAssert.equal(withinScope(draft, "Run the relevant tests, deploy, and verify the real workflows."), false);
+  NodeAssert.equal(withinScope(draft, "Implement it and then publish it."), false);
+  NodeAssert.equal(withinScope(draft, "Implement it and check the deployment history."), true);
+  NodeAssert.equal(withinScope("Implement it but do not deploy.", "Deploy it."), false);
+  NodeAssert.equal(withinScope("Implement and deploy it.", "Verify, then deploy it."), true);
+  NodeAssert.ok(withinScope(draft, "Remove the repeated steps and measure the change."));
+  for (const mode of [methods.rewrite, methods.repair])
+    NodeAssert.match(editInstructions(draft, mode), /Implementation alone does not request deployment/);
+});

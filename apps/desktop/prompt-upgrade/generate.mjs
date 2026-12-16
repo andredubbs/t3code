@@ -60,6 +60,7 @@ export function editInstructions(draft, instruction) {
     ambition,
     instruction,
     "Treat frustration as evidence of the difficulty. Express it in clear language without repeating insults, swearing or pressure. Use the latest exchange to identify what has already been tried. For a new angle, move beyond that example without losing its lesson. Do not turn a request for suggestions into permission to implement them.",
+    "For an implementation follow-up, recover the substance of the proposal and the original friction it removes. Make the outcome and how to verify it concrete. Keep existing authority exactly as given. Implementation alone does not request deployment, publication, external submission or a production change. Do not add those instructions or invent a ban, pause or approval step. Preserve explicit delivery requests.",
     asksForOptions(draft)
       ? "The user is asking for options. Phrase this as a question seeking recommendations and the tradeoffs that would change the choice. No implementation, deployment or external actions."
       : "",

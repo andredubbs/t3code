@@ -16,9 +16,16 @@ export function asksForOptions(draft) {
   );
 }
 
+// An implementation verb does not imply a release. Match action clauses,
+// allowing reports about deployments and explicit negative boundaries.
+function releaseInstruction(value) {
+  return /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/im.test(value);
+}
+
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
 export function withinScope(draft, text) {
   if (text === "NO_CHANGE") return true;
+  if (releaseInstruction(text) && !releaseInstruction(draft)) return false;
   if (
     !text.trim() ||
     text.length > 4000 ||
