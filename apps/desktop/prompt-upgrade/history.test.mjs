@@ -1,5 +1,5 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeTest from "node:test";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 const goal = { role: "user", text: "Make sorting packages faster across the depots." };
 const correction = { role: "user", text: "No, I meant save the operators time sorting packages." };
@@ -17,21 +17,69 @@ const report = {
     "See records for more detail.",
   ].join("\n"),
 };
-test("empty composer keeps the middle findings, their order and the human correction", () => {
-  const result = selectUpgradeHistory("continue this", [goal, report, correction]);
-  assert.deepEqual(
-    result.filter((x) => x.role === "user"),
-    [goal, correction],
-  );
-  const text = result.map((x) => x.text).join("");
-  assert.match(text, /installed.*45 of 93.*sort by hand/s);
-  assert.doesNotMatch(text, /unrelated-private-record/);
-  assert.ok(text.length <= 3500);
+NodeTest.test(
+  "empty composer keeps the middle findings, their order and the human correction",
+  () => {
+    const result = selectUpgradeHistory("continue this", [goal, report, correction]);
+    NodeAssert.deepEqual(
+      result.filter((x) => x.role === "user"),
+      [goal, correction],
+    );
+    const text = result.map((x) => x.text).join("");
+    NodeAssert.match(text, /installed.*45 of 93.*sort by hand/s);
+    NodeAssert.doesNotMatch(text, /unrelated-private-record/);
+    NodeAssert.ok(text.length <= 3500);
+  },
+);
+NodeTest.test("standalone rename does not borrow the previous topic", () => {
+  NodeAssert.deepEqual(selectUpgradeHistory("Rename it to Oxide", [goal, report]), []);
 });
-test("standalone rename does not borrow the previous topic", () => {
-  assert.deepEqual(selectUpgradeHistory("Rename it to Oxide", [goal, report]), []);
-});
-test("long feedback keeps latest human limits and stays within the editor budget", () => {
+NodeTest.test(
+  "continuing after an interruption keeps the current comparison and its limits",
+  () => {
+    const earlier = { role: "user", text: "Let's continue here with the orchid labels." };
+    const comparison = {
+      role: "user",
+      text: "Compare splined and keyed couplings for the bench prototype.",
+    };
+    const limits = { role: "user", text: "Do not order parts or modify the prototype." };
+    const unresolved = {
+      role: "assistant",
+      text: "The keyed coupling fits. Backlash on the splined coupling still needs checking.",
+    };
+    const result = selectUpgradeHistory("lets continue the work here!", [
+      earlier,
+      comparison,
+      { role: "assistant", text: "I found drawings for both couplings." },
+      limits,
+      { role: "user", text: "Continue" },
+      unresolved,
+      {
+        role: "user",
+        text: "Continue where you left off. Your last turn was cut short, so a command may have started. Check its result before retrying.",
+      },
+    ]);
+    const expected = [comparison, limits, unresolved];
+    NodeAssert.deepEqual(
+      result.filter(({ text }) => expected.some((message) => message.text === text)),
+      expected,
+    );
+    NodeAssert.doesNotMatch(
+      result.map(({ text }) => text).join("\n"),
+      /orchid labels|last turn was cut short/,
+    );
+  },
+);
+NodeTest.test(
+  "a continuation draft with an explicit new topic does not borrow earlier work",
+  () => {
+    NodeAssert.deepEqual(
+      selectUpgradeHistory("Continue drafting the orchid watering schedule.", [goal, report]),
+      [],
+    );
+  },
+);
+NodeTest.test("long feedback keeps latest human limits and stays within the editor budget", () => {
   const last = { role: "user", text: "Keep the original sorting labels." };
   const result = selectUpgradeHistory("continue this", [
     goal,
@@ -42,6 +90,28 @@ test("long feedback keeps latest human limits and stays within the editor budget
     })),
     last,
   ]);
-  assert.deepEqual(result.at(-1), last);
-  assert.ok(result.reduce((n, m) => n + m.text.length, 0) <= 3500);
+  NodeAssert.deepEqual(result.at(-1), last);
+  NodeAssert.ok(result.reduce((n, m) => n + m.text.length, 0) <= 3500);
 });
+NodeTest.test(
+  "continue uses the final report even when only the interim one echoes the draft",
+  () => {
+    const final = { role: "assistant", text: "One station still needs a field trial." };
+    const recent = [
+      goal,
+      { role: "user", text: "Continue" },
+      { role: "assistant", text: "I'll continue here." },
+      final,
+    ];
+    for (const draft of [
+      "lets continue the work here!",
+      "continue this",
+      "Keep going",
+      "Pick up where we left off",
+    ]) {
+      NodeAssert.deepEqual(selectUpgradeHistory(draft, recent), [goal, final]);
+    }
+    const veto = { role: "user", text: "No." };
+    NodeAssert.deepEqual(selectUpgradeHistory("continue", [...recent, veto]).at(-1), veto);
+  },
+);

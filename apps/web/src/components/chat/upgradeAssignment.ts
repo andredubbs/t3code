@@ -16,6 +16,10 @@ const STOP_WORDS = new Set(
 );
 const ACKNOWLEDGEMENT =
   /^(?:yes|no|ok(?:ay)?|sure|thanks|thank you|got it|go ahead|done|sounds good|great|proceed|agreed)[.!\s]*$/i;
+// "Continue" in a prior turn or "here" in a progress update is not a topic.
+const RESUME =
+  /^(?:(?:please|ok(?:ay)?|let['’]?s|can (?:we|you))[, ]+)*(?:continue|resume|keep going|pick (?:it |this )?up|carry on|go on|try again|retry)(?: (?:with |on )?(?:this|that|the|our|the same|it|work|task|project|here|now|again|please|from here|where (?:we|you) left off))*[.!?…\s]*$/i;
+const AUTO_RESUME = /^Continue where you left off\. Your last turn was cut short, so a command\b/i;
 const CONTINUATION = /\b(?:it|that|this|same|again|above|earlier|previous|continue|retry)\b/i;
 const CORRECTION =
   /^(?:(?:actually|no|instead|wait)[,\s:]|i (?:meant|said|asked|wanted)\b|(?:you|we) (?:missed|already|forgot)\b|(?:only|keep|preserve|don't|do not|rather than)\b)|\b(?:instead of|i meant|not what i|rather than)\b/i;
@@ -141,6 +145,7 @@ export function selectUpgradeHistory(
   )
     return [];
 
+  const resume = RESUME.test(draftText);
   const turns: { user: number; attempts: number[]; correction: boolean; followsUser: boolean }[] =
     [];
   const history: (UpgradeHistoryMessage & { words: Set<string> })[] = [];
@@ -153,7 +158,10 @@ export function selectUpgradeHistory(
       if (role === "user") turn = undefined;
       continue;
     }
-    if (ACKNOWLEDGEMENT.test(text)) continue;
+    if (ACKNOWLEDGEMENT.test(text) && !(resume && /^no\b/i.test(text))) continue;
+    if (role === "user" && AUTO_RESUME.test(text)) continue;
+    // Keep the replies after a bare continuation attached to the actual request.
+    if (resume && turn && role === "user" && RESUME.test(text)) continue;
     const index = history.length;
     if (role === "user") {
       turn = {
@@ -172,6 +180,10 @@ export function selectUpgradeHistory(
   if (turns.length === 0) return [];
 
   const query = topicWords(draftText);
+  const namedContinuation = !resume && /\b(?:continue|resume)\b/i.test(draftText);
+  if (namedContinuation) {
+    for (const word of ["continue", "resume", "here", "let"]) query.delete(word);
+  }
   const overlap = (words: Set<string>) => {
     let score = 0;
     for (const word of query) {
@@ -190,7 +202,8 @@ export function selectUpgradeHistory(
 
   const hasUserOverlap = turns.some((candidate) => overlap(history[candidate.user]!.words) > 0);
   const latestUserTurn = turns.at(-1)!;
-  const followLatest = !hasUserOverlap && CONTINUATION.test(draftText);
+  const followLatest =
+    !resume && !namedContinuation && !hasUserOverlap && CONTINUATION.test(draftText);
   if (followLatest) {
     // A continuation with no distinct topic can borrow the topic of the current exchange.
     const latestUser = history[latestUserTurn.user]!;
@@ -202,7 +215,13 @@ export function selectUpgradeHistory(
         : latestUserTurn;
     for (const word of history[latestTopic.user]!.words) query.add(word);
   }
-  const scores = turns.map(turnScore);
+  // For a bare follow-up, start at the latest human request, walking back
+  // over its corrections. Lexical matches elsewhere cannot displace it.
+  let anchor = turns.length - 1;
+  while (resume && anchor > 0 && turns[anchor]!.correction && turns[anchor]!.followsUser) anchor--;
+  const scores = turns.map((candidate, index) =>
+    resume ? Number(index >= anchor) : turnScore(candidate),
+  );
   const bestScore = scores.reduce((best, score) => Math.max(best, score), 0);
   if (bestScore === 0) return [];
   const relevant: boolean[] = [];
@@ -242,9 +261,10 @@ export function selectUpgradeHistory(
 
   const newestFirst = Array.from(turns.entries()).reverse();
   const addAttempt = (candidate: (typeof turns)[number], limit = ATTEMPT_BUDGET) => {
-    const attempt =
-      candidate.attempts.findLast((id) => overlap(history[id]!.words) > 0) ??
-      candidate.attempts.at(-1);
+    const attempt = resume
+      ? candidate.attempts.at(-1)
+      : (candidate.attempts.findLast((id) => overlap(history[id]!.words) > 0) ??
+        candidate.attempts.at(-1));
     if (attempt !== undefined) add(attempt, limit);
   };
   const newestAttempt = newestFirst.find(
