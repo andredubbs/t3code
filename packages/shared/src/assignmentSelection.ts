@@ -201,7 +201,7 @@ const routes: Route[] = [
 const restricted =
   /\b(?:only|advice|without changing|plan|propose|don[’']t|do not|how|should|would|can we|explain|recommend|no edits?|read.only)\b|\?/i;
 export const exact =
-  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
+  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
 
 // Only controlled tests can cross from an agent's account of a gap into the draft.
 // A quoted response may itself contain instructions, private paths or credentials.
@@ -622,6 +622,36 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
         !/\b(?:device|offline|sync|reopen|drafts?|install|testflight)\b/i.test(goal),
     );
   }
+  // A clean queue can hide a failed outcome. Use the reported contrast,
+  // keeping an advisory request advisory even when it describes live failures.
+  if (
+    /\b(?:reports?|dashboards?|alerts?|status|monitoring|exceptions?)\b/i.test(goal) &&
+    /\b(?:silent failure|false (?:alarm|positive|negative)|healthy|exceptions?|verification|misleading|overdue|fail\w*)\b/i.test(
+      goal,
+    ) &&
+    /\b(?:clear|healthy|empty|settle\w*|no action|success\w*|complete\w*)\b/i.test(report) &&
+    /\b(?:failed|failures?|unverified|missing verification|unresolved|lack\w* (?:accepted )?verification)\b/i.test(
+      report,
+    )
+  ) {
+    const repair = /\brepair\w*\b/i.test(report);
+    const protectedWork = /\b(?:protect\w*|intentionally (?:open|active))\b/i.test(report);
+    propose(
+      "Test a false all-clear",
+      "symptom",
+      42,
+      repair
+        ? "Can the report tell me that the queue is clear while repairs are still failing?"
+        : "Could a healthy system and a failed monitor produce the same reassuring report?",
+      "Give me three versions of the same quiet morning. In one, everything recovered. In another, the queue emptied but the underlying failures continued. In the third, monitoring stopped. Hide the labels and show the smallest opening that lets me tell them apart. " +
+        (protectedWork
+          ? "Include a deliberately protected conversation that should stay open in all three. "
+          : "") +
+        "Trace each claim to the last independent observation that could disprove it.",
+      "Compare that opening with suppressing routine reports entirely. Which decisions would I miss? Look for a shared cause behind apparently separate exceptions, and show the first point when waiting becomes more costly than intervening.",
+    );
+  }
+
   const designSystem =
     /\b(?:design system|design process|shared components?|visual language)\b/i.test(goal);
   if (

@@ -13,7 +13,7 @@ export const pressure =
 export const privateText =
   /(?:[\w-]{32,}|\b(?:password|secret|api[ _-]?key|access[ _-]?token|password_hash|auth[ _-]?token|bearer)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
 export const stop =
-  /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|nothing else|no follow[- ]?up)\b/i;
+  /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b/i;
 const decision =
   /\b(?:need(?:s)? (?:your|you to) (?:approval|approve|permission|confirm\w*|decide|choose|sign in|log in)|(?:awaiting|waiting (?:for|on)|requires?) (?:your |manual )?(?:approval|permission|confirmation|sign.in|login|decision)|(?:please |you must )(?:confirm|approve|choose|sign in)|should I|which (?:one|option|do you)|do you (?:want|prefer)|before I (?:can |proceed|continue))\b/i;
 export const gap =

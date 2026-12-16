@@ -217,3 +217,22 @@ it("keeps a broad match available for comparison without putting it on Tab", () 
   const direct = preloads(turn(1, "Compare alternative artwork directions.", reply));
   expect(automaticAssignment(direct)).toContain("different ways");
 });
+
+it("distinguishes conditional fallback wording from a strict output boundary", () => {
+  const reply =
+    "The queue is clear. Several repairs failed and some completed cases lack accepted verification. Active conversations are intentionally protected.";
+  const goal =
+    "Compare two report openings against silent failure (if nothing else is in context, use the last report). Keep this advisory, without changing live reports.";
+  const text = automaticAssignment(preloads(turn(1, goal, reply)));
+  expect(text).toContain("repairs are still failing");
+  expect(text).toContain("monitoring stopped");
+  expect(text).toContain("protected conversation");
+  expect(text).toContain("advisory");
+  for (const ask of [
+    "Return the report and nothing else.",
+    "Write a report about silent failure. Nothing else.",
+    goal + " Reply with the title and nothing else.",
+  ]) {
+    expect(preloads(turn(1, ask, reply))).toEqual([]);
+  }
+});
