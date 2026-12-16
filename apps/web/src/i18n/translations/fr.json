@@ -13082,8 +13082,8 @@
   "e9d9ce18f6174d17": "Undo prompt upgrade",
   "d642ada6725a6216": "Upgrade prompt",
   "6e4d98f1fa9f6876": "Remove the upgrade instructions and keep your draft",
-  "623c8d84965e48cc": "Ask for a researched follow-up to this conversation when you send",
-  "0ed460f411809593": "Ask for a researched rewrite of your idea when you send",
+  "da80f663e55bee0a": "When you send, improve the approach and continue the unfinished work here",
+  "410978256cf737fb": "When you send, improve the request privately and do the work here",
   "529d99d964a06237": "Undo upgrade",
   "bdc8c8e734d18736": "Upgrade prompt"
 }

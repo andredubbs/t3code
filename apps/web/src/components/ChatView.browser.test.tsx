@@ -237,7 +237,9 @@ it("offers a prompt upgrade on a new draft without sending it", async () => {
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
   await vi.waitFor(() =>
-    expect(editor.element().textContent).toMatch(/my prompt|rough idea|into a prompt/),
+    expect(editor.element().textContent).toContain(
+      "Use prompt-upgrade privately and do the work here.",
+    ),
   );
   await userEvent.keyboard("orchard");
   expect(editor.element().textContent).toContain("orchard");
@@ -502,6 +504,8 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
   await vi.waitFor(() =>
     expect(editor.element().textContent).toContain("original goal and latest corrections"),
   );
+  expect(editor.element().textContent).toContain("Continue only unfinished authorized work");
+  expect(editor.element().textContent).toContain("Respect stops and pending decisions");
   await undo.click();
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
   await userEvent.click(editor);
@@ -509,6 +513,9 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
   await upgrade.click();
   await vi.waitFor(() => expect(editor.element().textContent).toContain("Use prompt-upgrade"));
   expect(editor.element().textContent).toContain("Detect when an old skill stops working.");
+  expect(editor.element().textContent).toContain("carry out my request in this thread now");
+  expect(editor.element().textContent).toContain("if I specifically ask for one");
+  expect(editor.element().textContent).not.toContain("Return only the prompt");
   await userEvent.keyboard(" Keep it private.");
   await undo.click();
   await vi.waitFor(() =>

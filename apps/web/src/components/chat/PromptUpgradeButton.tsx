@@ -7,15 +7,14 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 // A plain-language invocation works even on providers without a native skill picker.
 // The instruction is visible in the editable draft and goes only to the selected agent on send.
 const method =
-  "Use prompt-upgrade to write one ready-to-send assignment. Return only the prompt. Don’t execute the underlying work. " +
-  "Preserve my constraints, corrections and permissions. Start with what I should be able to do. " +
-  "Apply Strategic Imagination’s full Reframe privately. Check competing explanations, verify practitioner terms in primary sources and borrow a working mechanism from a neighboring field. Keep private details out of searches.\n\n" +
-  "Compare improving today’s approach with removing the need for it. Let a specific finding change the design. Include the hardest real example, the smallest test that could reverse the choice and how to prove the result in use at scale. ";
+  "Use prompt-upgrade privately. Improve the approach and carry out my request in this thread now. " +
+  "Return the result. Only give me a rewritten prompt if I specifically ask for one. " +
+  "Keep my scope, corrections and permissions. Advice stays advice. For open-ended work, apply the full Reframe internally, verify primary sources, borrow from adjacent fields and challenge unnecessary steps. Verify what you deliver. ";
 
-const idea = method + "Rewrite the idea below.\n\n";
+const idea = method + "My request:\n\n";
 const followUp =
   method +
-  "Use our original goal and latest corrections to propose the next useful step. Avoid repeating completed work. If the goal is met, say so.";
+  "Use our original goal and latest corrections. Continue only unfinished authorized work. Respect stops and pending decisions. If complete, say so.";
 
 function upgradePrefix(prompt: string) {
   return prompt.startsWith(idea) ? idea : prompt.startsWith(followUp) ? followUp : "";
@@ -41,8 +40,8 @@ export function PromptUpgradeButton({
         undo
           ? gt`Remove the upgrade instructions and keep your draft`
           : follow
-            ? gt`Ask for a researched follow-up to this conversation when you send`
-            : gt`Ask for a researched rewrite of your idea when you send`
+            ? gt`When you send, improve the approach and continue the unfinished work here`
+            : gt`When you send, improve the request privately and do the work here`
       }
       render={
         <Button

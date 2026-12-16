@@ -33,12 +33,12 @@ function subject(title: string) {
 // These are editable English assignments for Andrew's personal installation, not
 // claims about completed research. Drafts have no transcript and never borrow one.
 const starts = [
-  "Turn my rough idea into one researched prompt. Find the capability I would never think to ask for, then show how to prove it on a real case. My idea is",
-  "Upgrade my prompt. Find the assumption forcing most of the work, then design an alternative where that work disappears. The problem I keep coming back to is",
-  "Upgrade my prompt. Find a field that has already solved this under a different name. Borrow the mechanism, name its limits and give me one decisive experiment. My starting point is",
-  "Turn this into a prompt that makes my involvement optional. Keep the decisions only I can make and show what happens when I’m away for a week. The recurring job is",
-  "Upgrade my prompt around the experience worth preserving. What would someone miss if it vanished tomorrow, and what could we strip away to make that part exceptional? The idea is",
-  "Upgrade my prompt. Work backward from the most difficult real example. Compare a repair with an approach that makes the failure impossible. The example is",
+  "Use prompt-upgrade privately and do the work here. Find the most valuable capability I missed and test it on a real case. My idea is",
+  "Use prompt-upgrade privately and do the work here. Find the assumption causing most of the work and see if we can eliminate it. The problem is",
+  "Use prompt-upgrade privately and do the work here. Borrow a proven approach from another field and check where it breaks. My starting point is",
+  "Use prompt-upgrade privately and do the work here. Keep only the decisions I need to make and test what happens when I’m away for a week. The recurring job is",
+  "Use prompt-upgrade privately and do the work here. Protect what people would miss most and strip away what gets in its way. My idea is",
+  "Use prompt-upgrade privately and do the work here. Compare a repair with a way to prevent the failure entirely. The hardest example is",
 ];
 
 export function starterBrief(draft: string): string {
