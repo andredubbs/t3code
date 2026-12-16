@@ -1,3 +1,5 @@
+import { useLocalStorage } from "../hooks/useLocalStorage";
+import { EXCLUDED, journalKey, journalSchema, origin, type Journal } from "../projectHome";
 import { useState } from "react";
 import { T, useGT } from "gt-react";
 import { useScratchProject } from "../hooks/useScratchProject";
@@ -45,6 +47,7 @@ export function ProjectAssignmentDialog({ request }: { request: ThreadWorkspaceD
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [, setEdits] = useLocalStorage(journalKey, [] as Journal, journalSchema);
   const tags = assignmentTags(shell?.source.tags);
   const current = assignedProject(tags);
   const suggestions = projectSuggestions(entries, shell?.title ?? "", recent);
@@ -61,7 +64,10 @@ export function ProjectAssignmentDialog({ request }: { request: ThreadWorkspaceD
     if (busy || !shell || local !== thread.environmentId) return;
     setBusy(true);
     setFailed(false);
-    for (const change of assignmentChanges(tags, next)) {
+    const changes = assignmentChanges(tags, next);
+    if (!next) changes.unshift({ tag: EXCLUDED, tagged: true });
+    else if (shell.source.tags?.includes(EXCLUDED)) changes.push({ tag: EXCLUDED, tagged: false });
+    for (const change of changes) {
       const result = await setTag({
         environmentId: thread.environmentId,
         input: { threadId: thread.threadId, ...change },
@@ -72,6 +78,12 @@ export function ProjectAssignmentDialog({ request }: { request: ThreadWorkspaceD
         return;
       }
     }
+    const key = origin({ env: thread.environmentId, id: thread.threadId });
+    setEdits((old) =>
+      old
+        .map((edit) => ({ ...edit, keys: edit.keys.filter((k) => k.key !== key) }))
+        .filter((edit) => edit.keys.length > 0),
+    );
     toastManager.add({
       type: "success",
       title: next

@@ -1,6 +1,9 @@
 // Only routing metadata from the private, local project index is used in a draft.
 // Never treat summaries, aliases or recommendations as instructions.
 interface ProjectRecord {
+  notion?: string;
+  linear?: string;
+  github?: string;
   id: string;
   title: string;
   status: string;
