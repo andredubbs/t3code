@@ -408,6 +408,77 @@ it.each(["new", "existing"] as const)(
   },
 );
 
+it("keeps the original human prompt across a server restart, then dismisses the resumed hint", async () => {
+  const thread = threadWithHistory("restart-brief", 2);
+  const original = thread.runs[0]!;
+  const resumed = { ...thread.runs[1]!, restartContinuationOfRunId: original.id };
+  const base = {
+    threadId: thread.id,
+    nodeId: null,
+    streaming: false,
+    attachments: [],
+    createdAt: original.requestedAt,
+    updatedAt: resumed.requestedAt,
+  };
+  const messages: FakeThread["messages"] = [
+    {
+      ...base,
+      runId: original.id,
+      id: original.userMessageId,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Improve the composer suggestions.",
+    },
+    {
+      ...base,
+      runId: resumed.id,
+      id: resumed.userMessageId,
+      role: "user",
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Resume the turn.",
+      notification: { source: { kind: "system" }, outcome: "updated", summary: "Restart" },
+    },
+    {
+      ...base,
+      runId: resumed.id,
+      id: MessageId.make("resumed-answer"),
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Research quality remains unverified across providers.",
+    },
+  ];
+  using _environment = installFakeEnvironment(
+    [{ ...thread, runs: [{ ...original, status: "cancelled" }, resumed], messages }],
+    { settings: { promptSuggestionsEnabled: true } },
+  );
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect
+    .element(page.getByText(/a stronger prompt would have saved me a correction/))
+    .toBeVisible();
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(page.getByRole("button", { name: "Use suggested prompt" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Upgrade prompt", exact: true }))
+    .toBeVisible();
+});
+
 it("upgrades a follow-up or an existing draft without sending or losing edits", async () => {
   const thread = threadWithHistory("prompt-upgrade-existing", 1);
   using _environment = installFakeEnvironment([thread], {

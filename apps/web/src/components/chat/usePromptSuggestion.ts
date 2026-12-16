@@ -76,7 +76,13 @@ export function usePromptSuggestion(
     starter && key && !dismissed.has(key)
       ? starterBrief(starter)
       : run && thread && messages
-        ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null)
+        ? strategicBrief(
+            thread.title,
+            run,
+            messages,
+            data?.runId === run.id ? data.text : null,
+            runs,
+          )
         : null;
   return {
     suggestion,

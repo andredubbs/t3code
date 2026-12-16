@@ -72,6 +72,13 @@ function echoes(candidate: string, history: readonly string[]) {
 type Move = { topic: RegExp; signal: RegExp; opener: string; bet: string };
 const moves: Move[] = [
   {
+    topic: /\b(?:prompt(?:ing|s)?|tab suggestions?|composer|autocomplete)\b/i,
+    signal:
+      /\b(?:research|rewrit\w*|prompts?|follow.ups?|provider\w*|models?|quality|suggestions?|composers?|agents?|proof|results?|usefulness)\b/i,
+    opener: "find the first case where a stronger prompt would have saved me a correction.",
+    bet: "Replay that request with the original wording, the suggested follow-up and a researched rewrite. Hold the model, tools and time budget constant. Judge the work blind against the correction I actually made. Trace one improvement to a primary source that changed the decision. Repeat with a different provider and a precise edit that should stay untouched. Keep only the behavior that improves the result without adding a new mistake.",
+  },
+  {
     topic: /\b(?:gameplay|game|playable|player)\b/i,
     signal: /play|control|loop|scene|build|movement|device/i,
     opener: "make the first minute worth playing twice before expanding the world.",
@@ -210,16 +217,36 @@ const moves: Move[] = [
   },
 ];
 
-type Turn = Pick<OrchestrationV2Run, "id" | "threadId" | "userMessageId" | "delegatedTaskId">;
+type Turn = Pick<
+  OrchestrationV2Run,
+  | "id"
+  | "threadId"
+  | "userMessageId"
+  | "delegatedTaskId"
+  | "restartContinuationOfRunId"
+  | "ordinal"
+  | "freshContext"
+>;
 
 export function strategicBrief(
   title: string,
   run: Turn,
   messages: readonly Message[],
   native: string | null,
+  runs: readonly Turn[] = [],
 ): string | null {
+  // Restart turns point to a server notice. Only follow explicit links back to the same
+  // conversation's original request. Keep the answer, native draft and dismissal on the new run.
+  let origin = run;
+  while (origin.restartContinuationOfRunId) {
+    if (origin.freshContext || origin.delegatedTaskId) return null;
+    const parentId = origin.restartContinuationOfRunId;
+    const parent = runs.findLast((item) => item.id === parentId && item.threadId === run.threadId);
+    if (!parent || !(parent.ordinal < origin.ordinal) || parent.delegatedTaskId) return null;
+    origin = parent;
+  }
   const ask = messages.findLast(
-    (m) => m.id === run.userMessageId && m.threadId === run.threadId && m.role === "user",
+    (m) => m.id === origin.userMessageId && m.threadId === run.threadId && m.role === "user",
   );
   const answer = messages.findLast(
     (m) => m.runId === run.id && m.threadId === run.threadId && m.role === "assistant",
