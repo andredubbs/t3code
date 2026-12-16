@@ -6,6 +6,8 @@ import {
   MessageId,
   NodeId,
   ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -144,11 +146,41 @@ const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
         const run = makeRun(shell.id, shell.activeRunId, shell.createdAt, {
           providerInstanceId: shell.providerInstanceId,
           modelSelection: shell.modelSelection,
+          providerThreadId: shell.activeProviderThreadId,
           userMessageId: MessageId.make(`msg:core:${index}`),
           status: "running",
           startedAt: null,
         });
-        return [threadEvent, runEvent(`seed:core:run:${index}`, "run.created", run)];
+        const createdRunEvent = runEvent(`seed:core:run:${index}`, "run.created", run);
+        if (!shell.activeProviderThreadId) return [threadEvent, createdRunEvent];
+        const providerEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make("seed:core:provider:" + index),
+          type: "provider-thread.updated",
+          threadId: shell.id,
+          occurredAt: shell.createdAt,
+          payload: {
+            id: shell.activeProviderThreadId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: shell.providerInstanceId,
+            providerSessionId: ProviderSessionId.make("mcp-core-session"),
+            appThreadId: shell.id,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            pendingBackgroundTasks: [],
+            contextUsage: null,
+            nativeMetadata: null,
+            goal: null,
+            createdAt: shell.createdAt,
+            updatedAt: shell.updatedAt,
+          },
+        };
+        return [threadEvent, providerEvent, createdRunEvent];
       });
       yield* eventSink.write({ events });
     }),
@@ -1278,3 +1310,41 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     ),
   );
 });
+
+it.effect("binds an optional follow-up to the active MCP provider session", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const offer = (identity: McpInvocationContext.McpInvocationScope) =>
+      server
+        .callTool({
+          name: "t3_offer_assignment",
+          arguments: {
+            text: "Compare the saved search results on desktop and mobile with the index held fixed. Track which citations disappear on a device switch and measure repeated reading.",
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, identity),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const enabled = { ...scope, promptSuggestions: true };
+    const stale = yield* offer({
+      ...enabled,
+      thread: { ...scope.thread!, providerSessionId: "stale" },
+    });
+    expect(stale.structuredContent).not.toMatchObject({ offered: true });
+    const accepted = yield* offer(enabled);
+    expect(accepted.structuredContent).toMatchObject({ offered: true });
+    expect((yield* offer(enabled)).structuredContent).toMatchObject({ offered: false });
+  }).pipe(
+    Effect.provide(
+      layerThreadServer({
+        seedThreads: [
+          {
+            ...McpToolAccessTestkit.liveThreadShell(threadId),
+            activeProviderThreadId: ProviderThreadId.make("agent-offer"),
+          },
+        ],
+      }),
+    ),
+  ),
+);
