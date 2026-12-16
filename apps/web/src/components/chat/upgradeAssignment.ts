@@ -27,7 +27,7 @@ function followUpAction(text: string) {
       .toLowerCase()
       .replace(/[’']/g, "")
       .match(/[\p{L}\p{N}_-]+/gu) ?? [];
-  if (!words.length || words.length > 24 || /[?\/<>$]/.test(text)) return false;
+  if (!words.length || words.length > 24 || /[?/<>$]/.test(text)) return false;
   return (
     words.some((word) => /^(?:implement|build|fix|apply|execute|go|proceed|do|make)$/.test(word)) &&
     words.every((word) =>
@@ -374,5 +374,9 @@ export function recoverUpgrade(draft: string, history: readonly UpgradeHistoryMe
     )
   )
     return "NO_CHANGE";
-  return "Implement the proposed changes that directly address my last request. Keep my original constraints. Walk through the same task before and after, including where I had to repeat work or correct the result. Check that the change actually removes that effort without moving it to another step.";
+  return [
+    "Implement the proposed changes that directly address my last request. Keep my original constraints.",
+    "Walk through the same task before and after, including where I had to repeat work or correct the result.",
+    "Check that the change actually removes that effort without moving it to another step.",
+  ].join(" ");
 }
