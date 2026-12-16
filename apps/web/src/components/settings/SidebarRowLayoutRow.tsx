@@ -1,3 +1,4 @@
+import { CompareThreadLayouts } from "./CompareThreadLayouts";
 import {
   DndContext,
   type DragMoveEvent,
@@ -165,6 +166,7 @@ export function SidebarRowLayoutRow() {
             </DialogHeader>
             <DialogPanel>
               <SidebarRowLayoutEditor sensorRef={sensorRef} />
+              <CompareThreadLayouts />
             </DialogPanel>
             <DialogFooter variant="bare">
               <Button

@@ -21,7 +21,11 @@ export function MachineMarkPicker({
   const gt = useGT();
   const m = useMessages();
   const current = useMachineMark(environmentId) ?? ({ letter: "M", color: "blue", kind } as const);
-  const { stored, save } = useEditMachineMark();
+  const { stored, entry, local, canShare, share } = useEditMachineMark(environmentId);
+  const [onlyHere, setOnlyHere] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
   const environments = useEnvironmentIdentities();
   const [open, setOpen] = useState(false);
   const [letter, setLetter] = useState(current.letter);
@@ -37,7 +41,11 @@ export function MachineMarkPicker({
     <Popover
       open={open}
       onOpenChange={(next) => {
+        if (busy) return;
         if (next) {
+          setOnlyHere(!!entry?.override || !canShare);
+          setRevision(entry?.shared?.revision ?? null);
+          setConflict(false);
           setLetter(current.letter);
           setColor(current.color);
           setFailed(false);
@@ -55,19 +63,96 @@ export function MachineMarkPicker({
       <PopoverPopup width="sm" align="start" aria-label={name}>
         <form
           className="flex flex-col gap-3"
-          onSubmit={(event) => {
+          onSubmit={async (event) => {
             event.preventDefault();
-            if (!valid || duplicate) return;
-            if (save(environmentId, { ...current, letter, color })) setOpen(false);
+            if (!valid || duplicate || busy) return;
+            setFailed(false);
+            if (onlyHere) {
+              if (local({ letter, color })) setOpen(false);
+              else setFailed(true);
+              return;
+            }
+            setBusy(true);
+            const result = await share({ letter, color }, revision);
+            setBusy(false);
+            if (result === "saved") setOpen(false);
+            else if (result === "conflict") setConflict(true);
             else setFailed(true);
           }}
         >
           <div>
             <div className="truncate text-sm font-medium">{name}</div>
             <p className="mt-1 text-xs text-muted-foreground">
-              <T>Saved on this device. Renaming the machine keeps its icon.</T>
+              {onlyHere ? (
+                <T>Only this device will use your choice.</T>
+              ) : (
+                <T>Saved on the machine and shared across devices, even after a rename.</T>
+              )}
             </p>
           </div>
+          {entry?.shared ? (
+            <div className="flex items-center gap-2 text-xs">
+              <MachineMarkIcon mark={{ ...entry.shared.badge, kind: current.kind }} />
+              <span className="flex-1">
+                <T>Shared icon</T>
+              </span>
+              {entry.override ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (local(null)) setOpen(false);
+                    else setFailed(true);
+                  }}
+                >
+                  <T>Use shared</T>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={onlyHere}
+              disabled={!canShare || busy}
+              onChange={(event) => {
+                setOnlyHere(event.target.checked);
+                setFailed(false);
+              }}
+            />
+            <T>Only on this device</T>
+          </label>
+          {!canShare ? (
+            <p className="text-xs text-muted-foreground">
+              <T>
+                Sharing needs a connected machine with file and settings access. You can share your
+                choice later.
+              </T>
+            </p>
+          ) : null}
+          {entry?.shared?.concurrent ? (
+            <p className="text-xs text-muted-foreground">
+              <T>Two icons were saved at once. Save a shared icon to resolve this.</T>
+            </p>
+          ) : null}
+          {conflict && !onlyHere ? (
+            <div role="alert" className="text-xs">
+              <T>The shared icon changed. Review it before replacing it.</T>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setRevision(entry?.shared?.revision ?? null);
+                  setConflict(false);
+                }}
+              >
+                <T>Keep editing</T>
+              </Button>
+            </div>
+          ) : null}
           <label className="flex items-center gap-2 text-xs">
             <MachineMarkIcon
               mark={{ ...current, letter: valid ? letter : current.letter, color }}
@@ -104,15 +189,27 @@ export function MachineMarkPicker({
                 ? gt`Already used by ${{ machine: duplicate.label }}.`
                 : !valid
                   ? gt`Choose a letter or number.`
-                  : gt`Could not save the icon on this device.`}
+                  : onlyHere
+                    ? gt`Could not save the icon on this device.`
+                    : gt`Could not confirm the shared icon. Retry or save only on this device.`}
             </p>
           ) : null}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => setOpen(false)}
+            >
               <T>Cancel</T>
             </Button>
-            <Button type="submit" size="sm" disabled={!valid || !!duplicate}>
-              <T>Save</T>
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!valid || !!duplicate || busy || (!onlyHere && (conflict || !canShare))}
+            >
+              {onlyHere ? <T>Save locally</T> : <T>Save shared</T>}
             </Button>
           </div>
         </form>
