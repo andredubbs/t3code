@@ -150,6 +150,7 @@ import {
 import {
   CloudLinkRow,
   CloudRemoteEnvironmentRows,
+  LocalBackendListRow,
   LocalEnvironmentMcpUrlRow,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
@@ -161,6 +162,11 @@ const EMPTY_ADVERTISED_ENDPOINTS: ReadonlyArray<AdvertisedEndpoint> = [];
 // Colons are invalid in distro names, keeping picker sentinels collision-free.
 const BACKEND_VALUE_DEFAULT_WSL = "backend:default-wsl";
 const BACKEND_VALUE_WSL_OFF = "backend:wsl-off";
+
+function isLocalBackend(environment: EnvironmentPresentation): boolean {
+  const target = environment.entry.target;
+  return target._tag === "PrimaryConnectionTarget" || isDesktopLocalConnectionTarget(target);
+}
 
 // Subscribes on its own so desktop download progress does not re-render the page.
 function LocalVersionStatusLabel() {
@@ -332,8 +338,9 @@ function ConnectionsSettingsContent({
   const savedEnvironments = environments.filter(
     (environment) => environment.entry.target._tag !== "PrimaryConnectionTarget",
   );
+  const localEnvironments = environments.filter(isLocalBackend);
   const listedEnvironments = savedEnvironments.filter(
-    (environment) => !isDesktopLocalConnectionTarget(environment.entry.target),
+    (environment) => !isLocalBackend(environment),
   );
   const hasPinnedListedEnvironments = listedEnvironments.some((environment) => environment.pinned);
   const savedUpdateStates = useAtomValue(
@@ -1671,9 +1678,13 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             footerId={searchableSetting("linked-environments").id}
             onAddEnvironment={openAddEnvironment}
             renderSavedEnvironment={(environment) =>
-              listedEnvironments.some(
-                (listed) => listed.environmentId === environment.environmentId,
-              ) ? (
+              isLocalBackend(environment) ? (
+                <LocalBackendListRow
+                  key={environment.environmentId}
+                  environment={environment}
+                  onSetPinned={handleSetEnvironmentPinned}
+                />
+              ) : (
                 <SavedBackendListRow
                   key={environment.environmentId}
                   environment={environment}
@@ -1684,7 +1695,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                   onRemove={handleRemoveSavedBackend}
                   onAddRoute={openAddRoute}
                 />
-              ) : null
+              )
             }
             renderConnectMachine={(environmentId) => (
               <CloudRemoteEnvironmentRows
@@ -1696,6 +1707,13 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           />
         ) : (
           <>
+            {localEnvironments.map((environment) => (
+              <LocalBackendListRow
+                key={environment.environmentId}
+                environment={environment}
+                onSetPinned={handleSetEnvironmentPinned}
+              />
+            ))}
             {listedEnvironments.map((environment, index) => {
               const showPinnedHeading = hasPinnedListedEnvironments && index === 0;
               const showOtherHeading =

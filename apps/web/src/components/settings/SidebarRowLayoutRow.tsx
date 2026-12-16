@@ -722,6 +722,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
   });
   // With several machines, some sample threads run on a second one.
   const showsEnvironments = several ?? spansEnvironments;
+  const remote = environments.find((entry) => entry.environmentId !== environmentId);
   const { layout } = props;
   const localLabel =
     environments.find((environment) => environment.environmentId === environmentId)?.label ?? null;
@@ -804,9 +805,12 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 isRouteThread={false}
                 readOpensPullRequestsInRightPanel={() => false}
                 jumpLabel={null}
+                previewEnvironmentId={
+                  showsEnvironments && sample.remote ? remote?.environmentId : undefined
+                }
                 environmentLabel={
                   showsEnvironments && sample.remote
-                    ? gt({ context: "sample computer name" })`Studio Mac`
+                    ? (remote?.label ?? gt({ context: "sample computer name" })`Studio Mac`)
                     : localLabel
                 }
                 environmentMachine={

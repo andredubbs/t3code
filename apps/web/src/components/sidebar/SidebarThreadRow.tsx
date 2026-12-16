@@ -95,6 +95,7 @@ import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
+import { ThreadIdentity } from "./ThreadIdentity";
 import { ThreadEnvironmentIcon } from "../ThreadEnvironmentIcon";
 import {
   AlarmClockFilledIcon,
@@ -394,7 +395,7 @@ function SidebarThreadTooltip({
         ) : null}
         {environmentLabel ? (
           <div className="flex min-w-0 items-center gap-2">
-            <ThreadEnvironmentIcon kind={environmentMachine} label={environmentLabel} />
+            <ThreadEnvironmentIcon kind={environmentMachine} environmentId={thread.environmentId} />
             <div
               className="min-w-0 truncate text-foreground/75"
               dir={textDirection(environmentLabel)}
@@ -919,6 +920,7 @@ type SidebarThreadRowProps = {
   jumpLabel: string | null;
   environmentLabel: string | null;
   environmentMachine: EnvironmentMachineKind;
+  previewEnvironmentId?: EnvironmentId | undefined;
   project: EnvironmentProject | null;
   /** Projects whose icons the row tries, in order, when its own checkout has none. */
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -1556,34 +1558,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
   );
 
-  const environmentIcon = props.environmentLabel ? (
-    <ThreadEnvironmentIcon kind={props.environmentMachine} label={props.environmentLabel} />
-  ) : null;
-  // Components are created here rather than in itemNode, where the compiler cannot cache them:
-  // a fresh element would re-render each one whenever the row does.
-  const projectFavicon = props.project ? (
-    <ProjectFavicon
-      project={props.project}
+  const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
+  // Keep the pair in one slot. A wide environment token still owns its text.
+  const paired = variant !== "card" || shows("projectIcon");
+  const identity = (
+    <ThreadIdentity
+      project={shows("projectIcon") ? props.project : null}
       fallbackProjects={projectIconFallbacks}
-      className="size-4.5 shrink-0 [&>.lucide]:brightness-80 dark:[&>.lucide]:brightness-100"
+      environmentId={props.previewEnvironmentId ?? thread.environmentId}
+      machine={shows("environment") ? props.environmentMachine : null}
+      label={props.environmentLabel}
     />
-  ) : null;
-  const compactEnvironment =
-    props.environmentLabel === null ? null : (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={props.environmentLabel}
-            className="inline-flex shrink-0 items-center"
-          />
-        }
-        side="top"
-        label={props.environmentLabel}
-      >
-        {environmentIcon}
-      </SharedTooltipTrigger>
-    );
+  );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
   const compactBranch = checkoutThread.worktreePath?.trim() ? (
     <ThreadWorktreeIndicator thread={checkoutThread} />
@@ -1647,7 +1633,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const itemNode = (token: SidebarRowToken): ReactNode => {
     switch (token.id) {
       case "projectIcon":
-        return projectFavicon;
+        return identity;
       case "projectName":
         return props.projectDisplayName ? (
           <span
@@ -1661,17 +1647,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         ) : null;
       case "environment":
-        if (props.environmentLabel === null) return null;
-        return token.form === "compact" ? (
-          compactEnvironment
-        ) : (
+        if (token.form === "compact") return paired ? null : identity;
+        return props.environmentLabel === null ? null : (
           <span
             className={cn(
               "flex items-center gap-1.5 text-secondary-label text-xs",
               sidebarRowItemFlexClassName(token, titleStretches),
             )}
           >
-            {environmentIcon}
+            {paired ? null : identity}
             <span className="min-w-0 truncate" dir={textDirection(props.environmentLabel)}>
               {props.environmentLabel}
             </span>
@@ -1871,8 +1855,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     titleLine,
     reservesWrappedTitle: titleWraps && !titleGrows,
   })}rem`;
-  const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
-
   if (variant !== "card") {
     const outline = variant === "outline";
     const multiline = variant === "folder-multiline" || outline;
@@ -1979,7 +1961,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         >
           {/* `contents` keeps one-line rows a single flex row. */}
           <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
-            {(!inFolder || outline) && shows("projectIcon") ? projectFavicon : null}
+            {identity}
             {draftIndicator}
             {title}
             {outline ? (
@@ -2514,16 +2496,13 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
           />
         }
       >
-        {props.project ? (
-          <ProjectFavicon
-            project={props.project}
-            fallbackProjects={projectIconFallbacks}
-            className="size-4.5 shrink-0 [&>.lucide]:brightness-80 dark:[&>.lucide]:brightness-100"
-          />
-        ) : null}
-        {props.environmentLabel ? (
-          <ThreadEnvironmentIcon kind={props.environmentMachine} label={props.environmentLabel} />
-        ) : null}
+        <ThreadIdentity
+          project={props.project}
+          fallbackProjects={projectIconFallbacks}
+          environmentId={thread.environmentId}
+          machine={props.environmentMachine}
+          label={props.environmentLabel}
+        />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-2.5">
             <span
