@@ -281,7 +281,7 @@ const checks: Check[] = [
 ];
 
 function focus(request: string) {
-  if (privateText.test(request) || pressure.test(request)) return "";
+  if (request.includes("\n\n") || privateText.test(request) || pressure.test(request)) return "";
   const sentences = request.split(/[.!?\n]/);
   const goal = sentences
     .map((t) => t.trim())
