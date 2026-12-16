@@ -358,5 +358,5 @@ it.live("a lost draft acknowledgement can be replayed after reopening the Air da
         [],
       );
     }).pipe(Effect.provide(environmentLayer(pro)));
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
