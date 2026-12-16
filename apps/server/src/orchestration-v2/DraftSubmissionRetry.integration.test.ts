@@ -1,4 +1,5 @@
-import { assert, it, vi } from "vite-plus/test";
+import { vi } from "vite-plus/test";
+import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -146,6 +147,7 @@ function environmentLayer(directory: string) {
         Layer.mock(TextGeneration.TextGeneration)({}),
         Layer.mock(TaskFolders.TaskFolders)({ plan: () => Effect.succeed(null) }),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: directory,
           isScratchProject: () => Effect.succeed(false),
           folderForThread: () => Effect.succeedNone,
         }),
@@ -218,146 +220,143 @@ function conversationContent(projection: ThreadLaunch.ThreadLaunchResult["projec
   };
 }
 
-it("a lost draft acknowledgement can be replayed after reopening the Air database", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-draft-submission-retry-" });
-      const air = path.join(temp, "air");
-      const pro = path.join(temp, "pro");
+it.live("a lost draft acknowledgement can be replayed after reopening the Air database", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-draft-submission-retry-" });
+    const air = path.join(temp, "air");
+    const pro = path.join(temp, "pro");
+
+    yield* Effect.gen(function* () {
+      yield* seedProject(proProject, pro);
+      const proThreads = yield* ThreadManagement.ThreadManagementService;
+      const proProjects = yield* ProjectStore.ProjectStoreV2;
+      const wrongEnvironment = yield* submit(savedDraft).pipe(Effect.flip);
+      assert.propertyVal(wrongEnvironment, "operation", "resolve-project");
+      assert.isNull(yield* proThreads.getThreadShell(savedDraft.threadId));
+
+      const committed = yield* Effect.gen(function* () {
+        yield* seedProject(airProject, air);
+        yield* seedProject(otherProject, path.join(air, "other"));
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const beforeReply = yield* Deferred.make<ThreadLaunch.ThreadLaunchResult>();
+        const requester = yield* submit(savedDraft).pipe(
+          Effect.tap((result) => Deferred.succeed(beforeReply, result)),
+          Effect.andThen(Effect.never),
+          Effect.forkChild,
+        );
+        const accepted = yield* Deferred.await(beforeReply);
+        const receipt = Option.getOrThrow(yield* receipts.getByCommandId(savedDraft.commandId));
+        assert.equal(receipt.status, "accepted");
+        assert.equal(receipt.threadId, savedDraft.threadId);
+        assert.equal(receipt.resultSequence, accepted.sequence);
+        assert.isFalse(accepted.resumed);
+        yield* Fiber.interrupt(requester);
+        assert.isTrue(Option.isSome(yield* proProjects.get(proProject)));
+        assert.isTrue(Option.isNone(yield* proProjects.get(airProject)));
+        yield* threads.streamStoredEventsFrom({ threadId: savedDraft.threadId }).pipe(
+          Stream.filter(
+            (event) =>
+              event.commandId === CommandId.make(`${savedDraft.commandId}:release`) &&
+              event.event.type === "run.updated",
+          ),
+          Stream.runHead,
+        );
+        return accepted;
+      }).pipe(Effect.provide(environmentLayer(air)));
 
       yield* Effect.gen(function* () {
-        yield* seedProject(proProject, pro);
-        const proThreads = yield* ThreadManagement.ThreadManagementService;
-        const proProjects = yield* ProjectStore.ProjectStoreV2;
-        const wrongEnvironment = yield* submit(savedDraft).pipe(Effect.flip);
-        assert.propertyVal(wrongEnvironment, "operation", "resolve-project");
-        assert.isNull(yield* proThreads.getThreadShell(savedDraft.threadId));
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const reopened = yield* threads.getThreadProjection(savedDraft.threadId);
+        const original = conversationContent(reopened);
+        assert.equal(original.projectId, airProject);
+        assert.deepEqual(original.modelSelection, solHigh);
+        assert.deepEqual(original.messages, [
+          { id: savedDraft.initialMessage.messageId, text: savedDraft.initialMessage.text },
+        ]);
+        assert.lengthOf(original.runs, 1);
+        assert.deepInclude(original.runs[0], {
+          userMessageId: savedDraft.initialMessage.messageId,
+          modelSelection: solHigh,
+        });
 
-        const committed = yield* Effect.gen(function* () {
-          yield* seedProject(airProject, air);
-          yield* seedProject(otherProject, path.join(air, "other"));
-          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-          const threads = yield* ThreadManagement.ThreadManagementService;
-          const beforeReply = yield* Deferred.make<ThreadLaunch.ThreadLaunchResult>();
-          const requester = yield* submit(savedDraft).pipe(
-            Effect.tap((result) => Deferred.succeed(beforeReply, result)),
-            Effect.andThen(Effect.never),
-            Effect.forkChild,
-          );
-          const accepted = yield* Deferred.await(beforeReply);
-          const receipt = Option.getOrThrow(yield* receipts.getByCommandId(savedDraft.commandId));
-          assert.equal(receipt.status, "accepted");
-          assert.equal(receipt.threadId, savedDraft.threadId);
-          assert.equal(receipt.resultSequence, accepted.sequence);
-          assert.isFalse(accepted.resumed);
-          yield* Fiber.interrupt(requester);
-          assert.isTrue(Option.isSome(yield* proProjects.get(proProject)));
-          assert.isTrue(Option.isNone(yield* proProjects.get(airProject)));
-          yield* threads.streamStoredEventsFrom({ threadId: savedDraft.threadId }).pipe(
-            Stream.filter(
-              (event) =>
-                event.commandId === CommandId.make(`${savedDraft.commandId}:release`) &&
-                event.event.type === "run.updated",
-            ),
-            Stream.runHead,
-          );
-          return accepted;
-        }).pipe(Effect.provide(environmentLayer(air)));
+        const replay = yield* submit(savedDraft);
+        assert.isTrue(replay.resumed);
+        assert.equal(replay.threadId, committed.threadId);
+        assert.equal(replay.sequence, committed.sequence);
+        assert.deepEqual(conversationContent(replay.projection), original);
 
-        yield* Effect.gen(function* () {
-          const threads = yield* ThreadManagement.ThreadManagementService;
-          const reopened = yield* threads.getThreadProjection(savedDraft.threadId);
-          const original = conversationContent(reopened);
-          assert.equal(original.projectId, airProject);
-          assert.deepEqual(original.modelSelection, solHigh);
-          assert.deepEqual(original.messages, [
-            { id: savedDraft.initialMessage.messageId, text: savedDraft.initialMessage.text },
-          ]);
-          assert.lengthOf(original.runs, 1);
-          assert.deepInclude(original.runs[0], {
-            userMessageId: savedDraft.initialMessage.messageId,
-            modelSelection: solHigh,
-          });
+        const changed = yield* submit({
+          ...savedDraft,
+          modelSelection: projectDefault,
+          initialMessage: {
+            messageId: MessageId.make("changed"),
+            text: "Edited",
+            attachments: [],
+          },
+        });
+        assert.isTrue(changed.resumed);
+        assert.equal(changed.sequence, committed.sequence);
+        assert.deepEqual(conversationContent(changed.projection), original);
 
-          const replay = yield* submit(savedDraft);
-          assert.isTrue(replay.resumed);
-          assert.equal(replay.threadId, committed.threadId);
-          assert.equal(replay.sequence, committed.sequence);
-          assert.deepEqual(conversationContent(replay.projection), original);
-
-          const changed = yield* submit({
-            ...savedDraft,
-            modelSelection: projectDefault,
-            initialMessage: {
-              messageId: MessageId.make("changed"),
-              text: "Edited",
-              attachments: [],
-            },
-          });
-          assert.isTrue(changed.resumed);
-          assert.equal(changed.sequence, committed.sequence);
-          assert.deepEqual(conversationContent(changed.projection), original);
-
-          const wrongProject = yield* submit({ ...savedDraft, projectId: otherProject }).pipe(
-            Effect.flip,
-          );
-          assert.propertyVal(wrongProject, "operation", "resolve-project");
-          const wrongThread = ThreadId.make("another-air-thread");
-          const wrongTarget = yield* submit({ ...savedDraft, threadId: wrongThread }).pipe(
-            Effect.flip,
-          );
-          assert.propertyVal(wrongTarget, "operation", "create-thread");
-          assert.isNull(yield* threads.getThreadShell(wrongThread));
-          assert.deepEqual(
-            yield* threads.listProjectThreads({ projectId: otherProject, includeSubagents: false }),
-            [],
-          );
-
-          const intentionalSend = {
-            ...savedDraft.initialMessage,
-            messageId: MessageId.make("intentional-second-message"),
-            commandId: CommandId.make("intentional-second-submit"),
-            type: "message.dispatch",
-            threadId: savedDraft.threadId,
-            createdBy: "user",
-            creationSource: "web",
-            modelSelection: solHigh,
-            dispatchMode: { type: "queue_after_active" },
-          } as const satisfies OrchestrationV2Command;
-          const send = ThreadMessageIntake.dispatchCommand(intentionalSend, {
-            managesProviders: true,
-          });
-          const accepted = yield* send;
-          const resent = yield* send;
-          assert.notEqual(accepted.replayed, true);
-          assert.isTrue(resent.replayed);
-          assert.equal(resent.sequence, accepted.sequence);
-          assert.isAbove(accepted.sequence, replay.sequence!);
-          const final = conversationContent(
-            yield* threads.getThreadProjection(savedDraft.threadId),
-          );
-          assert.deepEqual(final.messages, [
-            ...original.messages,
-            { id: intentionalSend.messageId, text: intentionalSend.text },
-          ]);
-          assert.deepEqual(
-            final.runs.map((run) => run.userMessageId),
-            [savedDraft.initialMessage.messageId, intentionalSend.messageId],
-          );
-          assert.notEqual(final.runs[0]?.id, final.runs[1]?.id);
-          assert.lengthOf(
-            yield* threads.listProjectThreads({ projectId: airProject, includeSubagents: false }),
-            1,
-          );
-        }).pipe(Effect.provide(environmentLayer(air)));
-
-        assert.isNull(yield* proThreads.getThreadShell(savedDraft.threadId));
+        const wrongProject = yield* submit({ ...savedDraft, projectId: otherProject }).pipe(
+          Effect.flip,
+        );
+        assert.propertyVal(wrongProject, "operation", "resolve-project");
+        const wrongThread = ThreadId.make("another-air-thread");
+        const wrongTarget = yield* submit({ ...savedDraft, threadId: wrongThread }).pipe(
+          Effect.flip,
+        );
+        assert.propertyVal(wrongTarget, "operation", "create-thread");
+        assert.isNull(yield* threads.getThreadShell(wrongThread));
         assert.deepEqual(
-          yield* proThreads.listProjectThreads({ projectId: proProject, includeSubagents: false }),
+          yield* threads.listProjectThreads({ projectId: otherProject, includeSubagents: false }),
           [],
         );
-      }).pipe(Effect.provide(environmentLayer(pro)));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  ));
+
+        const intentionalSend = {
+          ...savedDraft.initialMessage,
+          messageId: MessageId.make("intentional-second-message"),
+          commandId: CommandId.make("intentional-second-submit"),
+          type: "message.dispatch",
+          threadId: savedDraft.threadId,
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection: solHigh,
+          dispatchMode: { type: "queue_after_active" },
+        } as const satisfies OrchestrationV2Command;
+        const send = ThreadMessageIntake.dispatchCommand(intentionalSend, {
+          managesProviders: true,
+        });
+        const accepted = yield* send;
+        const resent = yield* send;
+        assert.notEqual(accepted.replayed, true);
+        assert.isTrue(resent.replayed);
+        assert.equal(resent.sequence, accepted.sequence);
+        assert.isAbove(accepted.sequence, replay.sequence!);
+        const final = conversationContent(yield* threads.getThreadProjection(savedDraft.threadId));
+        assert.deepEqual(final.messages, [
+          ...original.messages,
+          { id: intentionalSend.messageId, text: intentionalSend.text },
+        ]);
+        assert.deepEqual(
+          final.runs.map((run) => run.userMessageId),
+          [savedDraft.initialMessage.messageId, intentionalSend.messageId],
+        );
+        assert.notEqual(final.runs[0]?.id, final.runs[1]?.id);
+        assert.lengthOf(
+          yield* threads.listProjectThreads({ projectId: airProject, includeSubagents: false }),
+          1,
+        );
+      }).pipe(Effect.provide(environmentLayer(air)));
+
+      assert.isNull(yield* proThreads.getThreadShell(savedDraft.threadId));
+      assert.deepEqual(
+        yield* proThreads.listProjectThreads({ projectId: proProject, includeSubagents: false }),
+        [],
+      );
+    }).pipe(Effect.provide(environmentLayer(pro)));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
