@@ -32,7 +32,7 @@ import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useHandleNewThread, useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
@@ -126,6 +126,8 @@ describe("sidebar header new thread", () => {
       projectId: projects[0]!.id,
     };
     const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useNewThreadHandler).mockReturnValue(startThread);
+    stack.defer(() => vi.mocked(useNewThreadHandler).mockReset());
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useHandleNewThread).mockReturnValue({
       activeDraftThread: null,
