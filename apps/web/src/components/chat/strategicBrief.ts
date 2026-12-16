@@ -72,6 +72,30 @@ function echoes(candidate: string, history: readonly string[]) {
 type Move = { topic: RegExp; signal: RegExp; opener: string; bet: string };
 const moves: Move[] = [
   {
+    topic: /\b(?:gameplay|game|playable|player)\b/i,
+    signal: /play|control|loop|scene|build|movement|device/i,
+    opener: "make the first minute worth playing twice before expanding the world.",
+    bet: "Choose one action whose consequence a player can discover without text. Change the environment in response, then let the player use that change in a second attempt. Compare that playable loop with a more polished first scene. Watch what players choose to repeat unprompted.",
+  },
+  {
+    topic: /\b(?:ci|merges?|pull requests?|build pipeline)\b/i,
+    signal: /check|review|fail|block|queue|merge/i,
+    opener: "let an unrelated change keep moving when one build fails.",
+    bet: "Replay a blocked queue with a broken head, an independent change and a dependent one. Compare isolating the bad change with retrying the entire queue. Preserve mandatory reviews and test the exact combination that would land. Measure how long unrelated work waits.",
+  },
+  {
+    topic: /\b(?:provider|models?|model access|harness|quota|delegation)\b/i,
+    signal: /limit|route|pool|quota|provider|cost|harness|eligib|repair|recover|block/i,
+    opener: "make a failed assignment recover without losing the work already done.",
+    bet: "Replay a real interruption at two points, before a provider accepts the task and after it starts. Show how the system distinguishes them before retrying. Preserve the assigned model, spending limits and the last usable artifact. A duplicate run is a failure.",
+  },
+  {
+    topic: /\b(?:link opening|launch|open links?|startup)\b/i,
+    signal: /time|load|lag|start|delay|wait|session|slow/i,
+    opener: "open the requested item before the rest of the workspace finishes loading.",
+    bet: "Compare direct navigation with speeding up full startup. Replay a cold open, a warm open and a link to an item the current account cannot access. Measure time to the first correct action and reject any path that briefly displays the wrong item.",
+  },
+  {
     topic: /\b(?:visual|design|art direction|midjourney|worldbuilding|aesthetic)\b/i,
     signal: /rejected|reference|render|represent|concept|deliver|style|artwork|prototype/i,
     opener: "make the design recognizable even with the name and logo covered.",
@@ -84,7 +108,7 @@ const moves: Move[] = [
     bet: "Trace the strongest competing claims to their original observations. Collapse sources that repeat each other. Remove the most persuasive source and check whether the recommendation changes. If it does, design the smallest independent test that settles the disagreement.",
   },
   {
-    topic: /\b(?:smart home|home control|house remote|device parity|appliance)\b/i,
+    topic: /\b(?:smart home|home control|house remote|appliance)\b/i,
     signal: /device|connection|offline|signal|state|controller|access|host/i,
     opener: "make a stale reading impossible to mistake for a successful action.",
     bet: "Trace one supported device from request to independent confirmation. Compare a command acknowledgement with a fresh observation after reconnect. Use a safe simulation for failures. Show what remains usable without a particular laptop or phone, and label unobserved state honestly.",
@@ -97,7 +121,7 @@ const moves: Move[] = [
     bet: "Follow one effort that started in scratch space and crossed repositories. Compare grouping by location with following its decisions and artifacts. Use two similarly named efforts as a trap. A mistaken association must be easy to correct without moving the underlying work.",
   },
   {
-    topic: /\b(?:agents?|harness|delegat\w*|parity|workflow|process|handoff|bottleneck|strata)\b/i,
+    topic: /\b(?:delegat\w*|workflow|process|handoff|bottleneck)\b/i,
     signal: /manual|repeat|interven|owner|recover|handoff|blocked|stalled|repair|escalat/i,
     opener: "replay the last time I had to intervene, with my intervention removed.",
     bet: "Identify the first point where another participant already had enough evidence and authority to act. Compare transferring that decision with removing the handoff. Try both a routine failure and a real permission boundary. Show where each path gets stuck and which decisions still belong to me.",
@@ -274,7 +298,17 @@ export function strategicBrief(
       !item.senderThreadId &&
       !item.scheduledTaskId,
   );
-  const intent = request + " " + intro + " " + (original?.text.slice(0, 1000) ?? "");
+  // Prefer a short, explicit request to a generic title. A topic needs an actual gap.
+  const scopes = [
+    request.length <= 300 ? request : "",
+    title,
+    request,
+    original?.text.slice(0, 600) ?? "",
+  ];
+  const intent = scopes.find((text) =>
+    moves.some((move) => move.topic.test(text) && open.some((line) => move.signal.test(line))),
+  );
+  if (!intent) return null;
   const build =
     /\b(?:build|fix|implement|repair|make|redesign|wire|integrate)\b/i.test(request) &&
     !/\b(?:only|advice|plan|propose|don[’']t|do not|how|should|would|can we)\b|\?/i.test(request);
@@ -282,8 +316,9 @@ export function strategicBrief(
     .filter((item) => item.role === "assistant" && item.runId !== run.id)
     .flatMap((item) => item.text.slice(-4000).split(/(?<=[.!?])\s+|\n/))
     .filter((line) => gap.test(line));
-  for (const problem of open.reverse()) {
-    for (const move of moves) {
+  const problems = open.reverse();
+  for (const move of moves) {
+    for (const problem of problems) {
       if (!move.topic.test(intent) || !move.signal.test(problem)) continue;
       if (previous.some((line) => line === problem) || echoes(problem, previous)) continue;
       const first = intro
