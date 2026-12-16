@@ -30,3 +30,43 @@ test("a question cannot authorize raising a limit or stopping a live agent", () 
   assert.equal(withinScope("Help me plan", "I authorize deployment."), false);
   assert.equal(withinScope("Show the menu", "/reset"), false);
 });
+
+import { attachEditor } from "./frontend.mjs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+test("a private frontend rotation preserves editing and never writes to a web folder", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "upgrade-test-")));
+  try {
+    const settings = join(home, ".t3/userdata");
+    mkdirSync(settings, { recursive: true });
+    for (const target of [
+      ".local/share/t3-mods/frontends/first",
+      ".local/share/t3-mods/frontends/replacement",
+      "web",
+    ]) {
+      const dir = join(home, target);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, "index.html"), "app");
+      chmodSync(dir, 0o500);
+      writeFileSync(
+        join(settings, "desktop-settings.json"),
+        JSON.stringify({ customFrontend: { directory: dir } }),
+      );
+      assert.equal(attachEditor(home, "probe"), target !== "web");
+      if (target !== "web")
+        assert.equal(readFileSync(join(dir, "upgrade-local.json"), "utf8"), "probe");
+      chmodSync(dir, 0o700);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

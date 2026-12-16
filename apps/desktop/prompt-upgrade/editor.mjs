@@ -1,3 +1,4 @@
+import { followFrontend } from "./frontend.mjs";
 import { withinScope } from "./scope.mjs";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -87,4 +88,4 @@ const server = createServer(async (req, res) => {
   }
 });
 server.requestTimeout = 10000;
-server.listen(port, host);
+server.listen(port, host, () => followFrontend(homedir(), JSON.stringify({ port, key })));
