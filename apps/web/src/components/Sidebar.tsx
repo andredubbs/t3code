@@ -103,6 +103,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { assignedProject } from "../portfolioPicker";
 import { isElectron } from "../env";
 import { groupIconColor } from "../projectIconColors";
 import {
@@ -1569,7 +1570,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : searchableThreads;
   const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
     const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-    return project && !project.isScratch ? project.title : null;
+    return (
+      [assignedProject(thread.source?.tags), project && !project.isScratch ? project.title : null]
+        .filter(Boolean)
+        .join(" ") || null
+    );
   };
   const searchEnvironmentLabelOf =
     environmentLabelById.size > 1
@@ -3456,6 +3461,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 canShareWithGuest: appAtomRegistry.get(
                   canShareWithGuestAtom(threadRef.environmentId),
                 ),
+                canAssignProject:
+                  isElectron &&
+                  primaryEnvironmentId === threadRef.environmentId &&
+                  thread.lineage.relationshipToParent !== "subagent",
                 canMoveWorkspace: canMoveThreadWorkspace(thread),
                 canContinueElsewhere:
                   threadCanStartHandoff(thread.handoff) &&
@@ -3555,6 +3564,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "share-guest":
             openGuestShareDialog(threadRef);
+            return;
+          case "assign-project":
+            openThreadWorkspaceDialog(threadRef, "assign");
             return;
           case "move-workspace":
             openThreadWorkspaceDialog(threadRef, "project");

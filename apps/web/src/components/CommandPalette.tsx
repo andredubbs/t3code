@@ -140,6 +140,7 @@ import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { rememberDraftProject } from "../draftProject";
 import { projectDraft } from "../portfolioPicker";
 import {
   PORTFOLIO_GROUP,
@@ -2332,6 +2333,7 @@ function OpenCommandPaletteDialog(props: {
       const draft = await handleNewThread(scopeProjectRef(project.environmentId, project.id), {
         prompt: entry ? projectDraft(entry.row, gt`Project`) + prompt : prompt,
       });
+      if (draft && entry) rememberDraftProject(project.environmentId, draft.threadId, entry.row);
       return draft !== null;
     },
   });

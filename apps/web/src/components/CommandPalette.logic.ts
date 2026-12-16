@@ -1,3 +1,4 @@
+import { assignedProject } from "../portfolioPicker";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -472,6 +473,7 @@ export type BuildThreadActionItemsThread = Pick<
   Partial<
     Pick<
       SidebarThreadSummary,
+      | "source"
       | "pullRequests"
       | "linkedPullRequest"
       | "branchPullRequest"
@@ -506,8 +508,10 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
 
   return visibleThreads.map((thread) => {
     const project = input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-    const projectTitle = project?.title;
-    const searchableProjectTitle = project?.isScratch ? null : projectTitle;
+    const assignment = assignedProject(thread.source?.tags);
+    const projectTitle = assignment ?? project?.title;
+    const searchableProjectTitle =
+      [assignment, project?.isScratch ? null : project?.title].filter(Boolean).join(" ") || null;
     const descriptionParts: string[] = [];
 
     if (projectTitle) {

@@ -113,6 +113,7 @@ import {
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { takeDraftProject } from "../../draftProject";
 import { startComposerTurn, threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
@@ -424,6 +425,7 @@ export function useComposerSend(input: ComposerSendInput) {
   const handleNewThread = useNewThreadHandler("context");
   const navigate = useNavigate();
   const clientSettingsHydrated = useClientSettingsHydrated();
+  const setProjectTag = useOrchestrationCommand(threadEnvironment.setTag, { reportFailure: false });
   const startThreadTurn = useOrchestrationCommand(startComposerTurn, {
     reportFailure: false,
   });
@@ -1791,6 +1793,21 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        const projectTag = isLocalDraftThread
+          ? takeDraftProject(environmentId, threadIdForSend, outgoingMessageText)
+          : null;
+        if (projectTag) {
+          void setProjectTag({
+            environmentId,
+            input: { threadId: threadIdForSend, tag: projectTag, tagged: true },
+          }).then((result) => {
+            if (result._tag === "Failure")
+              toastManager.add({
+                type: "warning",
+                title: m(msg("Thread started. Use Assign project to retry filing it.")),
+              });
+          });
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

@@ -10,6 +10,7 @@ import { FolderXIcon, MessageSquareDashedIcon, SearchIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { textDirection } from "~/textDirection";
 
+import { ProjectAssignmentDialog } from "../ProjectAssignmentDialog";
 import { useProject, useProjects } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { environmentThreadShells } from "../../state/threads";
@@ -101,7 +102,9 @@ export function MissingWorkspaceWarning({
 
 export function ThreadWorkspaceDialogHost() {
   const request = useAtomValue(threadWorkspaceDialogAtom);
-  return request === null ? null : (
+  return request === null ? null : request.mode === "assign" ? (
+    <ProjectAssignmentDialog key={request.thread.threadId} request={request} />
+  ) : (
     // The key is on the window wrapper: a request that replaces another opens in its own window.
     <DialogWindow key={request.id} onWindowClosed={() => closeThreadWorkspaceDialog(request)}>
       <ThreadWorkspaceDialog request={request} />

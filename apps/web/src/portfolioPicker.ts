@@ -163,5 +163,69 @@ export function searchPortfolio(entries: PortfolioEntry[], input: string) {
 
 export function projectDraft(row: ProjectRecord, label: string) {
   const title = row.title.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 130);
-  return `${label} ${JSON.stringify(title)} · ${row.id}\n\n`;
+  const path = packagePath(row);
+  return `${label} ${JSON.stringify(title)} · ${row.id}${path ? "\n" + path : ""}\n\n`;
+}
+
+// T3 tags survive reconnects and do not change a thread's checkout, order or group.
+// The identifier separates projects with identical titles. Keep a readable fallback
+// for older conversations even while the private directory is unavailable.
+const assignmentPattern = /^estate-project:([0-9a-f]{12}):([^\p{Cc}]+)$/u;
+export function projectTag(row: Pick<ProjectRecord, "id" | "title" | "kind">) {
+  let hash = 14695981039346656037n;
+  for (const byte of new TextEncoder().encode(row.id)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 1099511628211n);
+  }
+  const key = hash.toString(16).padStart(16, "0").slice(-12);
+  const title =
+    (row.kind === "Package" ? "Estate / " : "") + row.title.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+  return ("estate-project:" + key + ":" + title)
+    .slice(0, 64)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trimEnd();
+}
+
+export function assignmentTags(tags: readonly string[] | undefined) {
+  return tags?.filter((tag) => assignmentPattern.test(tag)) ?? [];
+}
+
+export function assignedProject(tags: readonly string[] | undefined) {
+  const tag = tags?.findLast((value) => assignmentPattern.test(value));
+  return tag?.match(assignmentPattern)?.[2];
+}
+
+export function assignmentChanges(tags: readonly string[], next: string | null) {
+  const previous = assignmentTags(tags);
+  return [
+    ...(next && !previous.includes(next) ? [{ tag: next, tagged: true }] : []),
+    ...previous.filter((tag) => tag !== next).map((tag) => ({ tag, tagged: false })),
+  ];
+}
+
+export function packagePath(row: ProjectRecord) {
+  return row.kind === "Package" &&
+    row.target === "estate" &&
+    row.id === "urn:estate:package:" + row.destination.slice("estate/packages/".length) &&
+    /^estate\/packages\/(?:(?:python|typescript|swift)\/)?[a-zA-Z0-9_][\w.-]*$/.test(
+      row.destination,
+    )
+    ? row.destination.slice("estate/".length)
+    : "";
+}
+
+export function projectSuggestions(
+  entries: PortfolioEntry[],
+  title: string,
+  recent: readonly string[],
+) {
+  const phrase = " " + projectWords(title) + " ";
+  const matches = entries
+    .filter((e) => e.name.length >= 4 && phrase.includes(" " + e.name + " "))
+    .sort((a, b) => b.name.length - a.name.length);
+  const ids = new Set([...matches.map((e) => e.row.id), ...recent]);
+  const byId = new Map(entries.map((e) => [e.row.id, e]));
+  return Array.from(ids)
+    .flatMap((id) => byId.get(id) ?? [])
+    .filter((e) => !["done", "archived", "canceled"].includes(e.row.status))
+    .slice(0, 5);
 }

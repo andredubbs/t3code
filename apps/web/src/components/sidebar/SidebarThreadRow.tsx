@@ -143,6 +143,7 @@ import {
   type SnoozePreset,
 } from "../Sidebar.snooze";
 import { useQuietThreadShell } from "../../state/entities";
+import { assignedProject } from "../../portfolioPicker";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -1159,13 +1160,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
     : formatModelSlugName(thread.modelSelection.model);
 
+  const assignment = assignedProject(thread.source?.tags);
+  const projectName = assignment ?? props.projectDisplayName;
   const projectIconFallbacks = props.projectIconFallbacks ?? [];
   const detailsTooltip = (
     <SidebarThreadTooltip
       thread={checkoutThread}
       project={props.project}
       projectIconFallbacks={projectIconFallbacks}
-      projectDisplayName={props.projectDisplayName}
+      projectDisplayName={projectName}
       environmentLabel={props.environmentLabel}
       environmentMachine={props.environmentMachine}
       providerEntry={providerEntry}
@@ -1437,6 +1440,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       )}
       dir={textDirection(thread.title)}
     >
+      {assignment &&
+      (variant !== "card" || props.layout.hidden.some((token) => token.id === "projectName")) ? (
+        <span className="mr-1.5 text-xs font-normal text-muted-foreground">{assignment} /</span>
+      ) : null}
       {thread.title}
       {isRegeneratingTitle ? (
         <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
@@ -1635,7 +1642,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "projectIcon":
         return identity;
       case "projectName":
-        return props.projectDisplayName ? (
+        return projectName ? (
           <span
             className={cn(
               "truncate font-normal text-secondary-label text-xs",
@@ -1643,7 +1650,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             dir={textDirection(props.projectDisplayName)}
           >
-            {props.projectDisplayName}
+            {projectName}
           </span>
         ) : null;
       case "environment":

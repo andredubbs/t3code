@@ -12,6 +12,7 @@ import {
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
   indexPortfolio,
+  packagePath,
   projectWords,
   searchPortfolio,
   type PortfolioEntry,
@@ -45,13 +46,15 @@ function readIndex(contents: string | null) {
 }
 
 export function usePortfolioIndex(localId: EnvironmentId | null, cwd: string | null) {
-  const { data } = useProjectFileQuery(
+  const { data, isPending } = useProjectFileQuery(
     localId ?? ("" as EnvironmentId),
     cwd ?? "",
     "~/.local/state/estate-work/thread-home/directory.json",
     localId !== null && !!cwd,
   );
-  return readIndex(data && !data.truncated ? data.contents : null);
+  const contents = data && !data.truncated ? data.contents : null;
+  const index = readIndex(contents);
+  return { ...index, pending: isPending };
 }
 
 export function usePortfolioGroups(input: {
@@ -82,7 +85,11 @@ export function usePortfolioGroups(input: {
   } = input;
   if (!entries.length) return groups;
   const query = input.query.trim();
-  const scratch = gt`No project`;
+  const scratch = gt`Separate folder`;
+  const estate = entries.find(
+    (e) => e.row.id === "urn:estate:project:estate" && e.row.target === "estate",
+  );
+  const packages = entries.filter((e) => packagePath(e.row));
   const group = (
     value: string,
     label: string,
@@ -127,12 +134,13 @@ export function usePortfolioGroups(input: {
       : [];
     const owner = owners.length === 1 ? owners[0] : undefined;
     const historical = ["archived", "done", "canceled"].includes(row.status);
-    const hint = row.purpose && row.purpose !== row.title ? row.purpose : row.area;
+    const hint =
+      packagePath(row) || (row.purpose && row.purpose !== row.title ? row.purpose : row.area);
     return {
       kind: "action",
       value: `portfolio:${row.id}`,
       searchTerms: [],
-      title: row.title,
+      title: row.id === estate?.row.id ? gt`Estate monorepo` : row.title,
       icon: owner ? (
         <FolderIcon className={ITEM_ICON_CLASS} />
       ) : (
@@ -197,12 +205,13 @@ export function usePortfolioGroups(input: {
         ? gt`Last synced ${{ time: new Date(updated).toLocaleString() }}`
         : "";
     return [
-      group("projects", gt`Suggestions`, [
-        ...(noProject ? [noProject] : []),
-        ...suggestions,
-        ...fallback,
-      ]),
+      group("projects", gt`Suggestions`, [...suggestions, ...fallback]),
       group("browse-portfolio", "", [
+        ...(estate && !seen.has(estate.name) ? [projectItem(estate)] : []),
+        ...(packages.length
+          ? [submenu(AREA + "Shared packages", gt`Shared packages`, String(packages.length))]
+          : []),
+        ...(noProject ? [noProject] : []),
         submenu(AREAS, gt`Browse by area`, syncLabel),
         ...(workspaces.length
           ? [submenu(WORKSPACES, gt`Project folders`, String(workspaces.length), workspaces)]
@@ -214,13 +223,13 @@ export function usePortfolioGroups(input: {
   const candidates = area === null ? entries : entries.filter((e) => e.row.area === area);
   const matches = searchPortfolio(candidates, query);
   const showAll = area !== null || view === MORE;
-  const exactNative = workspaces.filter(
+  const exactNative = (area === null ? workspaces : []).filter(
     (i) => typeof i.title === "string" && projectWords(i.title) === projectWords(query),
   );
   const names = new Set(matches.map((m) => m.name));
   const exactNames = new Set(exactNative.map((i) => projectWords(String(i.title))));
-  const found = matches.filter((m) => !exactNames.has(m.name));
-  const others = workspaces.filter(
+  const found = matches.filter((m) => packagePath(m.row) || !exactNames.has(m.name));
+  const others = (area === null ? workspaces : []).filter(
     (i) =>
       typeof i.title === "string" &&
       !names.has(projectWords(i.title)) &&
@@ -228,8 +237,12 @@ export function usePortfolioGroups(input: {
   );
   const limit = showAll ? Infinity : 5;
   const rows = [
+    ...found.filter((m) => m.rank === 0 && packagePath(m.row)).map(projectItem),
     ...exactNative,
-    ...found.slice(0, Math.max(0, limit - exactNative.length)).map(projectItem),
+    ...found
+      .filter((m) => m.rank !== 0 || !packagePath(m.row))
+      .slice(0, limit)
+      .map(projectItem),
     ...others,
   ].slice(0, limit);
   const total = exactNative.length + found.length + others.length;

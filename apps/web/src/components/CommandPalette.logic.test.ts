@@ -1,4 +1,14 @@
-import { indexPortfolio, projectDraft, searchPortfolio } from "../portfolioPicker";
+import { rememberDraftProject, takeDraftProject } from "../draftProject";
+import {
+  projectSuggestions,
+  projectTag,
+  assignmentChanges,
+  assignedProject,
+  packagePath,
+  indexPortfolio,
+  projectDraft,
+  searchPortfolio,
+} from "../portfolioPicker";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -515,6 +525,38 @@ describe("New thread portfolio", () => {
     ).toEqual(["project:trips"]);
     expect(searchPortfolio(taskIndex, "fertilizer gear")).toEqual([]);
     expect(searchPortfolio(taskIndex, "camping gearb")[0]?.row.id).toBe("project:field-notes");
+  });
+
+  it("keeps project filing reversible without altering other tags or treating old sources as packages", () => {
+    const pkg = {
+      ...row,
+      title: "Orchard",
+      kind: "Package",
+      target: "estate",
+      id: "urn:estate:package:python/orchard",
+      destination: "estate/packages/python/orchard",
+    };
+    const tag = projectTag(pkg);
+    expect(packagePath({ ...pkg, destination: "estate/packages/../client" })).toBe("");
+    expect(packagePath({ ...pkg, id: row.id })).toBe("");
+    expect(projectDraft(pkg, "Project")).toContain("packages/python/orchard");
+    expect(projectTag({ ...row, title: "X".repeat(100) }).length).toBeLessThanOrEqual(64);
+    expect(assignedProject(["foreign", tag])).toBe("Estate / Orchard");
+    expect(assignmentChanges(["foreign", tag], tag)).toEqual([]);
+    expect(assignmentChanges(["foreign", tag], projectTag(row))).toEqual([
+      { tag: projectTag(row), tagged: true },
+      { tag, tagged: false },
+    ]);
+    expect(assignmentChanges(["foreign", tag], null)).toEqual([{ tag, tagged: false }]);
+    expect(
+      projectSuggestions(index, "Prune Orchard trees", ["project:archive"]).map((e) => e.row.id),
+    ).toEqual([row.id]);
+    rememberDraftProject("env", "draft", pkg);
+    expect(takeDraftProject("other", "draft", projectDraft(pkg, "Project"))).toBeNull();
+    expect(takeDraftProject("env", "draft", projectDraft(pkg, "Project"))).toBe(tag);
+    expect(takeDraftProject("env", "draft", projectDraft(pkg, "Project"))).toBeNull();
+    rememberDraftProject("env", "existing", pkg);
+    expect(takeDraftProject("env", "existing", "Existing instructions")).toBeNull();
   });
 
   it("keeps malformed records out of the picker and free text out of the composer", () => {

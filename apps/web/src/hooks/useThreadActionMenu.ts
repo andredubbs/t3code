@@ -50,6 +50,7 @@ import {
   readProjects,
   readThreadShell,
 } from "../state/entities";
+import { isElectron } from "../env";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { settleAndAdvance, snoozeAndAdvance } from "../settleAndAdvance";
@@ -169,6 +170,10 @@ export function useThreadActionMenu(input: {
         supports,
         snoozePresets,
         canShareWithGuest,
+        canAssignProject:
+          isElectron &&
+          primaryEnvironmentId === threadRef.environmentId &&
+          thread.lineage.relationshipToParent !== "subagent",
         canMoveWorkspace: canMoveThreadWorkspace(thread),
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
@@ -330,6 +335,9 @@ export function useThreadActionMenu(input: {
         }
         case "mark-unread":
           markThreadUnread(threadRef);
+          return;
+        case "assign-project":
+          openThreadWorkspaceDialog(threadRef, "assign");
           return;
         case "move-workspace":
           openThreadWorkspaceDialog(threadRef, "project");
