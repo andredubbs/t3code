@@ -11,11 +11,13 @@ import { assignmentsForDraft, type Assignment } from "./assignmentSelection";
 // Local comparisons stay offline and ephemeral. Only add text to
 // the end so even a draft containing inline context chips stays intact.
 export function AssignmentPicker({
+  runKey,
   prompt,
   options,
   messages,
   onReplace,
 }: {
+  readonly runKey: string | null;
   readonly prompt: string;
   readonly messages: readonly Message[] | undefined;
   readonly options: readonly Assignment[];
@@ -27,7 +29,10 @@ export function AssignmentPicker({
   ) => boolean;
 }) {
   const gt = useGT();
+  // A new run invalidates a pending preview or rewrite. Undo belongs to
+  // the exact text still in this thread's editor, even while another run starts.
   const [preview, setPreview] = useState<{
+    runKey: string | null;
     prompt: string;
     options: readonly Assignment[];
     index: number;
@@ -65,14 +70,16 @@ export function AssignmentPicker({
   }
   const row = preview?.options[preview.index];
   const current =
-    preview?.prompt === prompt && (prompt.length > 0 || row?.text === options[preview.index]?.text);
+    preview?.runKey === runKey &&
+    preview.prompt === prompt &&
+    (prompt.length > 0 || row?.text === options[preview.index]?.text);
   const picker = (
     <Popover
       open={!!preview && current}
       onOpenChange={(open) =>
         setPreview(
           open
-            ? { prompt, options: prompt ? assignmentsForDraft(prompt) : options, index: 0 }
+            ? { runKey, prompt, options: prompt ? assignmentsForDraft(prompt) : options, index: 0 }
             : null,
         )
       }
@@ -187,6 +194,7 @@ export function AssignmentPicker({
   );
   return desktopEditor ? (
     <PromptUpgradeButton
+      key={runKey}
       prompt={prompt}
       messages={messages}
       onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}

@@ -5532,13 +5532,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 !showProviderUnavailable &&
                 !prompt.trimStart().startsWith("/") ? (
                   <AssignmentPicker
+                    runKey={activeThread?.latestRun?.runId ?? null}
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
-                    key={JSON.stringify([
-                      environmentId,
-                      composerDraftTargetKey,
-                      activeThread?.latestRun?.runId,
-                      freshSessionArmed,
-                    ])}
+                    key={JSON.stringify([environmentId, composerDraftTargetKey, freshSessionArmed])}
                     prompt={prompt}
                     options={
                       freshSessionArmed || phase === "running" || isSendBusy
