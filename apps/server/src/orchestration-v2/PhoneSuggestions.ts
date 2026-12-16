@@ -5,8 +5,9 @@ import type {
   OrchestrationV2Run,
   ThreadId,
 } from "@t3tools/contracts";
-import { assignmentsForTurn } from "@t3tools/shared/assignmentSelection";
+import { assignmentsForTurn, exact } from "@t3tools/shared/assignmentSelection";
 import {
+  echoes,
   generatorInstructions,
   pressure,
   privateText,
@@ -31,7 +32,7 @@ const authored = new Map<string, { text: string; expires: number }>();
 const keyFor = (run: OrchestrationV2Run) =>
   JSON.stringify([run.threadId, run.id, run.providerInstanceId]);
 const unsafe =
-  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|\s)[/$#@]|:\/\/|\]\(|\b(?:password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
 
 export function rememberAssignment(run: OrchestrationV2Run, value: string) {
   const text = value.trim();
@@ -64,12 +65,24 @@ function authoredFor(
   const entry = authored.get(keyFor(run));
   if (!entry || entry.expires <= Date.now()) return null;
   const ctx = turnContext(run, messages, runs);
-  if (!ctx || ctx.recent.some((m) => m.text.includes(entry.text))) return null;
+  if (
+    !ctx ||
+    ctx.recent.some((m) => m.text.includes(entry.text)) ||
+    echoes(
+      entry.text,
+      ctx.recent.filter((m) => m.role === "user").map((m) => m.text),
+    )
+  )
+    return null;
   const { request, reply } = ctx;
   if (
+    exact.test(request) ||
     generatorInstructions.test(request) ||
+    /^(?:may i|can i|should i)\b|\b(?:approve|permission to|buy now|go ahead|without changing|don[’']t change|no edits?)\b/i.test(
+      request,
+    ) ||
     privateText.test(request) ||
-    /^(?:ok|yes|no|go|continue|approved|proceed|go ahead|keep going)[.! ]*$|\b(?:approval|authorize|verbatim|only|exactly|nothing else|typo|spelling|do not continue|pause|local.only|read.only|no changes|advice|review only|do not change)\b/i.test(
+    /^(?:ok|yes|no|go|continue|approved|proceed|go ahead|keep going)[.! ]*$|\b(?:approval|authorize|verbatim|only(?! (?:using|getting|seeing|reaching|at) (?:about )?\d)|exactly|nothing else|typo|spelling|do not continue|pause|local.only|read.only|no changes|advice|review only|do not change)\b/i.test(
       request,
     ) ||
     /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
@@ -78,8 +91,13 @@ function authoredFor(
   )
     return null;
   if (
-    /\?|^(?:why|how|can|should|what|explain|review|recommend|where|is|do|would)\b/i.test(request) &&
-    !/^(?:how|why|what|compare|explain|recommend|evaluate|which|assess)\b/i.test(entry.text)
+    /\?|^(?:why|how|can|should|what|explain|review|recommend|where|is|do|would|plan|propose)\b/i.test(
+      request,
+    ) &&
+    (!/^(?:how|why|what|compare|explain|recommend|evaluate|which|assess)\b/i.test(entry.text) ||
+      /\b(?:build|install|implement|ship|modify|run|execute|create|write|change|replace|start|enable|remove|apply)\b/i.test(
+        entry.text,
+      ))
   )
     return null;
   // Require distinct anchors in the task and the final evidence. A generic

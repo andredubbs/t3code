@@ -198,7 +198,7 @@ const routes: Route[] = [
 
 const restricted =
   /\b(?:only|advice|without changing|plan|propose|don[’']t|do not|how|should|would|can we|explain|recommend|no edits?|read.only)\b|\?/i;
-const exact =
+export const exact =
   /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
 
 // Only controlled tests can cross from an agent's account of a gap into the draft.

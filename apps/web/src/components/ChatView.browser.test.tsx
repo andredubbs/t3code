@@ -1101,7 +1101,14 @@ it.each([true, false, "authored"] as const)(
     await using _viewport = {
       [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
     };
-    const thread = threadWithHistory(native ? "thread-touch-native" : "thread-touch-local", 1);
+    const thread = threadWithHistory(
+      native === "authored"
+        ? "thread-touch-authored"
+        : native
+          ? "thread-touch-native"
+          : "thread-touch-local",
+      1,
+    );
     const run = thread.runs[0]!;
     const runId = run.id;
     const base = {

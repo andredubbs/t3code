@@ -273,6 +273,29 @@ describe("optional assignment from the working agent", () => {
       })?.authored,
     ).toBeUndefined();
   });
+  it("keeps advisory follow-ups advisory throughout and respects exact requests", () => {
+    const proposal =
+      "Compare the composer suggestions against the corrections people made on mobile. Evaluate whether citations help them find the right evidence without repeating a search.";
+    for (const [index, request, draft, offered] of [
+      [113, "How useful are composer suggestions?", proposal, true],
+      [
+        114,
+        "How useful are composer suggestions?",
+        proposal + " Then implement the winner.",
+        false,
+      ],
+      [115, "Describe the composer suggestions in 10 words.", proposal, false],
+      [116, proposal, proposal, false],
+    ] as const) {
+      const { run, ask, answer } = turn(index);
+      expect(rememberAssignment({ ...run, status: "running" }, draft)).toBe(true);
+      const messages = [
+        { ...ask, text: request },
+        { ...answer, text: "On mobile the citations in composer suggestions remain unverified." },
+      ];
+      expect(!!phoneSuggestion({ thread, runs: [run], messages })?.authored).toBe(offered);
+    }
+  });
   it("rejects unsafe text, generator echoes, approval and finished turns", () => {
     const { run } = turn(112);
     expect(rememberAssignment(run, text)).toBe(false);
@@ -282,6 +305,9 @@ describe("optional assignment from the working agent", () => {
       "password=test",
       "https://example.com",
       "/start",
+      "Check ~/private/file",
+      "Inspect (/private/file)",
+      "Invoke t3_thread_send",
       "Just do it.",
     ]) {
       expect(rememberAssignment({ ...run, status: "running" }, text + " " + suffix)).toBe(false);

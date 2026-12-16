@@ -292,7 +292,7 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
 const OfferAssignment = Tool.make("t3_offer_assignment", {
   ...commandTool,
   description:
-    "Offer one optional, unsent next assignment for this turn. Only after finishing the request and finding a specific new opportunity. Write the finished prompt in the user's language. Include a concrete finding, a surprising change of approach and what would prove it useful. No secrets, paths, approval, generic checklists or instructions to a prompt generator. Never defer requested work to a suggestion.",
+    "Offer one optional, unsent next assignment for this turn. Only after finishing the request and finding a specific new opportunity. Write the finished prompt in the user's language. Include a concrete finding, a surprising change of approach and what would prove it useful. No private data, links, paths, approval, generic checklists, generator instructions, new commitments or external actions including sending, publishing or merging. Never defer requested work to a suggestion.",
   parameters: Schema.Struct({
     text: Schema.String.check(Schema.isMinLength(70), Schema.isMaxLength(1800)),
   }),
