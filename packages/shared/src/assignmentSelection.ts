@@ -304,7 +304,18 @@ function focus(request: string) {
 // Keep independent aims separate until there is a test for how they interact.
 function outcomeOptions(goal: string, answer: string, history: string[]): Assignment[] {
   const options: Assignment[] = [];
-  const advisory = restricted.test(goal);
+  // A rhetorical question followed by an explicit instruction to continue
+  // is different from a request for a recommendation. Never promote a
+  // question alone or override review-only, pause or approval language.
+  const resume =
+    /(?:^|[.!?]\s+)(?:please )?(?:keep going|continue (?:the |this |our )?work|carry on|finish (?:it|this)|resume the work)\b/i.test(
+      goal,
+    ) &&
+    !/\b(?:only|advice|advisory|review|recommend\w*|do not|don['’]t|no changes?|read.only|hold|plan|wait|stop)\b/i.test(
+      goal,
+    );
+  const advisory = restricted.test(goal) && !resume;
+
   const executable =
     !advisory &&
     /\b(?:build|fix|make|scale|ship|redesign|create|implement|improve|repair|deliver|integrate|automate|finish|restore)\b/i.test(
@@ -360,16 +371,95 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       source,
       reason,
       score,
-      text: [opening + anchor, mechanism, decision + " " + finish].join("\n\n"),
+      text: [
+        opening + (resume ? "" : anchor),
+        mechanism,
+        decision + (resume ? "" : " " + finish),
+      ].join("\n\n"),
     });
   }
 
+  if (resume) {
+    const dependency = [
+      [/\b(?:storage|disk space|filesystem|disk full)\b/i, "storage capacity"],
+      [/\b(?:queued|queue|workers?|dispatch|scheduler)\b/i, "worker scheduling"],
+      [/\b(?:permission|sign.in|authentication|access)\b/i, "access"],
+      [/\b(?:quota|rate.limit|allowance)\b/i, "the available quota"],
+      [/\b(?:failed checks?|build failure|CI)\b/i, "the failed checks"],
+    ] as const;
+    const blocker = dependency.find(([re]) =>
+      facts.some((line) => re.test(line) && gap.test(line)),
+    )?.[1];
+    propose(
+      "Continue the work",
+      "cost",
+      50,
+      blocker
+        ? "Keep the independent work moving while you establish exactly what " +
+            blocker +
+            " blocks."
+        : "Continue the unfinished work without waiting for another reminder from me.",
+      "Recover the commitments from my original request and later corrections. Match each to evidence of a usable result. Resume from the last verified state, check for work already running before retrying and finish everything that can proceed independently.",
+      (blocker ? "Check whether an existing authorized route removes that dependency. " : "") +
+        "Where the same handoff keeps stalling, make the verified result trigger the next eligible step within the agreed scope. Respect stops and pending decisions. Return the completed work and isolate any decision only I can make.",
+    );
+  }
+
+  const timed =
+    /\b(?:deadline|within|before|hours?|minutes?|reset|expire\w*|expiry|left|remaining|window)\b/i.test(
+      goal,
+    );
+  const prioritizing =
+    /\b(?:prioriti\w*|highest|worth|what should|which work|best use|most important)\b/i.test(goal);
+  const budget =
+    /\b(?:limits?|allowance|quota|credits?|usage|compute|colab|budget|capacity)\b/i.test(goal);
+  if (
+    budget &&
+    timed &&
+    /\b(?:limits?|reset|window|quota|credits?|hours?|usage|balance|capacity|expires?|expiry)\b/i.test(
+      report,
+    )
+  ) {
+    const reset = /\b(?:reset|expiry|expir\w*|waste|rollover)\b/i.test(goal);
+    propose(
+      "Check the real window",
+      "symptom",
+      prioritizing || !executable ? 39 : 22,
+      prioritizing
+        ? "Which work would we regret leaving undone when the window closes?"
+        : reset
+          ? "Establish what would actually lapse, when and for whom before calling unused capacity waste."
+          : "Find how much useful work can finish inside the actual limit.",
+      "Reconcile the current account reading with the provider’s primary terms and the last observed reset. Distinguish a refill from expiry, rolling limits from calendar windows and included capacity from paid credits. Quantify usable capacity under each unresolved interpretation and identify the observation that settles it.",
+      prioritizing
+        ? "Compare the highest-value ready work with unblocking several dependent tasks. Rank by the decisions each would change before the deadline, accounting for startup, review and interruption costs. Give the first choice and what would displace it."
+        : "Separate unavoidable loss from work that can safely move into the window. Preserve spending limits and active work.",
+    );
+  }
+  const taskLearning =
+    /\b(?:traces?|tracing|telemetry|tool call\w*|computer use|workflows?)\b/i.test(goal) &&
+    /\b(?:model|train\w*|learn\w*|predict\w*)\b/i.test(goal);
+  if (
+    taskLearning &&
+    /\b(?:traces?|events?|models?|classif\w*|training|labels?|data|telemetry)\b/i.test(report)
+  )
+    propose(
+      "Learn a shorter route",
+      "trial",
+      37,
+      "Use the recorded work to discover whole sequences we could stop doing.",
+      "Group traces by the outcome someone actually reached. Within each group compare a clean success, a retry and a shortcut. Look for an earlier observation that would have avoided the detour, or a direct operation that replaces several interactions. Compare a deterministic shortcut with adapting an existing model and training from scratch.",
+      "Hold out entire projects and later sessions. Replay without acting on live data. Measure completed outcomes, time, errors and human interventions, including cases where the system should decline the shortcut. Keep private content out of training unless already authorized.",
+    );
   const compute =
     /\b(?:gpu\w*|colab|compute|accelerators?|inference|training runs?|throughput|label(?:ing|ling))\b/i.test(
       goal,
     );
   const capacity =
     compute &&
+    /\b(?:scale|capacity|usage|utilization|throughput|faster|speed|concurrency|hours?|waste|credits?|gpu[s]?|budget|allocation)\b/i.test(
+      goal,
+    ) &&
     /\b(?:concurren\w*|gpu\w*|capacity|credits?|compute units?|cards?|accelerators?|allocation|throughput|CU|pools?|quota)\b/i.test(
       report,
     );
@@ -468,6 +558,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     );
   if (
     reach &&
+    !/\b(?:why|what)\b.{0,40}\b(?:look|like|appearance)\b/i.test(goal) &&
     (simulated || shipped || cross) &&
     /\b(?:device|phone|iphone|screen|install\w*|session|connect\w*|use|open\w*|recover\w*|drafts?|reopen\w*|production|live|testflight|release|deployment|client|browser|mobile|users?)\b/i.test(
       report,
@@ -505,6 +596,20 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
         " and mark any physical step that remains unobserved.",
     );
   }
+  const designSystem =
+    /\b(?:design system|design process|shared components?|visual language)\b/i.test(goal);
+  if (
+    designSystem &&
+    /\b(?:design|components?|styles?|tokens?|system|reference|library)\b/i.test(report)
+  )
+    propose(
+      "Find the shared cause",
+      "service",
+      31,
+      "Trace how a design decision gets from the shared system into the screens I actually use.",
+      "Compare a screen that follows the decision, a lookalike built independently and a place where the rule fails. Check what each consumes at runtime. Separate a missing design principle from a missing component or a product bypassing both.",
+      "Identify which correction would propagate across the whole affected set and which cases deserve an exception. Compare the resulting experience on real content before recommending a common change.",
+    );
   const design =
     /\b(?:animation|motion|visuals?|artwork|layout|format|design|gameplay|interface|readability|synopsis|typography)\b/i.test(
       goal,
@@ -543,6 +648,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       report,
     );
   if (
+    !prioritizing &&
     (shared || requested) &&
     partial &&
     /\b(?:tasks?|devices?|projects?|threads?|agents?|providers?|accounts?|items?|workflows?|apps?|files?|links?|images?|cases?|sources?|examples?|sites?)\b/i.test(

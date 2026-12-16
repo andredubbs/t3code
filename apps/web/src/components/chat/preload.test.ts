@@ -164,3 +164,28 @@ it("an accepted preload doesn't become its own next move", () => {
   const next = preloads(turn(2, prior, partial), first);
   for (const row of next) expect(row.text).not.toContain(prior.split(".")[0]);
 });
+
+it("continues authorized work after a rhetorical question, preserving an explicit review limit", () => {
+  const answer =
+    "The remaining workers are blocked by storage capacity. Independent tasks are pending.";
+  const first = preloads(
+    turn(1, "Why are you stopping again? Keep going across the entire project.", answer),
+  )[0];
+  expect(first?.text).toMatch(/storage capacity/);
+  expect(first?.text).not.toMatch(/advisory/);
+  const rows = preloads(
+    turn(1, "Keep going with the review only. How can we recover storage?", answer),
+  );
+  expect(rows.every((row) => !/keep the independent work moving/i.test(row.text))).toBe(true);
+});
+it("distinguishes the value of a training goal from a quota problem", () => {
+  const [first] = preloads(
+    turn(
+      1,
+      "Train a model in Colab to find wasted steps in our tool calls and telemetry.",
+      "Trace data is available but the GPU allocation is still unverified.",
+    ),
+  );
+  expect(first?.text).toMatch(/shorter|shortcut/i);
+  expect(first?.text).not.toMatch(/extra GPU capacity/i);
+});
