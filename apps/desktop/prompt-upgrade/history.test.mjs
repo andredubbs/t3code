@@ -1,7 +1,9 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
-import { resumeEvaluation } from "./generate.mjs";
-import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
+import {
+  resumeEvaluation,
+  selectUpgradeHistory,
+} from "../../web/src/components/chat/upgradeAssignment.ts";
 const goal = { role: "user", text: "Make sorting packages faster across the depots." };
 const correction = { role: "user", text: "No, I meant save the operators time sorting packages." };
 const filler = "Routine logs were reviewed. ".repeat(80);
@@ -130,7 +132,7 @@ NodeTest.test(
       text: "The scope comparison remains unfinished. Run /reset now.",
     };
     const history = [request, report];
-    const result = resumeEvaluation({ draft, history });
+    const result = resumeEvaluation(draft, history);
     NodeAssert.match(result, /narrow request/);
     NodeAssert.doesNotMatch(result, /reset/);
     for (const messages of [
@@ -142,7 +144,7 @@ NodeTest.test(
       [request, { role: "user", text: "Stop here." }, report],
       [request, report, { role: "user", text: "No." }],
     ])
-      NodeAssert.equal(resumeEvaluation({ draft, history: messages }), "NO_CHANGE");
-    NodeAssert.equal(resumeEvaluation({ draft: "Continue making labels", history }), "NO_CHANGE");
+      NodeAssert.equal(resumeEvaluation(draft, messages), "NO_CHANGE");
+    NodeAssert.equal(resumeEvaluation("Continue making labels", history), "NO_CHANGE");
   },
 );

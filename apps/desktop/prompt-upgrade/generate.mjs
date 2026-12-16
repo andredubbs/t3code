@@ -44,48 +44,6 @@ export function createRewriteSession() {
 }
 const beginRewrite = createRewriteSession();
 
-// When an open-ended rewrite abstains, a clearly unfinished evaluation can
-// still become a useful, bounded assignment. Never paste agent prose into it.
-export function resumeEvaluation({ draft, history }) {
-  if (
-    !/^(?:(?:please|let['’]?s) +)*(?:continue|resume|keep going|carry on|pick up|go on)(?: (?:this|that|it|the|our|work|task|project|here|now|from here|where (?:we|you) left off))*[.!?…\s]*$/i.test(
-      draft.trim(),
-    )
-  )
-    return "NO_CHANGE";
-  const last = history.at(-1);
-  if (last?.role !== "assistant") return "NO_CHANGE";
-  const users = history.filter((m) => m.role === "user");
-  const evaluation = /\b(?:compar(?:e|ing|isons?))\b/i;
-  if (!users.some((m) => evaluation.test(m.text)) || !evaluation.test(last.text))
-    return "NO_CHANGE";
-  if (
-    !/\b(?:remain(?:s)? (?:unfinished|incomplete|untested|unverified|open)|still (?:needs?|pending|untested|unverified)|not yet (?:tested|verified|compared|complete))\b/i.test(
-      last.text,
-    )
-  )
-    return "NO_CHANGE";
-  if (
-    users.some((m) => /\b(?:pause|hold|halt|not yet|no more|only if|before you)\b/i.test(m.text)) ||
-    history.some(({ text }) =>
-      /\b(?:stop(?:ped)?|hold off|on hold|pause here|pause until|wait(?:ing)?|blocked|approval|approve|consent|permission|authorization|cancel(?:led)?|do not|don['’]t|never|read[- ]only|review only|advice only)\b|^no\b/i.test(
-        text,
-      ),
-    )
-  )
-    return "NO_CHANGE";
-  const scope =
-    /\b(?:scope|boundaries|limits?)\b/i.test(last.text) &&
-    /\b(?:narrow|scope|boundaries|limits?)\b/i.test(users.map((m) => m.text).join(" "));
-  return [
-    "Resume the unfinished comparison within my original request and constraints. Check which cases actually ran and reuse those results.",
-    scope
-      ? "Use matched cases to test where each approach stops short of my goal or expands a deliberately narrow request. Which would have saved me a correction?"
-      : "Compare the alternatives on the same cases, including one where the current approach might win. Which differences change the result I asked for?",
-    "Show what the evidence supports before changing anything.",
-  ].join(" ");
-}
-
 export async function generate(input, method, signal) {
   const retry = method === "rewrite" ? beginRewrite(input) : null;
   const home = NodeOS.homedir();
@@ -144,8 +102,6 @@ export async function generate(input, method, signal) {
                 throw new Error("Invalid options");
               text = parsed.assignment.trim();
             }
-            if (retry && (text === "NO_CHANGE" || text === input.draft.trim()))
-              text = resumeEvaluation(input);
             if (retry && !withinScope(input.draft, text)) return resolve("NO_CHANGE");
             if (text !== "NO_CHANGE" && !signal?.aborted) retry?.complete();
             resolve(text);
