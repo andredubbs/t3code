@@ -5,15 +5,15 @@ import type {
 
 // A local application of Strategic Imagination's Reframe and Estate Rethink's scale test.
 // Use the selected conversation only. Never turn arbitrary text from a reply into instructions.
-const pressure =
+export const pressure =
   /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already|you (?:even|ever|still)|i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
-const privateText =
+export const privateText =
   /(?:[\w-]{32,}|\b(?:password|secret|api key|access token)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
-const stop =
+export const stop =
   /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|nothing else|no follow[- ]?up)\b/i;
 const decision =
   /\b(?:need(?:s)? (?:your|you to) (?:approval|approve|permission|confirm\w*|decide|choose|sign in|log in)|(?:awaiting|waiting (?:for|on)|requires?) (?:your |manual )?(?:approval|permission|confirmation|sign.in|login|decision)|(?:please |you must )(?:confirm|approve|choose|sign in)|should I|which (?:one|option|do you)|do you (?:want|prefer)|before I (?:can |proceed|continue))\b/i;
-const gap =
+export const gap =
   /\b(?:unverified|untested|unresolved|unknown|unclear|remaining|outstanding|missing|pending|next (?:step|move|test)|gap|still (?:needs?|fails?|missing|pending|open|blocked|unverified|requires?|cannot|depends?|waiting|only)|follow.up|couldn[’']t|didn[’']t|haven[’']t|hasn[’']t|unable to|not yet|not (?:tested|verified|confirmed|measured|deployed|validated|checked)|could not|have not|did not|remains? (?:open|unproven|incomplete|unverified|uncertain|unresolved|unknown|to be)|blocked|failed|fails|failing|not working|limitation|trade.off|hypothesis|prototype|if you want)\b/i;
 
 function subject(title: string) {
@@ -30,23 +30,6 @@ function subject(title: string) {
     : "";
 }
 
-// These are editable English assignments for Andrew's personal installation, not
-// claims about completed research. Drafts have no transcript and never borrow one.
-const starts = [
-  "Use prompt-upgrade privately and do the work here. Find the most valuable capability I missed and test it on a real case. My idea is",
-  "Use prompt-upgrade privately and do the work here. Find the assumption causing most of the work and see if we can eliminate it. The problem is",
-  "Use prompt-upgrade privately and do the work here. Borrow a proven approach from another field and check where it breaks. My starting point is",
-  "Use prompt-upgrade privately and do the work here. Keep only the decisions I need to make and test what happens when I’m away for a week. The recurring job is",
-  "Use prompt-upgrade privately and do the work here. Protect what people would miss most and strip away what gets in its way. My idea is",
-  "Use prompt-upgrade privately and do the work here. Compare a repair with a way to prevent the failure entirely. The hardest example is",
-];
-
-export function starterBrief(draft: string): string {
-  let seed = 0;
-  for (const char of draft) seed = (Math.imul(seed, 31) + char.charCodeAt(0)) >>> 0;
-  return starts[seed % starts.length]! + " ";
-}
-
 function vocabulary(text: string): Set<string> {
   return new Set(
     text
@@ -56,7 +39,7 @@ function vocabulary(text: string): Set<string> {
   );
 }
 
-function echoes(candidate: string, history: readonly string[]) {
+export function echoes(candidate: string, history: readonly string[]) {
   const words = vocabulary(candidate);
   if (words.size < 3) return false;
   return history.some((text) => {
@@ -228,13 +211,12 @@ type Turn = Pick<
   | "freshContext"
 >;
 
-export function strategicBrief(
-  title: string,
+export function turnContext(
   run: Turn,
   messages: readonly Message[],
-  native: string | null,
+
   runs: readonly Turn[] = [],
-): string | null {
+) {
   // Restart turns point to a server notice. Only follow explicit links back to the same
   // conversation's original request. Keep the answer, native draft and dismissal on the new run.
   let origin = run;
@@ -296,22 +278,25 @@ export function strategicBrief(
   )
     return null;
   const recent = messages
-    .slice(-24)
-    .filter((item) => item.threadId === run.threadId && !item.streaming);
-  const history = recent.map((item) => item.text.slice(-4000));
-  const draft = native?.trim();
-  if (
-    draft &&
-    draft.length <= 4200 &&
-    !pressure.test(draft) &&
-    !privateText.test(draft) &&
-    !/^(?:[/`#]|NONE\b)|[\u202a-\u202e\u2066-\u2069]/i.test(draft) &&
-    draft.split(/\s+/).length >= 30 &&
-    /[.?!。？！)]$/.test(draft) &&
-    !echoes(draft, history)
-  )
-    return draft;
+    .slice(0, messages.lastIndexOf(answer) + 1)
+    .filter((item) => item.threadId === run.threadId && !item.streaming)
+    .slice(-24);
+  const boundary = runs.findLast(
+    (item) => item.threadId === run.threadId && item.ordinal <= origin.ordinal && item.freshContext,
+  );
+  const scoped = boundary
+    ? recent.filter((m) =>
+        runs.some(
+          (r) => r.threadId === run.threadId && r.ordinal >= boundary.ordinal && r.id === m.runId,
+        ),
+      )
+    : recent;
+  return { request, reply, recent: scoped };
+}
 
+export function existingMove(title: string, context: NonNullable<ReturnType<typeof turnContext>>) {
+  const { request, reply, recent } = context;
+  const history = recent.map((item) => item.text.slice(-4000));
   const open = reply
     .replace(/\*\*/g, "")
     .split(/(?<=[.!?])\s+|\n/)
@@ -340,7 +325,7 @@ export function strategicBrief(
     /\b(?:build|fix|implement|repair|make|redesign|wire|integrate)\b/i.test(request) &&
     !/\b(?:only|advice|plan|propose|don[’']t|do not|how|should|would|can we)\b|\?/i.test(request);
   const previous = recent
-    .filter((item) => item.role === "assistant" && item.runId !== run.id)
+    .filter((item) => item.role === "assistant" && item.runId !== recent.at(-1)?.runId)
     .flatMap((item) => item.text.slice(-4000).split(/(?<=[.!?])\s+|\n/))
     .filter((line) => gap.test(line));
   const problems = open.reverse();

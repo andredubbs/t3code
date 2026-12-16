@@ -1,0 +1,169 @@
+import { T, useGT } from "gt-react";
+import { PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } from "lucide-react";
+import { useState } from "react";
+import { Button } from "../ui/button";
+import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { assignmentsForDraft, type Assignment } from "./assignmentSelection";
+
+// No dispatch or network capabilities. Preview is ephemeral. Only add text to
+// the end so even a draft containing inline context chips stays intact.
+export function AssignmentPicker({
+  prompt,
+  options,
+  onReplace,
+}: {
+  readonly prompt: string;
+  readonly options: readonly Assignment[];
+  readonly onReplace: (
+    expected: string,
+    start: number,
+    end: number,
+    replacement: string,
+  ) => boolean;
+}) {
+  const gt = useGT();
+  const [preview, setPreview] = useState<{
+    prompt: string;
+    options: readonly Assignment[];
+    index: number;
+  } | null>(null);
+  const [insert, setInsert] = useState<{ original: string; extra: string } | null>(null);
+  const label = gt`Upgrade prompt`;
+  const offset = insert ? prompt.indexOf(insert.original + insert.extra) : -1;
+  if (insert && offset >= 0 && offset === prompt.lastIndexOf(insert.original + insert.extra)) {
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="me-1"
+        aria-label={gt`Undo prompt upgrade`}
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={() => {
+          if (
+            onReplace(
+              prompt,
+              offset + insert.original.length,
+              offset + insert.original.length + insert.extra.length,
+              "",
+            )
+          )
+            setInsert(null);
+        }}
+      >
+        <Undo2Icon aria-hidden="true" />
+        <span className="hidden sm:inline">
+          <T>Undo upgrade</T>
+        </span>
+      </Button>
+    );
+  }
+  const row = preview?.options[preview.index];
+  const current =
+    preview?.prompt === prompt && (prompt.length > 0 || row?.text === options[preview.index]?.text);
+  return (
+    <Popover
+      open={!!preview && current}
+      onOpenChange={(open) =>
+        setPreview(
+          open
+            ? { prompt, options: prompt ? assignmentsForDraft(prompt) : options, index: 0 }
+            : null,
+        )
+      }
+    >
+      <PopoverTrigger
+        render={
+          <Button type="button" size="sm" variant="ghost" aria-label={label} className="me-1" />
+        }
+      >
+        <PencilLineIcon aria-hidden="true" />
+        <span className="hidden sm:inline">
+          <T>Upgrade prompt</T>
+        </span>
+      </PopoverTrigger>
+      <PopoverPopup
+        align="start"
+        side="top"
+        touchBackdrop
+        className="w-[min(32rem,calc(100vw-1.5rem))]"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <PopoverTitle>
+            <T>Compare assignments</T>
+          </PopoverTitle>
+          <PopoverClose
+            render={<Button type="button" variant="ghost" size="sm" aria-label={gt`Close`} />}
+          >
+            <XIcon aria-hidden="true" />
+          </PopoverClose>
+        </div>
+        {row && preview && current ? (
+          <>
+            <div className="my-2 flex flex-wrap gap-1">
+              {preview.options.map((choice, index) => (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={index === preview.index ? "secondary" : "ghost"}
+                  aria-pressed={index === preview.index}
+                  key={choice.label}
+                  onClick={() => setPreview({ ...preview, index })}
+                >
+                  {choice.label}
+                </Button>
+              ))}
+            </div>
+            <div className="max-h-[min(42dvh,24rem)] overflow-y-auto overscroll-contain">
+              <p
+                key={row.label}
+                className="whitespace-pre-wrap break-words text-sm leading-relaxed"
+              >
+                {row.text}
+              </p>
+              <a
+                className="mt-3 flex gap-2 border-t pt-2 text-muted-foreground text-xs leading-relaxed hover:underline"
+                href={row.source}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExternalLinkIcon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+                {row.reason}
+              </a>
+            </div>
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-muted-foreground text-xs">
+                <T>Local preview. You choose when to send.</T>
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const extra = row.text.slice(prompt.length);
+                  if (
+                    !row.text.startsWith(prompt) ||
+                    !extra ||
+                    !onReplace(prompt, prompt.length, prompt.length, extra)
+                  )
+                    return;
+                  setInsert({ original: prompt, extra });
+                  setPreview(null);
+                }}
+              >
+                <T>Use assignment</T>
+              </Button>
+            </div>
+          </>
+        ) : (
+          <p className="mt-2 text-muted-foreground text-sm">
+            {prompt ? (
+              <T>This request is best kept as written.</T>
+            ) : (
+              <T>Type the outcome you want, then compare approaches here.</T>
+            )}
+          </p>
+        )}
+      </PopoverPopup>
+    </Popover>
+  );
+}

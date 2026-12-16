@@ -417,7 +417,7 @@ import {
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
-import { PromptUpgradeButton } from "./PromptUpgradeButton";
+import { AssignmentPicker } from "./AssignmentPicker";
 import { briefPreview } from "./strategicBrief";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -3301,13 +3301,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const expandMobileComposerStable = useStableCallback(expandMobileComposer);
 
   // Escape dismisses the suggestion so Tab moves focus again.
-  const { suggestion: promptSuggestion, dismiss: dismissPromptSuggestion } = usePromptSuggestion(
-    environmentId,
-    activeThread,
-    activeThreadRuns,
-    activeThreadMessages,
-    routeKind === "draft" ? draftId : null,
-  );
+  const {
+    suggestion: promptSuggestion,
+    options: assignmentOptions,
+    dismiss: dismissPromptSuggestion,
+  } = usePromptSuggestion(environmentId, activeThread, activeThreadRuns, activeThreadMessages);
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
   // Offered only where the default placeholder would show, so it never hides a pending question.
@@ -5533,15 +5531,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 !projectSelectionRequired &&
                 !showProviderUnavailable &&
                 !prompt.trimStart().startsWith("/") ? (
-                  <PromptUpgradeButton
-                    key={composerDraftTargetKey}
+                  <AssignmentPicker
+                    key={JSON.stringify([
+                      environmentId,
+                      composerDraftTargetKey,
+                      activeThread?.latestRun?.runId,
+                      freshSessionArmed,
+                    ])}
                     prompt={prompt}
-                    hasHistory={!freshSessionArmed && Boolean(activeThread?.latestRun)}
-                    onReplace={(expected, length, replacement) => {
-                      if (promptRef.current !== expected) return;
-                      applyPromptReplacementStable(0, length, replacement, {
-                        expectedText: expected.slice(0, length),
-                        expandedCursorAfterReplace: expected.length - length + replacement.length,
+                    options={
+                      freshSessionArmed || phase === "running" || isSendBusy
+                        ? []
+                        : assignmentOptions
+                    }
+                    onReplace={(expected, start, end, replacement) => {
+                      if (
+                        promptRef.current !== expected ||
+                        !composerMountedRef.current ||
+                        composerDraftTargetKeyRef.current !== composerDraftTargetKey
+                      )
+                        return false;
+                      return applyPromptReplacementStable(start, end, replacement, {
+                        expectedText: expected.slice(start, end),
+                        expandedCursorAfterReplace:
+                          expected.length - (end - start) + replacement.length,
                         focusEditorAfterReplace: true,
                       });
                     }}

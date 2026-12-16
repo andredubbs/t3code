@@ -236,13 +236,16 @@ it("offers a prompt upgrade on a new draft without sending it", async () => {
   const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
-  await vi.waitFor(() =>
-    expect(editor.element().textContent).toContain(
-      "Use prompt-upgrade privately and do the work here.",
-    ),
-  );
-  await userEvent.keyboard("orchard");
-  expect(editor.element().textContent).toContain("orchard");
+  expect(editor.element().textContent).toBe("");
+  await userEvent.click(editor);
+  await userEvent.keyboard("Make this work offline.");
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByText(/Let me finish the next edit/)).toBeVisible();
+  expect(editor.element().textContent).toBe("Make this work offline.");
+  await page.getByRole("button", { name: "Use assignment" }).click();
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("local record of changes"));
+  expect(editor.element().textContent).not.toContain("prompt-upgrade");
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   const threadRequests = fetchSpy.mock.calls
     .map(([input]) => String(input instanceof Request ? input.url : input))
     .filter((url) => url.includes(`/api/orchestration/threads/${threadId}/`));
@@ -412,6 +415,7 @@ it.each(["new", "existing"] as const)(
 
 it("keeps the original human prompt across a server restart, then dismisses the resumed hint", async () => {
   const thread = threadWithHistory("restart-brief", 2);
+  const other = threadWithHistory("unrelated-assignment", 1);
   const original = thread.runs[0]!;
   const resumed = { ...thread.runs[1]!, restartContinuationOfRunId: original.id };
   const base = {
@@ -453,7 +457,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
     },
   ];
   using _environment = installFakeEnvironment(
-    [{ ...thread, runs: [{ ...original, status: "cancelled" }, resumed], messages }],
+    [{ ...thread, runs: [{ ...original, status: "cancelled" }, resumed], messages }, other],
     { settings: { promptSuggestionsEnabled: true } },
   );
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
@@ -468,9 +472,22 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect
-    .element(page.getByText(/a stronger prompt would have saved me a correction/))
-    .toBeVisible();
+  await expect.element(page.getByText(/earliest moment a better decision/)).toBeVisible();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
+  await expect.element(page.getByText(/earliest moment a better decision/)).not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
+  await expect.element(page.getByText(/earliest moment a better decision/)).toBeVisible();
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await page.getByRole("button", { name: "Use assignment" }).click();
+  const editor = page.getByTestId("composer-editor");
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toContain("Improve the composer suggestions"),
+  );
+  expect(editor.element().textContent).not.toContain("Resume the turn");
+  await page.getByRole("button", { name: "Undo prompt upgrade" }).click();
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await userEvent.click(page.getByTestId("composer-editor"));
   await userEvent.keyboard("{Escape}");
   await expect
@@ -501,22 +518,24 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
   await expect.element(upgrade).toBeVisible();
   await upgrade.click();
-  await vi.waitFor(() =>
-    expect(editor.element().textContent).toContain("original goal and latest corrections"),
-  );
-  expect(editor.element().textContent).toContain("Continue only unfinished authorized work");
-  expect(editor.element().textContent).toContain("Respect stops and pending decisions");
-  await undo.click();
-  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await expect.element(page.getByText(/Type the outcome/)).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(editor.element().textContent).toBe("");
   await userEvent.click(editor);
   await userEvent.keyboard("Detect when an old skill stops working.");
   await upgrade.click();
-  await vi.waitFor(() => expect(editor.element().textContent).toContain("Use prompt-upgrade"));
+  await expect.element(page.getByText(/Trace one lost behavior/)).toBeVisible();
+  await page.getByRole("button", { name: "Remove a step" }).click();
+  await expect.element(page.getByText(/compensate for a limitation/)).toBeVisible();
+  await page.getByRole("button", { name: "Recover a lost behavior" }).click();
+  await page.getByRole("button", { name: "Use assignment" }).click();
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("Trace one lost behavior"));
   expect(editor.element().textContent).toContain("Detect when an old skill stops working.");
-  expect(editor.element().textContent).toContain("carry out my request in this thread now");
-  expect(editor.element().textContent).toContain("if I specifically ask for one");
-  expect(editor.element().textContent).not.toContain("Return only the prompt");
+  expect(editor.element().textContent).not.toContain("prompt-upgrade");
+  await expect.element(undo).toBeVisible();
+  await vi.waitFor(() => expect(editor.element().contains(document.activeElement)).toBe(true));
   await userEvent.keyboard(" Keep it private.");
+  expect(editor.element().textContent?.endsWith(" Keep it private.")).toBe(true);
   await undo.click();
   await vi.waitFor(() =>
     expect(editor.element().textContent).toBe(
@@ -1050,10 +1069,11 @@ it.each([true, false])(
         text: "Tail latency remains unverified.",
       },
     ];
-    const preview = native
-      ? "Check the touch composer tests with the keyboard hidden and with the keyboard shown. …"
-      : "For “Thread thread-touch-local”, let me act on the first trustworthy match while the rest of the search is still running. …";
-    const detail = native ? "after reopening the same thread" : "stale match";
+    const preview =
+      "For “Thread " +
+      thread.id +
+      "”, let me act on the first trustworthy match while the rest of the search is still running. …";
+    const detail = "stale match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
@@ -1061,7 +1081,7 @@ it.each([true, false])(
       native
         ? Stream.make({
             runId,
-            text: "Check the touch composer tests with the keyboard hidden and with the keyboard shown. Compare the proposed fix with eliminating the extra tap. Verify that the original draft survives a resize, then test a second time after reopening the same thread.",
+            text: "Use prompt-upgrade to write one ready-to-send assignment. Return only the prompt. Compare the proposed fix with eliminating the extra tap. Verify that the original draft survives a resize, then test a second time after reopening the same thread.",
           }).pipe(Stream.concat(Stream.never))
         : Stream.make(null).pipe(Stream.concat(Stream.never)),
     );
@@ -1099,11 +1119,7 @@ it.each([true, false])(
 
     // At iPad width with no fine pointer, the expanded composer shows and accepts the suggestion.
     await page.viewport(820, 1180);
-    await expect
-      .element(
-        page.getByText(native ? /Check the touch composer tests/ : /first trustworthy match/),
-      )
-      .toBeVisible();
+    await expect.element(page.getByText(/first trustworthy match/)).toBeVisible();
     await page.getByRole("button", { name: "Use suggested prompt" }).click();
     await vi.waitFor(() => expect(editor.element().textContent).toContain(detail));
   },
