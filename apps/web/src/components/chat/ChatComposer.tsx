@@ -3305,6 +3305,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThread,
     activeThreadRuns,
     activeThreadMessages,
+    routeKind === "draft" ? draftId : null,
   );
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
@@ -5405,7 +5406,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             ? gt`Choose a project above to start a thread`
                             : showProviderUnavailable
                               ? gt`Enable a provider in Settings to send a message`
-                              : (offeredPromptSuggestion ? briefPreview(offeredPromptSuggestion) : m(DEFAULT_COMPOSER_PLACEHOLDER))
+                              : offeredPromptSuggestion
+                                ? briefPreview(offeredPromptSuggestion)
+                                : m(DEFAULT_COMPOSER_PLACEHOLDER)
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (

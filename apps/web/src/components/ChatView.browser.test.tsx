@@ -169,51 +169,83 @@ it("a new draft does not load its reserved thread before the server lists it", a
   expect(threadRequests).toEqual([]);
 });
 
-it("a first New worktree send reaches launch while Git status is pending", async () => {
-  using _environment = installFakeEnvironment([]);
-  using _refs = answerRpc(WS_METHODS.vcsListRefs, () =>
-    Effect.succeed({
-      refs: [],
-      isRepo: true,
-      hasPrimaryRemote: false,
-      nextCursor: null,
-      totalCount: 0,
-    }),
-  );
-  using _layoutCommands = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
-    Effect.succeed({ commands: [] }),
-  );
-  using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
-    ORCHESTRATION_V2_WS_METHODS.launchThread,
-    Effect.fail(new LaunchRefused()),
-  );
-  const draftId = DraftId.make("draft-git-status-pending");
+it.each([false, true])(
+  "a first New worktree send reaches launch while Git status is pending (suggestions %s)",
+  async (promptSuggestionsEnabled) => {
+    using _environment = installFakeEnvironment([], { settings: { promptSuggestionsEnabled } });
+    using _refs = answerRpc(WS_METHODS.vcsListRefs, () =>
+      Effect.succeed({
+        refs: [],
+        isRepo: true,
+        hasPrimaryRemote: false,
+        nextCursor: null,
+        totalCount: 0,
+      }),
+    );
+    using _layoutCommands = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
+      Effect.succeed({ commands: [] }),
+    );
+    using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
+      ORCHESTRATION_V2_WS_METHODS.launchThread,
+      Effect.fail(new LaunchRefused()),
+    );
+    const draftId = DraftId.make(`draft-git-status-pending-${promptSuggestionsEnabled}`);
+    useComposerDraftStore
+      .getState()
+      .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+        threadId: ThreadId.make(`thread-git-status-pending-${promptSuggestionsEnabled}`),
+        envMode: "worktree",
+        workspaceExplicit: true,
+      });
+    await using _app = await openApp(`/draft/${draftId}`);
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+    await userEvent.click(editor);
+    await insertText("Start without waiting for status");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
+    expect(launch.calls[0]?.workspaceStrategy).toEqual({ type: "worktree" });
+    const projectCheck = page.getByText("Check project and base branch", { exact: true }).first();
+    await expect.element(projectCheck).toBeVisible();
+    const setup = page.getByRole("region", { name: "Worktree setup" });
+    await expect.element(setup.getByText("Check out files")).toBeVisible();
+    await expect.element(setup.getByText("Start agent")).toBeVisible();
+    await userEvent.click(setup.getByRole("button", { name: "Details" }));
+    await expect.element(setup.getByText("Project", { exact: true })).toBeVisible();
+    launch.release();
+    await expect.element(projectCheck).not.toBeInTheDocument();
+    await expect.element(editor).toHaveTextContent("Start without waiting for status");
+  },
+);
+
+it("offers a prompt upgrade on a new draft without sending it", async () => {
+  using _environment = installFakeEnvironment([], { settings: { promptSuggestionsEnabled: true } });
+  using fetchSpy = vi.spyOn(globalThis, "fetch");
+  const draftId = DraftId.make("draft-upgrade");
+  const threadId = ThreadId.make("thread-upgrade");
   useComposerDraftStore
     .getState()
-    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
-      threadId: ThreadId.make("thread-git-status-pending"),
-      envMode: "worktree",
-      workspaceExplicit: true,
-    });
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, { threadId });
+
   await using _app = await openApp(`/draft/${draftId}`);
-  const editor = page.getByTestId("composer-editor");
-  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  // The shell snapshot has arrived once the sidebar lists the project, so the connection is up.
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+
+  const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
-  await insertText("Start without waiting for status");
-  await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
-  expect(launch.calls[0]?.workspaceStrategy).toEqual({ type: "worktree" });
-  const projectCheck = page.getByText("Check project and base branch", { exact: true }).first();
-  await expect.element(projectCheck).toBeVisible();
-  const setup = page.getByRole("region", { name: "Worktree setup" });
-  await expect.element(setup.getByText("Check out files")).toBeVisible();
-  await expect.element(setup.getByText("Start agent")).toBeVisible();
-  await userEvent.click(setup.getByRole("button", { name: "Details" }));
-  await expect.element(setup.getByText("Project", { exact: true })).toBeVisible();
-  launch.release();
-  await expect.element(projectCheck).not.toBeInTheDocument();
-  await expect.element(editor).toHaveTextContent("Start without waiting for status");
+  await userEvent.keyboard("{Tab}");
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toMatch(/my prompt|rough idea|into a prompt/),
+  );
+  await userEvent.keyboard("orchard");
+  expect(editor.element().textContent).toContain("orchard");
+  const threadRequests = fetchSpy.mock.calls
+    .map(([input]) => String(input instanceof Request ? input.url : input))
+    .filter((url) => url.includes(`/api/orchestration/threads/${threadId}/`));
+  // A 404 here marks the thread deleted, and the view never loads it once the send creates it.
+  expect(threadRequests).toEqual([]);
 });
 
 it.each(["image only", "text with an image"] as const)(
@@ -902,8 +934,8 @@ it.each([true, false])(
     ];
     const preview = native
       ? "Check the touch composer tests with the keyboard hidden and with the keyboard shown. …"
-      : "Start with the unresolved point you raised. “Tail latency remains unverified.” …";
-    const detail = native ? "after reopening the same thread" : "ten times the concurrency";
+      : "For “Thread thread-touch-local”, let me act on the first trustworthy match while the rest of the search is still running. …";
+    const detail = native ? "after reopening the same thread" : "stale match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
@@ -951,9 +983,7 @@ it.each([true, false])(
     await page.viewport(820, 1180);
     await expect
       .element(
-        page.getByText(
-          native ? /Check the touch composer tests/ : /Start with the unresolved point you raised/,
-        ),
+        page.getByText(native ? /Check the touch composer tests/ : /first trustworthy match/),
       )
       .toBeVisible();
     await page.getByRole("button", { name: "Use suggested prompt" }).click();

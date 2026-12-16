@@ -1,8 +1,7 @@
-import { useMessages } from "gt-react";
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { strategicBrief } from "./strategicBrief";
+import { strategicBrief, starterBrief } from "./strategicBrief";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
@@ -42,9 +41,9 @@ export function usePromptSuggestion(
   thread: Thread | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
   messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
+  draftId?: string | null,
 ): { readonly suggestion: string | null; readonly dismiss: () => void } {
   // Older servers decode the missing setting as false, so true also proves the method exists.
-  const m = useMessages();
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
   const { data } = useEnvironmentQuery(
     // A local draft has no run, and so no suggestion, until its first send.
@@ -58,7 +57,12 @@ export function usePromptSuggestion(
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
   const candidate = enabled ? announcedRun(thread?.latestRun ?? null, runs) : null;
   const runId = offeredPromptSuggestion(candidate, thread?.latestRun, runs)?.runId ?? null;
-  const key = runId ? dismissKey(environmentId, runId) : null;
+  const starter = enabled && draftId && !thread?.latestRun && !messages?.length ? draftId : null;
+  const key = runId
+    ? dismissKey(environmentId, runId)
+    : starter
+      ? environmentId + "\u0000draft:" + starter
+      : null;
   const run =
     key && !dismissed.has(key)
       ? runs.findLast(
@@ -69,9 +73,11 @@ export function usePromptSuggestion(
         )
       : undefined;
   const suggestion =
-    run && thread && messages
-      ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null, m)
-      : null;
+    starter && key && !dismissed.has(key)
+      ? starterBrief(starter)
+      : run && thread && messages
+        ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null)
+        : null;
   return {
     suggestion,
     dismiss: () => {
