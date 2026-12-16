@@ -2,7 +2,7 @@ import { followFrontend } from "./frontend.mjs";
 import { withinScope } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeHTTP from "node:http";
+import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { generate } from "./generate.mjs";
@@ -15,7 +15,7 @@ const { key, port } = JSON.parse(
 const mac = (data) => NodeCrypto.createHmac("sha256", key).update(data).digest("hex");
 const host = "127.0.0.1";
 let busy = false;
-const server = NodeHTTP.createServer(async (req, res) => {
+const server = NodeHttp.createServer(async (req, res) => {
   const end = (status, text = "") => {
     res.writeHead(status);
     res.end(text);
