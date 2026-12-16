@@ -103,7 +103,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { assignedProject } from "../portfolioPicker";
+import { filingSearch } from "../portfolioPicker";
 import { isElectron } from "../env";
 import { groupIconColor } from "../projectIconColors";
 import {
@@ -1570,11 +1570,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : searchableThreads;
   const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
     const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-    return (
-      [assignedProject(thread.source?.tags), project && !project.isScratch ? project.title : null]
-        .filter(Boolean)
-        .join(" ") || null
-    );
+    return filingSearch(thread, project);
   };
   const searchEnvironmentLabelOf =
     environmentLabelById.size > 1

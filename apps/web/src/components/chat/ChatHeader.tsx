@@ -33,6 +33,11 @@ import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { useProjects } from "../../state/entities";
 import { useProjectIconFallbacks } from "../../state/projects";
+import { isElectron } from "../../env";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { openThreadWorkspaceDialog } from "../../state/threadWorkspace";
+import { filingLabel } from "../../portfolioPicker";
+import { useQuietThreadShell, useProjects } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { canShareWithGuestAtom } from "./guestShareAvailability";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -116,6 +121,16 @@ export const ChatHeader = memo(function ChatHeader({
     activeThreadEnvironmentId,
     AuthOrchestrationOperateScope,
   );
+  const shell = useQuietThreadShell(isServerThread ? activeThreadRef : null);
+  const local = usePrimaryEnvironmentId();
+  const canFile =
+    isElectron &&
+    canOperateThread &&
+    shell &&
+    local === activeThreadEnvironmentId &&
+    shell.lineage.relationshipToParent !== "subagent";
+  const label = shell ? filingLabel(shell, activeProject?.isScratch) : undefined;
+  const assignHere = canFile && (activeProject?.isScratch || label);
   const canShareWithGuest = useAtomValue(canShareWithGuestAtom(activeThreadEnvironmentId));
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
@@ -288,7 +303,7 @@ export const ChatHeader = memo(function ChatHeader({
       />
       <MiddleTruncate
         data-slot="workspace-breadcrumb-text"
-        value={activeProjectName ?? ""}
+        value={assignHere ? (label ?? gt`Assign project`) : (activeProjectName ?? "")}
         showTitle={false}
         variant="cap-aligned"
       />
@@ -324,18 +339,30 @@ export const ChatHeader = memo(function ChatHeader({
                   render={
                     <button
                       type="button"
-                      aria-label={gt`New thread in ${{ project: activeProjectName }}`}
-                      onClick={onNewThreadInProject}
+                      aria-label={
+                        assignHere
+                          ? gt`Assign project…`
+                          : gt`New thread in ${{ project: activeProjectName }}`
+                      }
+                      onClick={
+                        assignHere
+                          ? () => openThreadWorkspaceDialog(activeThreadRef, "assign")
+                          : onNewThreadInProject
+                      }
                       className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       data-abandons-rename
                     />
                   }
                   label={
-                    <>
+                    assignHere ? (
+                      <T>
+                        Assign project. Working folder stays in <Var>{activeProjectName}</Var>.
+                      </T>
+                    ) : (
                       <T>
                         New thread in <Var>{activeProjectName}</Var>
                       </T>
-                    </>
+                    )
                   }
                 >
                   {projectLabel}

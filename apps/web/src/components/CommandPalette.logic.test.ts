@@ -1,5 +1,7 @@
 import { rememberDraftProject, takeDraftProject } from "../draftProject";
 import {
+  filingLabel,
+  filingSearch,
   projectSuggestions,
   projectTag,
   assignmentChanges,
@@ -525,6 +527,18 @@ describe("New thread portfolio", () => {
     ).toEqual(["project:trips"]);
     expect(searchPortfolio(taskIndex, "fertilizer gear")).toEqual([]);
     expect(searchPortfolio(taskIndex, "camping gearb")[0]?.row.id).toBe("project:field-notes");
+  });
+
+  it("uses a single linked repo as a scratch hint, indexes multiple repos and gives explicit filing priority", () => {
+    const a = { host: "github.com", repository: "andredubbs/example" };
+    const b = { host: "github.com", repository: "andredubbs/second" };
+    const scratch = { pullRequests: [a, a] };
+    expect(filingLabel(scratch, true)).toBe("↗ example");
+    expect(filingLabel(scratch, false)).toBeUndefined();
+    expect(filingLabel({ pullRequests: [a, b] }, true)).toBeUndefined();
+    expect(filingLabel({ pullRequests: [{ ...a, host: "unrelated" }] }, true)).toBeUndefined();
+    expect(filingSearch({ pullRequests: [a, b] })).toBe("example second");
+    expect(filingLabel({ ...scratch, source: { tags: [projectTag(row)] } }, true)).toBe("Orchard");
   });
 
   it("keeps project filing reversible without altering other tags or treating old sources as packages", () => {

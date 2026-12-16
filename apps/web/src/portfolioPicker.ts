@@ -179,10 +179,15 @@ export function projectTag(row: Pick<ProjectRecord, "id" | "title" | "kind">) {
   const key = hash.toString(16).padStart(16, "0").slice(-12);
   const title =
     (row.kind === "Package" ? "Estate / " : "") + row.title.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
-  return ("estate-project:" + key + ":" + title)
-    .slice(0, 64)
-    .replace(/[\uD800-\uDBFF]$/, "")
-    .trimEnd();
+  const label = title.length <= 36 ? title : title.split(/[:(]/, 1)[0]?.trim() || title;
+  const display =
+    label.length <= 36
+      ? label
+      : label
+          .slice(0, 35)
+          .replace(/[\uD800-\uDBFF]$/, "")
+          .trimEnd() + "…";
+  return "estate-project:" + key + ":" + display;
 }
 
 export function assignmentTags(tags: readonly string[] | undefined) {
@@ -228,4 +233,51 @@ export function projectSuggestions(
     .flatMap((id) => byId.get(id) ?? [])
     .filter((e) => !["done", "archived", "canceled"].includes(e.row.status))
     .slice(0, 5);
+}
+
+interface FilingThread {
+  readonly source?: { readonly tags?: readonly string[] | undefined } | undefined;
+  readonly pullRequests?:
+    | readonly { readonly host: string; readonly repository: string }[]
+    | undefined;
+}
+
+// A linked repository is a search hint. It never dispatches a command or grants folder access.
+export function linkedRepositories(thread: FilingThread) {
+  return [
+    ...new Set(
+      (thread.pullRequests ?? []).flatMap((link) => {
+        const name = link.host === "github.com" && /^andredubbs\/([\w.-]+)$/i.exec(link.repository);
+        return name ? [name[1]!] : [];
+      }),
+    ),
+  ];
+}
+
+export function filingLabel(thread: FilingThread, scratch: boolean | undefined) {
+  const assignment = assignedProject(thread.source?.tags);
+  if (assignment || !scratch) return assignment;
+  const repos = linkedRepositories(thread);
+  if (!repos.length) return undefined;
+  return repos.length === 1 &&
+    thread.pullRequests?.every(
+      (link) => link.host === "github.com" && link.repository === "andredubbs/" + repos[0],
+    )
+    ? "↗ " + repos[0]
+    : undefined;
+}
+
+export function filingSearch(
+  thread: FilingThread,
+  project?: { readonly title: string; readonly isScratch?: boolean | undefined },
+) {
+  return (
+    [
+      assignedProject(thread.source?.tags),
+      project?.isScratch ? null : project?.title,
+      ...linkedRepositories(thread),
+    ]
+      .filter(Boolean)
+      .join(" ") || null
+  );
 }

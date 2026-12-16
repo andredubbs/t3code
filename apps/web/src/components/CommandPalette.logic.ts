@@ -1,4 +1,4 @@
-import { assignedProject } from "../portfolioPicker";
+import { filingLabel, filingSearch } from "../portfolioPicker";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -508,10 +508,9 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
 
   return visibleThreads.map((thread) => {
     const project = input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-    const assignment = assignedProject(thread.source?.tags);
+    const assignment = filingLabel(thread, project?.isScratch);
     const projectTitle = assignment ?? project?.title;
-    const searchableProjectTitle =
-      [assignment, project?.isScratch ? null : project?.title].filter(Boolean).join(" ") || null;
+    const searchableProjectTitle = filingSearch(thread, project);
     const descriptionParts: string[] = [];
 
     if (projectTitle) {
