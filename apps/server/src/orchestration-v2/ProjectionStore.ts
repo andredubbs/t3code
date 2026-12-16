@@ -12943,7 +12943,122 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     });
 
-    const getTimelinePage: ProjectionStoreV2Shape["getTimelinePage"] = (threadId, options) =>
+    const readNewestLocalMessages = Effect.fn("ProjectionStore.readNewestLocalMessages")(
+      function* (threadId: ThreadId, limit: number) {
+        // Count all items, including those whose run has yet to be projected. Canonical positions
+        // subtract the number of rows in each disjoint suffix interval from that total.
+        const rows = yield* sql<
+          | {
+              kind: 0;
+              payload_json: string;
+              turn_item_id: null;
+              item_count: number;
+              has_earlier: 0 | 1;
+            }
+          | {
+              kind: 1;
+              payload_json: string;
+              turn_item_id: string;
+              item_count: number;
+              has_earlier: null;
+            }
+        >`
+          WITH eligible AS MATERIALIZED (
+            SELECT payload_json
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${threadId}
+              AND CASE WHEN json_valid(payload_json)
+                THEN json_extract(payload_json, '$.forkedFrom') IS NULL ELSE 0 END
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId} AND status IN ('queued', 'cancelled', 'rolled_back')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_run_attempts
+                WHERE thread_id = ${threadId} AND status = 'superseded'
+              )
+          ),
+          newest AS MATERIALIZED (
+            SELECT ordinal, turn_item_id
+            FROM orchestration_v2_projection_turn_items
+              INDEXED BY orchestration_v2_projection_turn_items_conversation_idx
+            WHERE thread_id = ${threadId}
+              AND type NOT IN ${CONVERSATION_INDEX_EXCLUDED_TYPES}
+              AND type IN ('user_message', 'assistant_message', 'proposed_plan')
+            ORDER BY ordinal DESC, turn_item_id DESC
+            LIMIT CASE WHEN EXISTS (SELECT 1 FROM eligible) AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_turn_items
+                INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+              WHERE thread_id = ${threadId}
+                AND type IN ('user_message', 'assistant_message', 'proposed_plan')
+            ) THEN ${limit + 1} ELSE 0 END
+          ),
+          page AS (
+            SELECT ordinal, turn_item_id,
+              LAG(ordinal) OVER recent AS newer_ordinal,
+              LAG(turn_item_id) OVER recent AS newer_id
+            FROM newest
+            WINDOW recent AS (ORDER BY ordinal DESC, turn_item_id DESC)
+            ORDER BY ordinal DESC, turn_item_id DESC
+            LIMIT ${limit}
+          )
+          SELECT 0 AS kind, eligible.payload_json, NULL AS turn_item_id, NULL AS ordinal,
+            (SELECT COALESCE(SUM(item_count), 0)
+              FROM orchestration_v2_projection_turn_item_counts
+              WHERE thread_id = ${threadId}) AS item_count,
+            (SELECT COUNT(*) FROM newest) > ${limit} AS has_earlier
+          FROM eligible
+          UNION ALL
+          SELECT 1, item.payload_json, page.turn_item_id, page.ordinal,
+            CASE WHEN page.newer_id IS NULL THEN (
+              SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                INDEXED BY orchestration_v2_projection_turn_items_thread_ordinal_idx
+              WHERE thread_id = ${threadId}
+                AND (ordinal, turn_item_id) > (page.ordinal, page.turn_item_id)
+            ) ELSE (
+              SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                INDEXED BY orchestration_v2_projection_turn_items_thread_ordinal_idx
+              WHERE thread_id = ${threadId}
+                AND (ordinal, turn_item_id) > (page.ordinal, page.turn_item_id)
+                AND (ordinal, turn_item_id) <= (page.newer_ordinal, page.newer_id)
+            ) END,
+            NULL
+          FROM page CROSS JOIN orchestration_v2_projection_turn_items AS item
+            ON item.turn_item_id = page.turn_item_id
+          ORDER BY kind, ordinal DESC, turn_item_id DESC
+        `;
+        const header = rows[0];
+        if (header?.kind !== 0) return null;
+        const thread = yield* decodeThreadPayload(header.payload_json);
+        if (inheritedRunFork(thread) !== null) return null;
+
+        let position = header.item_count - 1;
+        const items: Array<OrchestrationV2ProjectedTurnItem> = [];
+        for (const row of rows.slice(1)) {
+          if (row.kind !== 1) continue;
+          position -= row.item_count;
+          items.push({
+            position,
+            sourceThreadId: threadId,
+            sourceItemId: TurnItemId.make(row.turn_item_id),
+            visibility: "local",
+            item: yield* decodeTurnItemPayload(row.payload_json),
+          });
+        }
+        return {
+          items: items.reverse(),
+          totalItems: header.item_count,
+          hasMore: false,
+          hasEarlier: header.has_earlier === 1,
+        } satisfies ProjectionTimelinePage;
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
+    const readGeneralTimelinePage: ProjectionStoreV2Shape["getTimelinePage"] = (
+      threadId,
+      options,
+    ) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
@@ -13073,6 +13188,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               : new ProjectionStoreReadError({ threadId, cause }),
           ),
         );
+
+    const getTimelinePage: ProjectionStoreV2Shape["getTimelinePage"] = Effect.fn(
+      "ProjectionStore.getTimelinePage",
+    )(function* (threadId: ThreadId, options: ProjectionTimelinePageOptions) {
+      if (
+        options.view === "messages" &&
+        options.beforePosition === Number.POSITIVE_INFINITY &&
+        options.afterPosition === undefined &&
+        options.itemId === undefined &&
+        options.attachmentId === undefined &&
+        options.limit > 0 &&
+        Number.isSafeInteger(options.limit)
+      ) {
+        const page = yield* readNewestLocalMessages(threadId, options.limit);
+        if (page !== null) return page;
+      }
+      return yield* readGeneralTimelinePage(threadId, options);
+    });
 
     // A window from inside one long turn starts after its prompt. Rows before the window are
     // read from older pages; the prompt joins the window on its own, so the open shows it.

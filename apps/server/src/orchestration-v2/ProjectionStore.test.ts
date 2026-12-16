@@ -5086,6 +5086,144 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("reads the newest message page in one statement with canonical positions", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const threadId = ThreadId.make("thread:newest-messages");
+      yield* store.apply({
+        id: EventId.make("event:newest-messages:thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:newest-messages"),
+          title: "Newest messages",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      const newest = (limit: number) =>
+        store.getTimelinePage(threadId, {
+          view: "messages",
+          limit,
+          beforePosition: Number.POSITIVE_INFINITY,
+        });
+      assert.deepEqual(yield* newest(2), {
+        items: [],
+        totalItems: 0,
+        hasMore: false,
+        hasEarlier: false,
+      });
+      yield* sql`
+        WITH RECURSIVE work(ordinal) AS (
+          SELECT 2 UNION ALL SELECT ordinal + 1 FROM work WHERE ordinal < 4001
+        ),
+        items(id, ordinal, type, run_id) AS (
+          SELECT 'tool:' || ordinal, ordinal, 'command_execution', 'run:missing' FROM work
+          UNION ALL SELECT 'first', 1, 'assistant_message', NULL
+          UNION ALL SELECT 'a', 5000, 'assistant_message', 'run:missing'
+          UNION ALL SELECT 'b', 5000, 'command_execution', NULL
+          UNION ALL SELECT 'c', 5000, 'assistant_message', NULL
+          UNION ALL SELECT 'tail', 6000, 'command_execution', NULL
+        )
+        INSERT INTO orchestration_v2_projection_turn_items (
+          turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
+        )
+        SELECT id, ${threadId}, run_id, ordinal, type, 'completed', ${nowIso}, json_object(
+          'id', id, 'threadId', ${threadId}, 'runId', run_id, 'nodeId', NULL,
+          'providerThreadId', NULL, 'providerTurnId', NULL, 'nativeItemRef', NULL,
+          'parentItemId', NULL, 'ordinal', ordinal, 'type', type, 'status', 'completed',
+          'title', NULL, 'startedAt', ${nowIso}, 'completedAt', ${nowIso}, 'updatedAt', ${nowIso},
+          'messageId', 'message:' || id, 'text', id, 'streaming', json('false'),
+          'input', 'echo', 'output', '', 'exitCode', 0
+        ) FROM items
+      `;
+      const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const page = yield* newest(2).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.lengthOf(statements, 1);
+      assert.deepEqual(
+        page.items.map((row) => [row.sourceItemId, row.position]),
+        [
+          ["a", 4001],
+          ["c", 4003],
+        ],
+      );
+      assert.strictEqual(page.totalItems, 4005);
+      assert.isTrue(page.hasEarlier);
+      assert.isFalse(page.hasMore);
+
+      // Passing an explicit lower bound exercises the established read for the same range.
+      assert.deepEqual(
+        yield* store.getTimelinePage(threadId, {
+          view: "messages",
+          limit: 2,
+          beforePosition: Number.POSITIVE_INFINITY,
+          afterPosition: -1,
+        }),
+        page,
+      );
+      const all = yield* newest(3);
+      assert.deepEqual(
+        all.items.map((row) => row.position),
+        [0, 4001, 4003],
+      );
+      assert.isFalse(all.hasEarlier);
+
+      const copyPath = "file:/newest-message-steps?vfs=memdb";
+      using copy = new NodeSqlite.DatabaseSync(copyPath);
+      yield* sql`VACUUM INTO ${copyPath}`;
+      const [query, params] = statements[0]!;
+      const plan = copy
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
+        .map((row) => String(row.detail));
+      assert.isTrue(
+        plan.some((row) => row.includes("turn_items_conversation_idx")),
+        plan.join("\n"),
+      );
+      assert.lengthOf(
+        plan.filter((row) => row.includes("COVERING INDEX") && row.includes("thread_ordinal_idx")),
+        2,
+        plan.join("\n"),
+      );
+      const steps = () => {
+        const statement = copy.prepare(query);
+        statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
+        return statement.stat("vmStep");
+      };
+      const longHistory = steps();
+      copy.exec(
+        "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 2 AND 3999",
+      );
+      assert.isAtMost(longHistory, steps() * 1.1);
+    }),
+  );
+
   it.effect("reads a fixed SQL turn-item window for long histories and repeated clients", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;

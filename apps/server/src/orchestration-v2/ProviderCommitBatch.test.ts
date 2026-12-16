@@ -423,13 +423,15 @@ it.effect.each([false, true])(
     }),
 );
 
-it.effect.each(["none", "writer", "snapshots", "command"] as const)(
-  "runs another stream's control during a busy commit; splits slow backlogs only for a write waiting on the writer (%s)",
+it.effect.each(["none", "writer", "snapshots", "command", "pressure", "cold"] as const)(
+  "yields between snapshots for commands, waiting writers and transaction time limits (%s)",
   (waitingOn) =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       let first = true;
+      const pressure = makeProviderPressure(() => 0);
+      if (waitingOn === "pressure") pressure.observe(1500, 10);
       const recorder = yield* recordBatches(
         Effect.gen(function* () {
           if (!first) return;
@@ -437,6 +439,8 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
           yield* Deferred.succeed(started, undefined);
           yield* Deferred.await(release);
         }),
+        undefined,
+        pressure,
       );
       const leading = yield* recorder
         .consume(Stream.make(event(-1)), recorder.process, Effect.succeed(false))
@@ -447,6 +451,7 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
 
       const pulled = yield* Deferred.make<void>();
       const backlog = [event(0), event(1), event(2)];
+      const stepMs = { none: 100, writer: 100, snapshots: 100, command: 1, pressure: 40, cold: 250 };
       const slow = yield* recorder
         .consume(
           Stream.fromArray(backlog).pipe(
@@ -454,14 +459,7 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
               raw === backlog.at(-1) ? Deferred.succeed(pulled, undefined) : Effect.void,
             ),
           ),
-          (raw) =>
-            recorder
-              .process(raw)
-              .pipe(
-                Effect.andThen(
-                  TestClock.adjust(waitingOn === "command" ? "1 millis" : "100 millis"),
-                ),
-              ),
+          (raw) => recorder.process(raw).pipe(Effect.andThen(TestClock.adjust(stepMs[waitingOn]))),
           Effect.succeed(false),
         )
         .pipe(Effect.forkScoped({ startImmediately: true }));
@@ -486,7 +484,7 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
       assert.deepEqual(
         yield* Queue.takeAll(recorder.output),
         // A write still waiting on its own thread's snapshots gains nothing from a shorter batch.
-        waitingOn !== "writer" && waitingOn !== "command"
+        waitingOn === "none" || waitingOn === "snapshots"
           ? [[event(-1)], backlog]
           : [[event(-1)], ...backlog.map((raw) => [raw])],
       );

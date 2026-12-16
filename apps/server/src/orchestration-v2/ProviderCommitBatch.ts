@@ -19,6 +19,10 @@ const MAX_EVENTS = 64;
 const MAX_BYTES = 1024 * 1024;
 // While another write waits, a shared transaction stops taking jobs after this long.
 const MAX_HOLD_NANOS = 100_000_000n;
+// Other writers (including direct SQLite users) do not all register a barrier.
+// Limit the first bad batch too, before there is a previous flush to signal pressure.
+const PRESSURE_SLICE_NANOS = 40_000_000n;
+const COLD_SLICE_NANOS = 250_000_000n;
 // A stream waiting this long ranks like a main thread, so subagents cannot starve.
 const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
@@ -325,15 +329,23 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       Effect.gen(function* () {
         const outcomes = new Map<Job, Exit.Exit<void, CommitBatchError>>();
         let taken = 0;
+        let sliced = false;
         const work = Effect.gen(function* () {
           // A retried transaction runs this again from the first unit.
           outcomes.clear();
           taken = 0;
+          sliced = false;
+          const slice = pressure.busy() ? PRESSURE_SLICE_NANOS : COLD_SLICE_NANOS;
           const startedAt = yield* Clock.monotonicTimeNanos;
           for (const { job, superseded } of units) {
-            // A waiting command needs only its own thread's earlier snapshots.
-            if (taken > 0 && waitingWrites.size > 0) {
+            // Always finish at least one unit. The worker requeues any suffix in stream order.
+            if (taken > 0) {
               const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt;
+              if (elapsed >= slice) {
+                sliced = true;
+                return;
+              }
+              // A waiting command needs only its own thread's earlier snapshots.
               for (const [jobs, priority] of waitingWrites) {
                 if (priority !== "command" && elapsed < MAX_HOLD_NANOS) continue;
                 if (
@@ -373,6 +385,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         pressure.observe(waitMs, streams.size);
         yield* Effect.annotateCurrentSpan({
           "orchestration_v2.pressure": pressure.busy(),
+          "orchestration_v2.time_sliced": sliced,
           "orchestration_v2.work_item_count": committed.length,
           "orchestration_v2.coalesced_work_item_count": jobs.length - committed.length,
           "orchestration_v2.deferred_work_item_count": units.length - committed.length,
@@ -409,7 +422,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         }
         // Ordering jobs inside one transaction still makes a visible answer wait for the
         // last background job to commit. Release the urgent prefix first when congested.
-        // Drain the remainder before looking at new arrivals so no stream can starve.
+        // A partial commit returns unfinished work to the scheduler for command priority.
         const urgent = (unit: Unit) => {
           const stream = unit.job.stream;
           return (
