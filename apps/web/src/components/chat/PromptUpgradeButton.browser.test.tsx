@@ -1,6 +1,8 @@
+import { MessageId, type OrchestrationV2ConversationMessage } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
+import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { requestUpgrade } from "./upgradeClient";
 
@@ -110,23 +112,70 @@ it("ignores a late retry rewrite if the draft changed during the retry", async (
   expect(replace).not.toHaveBeenCalled();
 });
 
-it("offers a direction inline when neither result is safe and dismisses it on edit", async () => {
+it("keeps the draft without asking for a direction when neither edit is safe", async () => {
   vi.clearAllMocks();
   const replace = vi.fn(() => true);
   vi.mocked(requestUpgrade)
     .mockResolvedValueOnce("NO_CHANGE")
     .mockResolvedValueOnce("I authorize deploying this.");
-  const button = (prompt: string) => (
-    <PromptUpgradeButton prompt={prompt} messages={undefined} onReplace={replace}>
+  await using _screen = await render(
+    <PromptUpgradeButton prompt={sortingDraft} messages={undefined} onReplace={replace}>
       <span>Compare</span>
-    </PromptUpgradeButton>
+    </PromptUpgradeButton>,
   );
-  await using screen = await render(button(sortingDraft));
-  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
-  await expect.element(page.getByRole("button", { name: "Clarify the outcome" })).toBeVisible();
-  expect(replace).not.toHaveBeenCalled();
-  await screen.rerender(button("A new draft"));
+  const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
+  await upgrade.click();
+  await expect.poll(() => vi.mocked(requestUpgrade).mock.calls.length).toBe(2);
+  await expect.element(upgrade).toBeVisible();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   await expect
     .element(page.getByRole("button", { name: "Clarify the outcome" }))
     .not.toBeInTheDocument();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("recovers a short implementation follow-up in place using the latest proposal", async () => {
+  vi.clearAllMocks();
+  const { thread, updatedAt } = makeThreadProjectionFixture();
+  const message = (
+    role: "user" | "assistant",
+    text: string,
+  ): OrchestrationV2ConversationMessage => ({
+    id: MessageId.make(text),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    role,
+    text,
+    attachments: [],
+    streaming: false,
+    createdBy: role === "user" ? "user" : "agent",
+    creationSource: role === "user" ? "web" : "provider",
+    createdAt: updatedAt,
+    updatedAt,
+  });
+  const draft = "GO GO GO GO implement ambitiously!!!!";
+  const messages = [
+    message("user", "Implement the new sorting algorithm."),
+    message("assistant", "Finished the sorting algorithm."),
+    message("user", "How can we simplify the site?"),
+    message("assistant", "I recommend replacing repeated forms with one shared record."),
+  ];
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce("NO_CHANGE").mockResolvedValueOnce(draft);
+  await using _screen = await render(
+    <PromptUpgradeButton prompt={draft} messages={messages} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(vi.mocked(requestUpgrade).mock.calls[0]?.[0].history).toEqual(
+    messages.slice(-2).map(({ role, text }) => ({ role, text })),
+  );
+  expect(replace).toHaveBeenCalledExactlyOnceWith(
+    draft,
+    expect.stringContaining("Implement the proposed changes"),
+  );
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 });

@@ -3,12 +3,11 @@ import { T, useGT } from "gt-react";
 import { LoaderCircleIcon, PencilLineIcon, Redo2Icon, Undo2Icon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
-import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
-import { resumeEvaluation, selectUpgradeHistory } from "./upgradeAssignment";
-import { generatorInstructions, pressure, stop } from "./strategicBrief";
+import { recoverUpgrade, selectUpgradeHistory } from "./upgradeAssignment";
+import { generatorInstructions, stop } from "./strategicBrief";
 import { requestUpgrade } from "./upgradeClient";
 
 type Revision = { original: string; upgraded: string; restored?: string };
@@ -36,8 +35,12 @@ function acceptable(text: string, draft: string) {
     /^(?:\s*[/<$])|t3-context:/i.test(text)
   )
     return false;
-  // A quoted word already in the draft is different from new pressure.
-  const terms = text.match(new RegExp(pressure.source, "gi")) ?? [];
+  // Tab suppresses even ordinary phrases like "you still". Here the user
+  // explicitly asked for an edit, so only reject new insults or pressure.
+  const terms =
+    text.match(
+      /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already)\b/gi,
+    ) ?? [];
   return terms.every((term) => draft.toLowerCase().includes(term.toLowerCase()));
 }
 const reference = /!?\[[^\]\n]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
@@ -56,8 +59,6 @@ export function PromptUpgradeButton({
   const gt = useGT();
   const [revision, setRevision] = useState<Revision | null>(null);
   const [pending, setPending] = useState(false);
-  const [clarify, setClarify] = useState<string | null>(null);
-  if (clarify !== null && clarify !== prompt) setClarify(null);
   const active = useRef<{ source: string; controller: AbortController } | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel the in-flight editor when its source draft changes or leaves the composer
   useLayoutEffect(
@@ -91,7 +92,7 @@ export function PromptUpgradeButton({
         : revision
           ? gt`Return to my original draft`
           : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
-  async function upgrade(focus = "") {
+  async function upgrade() {
     if (active.current) {
       active.current.controller.abort();
       active.current = null;
@@ -117,9 +118,7 @@ export function PromptUpgradeButton({
     const refs = prompt.match(reference) ?? [];
     const plain = prompt.replace(reference, "").trim();
     const marker = /(?:^|\s)\$prompt-upgrade$/i.test(plain);
-    const source = marker ? plain.replace(/\$prompt-upgrade$/i, "").trim() : plain;
-    const draft = focus ? [source, focus].filter(Boolean).join("\n\n") : source;
-    setClarify(null);
+    const draft = marker ? plain.replace(/\$prompt-upgrade$/i, "").trim() : plain;
     const human = (messages ?? []).filter(
       (m) =>
         !m.streaming &&
@@ -166,11 +165,8 @@ export function PromptUpgradeButton({
         text = await requestUpgrade(input, signal, true);
         if (signal.aborted) return;
         if (!acceptable(text, draft)) {
-          text = resumeEvaluation(draft, history);
-          if (text === "NO_CHANGE") {
-            setClarify(prompt);
-            return;
-          }
+          text = recoverUpgrade(draft, history);
+          if (!acceptable(text, draft)) return;
         }
       }
       const upgraded = [
@@ -191,56 +187,6 @@ export function PromptUpgradeButton({
         setPending(false);
       }
     }
-  }
-  if (clarify === prompt) {
-    return (
-      <Popover
-        open
-        onOpenChange={(open) => {
-          if (!open) setClarify(null);
-        }}
-      >
-        <PopoverTrigger render={<Button type="button" variant="ghost" size="sm" />}>
-          <PencilLineIcon aria-hidden="true" />
-          <T>Upgrade prompt</T>
-        </PopoverTrigger>
-        <PopoverPopup side="top" align="start" className="w-[min(23rem,calc(100vw-2rem))]">
-          <PopoverTitle>
-            <T>What should the rewrite focus on?</T>
-          </PopoverTitle>
-          <p className="my-2 text-sm text-muted-foreground">
-            <T>Your draft is still editable. Choose a direction or add a detail in the composer.</T>
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                void upgrade(
-                  "Make the intended outcome and its constraints explicit without adding scope.",
-                )
-              }
-            >
-              <T>Clarify the outcome</T>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                void upgrade("Which assumption is worth checking before deciding what to do?")
-              }
-            >
-              <T>Question the premise</T>
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setClarify(null)}>
-              <T>Keep draft</T>
-            </Button>
-          </div>
-        </PopoverPopup>
-      </Popover>
-    );
   }
   return (
     <>

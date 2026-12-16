@@ -19,6 +19,24 @@ const ACKNOWLEDGEMENT =
 // "Continue" in a prior turn or "here" in a progress update is not a topic.
 const RESUME =
   /^(?:(?:please|ok(?:ay)?|let['’]?s|can (?:we|you))[, ]+)*(?:continue|resume|keep going|pick (?:it |this )?up|carry on|go on|try again|retry)(?: (?:with |on )?(?:this|that|the|our|the same|it|work|task|project|here|now|again|please|from here|where (?:we|you) left off))*[.!?…\s]*$/i;
+// An action without a subject points to the proposal above it. A named
+// object ("implement billing") still goes through normal topic matching.
+function followUpAction(text: string) {
+  const words =
+    text
+      .toLowerCase()
+      .replace(/[’']/g, "")
+      .match(/[\p{L}\p{N}_-]+/gu) ?? [];
+  if (!words.length || words.length > 24 || /[?\/<>$]/.test(text)) return false;
+  return (
+    words.some((word) => /^(?:implement|build|fix|apply|execute|go|proceed|do|make)$/.test(word)) &&
+    words.every((word) =>
+      /^(?:yes|ok|okay|please|lets|go|ahead|now|and|just|implement|build|fix|apply|execute|proceed|do|make|it|happen|this|that|these|those|them|everything|all|of|the|above|whole|plan|proposal|changes|recommendations|fully|ambitiously|aggressively|completely|end|to|end-to-end)$/.test(
+        word,
+      ),
+    )
+  );
+}
 const AUTO_RESUME = /^Continue where you left off\. Your last turn was cut short, so a command\b/i;
 const CONTINUATION = /\b(?:it|that|this|same|again|above|earlier|previous|continue|retry)\b/i;
 const CORRECTION =
@@ -87,7 +105,7 @@ function excerpt(text: string, limit: number): string {
 
 // Preserve separate findings in source order. Clipping just the ends of a long
 // report often kept the launch announcement and discarded the measured result.
-function reportExcerpt(text: string, limit: number): string {
+function reportExcerpt(text: string, limit: number, proposal = false): string {
   if (text.length <= limit) return text;
   const parts = text
     .split(/\n+|(?<=[.!?])\s+/u)
@@ -106,6 +124,8 @@ function reportExcerpt(text: string, limit: number): string {
         index,
         score:
           (index === 0 ? 9 : 0) +
+          (proposal && /^#{1,3}\s/.test(part) ? 10 : 0) +
+          (proposal && /^\*\*[^*]+:\*\*/.test(part) ? 6 : 0) +
           (unresolved ? 4 : 0) +
           (measured ? 3 : 0) +
           (index === parts.length - 1 ? 2 : 0),
@@ -145,7 +165,8 @@ export function selectUpgradeHistory(
   )
     return [];
 
-  const resume = RESUME.test(draftText);
+  const action = followUpAction(draftText);
+  const resume = action || RESUME.test(draftText);
   const turns: { user: number; attempts: number[]; correction: boolean; followsUser: boolean }[] =
     [];
   const history: (UpgradeHistoryMessage & { words: Set<string> })[] = [];
@@ -222,7 +243,9 @@ export function selectUpgradeHistory(
   // For a bare follow-up, start at the latest human request, walking back
   // over its corrections. Lexical matches elsewhere cannot displace it.
   let anchor = turns.length - 1;
-  while (resume && anchor > 0 && turns[anchor]!.correction && turns[anchor]!.followsUser) anchor--;
+  if (resume) {
+    while (anchor > 0 && turns[anchor]!.correction && turns[anchor]!.followsUser) anchor--;
+  }
   const scores = turns.map((candidate, index) =>
     resume ? Number(index >= anchor) : turnScore(candidate),
   );
@@ -253,10 +276,8 @@ export function selectUpgradeHistory(
     const { role, text } = history[index]!;
     const key = `${role}: ${text}`;
     if (selectedText.has(key)) return;
-    const clipped = (role === "assistant" ? reportExcerpt : excerpt)(
-      text,
-      Math.min(limit, remaining),
-    );
+    const room = Math.min(limit, remaining);
+    const clipped = role === "assistant" ? reportExcerpt(text, room, action) : excerpt(text, room);
     selected.set(index, { role, text: clipped });
     selectedText.add(key);
     remaining -= clipped.length;
@@ -284,7 +305,7 @@ export function selectUpgradeHistory(
     if (relevant[index] && candidate.correction && remaining > ATTEMPT_BUDGET + 100)
       add(candidate.user, Math.min(CORRECTION_BUDGET, remaining - ATTEMPT_BUDGET));
   }
-  if (newestAttempt) addAttempt(newestAttempt[1], Math.min(1_700, remaining));
+  if (newestAttempt) addAttempt(newestAttempt[1], Math.min(action ? 3_000 : 1_700, remaining));
   for (const [index, candidate] of newestFirst) {
     if (!relevant[index]) continue;
     add(candidate.user, ATTEMPT_BUDGET);
@@ -328,4 +349,30 @@ export function resumeEvaluation(draft: string, history: readonly UpgradeHistory
       : "Compare the alternatives on the same cases, including one where the current approach might win. Which differences change the result I asked for?",
     "Show what the evidence supports before changing anything.",
   ].join(" ");
+}
+
+// Rejected generations and assistant text are never pasted into the draft.
+// Expand only an explicit action with a real antecedent. An acknowledgment
+// on its own cannot authorize implementation.
+export function recoverUpgrade(draft: string, history: readonly UpgradeHistoryMessage[]) {
+  if (!followUpAction(draft) || !/\b(?:implement|build|fix|apply)\b/i.test(draft))
+    return resumeEvaluation(draft, history);
+  const last = history.at(-1);
+  if (
+    last?.role !== "assistant" ||
+    !history.some((m) => m.role === "user") ||
+    !/(?:propos(?:e|al)|recommend|should|could|needs?|would|plan|suggest|next step)/i.test(
+      last.text,
+    )
+  )
+    return "NO_CHANGE";
+  if (
+    history.some((m) =>
+      /\b(?:awaiting approval|requires? (?:your )?(?:permission|approval)|hold off|do not implement|don['’]t implement|review only|read[- ]only)\b/i.test(
+        m.text,
+      ),
+    )
+  )
+    return "NO_CHANGE";
+  return "Implement the proposed changes that directly address my last request. Keep my original constraints. Walk through the same task before and after, including where I had to repeat work or correct the result. Check that the change actually removes that effort without moving it to another step.";
 }
