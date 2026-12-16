@@ -157,17 +157,33 @@ export function PromptUpgradeButton({
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]);
       const input = { draft, history };
-      let text = await requestUpgrade(input, signal);
-      if (signal.aborted) return;
+      // An echoed complaint about a control can be cleaned locally. Never
+      // excuse newly generated insults or authorization on that basis.
+      const edit = async (repair = false) => {
+        const result = await requestUpgrade(input, signal, repair);
+        return result.replace(/\b(?:stupid|damn|fucking) ([a-z][\w-]*)/gi, (phrase, noun) =>
+          history.some(
+            (m) => m.role === "user" && m.text.toLowerCase().includes(phrase.toLowerCase()),
+          )
+            ? noun
+            : phrase,
+        );
+      };
+      let text: string;
+      try {
+        text = await edit();
+        if (controller.signal.aborted) return;
+        // Retry once from the original evidence, under the same deadline.
+        if (!acceptable(text, draft) && !signal.aborted) text = await edit(true);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        text = recoverUpgrade(draft, history);
+        if (!acceptable(text, draft)) throw error;
+      }
+      if (controller.signal.aborted) return;
       if (!acceptable(text, draft)) {
-        // Retry from the original evidence. Never send rejected output back
-        // to the editor. Both attempts share one cancellation and deadline.
-        text = await requestUpgrade(input, signal, true);
-        if (signal.aborted) return;
-        if (!acceptable(text, draft)) {
-          text = recoverUpgrade(draft, history);
-          if (!acceptable(text, draft)) return;
-        }
+        text = recoverUpgrade(draft, history);
+        if (!acceptable(text, draft)) return;
       }
       const upgraded = [
         text,

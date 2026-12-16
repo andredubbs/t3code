@@ -134,48 +134,59 @@ it("keeps the draft without asking for a direction when neither edit is safe", a
   expect(replace).not.toHaveBeenCalled();
 });
 
-it("recovers a short implementation follow-up in place using the latest proposal", async () => {
-  vi.clearAllMocks();
-  const { thread, updatedAt } = makeThreadProjectionFixture();
-  const message = (
-    role: "user" | "assistant",
-    text: string,
-  ): OrchestrationV2ConversationMessage => ({
-    id: MessageId.make(text),
-    threadId: thread.id,
-    runId: null,
-    nodeId: null,
-    role,
-    text,
-    attachments: [],
-    streaming: false,
-    createdBy: role === "user" ? "user" : "agent",
-    creationSource: role === "user" ? "web" : "provider",
-    createdAt: updatedAt,
-    updatedAt,
-  });
-  const draft = "GO GO GO GO implement ambitiously!!!!";
-  const messages = [
-    message("user", "Implement the new sorting algorithm."),
-    message("assistant", "Finished the sorting algorithm."),
-    message("user", "How can we simplify the site?"),
-    message("assistant", "I recommend replacing repeated forms with one shared record."),
-  ];
-  const replace = vi.fn(() => true);
-  vi.mocked(requestUpgrade).mockResolvedValueOnce("NO_CHANGE").mockResolvedValueOnce(draft);
-  await using _screen = await render(
-    <PromptUpgradeButton prompt={draft} messages={messages} onReplace={replace}>
-      <span>Compare</span>
-    </PromptUpgradeButton>,
-  );
-  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
-  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
-  expect(vi.mocked(requestUpgrade).mock.calls[0]?.[0].history).toEqual(
-    messages.slice(-2).map(({ role, text }) => ({ role, text })),
-  );
-  expect(replace).toHaveBeenCalledExactlyOnceWith(
-    draft,
-    expect.stringContaining("Implement the proposed changes"),
-  );
-  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-});
+it.each(["rejected", "unavailable", "echoed complaint"])(
+  "upgrades a short follow-up from the latest proposal (%s)",
+  async (scenario) => {
+    vi.clearAllMocks();
+    const { thread, updatedAt } = makeThreadProjectionFixture();
+    const message = (
+      role: "user" | "assistant",
+      text: string,
+    ): OrchestrationV2ConversationMessage => ({
+      id: MessageId.make(text),
+      threadId: thread.id,
+      runId: null,
+      nodeId: null,
+      role,
+      text,
+      attachments: [],
+      streaming: false,
+      createdBy: role === "user" ? "user" : "agent",
+      creationSource: role === "user" ? "web" : "provider",
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    const draft = "GO GO GO GO implement ambitiously!!!!";
+    const messages = [
+      message("user", "Implement the new sorting algorithm."),
+      message("assistant", "Finished the sorting algorithm."),
+      message("user", "How can we simplify the site and avoid stupid menus?"),
+      message("assistant", "I recommend replacing repeated forms with one shared record."),
+    ];
+    const replace = vi.fn(() => true);
+    if (scenario === "echoed complaint")
+      vi.mocked(requestUpgrade).mockResolvedValueOnce(
+        "Replace the stupid menus with direct controls.",
+      );
+    else if (scenario === "unavailable")
+      vi.mocked(requestUpgrade).mockRejectedValueOnce(new Error("Timeout"));
+    else vi.mocked(requestUpgrade).mockResolvedValueOnce("NO_CHANGE").mockResolvedValueOnce(draft);
+    await using _screen = await render(
+      <PromptUpgradeButton prompt={draft} messages={messages} onReplace={replace}>
+        <span>Compare</span>
+      </PromptUpgradeButton>,
+    );
+    await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+    await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+    expect(vi.mocked(requestUpgrade).mock.calls[0]?.[0].history).toEqual(
+      messages.slice(-2).map(({ role, text }) => ({ role, text })),
+    );
+    expect(replace).toHaveBeenCalledExactlyOnceWith(
+      draft,
+      scenario === "echoed complaint"
+        ? "Replace the menus with direct controls."
+        : expect.stringContaining("Implement the proposed changes"),
+    );
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  },
+);

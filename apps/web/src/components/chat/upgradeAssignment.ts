@@ -108,7 +108,7 @@ function excerpt(text: string, limit: number): string {
 function reportExcerpt(text: string, limit: number, proposal = false): string {
   if (text.length <= limit) return text;
   const parts = text
-    .split(/\n+|(?<=[.!?])\s+/u)
+    .split(/\n+|(?<!#{1,3} \d+\.)(?<=[.!?])\s+/u)
     .map((p) => p.trim())
     .filter(Boolean);
   if (parts.length < 3 || limit < 400) return excerpt(text, limit);
@@ -361,14 +361,14 @@ export function recoverUpgrade(draft: string, history: readonly UpgradeHistoryMe
   if (
     last?.role !== "assistant" ||
     !history.some((m) => m.role === "user") ||
-    !/(?:propos(?:e|al)|recommend|should|could|needs?|would|plan|suggest|next step)/i.test(
+    !/\b(?:propos(?:e|al)|recommend|should|could|needs?|would|plan|suggest|next step)\b/i.test(
       last.text,
     )
   )
     return "NO_CHANGE";
   if (
     history.some((m) =>
-      /\b(?:awaiting approval|requires? (?:your )?(?:permission|approval)|hold off|do not implement|don['’]t implement|review only|read[- ]only)\b/i.test(
+      /\b(?:approval|permission|hold off|do not implement|don['’]t implement|advice only|review only|read[- ]only)\b/i.test(
         m.text,
       ),
     )
