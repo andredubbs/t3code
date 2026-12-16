@@ -1,3 +1,12 @@
+export function asksForOptions(draft) {
+  return (
+    /^\s*(?:what|which)\b[^.!?\n]{0,220}\b(?:can|could|would|should) (?:we|you|i)\b/i.test(draft) &&
+    !/\b(?:then|also|and) (?:go ahead and )?(?:make (?:those|these) changes|implement|deploy|ship|apply|fix|build)\b/i.test(
+      draft,
+    )
+  );
+}
+
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
 export function withinScope(draft, text) {
   if (text === "NO_CHANGE") return true;
@@ -12,6 +21,13 @@ export function withinScope(draft, text) {
   if (text.startsWith("$") && text.split(/\s/)[0] !== draft.trim().split(/\s/)[0]) return false;
   if (
     /\b(?:kill|terminate|interrupt|stall) (?:a |an |the |one )?(?:live |real |running |disposable )?(?:agent|job|run|process)\b|\b(?:merge|merging) a real\b/i.test(
+      text,
+    )
+  )
+    return false;
+  if (
+    asksForOptions(draft) &&
+    /(?:^|[.!?]\s+|\b(?:and|then|also)\s+)(?:go ahead and )?(?:implement|ship|deploy|publish|apply|merge|release)\b/im.test(
       text,
     )
   )

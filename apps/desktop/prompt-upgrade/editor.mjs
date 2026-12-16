@@ -1,21 +1,21 @@
 import { followFrontend } from "./frontend.mjs";
 import { withinScope } from "./scope.mjs";
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHTTP from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { generate } from "./generate.mjs";
 
 // Desktop-only. The selected local frontend and this job share a per-install
 // capability. Authenticate the helper before releasing any draft content.
 const { key, port } = JSON.parse(
-  readFileSync(new URL("./upgrade-local.json", import.meta.url), "utf8"),
+  NodeFS.readFileSync(new URL("./upgrade-local.json", import.meta.url), "utf8"),
 );
-const mac = (data) => createHmac("sha256", key).update(data).digest("hex");
+const mac = (data) => NodeCrypto.createHmac("sha256", key).update(data).digest("hex");
 const host = "127.0.0.1";
 let busy = false;
-const server = createServer(async (req, res) => {
+const server = NodeHTTP.createServer(async (req, res) => {
   const end = (status, text = "") => {
     res.writeHead(status);
     res.end(text);
@@ -54,11 +54,12 @@ const server = createServer(async (req, res) => {
     const proof = String(req.headers["x-t3-edit"] ?? "");
     if (
       !/^[a-f0-9]{64}$/.test(proof) ||
-      !timingSafeEqual(Buffer.from(proof), Buffer.from(mac("draft:" + body)))
+      !NodeCrypto.timingSafeEqual(Buffer.from(proof), Buffer.from(mac("draft:" + body)))
     )
       return end(403);
-    const { draft, history, time } = JSON.parse(body);
+    const { draft, history, time, repair = false } = JSON.parse(body);
     if (
+      typeof repair !== "boolean" ||
       !Number.isSafeInteger(time) ||
       Math.abs(time - Date.now()) > 15000 ||
       typeof draft !== "string" ||
@@ -72,13 +73,17 @@ const server = createServer(async (req, res) => {
       return end(400);
     if (busy) return end(429);
     const settings = JSON.parse(
-      readFileSync(join(homedir(), ".t3/userdata/settings.json"), "utf8"),
+      NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json"), "utf8"),
     );
     const selection = settings.textGenerationModelSelection;
     if (selection?.instanceId !== "claudeAgent" || selection.model !== "claude-sonnet-5-5")
       return end(409);
     busy = owns = true;
-    const text = await generate({ draft, history }, "rewrite", controller.signal);
+    const text = await generate(
+      { draft, history },
+      repair ? "repair" : "rewrite",
+      controller.signal,
+    );
     if (!withinScope(draft, text)) return end(200, "NO_CHANGE");
     end(200, text);
   } catch {
@@ -88,4 +93,4 @@ const server = createServer(async (req, res) => {
   }
 });
 server.requestTimeout = 10000;
-server.listen(port, host, () => followFrontend(homedir(), JSON.stringify({ port, key })));
+server.listen(port, host, () => followFrontend(NodeOS.homedir(), JSON.stringify({ port, key })));
