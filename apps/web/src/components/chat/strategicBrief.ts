@@ -72,6 +72,49 @@ function echoes(candidate: string, history: readonly string[]) {
 type Move = { topic: RegExp; signal: RegExp; opener: string; bet: string };
 const moves: Move[] = [
   {
+    topic: /\b(?:visual|design|art direction|midjourney|worldbuilding|aesthetic)\b/i,
+    signal: /rejected|reference|render|represent|concept|deliver|style|artwork|prototype/i,
+    opener: "make the design recognizable even with the name and logo covered.",
+    bet: "Take one thing I kept and one I rejected. Isolate the decision that separates them, then apply it to a scene or state neither example depicts. Compare the new work blind with a polished generic version. Show where the visual identity survives actual use and where it falls apart.",
+  },
+  {
+    topic: /\b(?:research|synthesis|sources|evidence|studies)\b/i,
+    signal: /contribution|answer|source|provider|disagree|claim|confidence|evidence/i,
+    opener: "find the missing evidence that could actually reverse our decision.",
+    bet: "Trace the strongest competing claims to their original observations. Collapse sources that repeat each other. Remove the most persuasive source and check whether the recommendation changes. If it does, design the smallest independent test that settles the disagreement.",
+  },
+  {
+    topic: /\b(?:smart home|home control|house remote|device parity|appliance)\b/i,
+    signal: /device|connection|offline|signal|state|controller|access|host/i,
+    opener: "make a stale reading impossible to mistake for a successful action.",
+    bet: "Trace one supported device from request to independent confirmation. Compare a command acknowledgement with a fresh observation after reconnect. Use a safe simulation for failures. Show what remains usable without a particular laptop or phone, and label unobserved state honestly.",
+  },
+  {
+    topic: /\b(?:project|portfolio|workspace|organization|thread)\b/i,
+    signal: /filed|folder|group|workspace|repos?\b|identit|assign|classif/i,
+    opener:
+      "let me return to an outcome even when its work has moved between projects and machines.",
+    bet: "Follow one effort that started in scratch space and crossed repositories. Compare grouping by location with following its decisions and artifacts. Use two similarly named efforts as a trap. A mistaken association must be easy to correct without moving the underlying work.",
+  },
+  {
+    topic: /\b(?:agents?|harness|delegat\w*|parity|workflow|process|handoff|bottleneck|strata)\b/i,
+    signal: /manual|repeat|interven|owner|recover|handoff|blocked|stalled|repair|escalat/i,
+    opener: "replay the last time I had to intervene, with my intervention removed.",
+    bet: "Identify the first point where another participant already had enough evidence and authority to act. Compare transferring that decision with removing the handoff. Try both a routine failure and a real permission boundary. Show where each path gets stuck and which decisions still belong to me.",
+  },
+  {
+    topic: /\b(?:metrics?|dashboard|observability|tracking|monitor|usage|analytics|telemetry)\b/i,
+    signal: /unknown|accuracy|missing|identity|evidence|disagree|attribut|count|unconfirmed/i,
+    opener: "make every consequential number answer the question “what produced this?”",
+    bet: "Pick one disputed result. Reconstruct it from independent events, then remove a source and replay a duplicate. Show how a person can tell a true zero from a blind spot and correct the attribution without corrupting the underlying history.",
+  },
+  {
+    topic: /\b(?:apps?|product|websites?|software|prototype)\b/i,
+    signal: /prototype|one.off|return|persist|standalone|reus|replace|repeat/i,
+    opener: "make the second use start with something valuable left by the first.",
+    bet: "Start with a real item, change it and leave halfway through. Return with a different item that should benefit from the first without inheriting its private details. Compare making the current output reusable with removing the separate tool entirely.",
+  },
+  {
     topic: /\bskills?|capabilit(?:y|ies)\b/i,
     signal: /archiv|retir|histor|miss|lost|recover|rename/i,
     opener: "catch a lost capability the first time an old failure returns.",
@@ -224,22 +267,25 @@ export function strategicBrief(
     .filter((line) => gap.test(line));
   if (!open.length) return null;
   const intro = subject(title);
-  const intent = request + " " + intro;
+  const original = recent.find(
+    (item) =>
+      item.role === "user" &&
+      item.createdBy === "user" &&
+      !item.senderThreadId &&
+      !item.scheduledTaskId,
+  );
+  const intent = request + " " + intro + " " + (original?.text.slice(0, 1000) ?? "");
   const build =
     /\b(?:build|fix|implement|repair|make|redesign|wire|integrate)\b/i.test(request) &&
     !/\b(?:only|advice|plan|propose|don[’']t|do not|how|should|would|can we)\b|\?/i.test(request);
-  const previous = recent.filter((item) => item.role === "assistant" && item.runId !== run.id);
+  const previous = recent
+    .filter((item) => item.role === "assistant" && item.runId !== run.id)
+    .flatMap((item) => item.text.slice(-4000).split(/(?<=[.!?])\s+|\n/))
+    .filter((line) => gap.test(line));
   for (const problem of open.reverse()) {
     for (const move of moves) {
       if (!move.topic.test(intent) || !move.signal.test(problem)) continue;
-      if (
-        previous.some((item) =>
-          item.text
-            .split(/(?<=[.!?])\s+|\n/)
-            .some((line) => gap.test(line) && move.signal.test(line)),
-        )
-      )
-        continue;
+      if (previous.some((line) => line === problem) || echoes(problem, previous)) continue;
       const first = intro
         ? intro + move.opener
         : move.opener[0]!.toUpperCase() + move.opener.slice(1);
