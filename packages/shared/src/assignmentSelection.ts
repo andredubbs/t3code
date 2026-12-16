@@ -281,7 +281,14 @@ const checks: Check[] = [
 ];
 
 function focus(request: string) {
-  if (request.includes("\n\n") || privateText.test(request) || pressure.test(request)) return "";
+  if (
+    request.includes("\n\n") ||
+    privateText.test(request) ||
+    pressure.test(request) ||
+    /\b[A-Z]{2,}(?:\s+[A-Z]{2,}){2,}\b/.test(request) ||
+    /\b(?:tired of asking|how many times|fed up|sick of)\b/i.test(request)
+  )
+    return "";
   const sentences = request.split(/[.!?\n]/);
   const goal = sentences
     .map((t) => t.trim())
@@ -451,15 +458,22 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       "Group traces by the outcome someone actually reached. Within each group compare a clean success, a retry and a shortcut. Look for an earlier observation that would have avoided the detour, or a direct operation that replaces several interactions. Compare a deterministic shortcut with adapting an existing model and training from scratch.",
       "Hold out entire projects and later sessions. Replay without acting on live data. Measure completed outcomes, time, errors and human interventions, including cases where the system should decline the shortcut. Keep private content out of training unless already authorized.",
     );
+  // A unit alone is ambiguous. Require a rate or a compute context and
+  // independent evidence in the report before suggesting a capacity change.
+  const measuredCompute =
+    /\b(?:CU|compute units?)\s*(?:\/|per |an? )\s*(?:hr|hour)s?\b/i.test(goal) &&
+    /\b(?:GPU\w*|Colab|accelerators?|compute units?|CU)\b/i.test(report);
   const compute =
+    measuredCompute ||
     /\b(?:gpu\w*|colab|compute|accelerators?|inference|training runs?|throughput|label(?:ing|ling))\b/i.test(
       goal,
     );
   const capacity =
     compute &&
-    /\b(?:scale|capacity|usage|utilization|throughput|faster|speed|concurrency|hours?|waste|credits?|gpu[s]?|budget|allocation)\b/i.test(
-      goal,
-    ) &&
+    (measuredCompute ||
+      /\b(?:scale|capacity|usage|utilization|throughput|faster|speed|concurrency|hours?|waste|credits?|gpu[s]?|budget|allocation)\b/i.test(
+        goal,
+      )) &&
     /\b(?:concurren\w*|gpu\w*|capacity|credits?|compute units?|cards?|accelerators?|allocation|throughput|CU|pools?|quota)\b/i.test(
       report,
     );
@@ -495,6 +509,9 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     (/\b(?:reuse|resident|recovery|already running)\b/i.test(report)
       ? "Keep the existing reuse path as the control. "
       : "") +
+    (measuredCompute
+      ? "Replay the same queue with unlimited eligible GPUs, then with instant job handoff on the existing GPUs. Count completed experiments that changed a decision in each case. "
+      : "") +
     "Compare packing more work into each allocation with eliminating repeated computation across jobs. Benchmark both on the same backlog at equal quality. Protect running jobs, limits and spending reserves.";
   const different =
     /\b(?:different (?:hits|cases|errors|matches)|disagree\w*|complement\w*|distinct (?:errors|hits))\b/i.test(
@@ -507,10 +524,13 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     propose(
       "Change the workload",
       "symptom",
-      review ? 34 : 23,
+      review ? 34 : measuredCompute ? 33 : 23,
       (review
         ? "Make each scarce GPU hour remove more reviewer work."
-        : "Find the ceiling on useful throughput if extra GPU capacity never arrives.") + scenario,
+        : measuredCompute
+          ? "Show how much more useful work we could finish at the present GPU allocation, and how much would actually need more capacity."
+          : "Find the ceiling on useful throughput if extra GPU capacity never arrives.") +
+        scenario,
       computeTest,
       review
         ? effortTest +
@@ -842,7 +862,10 @@ export function assignmentsForTurn(
 ): Assignment[] {
   const context = turnContext(...args);
   if (!context) return [];
-  const { request, reply, recent } = context;
+  const { reply, recent } = context;
+  // Attachment transport labels are not a request to redesign the image.
+  const request = context.request.replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "").trim();
+  if (!request) return [];
   if (
     exact.test(request) ||
     meta.test(request) ||
@@ -864,7 +887,12 @@ export function assignmentsForTurn(
         !m.linkedSender &&
         !m.workflowScript,
     )
-    .map((m) => humanText(m.text, args[0].threadId).slice(0, 3000));
+    .map((m) =>
+      humanText(m.text, args[0].threadId)
+        .replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "")
+        .trim()
+        .slice(0, 3000),
+    );
   // Follow a chain of empty continuations to its nearest substantive ask.
   // Controls and approvals end that chain, even after a restart.
   const continuation = isContinuation(request);

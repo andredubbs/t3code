@@ -189,3 +189,22 @@ it("distinguishes the value of a training goal from a quota problem", () => {
   expect(first?.text).toMatch(/shorter|shortcut/i);
   expect(first?.text).not.toMatch(/extra GPU capacity/i);
 });
+
+it("recognizes a compute rate without copying frustration or confusing dollars with GPUs", () => {
+  const request =
+    "Why are we still only using 5 CU an hour? I AM TIRED OF ASKING across every project.";
+  const answer =
+    "The GPUs reached 6.69 CU per hour, but useful output and the remaining queue are unverified.";
+  const [first] = preloads(turn(1, request, answer));
+  expect(first?.text).toContain("instant job handoff");
+  expect(first?.text).toContain("6.69 CU per hour");
+  expect(first?.text).not.toContain("TIRED");
+  expect(
+    preloads(turn(1, request, "The remaining invoice total is unverified."))[0]?.text ?? "",
+  ).not.toContain("GPU");
+});
+it("does not interpret a screenshot by itself as design work", () => {
+  expect(
+    preloads(turn(1, "![Image](t3-context://v1/image/local)", "The design is still unverified.")),
+  ).toEqual([]);
+});
