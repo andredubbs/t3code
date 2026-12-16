@@ -1,5 +1,5 @@
 import { msg } from "gt-react";
-import { m } from "../../i18n/messages";
+import type { MessageResolver } from "../../i18n/messages";
 import type {
   OrchestrationV2ConversationMessage as Message,
   OrchestrationV2Run,
@@ -34,7 +34,7 @@ function subject(title: string) {
 
 // The references below are starting points for the receiving agent to check. A local draft
 // must never claim that research, experiments or a deployment have already taken place.
-function investigation(context: string) {
+function investigation(context: string, m: MessageResolver) {
   if (/\b(?:itinerary|flight|hotel|trip|travel|reservation)\b/i.test(context)) {
     return m(
       msg(
@@ -127,7 +127,7 @@ function investigation(context: string) {
   return null;
 }
 
-function wholeTask() {
+function wholeTask(m: MessageResolver) {
   return m(
     msg(
       "work backwards from the result I should have in hand. Find the first place where the evidence stops short of that result. Check the GOV.UK Service Standard on solving a whole problem and find a working analogue in a different field that removes this handoff entirely. Explain what would have to be true for that to work here.\n\nCompare the strongest improvement to today’s approach with a version that removes most of the steps. Try the case most likely to break each one. At ten times the scale, measure the effort still falling to me and the cost of getting it wrong.",
@@ -142,6 +142,7 @@ export function strategicBrief(
   run: Turn,
   messages: readonly Message[],
   native: string | null,
+  m: MessageResolver,
 ): string | null {
   const ask = messages.findLast(
     (m) => m.id === run.userMessageId && m.threadId === run.threadId && m.role === "user",
@@ -203,7 +204,8 @@ export function strategicBrief(
   )
     return null;
   const intro = subject(title);
-  const focus = investigation(unresolved) ?? investigation(title + " " + request) ?? wholeTask();
+  const focus =
+    investigation(unresolved, m) ?? investigation(title + " " + request, m) ?? wholeTask(m);
   // Quote an observation only. Never splice commands, URLs, code, paths or credentials into a draft.
   const observation = unresolved.replace(/^[-•] /, "").trim();
   const evidence =

@@ -1,3 +1,4 @@
+import { useMessages } from "gt-react";
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -43,6 +44,7 @@ export function usePromptSuggestion(
   messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
 ): { readonly suggestion: string | null; readonly dismiss: () => void } {
   // Older servers decode the missing setting as false, so true also proves the method exists.
+  const m = useMessages();
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
   const { data } = useEnvironmentQuery(
     // A local draft has no run, and so no suggestion, until its first send.
@@ -68,7 +70,7 @@ export function usePromptSuggestion(
       : undefined;
   const suggestion =
     run && thread && messages
-      ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null)
+      ? strategicBrief(thread.title, run, messages, data?.runId === run.id ? data.text : null, m)
       : null;
   return {
     suggestion,
