@@ -14,3 +14,13 @@ NodeTest.test("asking what else could improve does not grant permission to deplo
   }
   NodeAssert.notEqual(methods.repair, methods.rewrite);
 });
+
+NodeTest.test("a question and a launch boundary do not erase explicit action", () => {
+  const input = "How can these work together? Implement the ranking across every queue. Leave launches to me.";
+  NodeAssert.ok(withinScope(input, "Implement the ranking across every queue. Leave launches to me."));
+  NodeAssert.equal(withinScope(input, "Compare the ranking. This is advisory. Don’t change anything."), false);
+  NodeAssert.equal(withinScope("How can these work together? Review only.", "Implement the ranking."), false);
+  for (const mode of [methods.rewrite, methods.repair]) {
+    NodeAssert.match(editInstructions(input, mode), /next cycle without another reminder/);
+  }
+});
