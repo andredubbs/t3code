@@ -378,7 +378,7 @@ function rank(
   // In paired replay the new checks filled gaps, but frequently displaced
   // a better first suggestion. Keep that choice and offer the best distinct
   // evidence-backed check directly beside it.
-  const leader = rows.toSorted((a, b) => b.score - a.score)[0];
+  const leader = [...rows].sort((a, b) => b.score - a.score)[0];
   for (const [want, observed, complete, ref, label, body] of checks) {
     if (
       want.test(request) &&

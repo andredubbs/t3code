@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   MessageId,
   ProviderInstanceId,
   RunId,
@@ -8,7 +9,8 @@ import {
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { it } from "@effect/vitest";
+import { describe, expect } from "vite-plus/test";
 
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -164,55 +166,65 @@ describe("phoneSuggestion", () => {
   });
 });
 
-it("replays a completion racing the initial subscription and clears it on the next run", async () => {
-  const { run, ask, answer } = turn(1);
-  const next = turn(2, { status: "running", completedAt: null });
-  let reads = 0;
-  const snapshots = [
-    { thread, runs: [{ ...run, status: "running", completedAt: null }], messages: [ask] },
-    { thread, runs: [run], messages: [ask, answer] },
-    { thread, runs: [run, next.run], messages: [ask, answer, next.ask] },
-  ];
-  type Params = Parameters<typeof subscribePhoneSuggestions>;
-  const threads = {
-    getThreadRecords: () => Effect.sync(() => snapshots[reads++]!),
-  } as unknown as Params[1];
-  const settings = {
-    getSettings: Effect.succeed({ promptSuggestionsEnabled: true }),
-    subscribeChanges: Effect.succeed(Stream.empty),
-  } as Params[3];
-  const events: Params[2] = {
-    latestApplicationSequence: Effect.succeed(100),
-    streamProjectedApplicationEvents: ({ afterSequence, filter, project }) => {
-      expect(afterSequence).toBe(100);
-      const updates = [
-        { threadId: ThreadId.make("different"), type: "run.updated", payload: run },
-        { threadId: thread.id, type: "message.updated", payload: { ...answer, streaming: true } },
-        { threadId: thread.id, type: "run.updated", payload: run },
-        { threadId: thread.id, type: "run.created", payload: next.run },
-      ].map(
-        (event, i) => ({ sequence: 101 + i, event }) as unknown as Parameters<typeof project>[0],
-      );
-      return Stream.fromIterable(updates.filter((e) => filter?.(e)).map(project));
-    },
-  };
-  const collect = (s: Params[3]) =>
-    Effect.runPromise(Stream.runCollect(subscribePhoneSuggestions(thread.id, threads, events, s)));
-  expect(Array.from(await collect(settings))).toEqual([
-    null,
-    expect.objectContaining({ runId: run.id }),
-    null,
-  ]);
-  expect(reads).toBe(3);
-  expect(
-    Array.from(
-      await collect({
-        ...settings,
-        getSettings: Effect.succeed({
-          promptSuggestionsEnabled: false,
-        }) as Params[3]["getSettings"],
-      }),
-    ),
-  ).toEqual([null]);
-  expect(reads).toBe(3);
-});
+it.effect(
+  "replays a completion racing the initial subscription and clears it on the next run",
+  () =>
+    Effect.gen(function* () {
+      const { run, ask, answer } = turn(1);
+      const next = turn(2, { status: "running", completedAt: null });
+      let reads = 0;
+      const snapshots = [
+        { thread, runs: [{ ...run, status: "running", completedAt: null }], messages: [ask] },
+        { thread, runs: [run], messages: [ask, answer] },
+        { thread, runs: [run, next.run], messages: [ask, answer, next.ask] },
+      ];
+      type Params = Parameters<typeof subscribePhoneSuggestions>;
+      const threads = {
+        getThreadRecords: () => Effect.sync(() => snapshots[reads++]!),
+      } as unknown as Params[1];
+      const settings: Params[3] = {
+        getSettings: Effect.succeed({ ...DEFAULT_SERVER_SETTINGS, promptSuggestionsEnabled: true }),
+        subscribeChanges: Effect.succeed(Stream.empty),
+      };
+      const events: Params[2] = {
+        latestApplicationSequence: Effect.succeed(100),
+        streamProjectedApplicationEvents: ({ afterSequence, filter, project }) => {
+          expect(afterSequence).toBe(100);
+          const updates = [
+            { threadId: ThreadId.make("different"), type: "run.updated", payload: run },
+            {
+              threadId: thread.id,
+              type: "message.updated",
+              payload: { ...answer, streaming: true },
+            },
+            { threadId: thread.id, type: "run.updated", payload: run },
+            { threadId: thread.id, type: "run.created", payload: next.run },
+          ].map(
+            (event, i) =>
+              ({ sequence: 101 + i, event }) as unknown as Parameters<typeof project>[0],
+          );
+          return Stream.fromIterable(updates.filter((e) => filter?.(e)).map(project));
+        },
+      };
+      const collect = (s: Params[3]) =>
+        Stream.runCollect(subscribePhoneSuggestions(thread.id, threads, events, s));
+      expect(Array.from(yield* collect(settings))).toEqual([
+        null,
+        expect.objectContaining({ runId: run.id }),
+        null,
+      ]);
+      expect(reads).toBe(3);
+      expect(
+        Array.from(
+          yield* collect({
+            ...settings,
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              promptSuggestionsEnabled: false,
+            }),
+          }),
+        ),
+      ).toEqual([null]);
+      expect(reads).toBe(3);
+    }),
+);
