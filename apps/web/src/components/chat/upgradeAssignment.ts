@@ -202,6 +202,10 @@ export function selectUpgradeHistory(
 
   const hasUserOverlap = turns.some((candidate) => overlap(history[candidate.user]!.words) > 0);
   const latestUserTurn = turns.at(-1)!;
+  // "What else" asks for the next improvement after the most recent
+  // attempt. Reserve that exchange before older keyword hits use the budget.
+  const extendLatest =
+    /^(?:what (?:else|other)\b|anything else\b|what about (?:the rest|other)\b)/i.test(draftText);
   const followLatest =
     !resume && !namedContinuation && !hasUserOverlap && CONTINUATION.test(draftText);
   if (followLatest) {
@@ -223,13 +227,13 @@ export function selectUpgradeHistory(
     resume ? Number(index >= anchor) : turnScore(candidate),
   );
   const bestScore = scores.reduce((best, score) => Math.max(best, score), 0);
-  if (bestScore === 0) return [];
+  if (bestScore === 0 && !extendLatest) return [];
   const relevant: boolean[] = [];
   for (const [index, candidate] of turns.entries()) {
     const user = history[candidate.user]!;
     relevant.push(
-      (followLatest && candidate === latestUserTurn) ||
-        scores[index]! >= bestScore * 0.5 ||
+      ((followLatest || extendLatest) && candidate === latestUserTurn) ||
+        (bestScore > 0 && scores[index]! >= bestScore * 0.5) ||
         (candidate.followsUser &&
           relevant[index - 1] === true &&
           candidate.correction &&
@@ -257,6 +261,11 @@ export function selectUpgradeHistory(
     selectedText.add(key);
     remaining -= clipped.length;
   };
+  if (extendLatest) {
+    add(latestUserTurn.user, CORRECTION_BUDGET);
+    const report = latestUserTurn.attempts.at(-1);
+    if (report !== undefined) add(report, 900);
+  }
   if (goal) add(goal.user, GOAL_BUDGET);
 
   const newestFirst = Array.from(turns.entries()).reverse();

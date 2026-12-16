@@ -1,6 +1,10 @@
 export const desktopEditor = location.protocol === "t3code:" && location.hostname === "app";
 export type UpgradeInput = { draft: string; history: readonly { role: string; text: string }[] };
-export async function requestUpgrade(input: UpgradeInput, signal: AbortSignal): Promise<string> {
+export async function requestUpgrade(
+  input: UpgradeInput,
+  signal: AbortSignal,
+  repair = false,
+): Promise<string> {
   if (location.protocol !== "t3code:" || location.hostname !== "app")
     throw new Error("Desktop required");
   const config = await fetch("/upgrade-local.json", { cache: "no-store", signal });
@@ -36,6 +40,6 @@ export async function requestUpgrade(input: UpgradeInput, signal: AbortSignal): 
   ).join("");
   if ((await post(nonce)) !== (await sign("server:" + nonce)))
     throw new Error("Unrecognized editor");
-  const body = JSON.stringify({ ...input, time: Date.now() });
+  const body = JSON.stringify({ ...input, repair, time: Date.now() });
   return post(body, await sign("draft:" + body));
 }
