@@ -14,7 +14,11 @@ import { describe, expect } from "vite-plus/test";
 
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { phoneSuggestion, subscribePhoneSuggestions } from "./PhoneSuggestions.ts";
+import {
+  phoneSuggestion,
+  rememberAssignment,
+  subscribePhoneSuggestions,
+} from "./PhoneSuggestions.ts";
 
 const thread = {
   id: ThreadId.make("composer-thread"),
@@ -228,3 +232,59 @@ it.effect(
       expect(reads).toBe(3);
     }),
 );
+
+describe("optional assignment from the working agent", () => {
+  const text =
+    "Make the composer preserve one unfinished search across providers. The researcher recovered citations on desktop but lost them on the phone. Compare carrying one shared evidence record with reconstructing it after a provider switch. Measure repeated reading and lost citations.";
+  it("binds an evidence-backed assignment to the completed turn and keeps it on reopen", () => {
+    const { run, ask } = turn(111);
+    const answer = message(
+      run,
+      "assistant",
+      "The composer recovered citations on desktop but mobile access is unverified.",
+    );
+    const data = { thread, runs: [run], messages: [ask, answer] };
+    const active = { ...run, status: "running" as const };
+    expect(rememberAssignment(active, text)).toBe(true);
+    expect(rememberAssignment(active, text)).toBe(false);
+    expect(phoneSuggestion({ ...data, runs: [active] })).toBeNull();
+    expect(phoneSuggestion(data)).toEqual({ runId: run.id, authored: true, text });
+    expect(phoneSuggestion({ ...data })).toEqual(phoneSuggestion(data));
+    expect(phoneSuggestion({ ...data, runs: [{ ...run, status: "interrupted" }] })).toBeNull();
+    for (const other of [
+      "A pattern is still unverified.",
+      "Please confirm before I proceed.",
+      "All done.",
+    ]) {
+      expect(
+        phoneSuggestion({ ...data, messages: [ask, message(run, "assistant", other)] })?.authored,
+      ).toBeUndefined();
+    }
+    expect(
+      phoneSuggestion({
+        ...data,
+        messages: [{ ...ask, text: "How should we improve composer suggestions?" }, answer],
+      })?.authored,
+    ).toBeUndefined();
+    expect(
+      phoneSuggestion({
+        ...data,
+        runs: [{ ...run, providerInstanceId: ProviderInstanceId.make("other") }],
+      })?.authored,
+    ).toBeUndefined();
+  });
+  it("rejects unsafe text, generator echoes, approval and finished turns", () => {
+    const { run } = turn(112);
+    expect(rememberAssignment(run, text)).toBe(false);
+    for (const suffix of [
+      "Predict the next message.",
+      "I approve the release.",
+      "password=test",
+      "https://example.com",
+      "/start",
+      "Just do it.",
+    ]) {
+      expect(rememberAssignment({ ...run, status: "running" }, text + " " + suffix)).toBe(false);
+    }
+  });
+});

@@ -6,6 +6,9 @@ import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { useEnvironmentQuery } from "../../state/query";
+import { generatorInstructions, pressure, privateText } from "./strategicBrief";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
@@ -76,7 +79,29 @@ export function usePromptSuggestion(
   const options =
     run && thread && messages ? assignmentsForTurn(thread.title, run, messages, runs) : [];
 
-  const suggestion = enabled && key && !dismissed.has(key) ? (options[0]?.text ?? null) : null;
+  const { data } = useEnvironmentQuery(
+    enabled && run && thread && key && !dismissed.has(key)
+      ? orchestrationEnvironment.v2.promptSuggestion({
+          environmentId,
+          input: { threadId: thread.id },
+        })
+      : null,
+  );
+  // Older servers can return arbitrary native generator prose. Only the
+  // guarded run-bound proposal can replace the immediate on-device choice.
+  const authored =
+    data &&
+    "authored" in data &&
+    data.authored === true &&
+    data.runId === runId &&
+    data.text.length <= 1800 &&
+    !generatorInstructions.test(data.text) &&
+    !pressure.test(data.text) &&
+    !privateText.test(data.text)
+      ? data.text
+      : null;
+  const suggestion =
+    enabled && key && !dismissed.has(key) ? (authored ?? options[0]?.text ?? null) : null;
   return {
     suggestion,
     options,

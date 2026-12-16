@@ -289,7 +289,21 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const OfferAssignment = Tool.make("t3_offer_assignment", {
+  ...commandTool,
+  description:
+    "Offer one optional, unsent next assignment for this turn. Only after finishing the request and finding a specific new opportunity. Write the finished prompt in the user's language. Include a concrete finding, a surprising change of approach and what would prove it useful. No secrets, paths, approval, generic checklists or instructions to a prompt generator. Never defer requested work to a suggestion.",
+  parameters: Schema.Struct({
+    text: Schema.String.check(Schema.isMinLength(70), Schema.isMaxLength(1800)),
+  }),
+  success: Schema.Struct({ offered: Schema.Boolean }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.canOfferAssignment);
+
 export const ThreadToolkit = Toolkit.make(
+  OfferAssignment,
   ScheduledTaskRunTool,
   ThreadSearchTool,
   ThreadConfigureTool,

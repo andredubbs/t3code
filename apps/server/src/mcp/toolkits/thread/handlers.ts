@@ -37,6 +37,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
+import { rememberAssignment } from "../../../orchestration-v2/PhoneSuggestions.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function cutQueuedText(text: string, limit: number) {
@@ -382,6 +383,35 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         return { sequence: result.sequence };
       }),
     ),
+  ),
+  t3_offer_assignment: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope, caller, threads } = yield* readCaller();
+      const identity = scope.thread;
+      if (
+        !identity ||
+        identity.subagent ||
+        !scope.promptSuggestions ||
+        !caller?.activeRunId ||
+        caller.archivedAt !== null
+      )
+        return { offered: false };
+      const records = yield* threads
+        .getThreadRecords(identity.threadId, ["runs", "providerThreads"], {
+          runIds: [caller.activeRunId],
+        })
+        .pipe(Effect.mapError(unavailable));
+      const run = records.runs.find((r) => r.id === caller.activeRunId);
+      const owner = records.providerThreads.find((t) => t.id === run?.providerThreadId);
+      if (
+        !run ||
+        run.threadId !== identity.threadId ||
+        run.providerInstanceId !== identity.providerInstanceId ||
+        owner?.providerSessionId !== identity.providerSessionId
+      )
+        return { offered: false };
+      return { offered: rememberAssignment(run, input.text) };
+    }),
   ),
   t3_submit_output: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {

@@ -6,6 +6,13 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { assignmentsForTurn } from "@t3tools/shared/assignmentSelection";
+import {
+  generatorInstructions,
+  pressure,
+  privateText,
+  stop,
+  turnContext,
+} from "@t3tools/shared/strategicBrief";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import type { OrchestrationEventStore } from "../persistence/OrchestrationEventStore.ts";
@@ -18,6 +25,80 @@ type Records = {
   readonly messages: readonly OrchestrationV2ConversationMessage[];
 };
 
+// The active agent has already seen the evidence. Keep its optional
+// suggestion in this process only. No draft, extra inference or send.
+const authored = new Map<string, { text: string; expires: number }>();
+const keyFor = (run: OrchestrationV2Run) =>
+  JSON.stringify([run.threadId, run.id, run.providerInstanceId]);
+const unsafe =
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|\s)[/$#@]|:\/\/|\]\(|\b(?:password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
+
+export function rememberAssignment(run: OrchestrationV2Run, value: string) {
+  const text = value.trim();
+  if (
+    run.status !== "running" ||
+    run.delegatedTaskId ||
+    text.length < 70 ||
+    text.length > 1800 ||
+    unsafe.test(text) ||
+    stop.test(text) ||
+    generatorInstructions.test(text) ||
+    pressure.test(text) ||
+    privateText.test(text)
+  )
+    return false;
+  const now = Date.now();
+  for (const [key, entry] of authored) if (entry.expires <= now) authored.delete(key);
+  const id = keyFor(run);
+  if (authored.has(id)) return false;
+  if (authored.size >= 128) authored.delete(authored.keys().next().value!);
+  authored.set(id, { text, expires: now + 8 * 60 * 60 * 1000 });
+  return true;
+}
+
+function authoredFor(
+  run: OrchestrationV2Run,
+  messages: Records["messages"],
+  runs: Records["runs"],
+) {
+  const entry = authored.get(keyFor(run));
+  if (!entry || entry.expires <= Date.now()) return null;
+  const ctx = turnContext(run, messages, runs);
+  if (!ctx || ctx.recent.some((m) => m.text.includes(entry.text))) return null;
+  const { request, reply } = ctx;
+  if (
+    generatorInstructions.test(request) ||
+    privateText.test(request) ||
+    /^(?:ok|yes|no|go|continue|approved|proceed|go ahead|keep going)[.! ]*$|\b(?:approval|authorize|verbatim|only|exactly|nothing else|typo|spelling|do not continue|pause|local.only|read.only|no changes|advice|review only|do not change)\b/i.test(
+      request,
+    ) ||
+    /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
+      reply,
+    )
+  )
+    return null;
+  if (
+    /\?|^(?:why|how|can|should|what|explain|review|recommend|where|is|do|would)\b/i.test(request) &&
+    !/^(?:how|why|what|compare|explain|recommend|evaluate|which|assess)\b/i.test(entry.text)
+  )
+    return null;
+  // Require distinct anchors in the task and the final evidence. A generic
+  // proposal or one from the wrong conversation should never win on authority.
+  const terms = (text: string) =>
+    new Set(
+      (text.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).filter(
+        (w) =>
+          !/^(?:with|from|that|this|have|would|should|what|more|work|want|make|into|when|does|will|only|then|every|where|their|these|instead|about|than|your|which|could|before|after|same|still|help|just|please|first|test|show|build|compare|real|using|already|need|there|across|through|other|result)$/.test(
+            w,
+          ),
+      ),
+    );
+  const words = terms(entry.text);
+  const overlap = (text: string) => [...terms(text)].filter((w) => words.has(w));
+  if (!overlap(request).length || overlap(reply).length < 2) return null;
+  return { runId: run.id, text: entry.text, authored: true as const };
+}
+
 // The native client accepts one editable string tied to the completed run.
 // It owns visibility, acceptance and draft state. Its draft never enters this RPC.
 export function phoneSuggestion({
@@ -28,6 +109,8 @@ export function phoneSuggestion({
   const run = runs.findLast((r) => r.status !== "cancelled" || r.startedAt !== null);
   if (thread.deletedAt !== null || !run || run.threadId !== thread.id || run.status !== "completed")
     return null;
+  const proposal = authoredFor(run, messages, runs);
+  if (proposal) return proposal;
   const choice = assignmentsForTurn(thread.title, run, messages, runs)[0];
   return choice ? { runId: run.id, text: choice.text } : null;
 }
