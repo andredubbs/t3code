@@ -370,12 +370,12 @@ describe("SubagentCommandCenter", () => {
     await screen.getByRole("button", { name: "Open Wave A: Hygiene" }).click();
     expect(onOpenThread).toHaveBeenCalledWith(ThreadId.make("child-a"), undefined, "primary");
 
-    // Clicking Details shows live activity inside the Background work dialog too.
+    // Details expands the inline Background work region with live activity.
     await screen.getByRole("button", { name: "Details", exact: true }).click();
     await expect
       .element(
         page
-          .getByRole("dialog")
+          .getByRole("region", { name: "Background work" })
           .getByText(/python3 audit_env\.py/)
           .first(),
       )
