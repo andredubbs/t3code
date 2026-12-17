@@ -291,9 +291,10 @@ it.effect("wakes idle effect workers on edits and uses the new liveness interval
           Layer.succeed(EffectOutbox.EffectOutboxV2, {
             ...outbox,
             // Exercise the liveness fallback with missed outbox notifications.
-            awaitAvailable: (lane) => lane === "housekeeping"
-              ? Queue.offer(sleeping, undefined).pipe(Effect.andThen(Effect.never))
-              : Effect.never,
+            awaitAvailable: (lane) =>
+              lane === "housekeeping"
+                ? Queue.offer(sleeping, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.never,
           }),
           Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
             execute: (effect) => Queue.offer(executions, effect.id).pipe(Effect.asVoid),
@@ -312,7 +313,9 @@ it.effect("wakes idle effect workers on edits and uses the new liveness interval
       ]);
 
     yield* Effect.gen(function* () {
-      yield* EffectWorker.runDaemonWithOptions({ lanes: { housekeeping: { concurrency: 1 } } }).pipe(Effect.forkScoped);
+      yield* EffectWorker.runDaemonWithOptions({
+        lanes: { housekeeping: { concurrency: 1 } },
+      }).pipe(Effect.forkScoped);
       yield* Queue.take(sleeping);
       yield* enqueue("woken-by-reload");
       yield* fs.writeFileString(

@@ -1201,7 +1201,9 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
         });
         let inFlight = 0;
 
-        const runWorker = Effect.fnUntraced(function* (workLane: EffectOutbox.EffectLane | "foreground") {
+        const runWorker = Effect.fnUntraced(function* (
+          workLane: EffectOutbox.EffectLane | "foreground",
+        ) {
           while (!options.retired?.()) {
             // Masked so the permit always passes to the forked attempt, which releases it on exit.
             const outcome = yield* Effect.uninterruptibleMask((restore) =>

@@ -454,9 +454,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       return Effect.forEach(lanes, (lane) => Queue.offerAll(available[lane], tokens), {
         discard: true,
       }).pipe(
-        Effect.andThen(lanes.includes("turns") && tokens.length > 0
-          ? Queue.offer(foregroundAvailable, undefined)
-          : Effect.void),
+        Effect.andThen(
+          lanes.includes("turns") && tokens.length > 0
+            ? Queue.offer(foregroundAvailable, undefined)
+            : Effect.void,
+        ),
         Effect.asVoid,
       );
     };
@@ -558,14 +560,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND ${
           lane === undefined
             ? sql`1 = 1`
-            : lane === "foreground" ? foregroundStart : lane === "housekeeping"
-              ? // Also claims types this build does not know (after a downgrade) so they fail as unreadable.
-                sql`candidate.effect_type NOT IN ${sql.in(
-                  EFFECT_LANES.filter((other) => other !== lane).flatMap(
-                    (other) => EFFECT_TYPES_BY_LANE[other],
-                  ),
-                )}`
-              : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
+            : lane === "foreground"
+              ? foregroundStart
+              : lane === "housekeeping"
+                ? // Also claims types this build does not know (after a downgrade) so they fail as unreadable.
+                  sql`candidate.effect_type NOT IN ${sql.in(
+                    EFFECT_LANES.filter((other) => other !== lane).flatMap(
+                      (other) => EFFECT_TYPES_BY_LANE[other],
+                    ),
+                  )}`
+                : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
         }
         AND ${restartCapacity}
         AND NOT EXISTS (
@@ -758,7 +762,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       notifyAvailable,
-      awaitAvailable: (lane) => Queue.take(lane === "foreground" ? foregroundAvailable : available[lane]),
+      awaitAvailable: (lane) =>
+        Queue.take(lane === "foreground" ? foregroundAvailable : available[lane]),
       listByCommandId: (commandId) =>
         sql<EffectRow>`
           SELECT *
@@ -920,7 +925,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           lane,
           paceBackgroundStarts,
         }) {
-          const pacing = (lane === undefined || lane === "turns") && paceBackgroundStarts === true && pressure.busy();
+          const pacing =
+            (lane === undefined || lane === "turns") &&
+            paceBackgroundStarts === true &&
+            pressure.busy();
           const claim = Effect.gen(function* () {
             const now = yield* DateTime.now;
             const nowIso = DateTime.formatIso(now);
