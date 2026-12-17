@@ -1094,7 +1094,7 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
     settings: { promptSuggestionsEnabled: true },
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-    Stream.make({ runId: thread.runs[0]!.id, text: "Run the checks" }).pipe(
+    Stream.make({ runId: thread.runs[0]!.id, text: "Run the checks", authored: true as const }).pipe(
       Stream.concat(Stream.never),
     ),
   );
