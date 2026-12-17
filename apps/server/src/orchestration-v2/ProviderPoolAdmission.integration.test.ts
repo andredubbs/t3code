@@ -28,7 +28,7 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { expect, it } from "vite-plus/test";
 
-import { CodexProviderCapabilities } from "./Adapters/CodexAdapter.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
