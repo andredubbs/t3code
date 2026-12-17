@@ -613,7 +613,8 @@ describe("limitFallbackCommand automatic failover", () => {
           Layer.mergeAll(
             Scheduler.layer,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
               getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
@@ -696,7 +697,8 @@ describe("limitFallbackCommand automatic failover", () => {
           Layer.mergeAll(
             Scheduler.layer,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               // Production keeps only live runs and the latest one here.
               getRuntimeRecoveryProjection: () =>
                 Effect.succeed({ runs: [runs.get(run2)] } as never),
@@ -865,7 +867,8 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
           Layer.mergeAll(
             Scheduler.layer,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
               getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),

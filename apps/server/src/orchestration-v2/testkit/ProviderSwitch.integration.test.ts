@@ -47,7 +47,7 @@ import {
   ClaudeBackgroundWorkBlocksQueryReplacementError,
   ClaudeProviderCapabilities,
 } from "../Adapters/ClaudeAdapter.ts";
-import { CodexProviderCapabilities } from "../Adapters/CodexAdapter.ts";
+import { CodexProviderCapabilities } from "../Adapters/CodexAdapterSupport.ts";
 import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/adapter";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
