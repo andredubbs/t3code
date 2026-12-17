@@ -472,17 +472,23 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(page.getByText(/work I keep having to add/)).toBeVisible();
+  await expect
+    .element(page.getByText(/composer suggestions turn a successful result/))
+    .toBeVisible();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
   await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
-  await expect.element(page.getByText(/work I keep having to add/)).not.toBeInTheDocument();
+  await expect
+    .element(page.getByText(/composer suggestions turn a successful result/))
+    .not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
-  await expect.element(page.getByText(/work I keep having to add/)).toBeVisible();
+  await expect
+    .element(page.getByText(/composer suggestions turn a successful result/))
+    .toBeVisible();
   await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await page.getByRole("button", { name: "Use assignment" }).click();
   const editor = page.getByTestId("composer-editor");
   await vi.waitFor(() =>
-    expect(editor.element().textContent).toContain("Improve the composer suggestions"),
+    expect(editor.element().textContent).toContain("composer suggestions turn a successful result"),
   );
   expect(editor.element().textContent).not.toContain("Resume the turn");
   await page.getByRole("button", { name: "Undo prompt upgrade" }).click();
@@ -490,7 +496,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
-  await vi.waitFor(() => expect(editor.element().textContent).toContain("Hide my next correction"));
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("Trace the winning idea"));
   expect(editor.element().textContent).not.toContain("Resume the turn");
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
@@ -1116,9 +1122,11 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
     settings: { promptSuggestionsEnabled: true },
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-    Stream.make({ runId: thread.runs[0]!.id, text: "Run the checks", authored: true as const }).pipe(
-      Stream.concat(Stream.never),
-    ),
+    Stream.make({
+      runId: thread.runs[0]!.id,
+      text: "Run the checks",
+      authored: true as const,
+    }).pipe(Stream.concat(Stream.never)),
   );
   await page.viewport(1280, 800);
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
@@ -1177,9 +1185,7 @@ it.each([true, false, "authored"] as const)(
     const preview =
       native === "authored"
         ? "Make the search usable before the slowest index returns. …"
-        : "For “Thread " +
-          thread.id +
-          "”, let me act on the first trustworthy match while the rest of the search is still running. …";
+        : "Let me act on the first trustworthy match while the rest of the search is still running. …";
     const detail = native === "authored" ? "how often the winner changes" : "stale match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },

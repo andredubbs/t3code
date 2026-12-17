@@ -284,3 +284,49 @@ it("retains action and the decision to launch in a mixed, multi-part assignment"
   expect(text).toContain("finish the original work");
   for (const row of rows) expect(row.text).not.toMatch(/keep this advisory/i);
 });
+
+describe("new uses for successful work", () => {
+  it("keeps the opportunity when the last transfer is confirmed and the thread is renamed", () => {
+    const goal = "Use closet photos to plan what to pack in a 28–35 L backpack.";
+    const saved =
+      "The app identified clothing photos and remembered packing decisions after reopening.";
+    for (const end of ["The phone transfer is untested.", "No issues.", ""]) {
+      const { run, messages } = turn(1, goal, saved + " " + end);
+      const rows = assignmentsForTurn("Software migration", run, messages, [run]);
+      expect(rows).toEqual(assignmentsForTurn("Other", run, messages, [run]));
+      const text = automaticAssignment(rows);
+      expect(text).toContain("outfit plan");
+      expect(text).toContain("28–35 L");
+      expect(text).toContain("Reopen");
+      expect(text).not.toMatch(/migration|interrupted update|My original request|My goal was/);
+      expect(text).not.toContain(goal);
+    }
+  });
+  it("distinguishes a skill update from a saved-data migration", () => {
+    const goal = "Please update the skill now. Will open active threads benefit from it?";
+    const answer =
+      "The skill is installed. Prompt Upgrade is available. Behavior remains unverified.";
+    const rows = preloads(turn(1, goal, answer));
+    expect(automaticAssignment(rows)).toContain("reopening a thread");
+    for (const { text } of rows)
+      expect(text).not.toMatch(/migration|old version|My original request|My goal was/);
+  });
+  it("uses a different mechanism when the same trip has votes instead of wardrobe photos", () => {
+    expect(
+      automaticAssignment(
+        preloads(
+          turn(
+            1,
+            "Use our votes to plan the trip.",
+            "Both travelers have independent votes on places. No issues.",
+          ),
+        ),
+      ),
+    ).toContain("separate votes");
+    expect(
+      automaticAssignment(
+        preloads(turn(1, "Stop.", "Both travelers have independent votes on places.")),
+      ),
+    ).toBeNull();
+  });
+});

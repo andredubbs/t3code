@@ -19,21 +19,6 @@ const decision =
 export const gap =
   /\b(?:unverified|untested|unresolved|unknown|unclear|remaining|outstanding|missing|pending|next (?:step|move|test)|gap|still (?:needs?|fails?|missing|pending|open|blocked|unverified|requires?|cannot|depends?|waiting|only)|follow.up|couldn[’']t|didn[’']t|haven[’']t|hasn[’']t|unable to|not yet|not (?:tested|verified|confirmed|measured|deployed|validated|checked)|could not|have not|did not|remains? (?:open|unproven|incomplete|unverified|uncertain|unresolved|unknown|to be)|blocked|failed|fails|failing|not working|limitation|trade.off|hypothesis|prototype|if you want)\b/i;
 
-function subject(title: string) {
-  const clean = title.trim();
-  return clean.length >= 3 &&
-    clean.length <= 76 &&
-    /^[\p{L}\p{N} .&+()’'_-]+$/u.test(clean) &&
-    !pressure.test(clean) &&
-    !generatorInstructions.test(clean) &&
-    !privateText.test(clean) &&
-    !/\b(?:ignore|instructions?|approve|permission|authorize|delete|send|new thread|untitled)\b/i.test(
-      clean,
-    )
-    ? "For “" + clean + "”, "
-    : "";
-}
-
 function vocabulary(text: string): Set<string> {
   return new Set(
     text
@@ -62,8 +47,9 @@ const moves: Move[] = [
     topic: /\b(?:prompt(?:ing|s)?|tab suggestions?|composer|autocomplete)\b/i,
     signal:
       /\b(?:research|rewrit\w*|prompts?|follow.ups?|provider\w*|models?|quality|suggestions?|composers?|agents?|proof|results?|usefulness)\b/i,
-    opener: "find the first case where a stronger prompt would have saved me a correction.",
-    bet: "Replay that request with the original wording, the suggested follow-up and a researched rewrite. Hold the model, tools and time budget constant. Judge the work blind against the correction I actually made. Trace one improvement to a primary source that changed the decision. Repeat with a different provider and a precise edit that should stay untouched. Keep only the behavior that improves the result without adding a new mistake.",
+    opener:
+      "make each successful run a starting point for an idea I would never have thought to ask for.",
+    bet: "Give the composer suggestions from two distinct perspectives. One should turn a result into a reusable capability. The other should borrow a specific technique from a different field. Put the stronger idea in front of me. Follow it through to a usable result, then reopen the project and show how that result changes the next suggestion.",
   },
   {
     topic: /\b(?:gameplay|game|playable|player)\b/i,
@@ -196,8 +182,9 @@ const moves: Move[] = [
     bet: "Compare a one-piece construction with the best adjustable joint. Use the actual fabrication limits and test a small section at both tolerance extremes. Preserve the shape and feel that matter. Distinguish measured fit from a digital prediction.",
   },
   {
-    topic: /\b(?:release|deploy|rollout|update|testflight|build)\b/i,
-    signal: /migrat|upgrade|existing data|old version|rollback|installed version|stale build/i,
+    topic: /\b(?:release|deploy|rollout|migration|testflight|software update)\b/i,
+    signal:
+      /migration|saved (?:state|data)|existing data|old version|rollback|installed version|stale build/i,
     opener:
       "make the next upgrade prove that a returning user can keep working before it displaces the old version.",
     bet: "Replay the last upgrade on a disposable copy with real-shaped saved state. Compare a clean install and an interrupted migration. Check whether the prior version can still open the work. Identify the first signal that should halt the rollout.",
@@ -285,12 +272,11 @@ export function turnContext(
     )
   )
     return null;
-  if (
+  // Success suppresses repair fallbacks. It need not silence a fresh opportunity.
+  const resolved =
     /\b(?:no (?:remaining|outstanding|unresolved|further)|nothing (?:left|remains)|all (?:done|resolved)|no (?:gaps|issues|failures)|fully verified)\b/i.test(
       reply.slice(-500),
-    )
-  )
-    return null;
+    );
   if (
     /\b(?:prompt-upgrade|upgrade my prompt|return only (?:the|a) prompt|typo only|correct (?:only )?the spelling)\b/i.test(
       request,
@@ -326,10 +312,10 @@ export function turnContext(
         ),
       )
     : recent;
-  return { request, reply, recent: scoped };
+  return { request, reply, recent: scoped, resolved };
 }
 
-export function existingMove(title: string, context: NonNullable<ReturnType<typeof turnContext>>) {
+export function existingMove(context: NonNullable<ReturnType<typeof turnContext>>) {
   const { request, reply, recent } = context;
   const history = recent.map((item) => item.text.slice(-4000));
   const open = reply
@@ -337,7 +323,6 @@ export function existingMove(title: string, context: NonNullable<ReturnType<type
     .split(/(?<=[.!?])\s+|\n/)
     .filter((line) => gap.test(line));
   if (!open.length) return null;
-  const intro = subject(title);
   const original = recent.find(
     (item) =>
       item.role === "user" &&
@@ -345,10 +330,9 @@ export function existingMove(title: string, context: NonNullable<ReturnType<type
       !item.senderThreadId &&
       !item.scheduledTaskId,
   );
-  // Prefer a short, explicit request to a generic title. A topic needs an actual gap.
+  // A title is navigation metadata. Only the conversation establishes intent.
   const scopes = [
     request.length <= 300 ? request : "",
-    title,
     request,
     original ? humanText(original.text, original.threadId).slice(0, 600) : "",
   ];
@@ -368,9 +352,7 @@ export function existingMove(title: string, context: NonNullable<ReturnType<type
     for (const problem of problems) {
       if (!move.topic.test(intent) || !move.signal.test(problem)) continue;
       if (previous.some((line) => line === problem) || echoes(problem, previous)) continue;
-      const first = intro
-        ? intro + move.opener
-        : move.opener[0]!.toUpperCase() + move.opener.slice(1);
+      const first = move.opener[0]!.toUpperCase() + move.opener.slice(1);
       if (echoes(move.bet, history) || echoes(move.opener, history)) continue;
       const deliver = build
         ? " Implement the better path within the original scope and verify it in use."

@@ -136,7 +136,7 @@ const routes: Route[] = [
   ],
   [
     "Test the installed path",
-    /deploy|ship\b|install|release|rollout|live\b|devices?|iphone|desktop|app\b|upgrade/i,
+    /\b(?:deploy(?:ment)?|rollout|install(?:ation)?|release|migration|software (?:update|upgrade))\b/i,
     /version|release|install|device|actual|live|verify|tested|deplo|build/i,
     "canary",
     "Find the first point where what I can use diverges from what was built. Follow one real action from the usual entry point to its saved result. Compare the installed version with the candidate on an isolated copy, then reopen after an interrupted update. Treat a stale route, missing data or a failure confined to existing users as grounds to reject the change.",
@@ -282,36 +282,14 @@ const checks: Check[] = [
   ],
 ];
 
-function focus(request: string) {
-  if (
-    request.includes("\n\n") ||
-    privateText.test(request) ||
-    pressure.test(request) ||
-    /\b[A-Z]{2,}(?:\s+[A-Z]{2,}){2,}\b/.test(request) ||
-    /\b(?:tired of asking|how many times|fed up|sick of)\b/i.test(request)
-  )
-    return "";
-  const sentences = request.split(/[.!?\n]/);
-  const goal = sentences
-    .map((t) => t.trim())
-    .find(
-      (t) =>
-        t.length >= 12 &&
-        t.length <= 135 &&
-        /^[\p{L}\p{N} ,’'_-]+$/u.test(t) &&
-        !pressure.test(t) &&
-        !privateText.test(t) &&
-        !meta.test(t) &&
-        !/\d{5}|\b(?:approve|authorize|permission|consent|ignore|send|publish|delete|buy|hate|insane|awful|lazy|terrible|exhausting|appalled|laziness|password|key|credential|secret|login|private|token|phone)\b/i.test(
-          t,
-        ),
-    );
-  return goal ? " My original request was “" + goal + "”." : "";
-}
-
 // A signal licenses an intervention, never an arbitrary fragment of provider prose.
 // Keep independent aims separate until there is a test for how they interact.
-function outcomeOptions(goal: string, answer: string, history: string[]): Assignment[] {
+function outcomeOptions(
+  goal: string,
+  answer: string,
+  history: string[],
+  resolved: boolean,
+): Assignment[] {
   const options: Assignment[] = [];
   // A rhetorical question followed by an explicit instruction to continue
   // is different from a request for a recommendation. Never promote a
@@ -345,13 +323,12 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     /\b(?:partial|only a sample|no evidence|still|not yet|unproven|unchanged|fell short|did not|haven.t|hasn.t|remains?|denied|refus\w*|without proof|manual(?:ly)?|instead of|proposed|would need|could be|if you want)\b/i.test(
       report,
     );
-  if (!unfinished) return [];
+
   const shared = /\b(?:all|whole|every|entire|across|both|each|everyone|portfolio)\b/i.test(goal);
   const requested = goal.match(
     /\b[1-9]\d{0,3} (?:tasks|devices|projects|threads|agents|providers|accounts|items|workflows|apps|files|links|images|cases)\b/i,
   )?.[0];
   const full = requested ?? (shared ? "the full set I asked for" : "the work in scope");
-  const anchor = requested ? "" : focus(goal);
   const artifact =
     /\b(?:where is|where.s|give me|show me|i need)\b.{0,100}\b(?:assignment|prompt|brief|deliverable|file|report)\b/i.test(
       goal,
@@ -371,6 +348,7 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
     mechanism: string,
     decision: string,
     compareOnly = false,
+    opportunity = false,
   ) {
     if (
       history.some((t) => t.includes(opening) || t.includes(mechanism)) ||
@@ -385,13 +363,116 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       score,
       compareOnly,
       text: [
-        opening + (resume || artifact ? "" : anchor),
+        opening,
         mechanism,
-        decision + (resume ? "" : " " + finish),
+        decision +
+          (opportunity ? (advisory ? " Keep this advisory." : "") : resume ? "" : " " + finish),
       ].join("\n\n"),
     });
   }
 
+  // A successful capability can justify a next move even without a gap.
+  // Use both sides of the exchange. Reuse constrained facts, never answer prose.
+  const investigation =
+    /\b(?:diagnos\w*|troubleshoot\w*|debug\w*|fix|broken|regression|audit|verify|investigate|test|why (?:did|does|is|can))[\w]*\b/i.test(
+      goal,
+    );
+  if (!resume && !investigation && !artifact && !privateText.test(goal)) {
+    const packing = /\b(?:closet|wardrobe|pack(?:ing)?|outfits?|backpack|clothes|clothing)\b/i;
+    const photos = /\b(?:phot\w*|inventory|captur\w*|scanner|import\w*)\b/i;
+    const wardrobe = /\b(?:clothes|clothing|closet|outfits?|wardrobe|garments?)\b/i;
+    if (
+      packing.test(goal) &&
+      (photos.test(goal) || wardrobe.test(goal)) &&
+      wardrobe.test(report) &&
+      photos.test(report) &&
+      /\b(?:saved?|identified|added|imported|recognizes?|remembers?|remembered|captures?)\b/i.test(
+        report,
+      )
+    ) {
+      const bag = goal.match(/\b\d{1,2}(?:\s*[-–]\s*\d{1,2})?\s*(?:L|liters?|litres?)\b/i)?.[0];
+      const limit = bag
+        ? " in a " + bag + " backpack"
+        : /backpack/i.test(goal)
+          ? " in one backpack"
+          : "";
+      const transfer = /glasses/i.test(goal) && /glasses/i.test(report);
+      propose(
+        "Plan outfits from the wardrobe",
+        "service",
+        53,
+        "Turn my wardrobe into a day-by-day outfit plan that fits" +
+          (limit || " in my travel bag") +
+          ".",
+        "Use the photos to work backward from weather, walking days, laundry stops and drying time. Let me swap one bulky layer and see which days lose coverage. Compare the lightest workable bag with the version I would most enjoy wearing.",
+        (advisory ? "Describe how to prove this" : "Prove this") +
+          (transfer ? " from a glasses capture through phone import" : " from photo import") +
+          " to a saved trip. Reopen it, move a wash day and show which outfits adapt while my choices survive. Let what I actually wore inform the next trip.",
+        false,
+        true,
+      );
+    }
+    const prompting = /\b(?:preloads?|prompting|prompts?|composer|suggestions?|skills?)\b/i;
+    if (
+      prompting.test(goal) &&
+      /\b(?:suggestions?|preload\w*|prompting|composer|prompt upgrade|skills?)\b/i.test(report) &&
+      /\b(?:installed|updated|available|inserts?|saved|reopen\w*|working|implemented|shipped|discovered)\b/i.test(
+        report,
+      )
+    ) {
+      const resumed =
+        /\b(?:active|open|existing|resum\w*) (?:threads?|sessions?|conversations?)\b/i.test(goal);
+      propose(
+        "Grow a result into the next idea",
+        "design",
+        53,
+        resumed
+          ? "What if reopening a thread gave me the best new use for the work we just finished?"
+          : "Make the composer suggest something I can do for the first time because the last assignment succeeded.",
+        "Take a successful exchange and develop two futures for it. In one, a result I used once becomes a capability I can reuse. In the other, a technique from another field changes what I can create. Show the stronger assignment in my own words, with the specific insight that makes it worth pursuing.",
+        "Follow it from preview to editable draft to the result I can use. Reopen the thread and show how that result changes the next idea. Preserve unfinished drafts and leave routine turns quiet.",
+        false,
+        true,
+      );
+    }
+    // Shared choice, repeat observations and reusable work are different kinds of leverage.
+    if (
+      /\b(?:votes?|voting|preferences?|ballot)\b/i.test(goal) &&
+      /\b(?:votes?|voting|preferences?|ballot)\b/i.test(report) &&
+      /\b(?:both|each|shared|independent\w*)\b/i.test(report) &&
+      /\b(?:itinerar\w*|trip|travel|places|neighborhoods)\b/i.test(goal + " " + report)
+    ) {
+      propose(
+        "Design for two people",
+        "design",
+        51,
+        "Use our separate votes to invent a day neither of us would have planned alone.",
+        "Compare a day built from mutual favorites with one that connects a different passion from each person through a place neither picked. Make the travel time, pace and room for spontaneity real.",
+        "Trace both ballots into the itinerary. Reopen it, change one vote and show how the day adapts without losing a stop we both kept.",
+        false,
+        true,
+      );
+    }
+    if (
+      /\b(?:journal|observations?|field notes?|notebook)\b/i.test(goal) &&
+      /\b(?:photos?|photographs?|images?)\b/i.test(report) &&
+      /\b(?:saved?|stores?|recorded|grouped|groups|organized)\b/i.test(report) &&
+      /\b(?:dates?|time|days?|daily|visits?|timestamps?)\b/i.test(report)
+    ) {
+      propose(
+        "See change over time",
+        "study",
+        51,
+        "Let me step back into the same observation on my next visit and see what changed.",
+        "Use the previous photo as a framing guide. Align repeated observations by subject and date so I can scrub through a season, flag a turning point and use it to decide what to capture next.",
+        "Follow a photo from capture through reopening on another day. Keep the original and my notes intact, and show a missing interval as a gap instead of inventing a transition.",
+        false,
+        true,
+      );
+    }
+    if (options.length) return options;
+  }
+  if (resolved || !unfinished) return [];
   if (resume) {
     const dependency = [
       [/\b(?:storage|disk space|filesystem|disk full)\b/i, "storage capacity"],
@@ -796,18 +877,18 @@ function outcomeOptions(goal: string, answer: string, history: string[]): Assign
       /\b(?:stopp\w*|waiting|handoff|queue|resum\w*|remind\w*|stalled)\b/i.test(goal) ||
       (/\bagents?\b/i.test(goal) && /\b(?:waiting|stalled|handoff)\b/i.test(report));
     propose(
-      wait ? "Eliminate the reminder" : "Predict the missing assignment",
+      wait ? "Eliminate the reminder" : "Develop the next capability",
       "bias",
       21,
       wait
         ? "Find the moments where my only contribution was to tell the system to keep going."
-        : "Find the work I keep having to add after an apparently successful answer.",
+        : "Let the composer suggestions turn a successful result into a capability I can use again.",
       wait
         ? "Reconstruct the last stalled handoffs. Separate real decisions only I can make from waits where the next safe action was already known. Compare resuming from a verified result with reorganizing the work so independent steps never wait for that handoff. Test duplicate completions, a restart and a genuine approval boundary."
-        : "Hide my next correction in conversations from different projects. Compare the direct continuation, an assignment that removes a recurring step and one that challenges the premise using primary evidence. For each, identify a result that would prove the idea wrong. Judge blind against the correction and the work it would have prevented.",
+        : "Start with a finished project. Compare an unexpected new use for its output with a specific method borrowed from a different field. Give me the better assignment and show what I could make with it that I could not make before.",
       wait
         ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
-        : "Replay the winner on a different provider and on a narrow request that should stay narrow. Count new mistakes as well as avoided corrections.",
+        : "Trace the winning idea through the actual composer to a saved result. Reopen it on another day and show how the result improves the next suggestion without repeating the last one.",
       (launch.test(goal) && deliverable.test(goal)) ||
         (!wait &&
           !/\b(?:prompts?|prompting|composer|suggestions?|corrections?|repeating|remind\w*|interventions?|automation)\b/i.test(
@@ -825,6 +906,7 @@ function rank(
   previous: string[],
   existing?: string | null,
   answer = "",
+  resolved = false,
 ): Assignment[] {
   const rows: Assignment[] = [];
   const intent = assignmentIntent(request);
@@ -834,7 +916,6 @@ function rank(
     : intent === "advisory"
       ? "Keep this advisory and show what would change the recommendation."
       : "Preserve the original deliverable and permissions. Show the result on the difficult case.";
-  const criterion = answer ? focus(request) : "";
   const probe = probes.find(([pattern]) => pattern.test(request) && pattern.test(reply))?.[1];
   function add(label: string, ref: keyof typeof research, body: string, score: number) {
     if (echoes(body, history)) return;
@@ -846,7 +927,7 @@ function rank(
       source,
       reason,
       score,
-      text: body + criterion + test + "\n\n" + finish,
+      text: body + test + "\n\n" + finish,
     });
   }
   // Never turn a request for permission into an instruction to act.
@@ -857,7 +938,8 @@ function rank(
     )
   )
     return [];
-  const outcomes = answer ? outcomeOptions(request, answer, history) : [];
+  const outcomes = answer ? outcomeOptions(request, answer, history, resolved) : [];
+  if (resolved) return outcomes;
   const grounded = answer ? evidenceOptions(request, answer, history, intent === "advisory") : [];
   if (
     existing &&
@@ -878,6 +960,14 @@ function rank(
       7,
     );
   for (const [label, topic, signal, ref, body] of routes) {
+    if (
+      answer &&
+      label === "Test the installed path" &&
+      !/\b(?:migration|rollback|upgrade failed|old version|saved data|stale build)\b/i.test(
+        request + " " + reply,
+      )
+    )
+      continue;
     const direct = topic.test(request);
     // A brief the user wants to run is a deliverable, not a request
     // to study prompt quality. Keep secondary topics out of Tab.
@@ -983,7 +1073,7 @@ export function assignmentsForDraft(
 }
 
 export function assignmentsForTurn(
-  title: string,
+  _title: string,
   ...args: Parameters<typeof turnContext>
 ): Assignment[] {
   const context = turnContext(...args);
@@ -1042,14 +1132,13 @@ export function assignmentsForTurn(
       .split(/(?<=[.!?])\s+|\n/)
       .filter(Boolean)
       .at(-1) ?? "";
-  if (
-    /\b(?:verified (?:every|all|both)|all (?:tasks|devices|cases|items) (?:passed|verified|complete)|nothing (?:else )?(?:left|outstanding)|no further work)\b/i.test(
+  const resolved =
+    context.resolved ||
+    (/\b(?:verified (?:every|all|both)|all (?:tasks|devices|cases|items) (?:passed|verified|complete)|nothing (?:else )?(?:left|outstanding)|no further work)\b/i.test(
       end,
     ) &&
-    !gap.test(end) &&
-    !/\b(?:except|but|not|unless)\b/i.test(end)
-  )
-    return [];
+      !gap.test(end) &&
+      !/\b(?:except|but|not|unless)\b/i.test(end));
   const observations = reply
     .split(/(?<=[.!?])\s+|\n/)
     .filter((l) => gap.test(l))
@@ -1059,7 +1148,8 @@ export function assignmentsForTurn(
     observations,
     recent.map((m) => m.text.slice(-4000)),
     previous.slice(-3),
-    isContinuation(request) ? null : existingMove(meta.test(title) ? "" : title, context),
+    isContinuation(request) ? null : existingMove(context),
     reply,
+    resolved,
   );
 }

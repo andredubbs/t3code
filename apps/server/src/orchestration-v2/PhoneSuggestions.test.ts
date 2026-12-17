@@ -84,7 +84,8 @@ describe("phoneSuggestion", () => {
       messages: [older.ask, older.answer, ask, answer],
     });
     expect(suggestion).toMatchObject({ runId: run.id });
-    expect(suggestion?.text).toMatch(/improve the composer suggestions/i);
+    expect(suggestion?.text).toMatch(/composer suggestions/i);
+    expect(suggestion?.text).not.toContain(request);
     expect(suggestion?.text).not.toBe(request);
     expect(suggestion?.text).not.toContain(reply);
   });
@@ -109,7 +110,8 @@ describe("phoneSuggestion", () => {
       ],
     });
     expect(suggestion).toMatchObject({ runId: resumed.run.id });
-    expect(suggestion?.text).toMatch(/improve the composer suggestions/i);
+    expect(suggestion?.text).toMatch(/composer suggestions/i);
+    expect(suggestion?.text).not.toContain(request);
     expect(suggestion?.text).not.toContain(restartPrompt.text);
   });
 

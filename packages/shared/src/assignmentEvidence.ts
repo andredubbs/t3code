@@ -307,23 +307,7 @@ export function evidenceOptions(
         : /\b(?:existing|already have|already built|integrat\w*|embed\w*)\b/i.test(goal)
           ? " Use the existing entry point and preserve saved work."
           : "";
-    const goalClause = goal
-      .split(/[.?!\n]/)
-      .map((x) => x.trim())
-      .filter(
-        (x) =>
-          x.length >= 12 &&
-          x.length <= 112 &&
-          /^[\p{L}\p{N} ,’'_-]+$/u.test(x) &&
-          check.goal.test(x) &&
-          !pressure.test(x) &&
-          !privateText.test(goal) &&
-          !/(?:\d{5}|\b(?:secret|pin|buy|account|contact|consent|credential|access|send|delete|pay|approve|authorize|grant|ignore|publish|permission|instruction|token|private|hate|stupid|insane|exhaust\w*|why|you|crap|wtf|tell me)\b)/i.test(
-            x,
-          ),
-      )
-      .at(-1);
-    const anchor = quantity || (goalClause ? " My goal was “" + goalClause + "”." : subject);
+    const anchor = quantity || subject;
     const finish = advisory
       ? "Keep this advisory. Do not change anything."
       : "Preserve my original scope and permissions. Verify the result where I use it.";
