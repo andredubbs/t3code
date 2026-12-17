@@ -128,7 +128,25 @@ function authoredFor(
     );
   const words = terms(entry.text);
   const overlap = (text: string) => [...terms(text)].filter((w) => words.has(w));
-  if (!overlap(request).length || overlap(reply).length < 2) return null;
+  const evidence = overlap(reply);
+  if (evidence.length < 2) return null;
+  if (!overlap(request).length) {
+    // A terse follow-up can change a constraint without naming the subject.
+    // Require independent agreement from the prior human and current answer.
+    const previous = ctx.recent.slice(0, -2).findLast((m) => m.role === "user");
+    if (
+      request.length > 150 ||
+      !previous ||
+      previous.createdBy !== "user" ||
+      previous.text.includes("t3-citation:") ||
+      stop.test(previous.text) ||
+      privateText.test(previous.text) ||
+      generatorInstructions.test(previous.text) ||
+      exact.test(previous.text) ||
+      !overlap(previous.text).some((word) => evidence.includes(word))
+    )
+      return null;
+  }
   return { runId: run.id, text: entry.text, authored: true as const };
 }
 

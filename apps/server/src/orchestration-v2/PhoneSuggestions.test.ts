@@ -323,3 +323,26 @@ describe("optional assignment from the working agent", () => {
     }
   });
 });
+
+it("retains a specific original idea when a terse follow-up omits the subject", () => {
+  const older = turn(303);
+  const { run, ask, answer } = turn(304);
+  const text =
+    "Compare the terrarium humidity curves with the fern’s growth. Which watering rhythm would give the fronds the longest growing season?";
+  expect(rememberAssignment({ ...run, status: "running" }, text)).toBe(true);
+  const data = {
+    thread,
+    runs: [older.run, run],
+    messages: [
+      { ...older.ask, text: "I want to understand my terrarium." },
+      older.answer,
+      { ...ask, text: "And next winter?" },
+      { ...answer, text: "The terrarium logs humidity and light." },
+    ],
+  };
+  expect(phoneSuggestion(data)?.authored).toBe(true);
+  expect(phoneSuggestion({ ...data, messages: data.messages.slice(2) })?.authored).toBeUndefined();
+  expect(
+    phoneSuggestion({ ...data, runs: [older.run, { ...run, freshContext: true }] })?.authored,
+  ).toBeUndefined();
+});

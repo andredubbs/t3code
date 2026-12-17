@@ -289,6 +289,7 @@ function outcomeOptions(
   answer: string,
   history: string[],
   resolved: boolean,
+  priorAsk: string | undefined,
 ): Assignment[] {
   const options: Assignment[] = [];
   // A rhetorical question followed by an explicit instruction to continue
@@ -366,7 +367,13 @@ function outcomeOptions(
         opening,
         mechanism,
         decision +
-          (opportunity ? (advisory ? " Keep this advisory." : "") : resume ? "" : " " + finish),
+          (opportunity
+            ? advisory && !decision.endsWith("Keep this advisory.")
+              ? " Keep this advisory."
+              : ""
+            : resume
+              ? ""
+              : " " + finish),
       ].join("\n\n"),
     });
   }
@@ -466,6 +473,137 @@ function outcomeOptions(
         "Let me step back into the same observation on my next visit and see what changed.",
         "Use the previous photo as a framing guide. Align repeated observations by subject and date so I can scrub through a season, flag a turning point and use it to decide what to capture next.",
         "Follow a photo from capture through reopening on another day. Keep the original and my notes intact, and show a missing interval as a gap instead of inventing a transition.",
+        false,
+        true,
+      );
+    }
+    // A short correction often supplies the missing constraint. Recover only
+    // a corroborated subject from the last human turn, never its instructions.
+    const follow =
+      goal.length <= 150 &&
+      priorAsk &&
+      !stop.test(priorAsk) &&
+      !privateText.test(priorAsk) &&
+      !meta.test(priorAsk) &&
+      !exact.test(priorAsk)
+        ? priorAsk
+        : "";
+    const carries = (topic: RegExp) =>
+      topic.test(goal) || (topic.test(follow) && topic.test(report));
+    const equipment = /\b(?:backpacks?|bags?|packs?|trekking|hiking|carry.on|luggage)\b/i;
+    const price = /\b(?:retail|used|resale|price|expensive|worth|cheaper|deal|costs?)\b/i;
+    const local = /\b(?:local|nearby|in.store|stores?|try on|pickup)\b/i;
+    const catalog =
+      /\b(?:listings?|marketplace|matches|hunts?|watchlist|inventory|offers?|shortlist)\b/i;
+    if (
+      price.test(goal) &&
+      /\b(?:retail|new)\b/i.test(report) &&
+      /\b(?:used|resale|second.hand|pre.owned)\b/i.test(report)
+    ) {
+      const amount = goal.match(/(?:^|\s)(\$\d{1,5}(?:\.\d{2})?)(?=[\s,.?!]|$)/)?.[1];
+      const item = carries(equipment) && equipment.test(report) ? "pack" : "item";
+      propose(
+        "Set a walk-away price",
+        "study",
+        56,
+        "What would make this used " +
+          item +
+          (amount ? " worth " + amount : " worth choosing over a new one") +
+          "?",
+        "Put the best new alternative, comparable used listings and the option of waiting side by side. Separate asking prices from actual sales. Account for age, condition, returns and " +
+          (item === "pack"
+            ? "whether the frame fits me under load."
+            : "what I would spend getting it ready to use."),
+        "Give me a walk-away price and the one detail worth checking in person. Reprice it with that detail changed, then apply the same rule to the next listing. Keep this advisory.",
+        false,
+        true,
+      );
+    } else if (
+      equipment.test(goal) &&
+      /\b(?:frame|framed|hip belt|shoulders?|support)\b/i.test(report) &&
+      /\b(?:airlines?|carry.on|cabin|flight|luggage|height)\b/i.test(report)
+    ) {
+      propose(
+        "Fit the load and the cabin",
+        "design",
+        56,
+        "Which pack would I actually enjoy carrying for a full day and still get into the cabin?",
+        "Work backward from my heaviest travel day. Compare the load a real hip belt takes off my shoulders with the space a rigid frame costs. Include a smaller pack paired with a different laundry plan.",
+        "Give me a weighted try-on and overhead-bin test I can do before committing. Show how the shortlist changes when I remove a layer or the frame is too tall even with the top empty. Keep this advisory.",
+        false,
+        true,
+      );
+    } else if (
+      local.test(goal) &&
+      catalog.test(report) &&
+      /\b(?:store|local|marketplace|pickup|stock)\b/i.test(report)
+    ) {
+      propose(
+        "Use local stock to narrow the search",
+        "service",
+        54,
+        "How could one store visit make the whole secondhand search smarter?",
+        "Pick the smallest set of things to try in person that would separate the leading options. Map each observation to the listings it would rule in or out, including older versions with different specs.",
+        "Walk through one poor fit, then a new listing the next day. Show which choices survive and what I can skip trying twice. Keep this advisory.",
+        false,
+        true,
+      );
+    }
+    const discovery =
+      /\b(?:jobs?|careers?|opportunit(?:y|ies)|openings?|feed|intake|discover\w*|recommendations?|shortlist|search|matches)\b/i;
+    const feedback =
+      /\b(?:rank\w*|feed|refresh\w*|scor\w*|matches|daily|intake|shortlist\w*|opportunit(?:y|ies)|discover\w*)\b/i;
+    const map = /\b(?:graph\w*|mapping|maps?|semantic|relationships?|connections?)\b/i;
+    if (
+      map.test(goal) &&
+      map.test(report) &&
+      /\b(?:projects?|agents?|systems?|dependencies|teams?|workflows?)\b/i.test(report) &&
+      /\b(?:knowledge|semantic|graph\w*|dependencies|relationships?)\b/i.test(goal)
+    ) {
+      propose(
+        "Discover an unexpected collaborator",
+        "initiative",
+        57,
+        "Use the map to find two projects that could make something together neither could deliver alone.",
+        "Follow a real output from one to a decision the other makes. Look beyond shared vocabulary. Compare that bridge with the most obvious link and show the new experience each would enable.",
+        "Walk one example from the source evidence to a changed project decision. Reopen the map after a refresh and show how a rejected connection stays out while new evidence can earn it another look.",
+        false,
+        true,
+      );
+    } else if (
+      /\b(?:jobs?|careers?|employers?|hiring|vacancies|opportunity engine)\b/i.test(goal) &&
+      feedback.test(report) &&
+      /\b(?:careers?|employers?|job openings|job search|vacancies|hiring|recruiters?|applicants?|occupations?)\b/i.test(
+        report,
+      )
+    ) {
+      propose(
+        "Explore beyond the obvious matches",
+        "study",
+        55,
+        "Give me two ways into the next shortlist. One should reward a strong fit and the other should surprise me.",
+        "Take a promising role and find an adjacent career that uses the same strengths under a different title. Show the concrete work behind the overlap and the easiest way to try a piece of it.",
+        "Follow one saved role and one rejection into the next round. Show what moved and keep an unexpected option alive so yesterday’s preferences don’t narrow the whole search.",
+        false,
+        true,
+      );
+    } else if (
+      (discovery.test(goal) ||
+        /\b(?:research|experiment\w*|studies|hypothes\w*)\b/i.test(goal) ||
+        (/^let['’]s do it[.! ]*$/i.test(goal) &&
+          /\b(?:shortlisted|owner.launched)\b/i.test(report))) &&
+      /\b(?:research|experiment\w*|studies|hypothes\w*)\b/i.test(report) &&
+      /\b(?:opportunit(?:y|ies)|shortlist\w*|rankings?|ranked)\b/i.test(report) &&
+      /\b(?:launched|ran|completed|tested|recorded|verified|experiment|history)\b/i.test(report) &&
+      feedback.test(report)
+    ) {
+      propose(
+        "Let discoveries shape the next round",
+        "study",
+        55,
+        "Turn the latest research result into a choice we couldn’t have put on the shortlist yesterday.",
+        "Follow one surprising observation back to its source. Use it to connect two ideas we had ranked separately and design the smallest experiment that makes the combination tangible.",
+        "Compare it with spending the same effort on the current favorite. Carry both possible findings into the next ranking and show which follow-up becomes unnecessary when I reopen it.",
         false,
         true,
       );
@@ -938,7 +1076,9 @@ function rank(
     )
   )
     return [];
-  const outcomes = answer ? outcomeOptions(request, answer, history, resolved) : [];
+  const outcomes = answer
+    ? outcomeOptions(request, answer, history, resolved, previous.at(-1))
+    : [];
   if (resolved) return outcomes;
   const grounded = answer ? evidenceOptions(request, answer, history, intent === "advisory") : [];
   if (

@@ -330,3 +330,77 @@ describe("new uses for successful work", () => {
     ).toBeNull();
   });
 });
+
+describe("new value on short follow-ups", () => {
+  it("carries a corroborated subject through a new price constraint without repeating human prose", () => {
+    const prior = turn(
+      1,
+      "Which backpack would be comfortable for a long walk?",
+      "Try a rigid frame.",
+    );
+    const latest = turn(
+      2,
+      "That seems expensive. $125 compared to retail?",
+      "A used pack costs less than new retail. Compare sale prices.",
+    );
+    const text = automaticAssignment(preloads(latest, prior));
+    expect(text).toContain("pack worth $125");
+    expect(text).toContain("actual sales");
+    expect(text).toContain("under load");
+    expect(text).not.toContain("long walk");
+    expect(
+      automaticAssignment(
+        preloads(
+          turn(
+            2,
+            "That seems expensive compared to retail?",
+            "A used table costs less than new retail.",
+          ),
+          prior,
+        ),
+      ),
+    ).not.toContain("pack");
+  });
+  it("switches mechanisms as constraints change", () => {
+    expect(
+      automaticAssignment(
+        preloads(
+          turn(
+            1,
+            "What about a trekking bag with supports?",
+            "Frame height matters for cabin limits.",
+          ),
+        ),
+      ),
+    ).toContain("hip belt");
+    expect(
+      automaticAssignment(
+        preloads(turn(2, "There is a local store", "The Marketplace listings now include pickup.")),
+      ),
+    ).toContain("store visit");
+  });
+  it("treats skill invocation as metadata and protects approval, stopping and exact output", () => {
+    const ask = "Build a knowledge graph of our projects. $prompt-upgrade";
+    const answer = "The semantic map connects the projects. Fully verified.";
+    expect(automaticAssignment(preloads(turn(1, ask, answer)))).toContain("two projects");
+    for (const request of [
+      "Stop. " + ask,
+      "Reply only with the result. " + ask,
+      "$prompt-upgrade",
+    ]) {
+      expect(automaticAssignment(preloads(turn(1, request, answer)))).toBeNull();
+    }
+    expect(
+      automaticAssignment(preloads(turn(1, ask, answer + " Access requires approval."))),
+    ).toBeNull();
+  });
+  it("makes a live feed useful next time without confusing background jobs for careers", () => {
+    const ask = "Get my job feed running daily.";
+    expect(
+      automaticAssignment(preloads(turn(1, ask, "The live daily feed scores employer openings."))),
+    ).toContain("adjacent career");
+    expect(
+      automaticAssignment(preloads(turn(1, ask, "The server runs background jobs daily."))),
+    ).toBeNull();
+  });
+});
