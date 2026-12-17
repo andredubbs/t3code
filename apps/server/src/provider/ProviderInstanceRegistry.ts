@@ -588,11 +588,24 @@ const makeReconcile = <R>(input: {
           rebuild.has(instanceId) ||
           (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry))
         ) {
-          // Defer catalog changes while a turn is busy. Other changes can revoke access
-          // or replace the executable, so they must take effect immediately.
+          // A busy turn defers ordinary settings edits. Only a catalog edit can
+          // keep the old adapter around after the replacement is published.
           const catalogChange =
-            nextEntry !== undefined && !rebuild.has(instanceId) && catalogOnly(live.entry, nextEntry);
-          if (catalogChange && resolveEntryEnabled(nextEntry, nextEntry.config)) {
+            nextEntry !== undefined &&
+            !rebuild.has(instanceId) &&
+            catalogOnly(live.entry, nextEntry);
+          if (
+            nextEntry &&
+            !rebuild.has(instanceId) &&
+            nextEntry.driver === live.entry.driver &&
+            nextEntry.usageAccess === live.entry.usageAccess &&
+            Equal.equals(nextEntry.environment, live.entry.environment) &&
+            resolveEntryEnabled(nextEntry, nextEntry.config) &&
+            Equal.equals(
+              secretReferencesOf(driversById, live.entry),
+              secretReferencesOf(driversById, nextEntry),
+            )
+          ) {
             const drain = live.activity.defer();
             if (drain) {
               pending.add(instanceId);
