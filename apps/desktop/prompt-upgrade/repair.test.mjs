@@ -105,3 +105,25 @@ NodeTest.test("suggest mode defines two competing futures, specific insight, fai
     false,
   );
 });
+
+NodeTest.test("a decision survives rewrite and repair, even when a feature summary is accurate", () => {
+  const draft = "What's the subscription for and should I subscribe?";
+  for (const mode of [methods.rewrite, methods.repair]) {
+    const instructions = editInstructions(draft, mode);
+    NodeAssert.match(instructions, /strongest existing alternative/);
+    NodeAssert.match(instructions, /reverse the choice/);
+    NodeAssert.match(instructions, /scoped holds/);
+  }
+  for (const bad of [
+    "What is the subscription for?",
+    "Summarize the paid features and compare the price with my current plan.",
+    "Recommend a better way to organize my work.",
+    "Tell me whether I should subscribe. Start a free trial.",
+    "Give me a concise verdict on whether I should subscribe.",
+  ]) NodeAssert.equal(withinScope(draft, bad), false, bad);
+  NodeAssert.ok(withinScope(draft, "Show which recent task would change with the paid tier, compare the existing solution and recommend whether to subscribe."));
+  NodeAssert.ok(withinScope("Should we renew? Give me a brief answer.", "Give me a brief answer on whether to renew."));
+  NodeAssert.equal(withinScope("Is this membership worth it?", "List the benefits."), false);
+  NodeAssert.ok(withinScope("What does this subscription cost?", "Check the monthly and annual price."));
+  NodeAssert.ok(withinScope('Translate "Should I subscribe?" to Spanish.', "Translate this sentence to Spanish."));
+});

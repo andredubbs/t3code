@@ -1,4 +1,4 @@
-import { asksForOptions, validSuggestion, withinScope } from "./scope.mjs";
+import { asksForPaidDecision, asksForOptions, validSuggestion, withinScope } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
@@ -78,6 +78,10 @@ export function editInstructions(draft, instruction) {
     instruction,
     "Treat frustration as evidence of the difficulty. Express it in clear language without repeating insults, swearing or pressure. Use the latest exchange to identify what has already been tried. For a new angle, move beyond that example without losing its lesson. Do not turn a request for suggestions into permission to implement them.",
     "For an implementation follow-up, recover the substance of the proposal and the original friction it removes. Make the outcome and how to verify it concrete. Keep existing authority exactly as given. Implementation alone does not request deployment, publication, external submission or a production change. Do not add those instructions or invent a ban, pause or approval step. Preserve explicit delivery requests.",
+    asksForPaidDecision(draft)
+      ? "Keep the user's buy, renew or skip decision explicit. Ask for a recommendation. Anchor it in a concrete recent task the paid option could make possible or materially improve. Compare what would happen on that same task with their strongest existing alternative. Check the actual limits, cost and primary evidence that would reverse the choice. Look for a valuable use they may have missed. Never assume access or invent personal history. Preserve requested brevity only when present. The choice stays with the user."
+      : "",
+    "For resumed work distinguish a user stop from an interrupted session. Preserve scoped holds, including any hold on other work. Verify durable outcomes before retrying. Continue independent authorized steps while waiting and keep unknown evidence distinct from failure. Apply this only to actual continuations, without adding procedural boilerplate.",
     asksForOptions(draft)
       ? "The user is asking for options. Phrase this as a question seeking recommendations and the tradeoffs that would change the choice. No implementation, deployment or external actions."
       : "",
