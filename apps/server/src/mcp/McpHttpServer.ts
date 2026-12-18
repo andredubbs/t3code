@@ -49,6 +49,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { dispatchAllowed } from "./McpStopGuard.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -1493,6 +1494,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   registration: Effect.Effect<A, E, R>,
 ) {
   const server = yield* McpServer.McpServer;
+  const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const tracingServer = McpServer.McpServer.of({
     ...server,
     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
@@ -1510,7 +1512,36 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              Effect.gen(function* () {
+                const scope = yield* Effect.serviceOption(
+                  McpInvocationContext.McpInvocationContext,
+                );
+                const caller = Option.getOrUndefined(scope)?.thread;
+                if (
+                  caller !== undefined &&
+                  Option.isSome(projections) &&
+                  !(yield* dispatchAllowed(projections.value, caller.threadId))
+                ) {
+                  // Claude can call t3_background_wait on a turn it started before T3 creates a run.
+                  const allowPreRunWait =
+                    name === "t3_background_wait" &&
+                    (yield* projections.value.getThreadShell(caller.threadId).pipe(
+                      Effect.map(
+                        (shell) =>
+                          shell !== null && shell.activeRunId === null && shell.latestRunId === null,
+                      ),
+                      Effect.orElseSucceed(() => false),
+                    ));
+                  if (!allowPreRunWait) {
+                    return yield* new McpSchema.InvalidParams({
+                      message:
+                        "The calling run stopped or could not be verified. Tool not dispatched.",
+                    });
+                  }
+                }
+                return yield* options.handle(payload);
+              }),
           ),
       });
     }),

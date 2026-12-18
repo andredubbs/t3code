@@ -48,6 +48,7 @@ import * as GitManager from "../git/GitManager.ts";
 import * as ServerHttp from "../http.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
@@ -107,13 +108,26 @@ const makeLayerMcpSupport = (prefix: string) =>
     ),
   );
 
-const layerLiveThreadShell = Layer.effect(
-  ThreadManagementService.ThreadManagementService,
-  Effect.map(ThreadManagementService.ThreadManagementService, (real) =>
-    ThreadManagementService.ThreadManagementService.of({
-      ...real,
-      getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
-    }),
+// The caller must be live in both the permission service and the dispatch read.
+const layerLiveThreadShell = Layer.merge(
+  Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.map(ProjectionStore.ProjectionStoreV2, (real) =>
+      ProjectionStore.ProjectionStoreV2.of({
+        ...real,
+        getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+        hasRunInterruptRequest: () => Effect.succeed(false),
+      }),
+    ),
+  ),
+  Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(ThreadManagementService.ThreadManagementService, (real) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...real,
+        getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+      }),
+    ),
   ),
 );
 

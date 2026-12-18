@@ -555,6 +555,7 @@ it.effect("keeps unexpected handler defects private through the production regis
   }).pipe(
     Effect.provide(
       layerThreadServer({
+        seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)],
         wrapThreads: () => ({
           getThreadShell: () => Effect.die(new Error("private-storage-path")),
         }),
