@@ -765,6 +765,33 @@ describe("pools", () => {
     expect(sources.at(-1)?.quotaAccounts?.[0]?.label).toBe("2026-09-03T11:30:00.000Z");
   });
 
+  it("keeps unreachable HTTP quota sources visible when they return no accounts", () => {
+    const input = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: [
+              {
+                id: UsageLimitSourceId.make("estate-limits"),
+                kind: "http" as const,
+                label: "Estate limits",
+                checkedAt: "2026-12-18T20:00:00.000Z",
+                accounts: [],
+                error: "HTTP 503 from the HTTP quota source.",
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    const sources = collectHttpQuotaSources(input);
+    expect(sources).toHaveLength(1);
+    expect(sources[0]?.error).toBe("HTTP 503 from the HTTP quota source.");
+  });
+
   it("names a failed account of a hub shared by two environments once", () => {
     const hub = {
       ...source,

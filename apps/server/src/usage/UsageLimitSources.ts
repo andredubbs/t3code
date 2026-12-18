@@ -245,9 +245,46 @@ export const make = Effect.gen(function* () {
           Effect.timeout("10 seconds"),
           Effect.result,
         );
-      return result._tag === "Success"
-        ? { ...base, accounts: [], quotaAccounts: result.success.accounts }
-        : { ...base, accounts: [], error: "Could not read the HTTP quota source." };
+      if (result._tag === "Success") {
+        return { ...base, accounts: [], quotaAccounts: result.success.accounts };
+      }
+      const err = result.failure as {
+        readonly _tag?: string;
+        readonly response?: { readonly status?: number };
+        readonly description?: string;
+      };
+      // Invalid or oversized payloads must not retain stale bars; keep the exact generic error.
+      const isInvalidPayload =
+        err?._tag === "DecodeError" ||
+        err?._tag === "SchemaError" ||
+        err?.description === "HTTP quota response exceeds 1 MiB.";
+      if (isInvalidPayload) {
+        return { ...base, accounts: [], error: "Could not read the HTTP quota source." };
+      }
+      const errorDetail = err?.response?.status
+        ? `HTTP ${err.response.status} from the HTTP quota source.`
+        : err?._tag === "TimeoutException" || err?._tag === "TimeoutError"
+          ? "Timed out reading the HTTP quota source."
+          : "Could not read the HTTP quota source.";
+      const previousSource = (yield* Ref.get(stateRef)).find(
+        (candidate) => candidate.id === id && candidate.kind === "http",
+      );
+      const staleQuotaAccounts = previousSource?.quotaAccounts?.map((account) => ({
+        ...account,
+        status: "stale" as const,
+        reason: errorDetail,
+        windows: account.windows.map((window) => ({
+          ...window,
+          status: "stale" as const,
+          reason: window.reason ?? errorDetail,
+        })),
+      }));
+      return {
+        ...base,
+        accounts: [],
+        ...(staleQuotaAccounts?.length ? { quotaAccounts: staleQuotaAccounts } : {}),
+        error: errorDetail,
+      };
     }
     if (managementKey.length === 0) {
       return { ...base, accounts: [], error: missingManagementKey(config) };

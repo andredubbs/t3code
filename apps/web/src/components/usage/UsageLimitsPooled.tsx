@@ -932,7 +932,24 @@ export function UsageLimitsPooled({
       ) : null}
       {quotaSources.map((source) => (
         <section key={source.key} className="flex flex-col gap-3">
-          <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {Number.isFinite(Date.parse(source.checkedAt))
+                ? gt`Checked ${{
+                    age: formatDuration(Math.max(0, now - Date.parse(source.checkedAt)), m),
+                  }} ago`
+                : gt`Never checked`}
+            </span>
+          </div>
+          {source.error ? (
+            <Alert variant="warning" controlAlignment="first-line">
+              <AlertTriangleIcon />
+              <AlertTitle className="break-words">
+                {gt`${{ label: source.label }}: unreachable (${{ error: source.error }})`}
+              </AlertTitle>
+            </Alert>
+          ) : null}
           {source.quotaAccounts?.map((account) => (
             <div key={account.id} className="grid gap-2">
               <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
@@ -940,33 +957,92 @@ export function UsageLimitsPooled({
                 const remaining = remainingPercent(window);
                 const reset = formatResetsIn(window, now, m);
                 const value = usageLimitDisplayPercent(remaining, showUsed);
-                const reading = showUsed
-                  ? gt`${{ used: value }}% used`
-                  : gt`${{ remaining }}% left`;
+                const hasPercent =
+                  window.hasPercent !== false &&
+                  window.status !== "unknown" &&
+                  window.status !== "unreachable";
+                const basisText =
+                  window.valueText ??
+                  (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
+                const refreshedMs = Date.parse(window.lastRefreshedAt ?? source.checkedAt);
+                const refreshedAge = Number.isFinite(refreshedMs)
+                  ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
+                  : gt`Never refreshed`;
+                const metaParts = [
+                  window.window && window.window !== window.label ? window.window : null,
+                  window.unit && window.unit !== "status" && window.unit !== "%"
+                    ? window.unit
+                    : null,
+                  window.basis && window.basis !== "status" ? window.basis : null,
+                ].filter(Boolean);
+                const statusBadge =
+                  window.status && window.status !== "live" ? window.status : null;
                 return (
                   <div
                     key={window.id}
-                    className="grid items-center gap-x-4 gap-y-1.5 rounded-lg border border-border/60 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_11rem]"
+                    className="grid items-center gap-x-4 gap-y-1.5 rounded-lg border border-border/60 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)_minmax(11rem,auto)]"
                   >
-                    <span className="text-foreground">{window.label}</span>
-                    <div
-                      role="meter"
-                      aria-label={window.label}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={value}
-                      aria-valuetext={reading}
-                      className="h-3 min-w-0 overflow-hidden rounded-full bg-muted-foreground/10"
-                    >
-                      <div
-                        aria-hidden
-                        className="h-full rounded-full bg-primary/60"
-                        style={{ width: `${value}%` }}
-                      />
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="min-w-0 break-words text-foreground">{window.label}</span>
+                        {statusBadge ? (
+                          <span
+                            className={cn(
+                              "rounded-sm px-1.5 py-0.5 text-3xs font-medium uppercase tracking-wide",
+                              statusBadge === "unreachable"
+                                ? "bg-destructive/15 text-destructive"
+                                : statusBadge === "stale"
+                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  : "bg-muted text-muted-foreground",
+                            )}
+                          >
+                            {statusBadge}
+                          </span>
+                        ) : null}
+                      </div>
+                      {metaParts.length > 0 || window.reason ? (
+                        <span className="text-xs break-words text-muted-foreground">
+                          {[metaParts.join(", "), window.reason].filter(Boolean).join(" — ")}
+                        </span>
+                      ) : null}
                     </div>
-                    <span className="text-xs text-muted-foreground tabular-nums sm:text-end">
-                      {reading}
-                      {reset ? ` · ${reset}` : ""}
+                    {hasPercent ? (
+                      <div
+                        role="meter"
+                        aria-label={window.label}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={value}
+                        aria-valuetext={basisText}
+                        className="h-3 min-w-0 overflow-hidden rounded-full bg-muted-foreground/10"
+                      >
+                        <div
+                          aria-hidden
+                          className={cn(
+                            "h-full rounded-full",
+                            window.status === "stale"
+                              ? "bg-amber-500/60"
+                              : window.status === "estimated"
+                                ? "bg-muted-foreground/50"
+                                : "bg-primary/60",
+                          )}
+                          style={{ width: `${value}%` }}
+                        />
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">
+                        {window.status === "unreachable"
+                          ? gt`No live reading (unreachable)`
+                          : window.status === "unknown"
+                            ? gt`No percentage available`
+                            : gt`Balance only (no fixed cap)`}
+                      </span>
+                    )}
+                    <span className="flex flex-col text-xs text-muted-foreground tabular-nums sm:text-end">
+                      <span className="font-medium text-foreground">{basisText}</span>
+                      <span>
+                        {[reset, refreshedAge].filter(Boolean).join(", ")}
+                      </span>
                     </span>
                   </div>
                 );

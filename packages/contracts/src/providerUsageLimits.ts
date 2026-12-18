@@ -88,10 +88,25 @@ export const UsageLimitSourceAccount = Schema.Struct({
 });
 export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
 
+export const HttpQuotaWindowStatus = Schema.Literals([
+  "live",
+  "observed",
+  "estimated",
+  "stale",
+  "unreachable",
+  "unknown",
+]);
+export type HttpQuotaWindowStatus = typeof HttpQuotaWindowStatus.Type;
+
+export const HttpQuotaWindowBasis = Schema.Literals(["remaining", "used", "balance", "status"]);
+export type HttpQuotaWindowBasis = typeof HttpQuotaWindowBasis.Type;
+
 export const HttpQuotaAccount = Schema.Struct({
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   providerInstanceId: Schema.optional(ProviderInstanceId),
+  status: Schema.optional(HttpQuotaWindowStatus),
+  reason: Schema.optional(TrimmedNonEmptyString),
   windows: Schema.Array(
     Schema.Struct({
       id: ServerProviderUsageWindow.fields.id,
@@ -99,6 +114,16 @@ export const HttpQuotaAccount = Schema.Struct({
       label: ServerProviderUsageWindow.fields.label,
       usedPercent: ServerProviderUsageWindow.fields.usedPercent,
       resetsAt: ServerProviderUsageWindow.fields.resetsAt,
+      status: Schema.optional(HttpQuotaWindowStatus),
+      reason: Schema.optional(TrimmedNonEmptyString),
+      window: Schema.optional(TrimmedNonEmptyString),
+      unit: Schema.optional(TrimmedNonEmptyString),
+      basis: Schema.optional(HttpQuotaWindowBasis),
+      valueText: Schema.optional(TrimmedNonEmptyString),
+      hasPercent: Schema.optional(Schema.Boolean),
+      lastRefreshedAt: Schema.optional(IsoDateTime),
+      sourceName: Schema.optional(TrimmedNonEmptyString),
+      accountLabel: Schema.optional(TrimmedNonEmptyString),
     }),
   ),
 });
