@@ -162,7 +162,10 @@ it("clears the kept notice as soon as the draft changes", async () => {
 it("accepts a rewrite that quotes the user's own earlier go-ahead", async () => {
   vi.clearAllMocks();
   const { thread, updatedAt } = makeThreadProjectionFixture();
-  const message = (role: "user" | "assistant", text: string): OrchestrationV2ConversationMessage => ({
+  const message = (
+    role: "user" | "assistant",
+    text: string,
+  ): OrchestrationV2ConversationMessage => ({
     id: MessageId.make(text),
     threadId: thread.id,
     runId: null,
@@ -188,7 +191,11 @@ it("accepts a rewrite that quotes the user's own earlier go-ahead", async () => 
   const replace = vi.fn(() => true);
   vi.mocked(requestUpgrade).mockResolvedValueOnce(rewrite);
   await using _screen = await render(
-    <PromptUpgradeButton prompt="lets continue the work here!" messages={messages} onReplace={replace}>
+    <PromptUpgradeButton
+      prompt="lets continue the work here!"
+      messages={messages}
+      onReplace={replace}
+    >
       <span>Compare</span>
     </PromptUpgradeButton>,
   );
