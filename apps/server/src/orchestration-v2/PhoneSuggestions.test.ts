@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import {
   DEFAULT_SERVER_SETTINGS,
   MessageId,
@@ -346,3 +349,100 @@ it("retains a specific original idea when a terse follow-up omits the subject", 
     phoneSuggestion({ ...data, runs: [older.run, { ...run, freshContext: true }] })?.authored,
   ).toBeUndefined();
 });
+
+it("uses named choices and a changed boundary from an unseen subject, never a title or a web destination", () => {
+  const { run, ask, answer } = turn(500);
+  const choice = (days: number) =>
+    phoneSuggestion({
+      thread,
+      runs: [run],
+      messages: [
+        { ...ask, text: "Which volcanic island routes fit my leave?" },
+        {
+          ...answer,
+          text: `Routes within ${days} days\n- **[Fogo Traverse, west](https://example.org/secret)**\n- **São Jorge**`,
+        },
+      ],
+    })?.text;
+  expect(choice(8)).toContain("São Jorge");
+  expect(choice(8)).toContain("Fogo Traverse");
+  expect(choice(6)).toContain("6 days");
+  expect(choice(6)).not.toMatch(/8 days|composer|https|secret|migration|bug/i);
+});
+
+it.effect(
+  "opens an older conversation once per run and reuses the grounded proposal after reconnect",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "opportunity-test-"));
+      try {
+        const older = turn(601),
+          { run, ask, answer } = turn(602);
+        const records = {
+          thread,
+          runs: [older.run, run],
+          messages: [
+            { ...older.ask, text: "Build a tidal calendar for tidal pools." },
+            older.answer,
+            { ...ask, text: "Add winter sunset times." },
+            { ...answer, text: "The calendar has winter sunset times and tide heights." },
+          ],
+        };
+        const proposal =
+          "Let me find the winter tide pools that are still sunlit before sunset. Use the calendar to plan one walk, then reopen it with a slower walking pace and show which pools I can still reach.";
+        let calls = 0;
+        let input = "";
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        const runtime = {
+          stateDir,
+          providerInstances: {
+            getInstance: () =>
+              Effect.succeed({
+                enabled: true,
+                snapshot: {
+                  getSnapshot: Effect.succeed({
+                    driver: "codex",
+                    auth: { type: "chatgpt", status: "authenticated" },
+                  }),
+                },
+                textGeneration: {
+                  generateOpportunity: ({ prompt }: { prompt: string }) =>
+                    Effect.sync(() => {
+                      calls++;
+                      input = prompt;
+                      return { text: proposal };
+                    }),
+                },
+              }),
+          },
+        } as unknown as Params[4];
+        const open = () =>
+          Stream.runCollect(
+            subscribePhoneSuggestions(
+              thread.id,
+              { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+              {
+                latestApplicationSequence: Effect.succeed(1),
+                streamProjectedApplicationEvents: () => Stream.empty,
+              },
+              {
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  promptSuggestionsEnabled: true,
+                }),
+                subscribeChanges: Effect.succeed(Stream.empty),
+              },
+              runtime,
+            ),
+          );
+        const first = Array.from(yield* open());
+        expect(first.at(-1)).toMatchObject({ text: proposal, authored: true });
+        expect(input).toContain("tidal pools");
+        expect(input).not.toContain(thread.title);
+        expect(Array.from(yield* open())).toEqual([first.at(-1)]);
+        expect(calls).toBe(1);
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);

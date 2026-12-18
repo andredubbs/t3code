@@ -1314,6 +1314,7 @@ it.effect("replays an attachment send after the client loses the reply", () => {
 it.effect("binds an optional follow-up to the active MCP provider session", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
     const offer = (identity: McpInvocationContext.McpInvocationScope) =>
       server
         .callTool({
@@ -1326,12 +1327,20 @@ it.effect("binds an optional follow-up to the active MCP provider session", () =
           Effect.provideService(McpInvocationContext.McpInvocationContext, identity),
           Effect.provideService(McpSchema.McpServerClient, client),
         );
-    const enabled = { ...scope, promptSuggestions: true };
-    const stale = yield* offer({
-      ...enabled,
-      thread: { ...scope.thread!, providerSessionId: "stale" },
+    const credential = {
+      ...scope.thread!,
+      providerSessionId: "665a9479-d84c-4d97-a7ea-4632a92ebee5",
+    };
+    yield* mcpSessions.set({
+      ...credential,
+      environmentId,
+      endpoint: "http://127.0.0.1/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: false,
     });
-    expect(stale.structuredContent).not.toMatchObject({ offered: true });
+    const enabled = { ...scope, thread: credential, promptSuggestions: true };
+    const projectedSession = yield* offer({ ...scope, promptSuggestions: true });
+    expect(projectedSession.structuredContent).toEqual({ offered: false });
     const accepted = yield* offer(enabled);
     expect(accepted.structuredContent).toMatchObject({ offered: true });
     expect((yield* offer(enabled)).structuredContent).toMatchObject({ offered: false });
@@ -1344,7 +1353,7 @@ it.effect("binds an optional follow-up to the active MCP provider session", () =
             activeProviderThreadId: ProviderThreadId.make("agent-offer"),
           },
         ],
-      }),
+      }).pipe(Layer.provideMerge(McpProviderSessions.layer)),
     ),
   ),
 );

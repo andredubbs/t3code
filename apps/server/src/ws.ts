@@ -4051,6 +4051,7 @@ const layerWsRpc = (
               threadManagement,
               applicationEvents,
               serverSettings,
+              { providerInstances, stateDir: config.stateDir },
             ),
           [WS_METHODS.workflowsSubscribe]: (input) =>
             input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),

@@ -75,6 +75,7 @@ const CODEX_THREAD_SOURCE = {
   generatePrContent: "pr_content",
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
+  generateOpportunity: "prompt_suggestion",
   generateTranscriptionPostProcessing: "transcription_post_processing",
 } as const satisfies Record<TextGenerationOperations.Operation, string>;
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
@@ -369,6 +370,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           // After launch args, so a launch arg's enabled=true cannot turn a server back on.
           ...codexMcpServerOffFlags(enabledMcpServers),
           "--ephemeral",
+          ...(operation === "generateOpportunity"
+            ? ["-c", "features.shell_tool=false", "-c", 'web_search="disabled"']
+            : []),
           ...codexThreadSourceArgs(snapshot, operation),
           "--skip-git-repo-check",
           "-s",

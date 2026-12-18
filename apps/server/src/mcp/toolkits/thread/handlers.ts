@@ -13,6 +13,7 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
+import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -37,7 +38,11 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
-import { rememberAssignment } from "../../../orchestration-v2/PhoneSuggestions.ts";
+import { ServerConfig } from "../../../config.ts";
+import {
+  persistOpportunity,
+  rememberAssignment,
+} from "../../../orchestration-v2/PhoneSuggestions.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function cutQueuedText(text: string, limit: number) {
@@ -184,7 +189,10 @@ const threadGroupsOn = McpInvocationContext.McpInvocationContext.pipe(
   ),
 );
 
-export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+const makeHandlers = (
+  mcpSessions: Option.Option<McpProviderSessions["Service"]>,
+  stateDir?: string,
+): McpToolAccess.Handlers<typeof ThreadToolkit.tools> => ({
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
@@ -393,7 +401,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         identity.subagent ||
         !scope.promptSuggestions ||
         !caller?.activeRunId ||
-        caller.archivedAt !== null
+        caller.archivedAt !== null ||
+        Option.isNone(mcpSessions)
       )
         return { offered: false };
       const records = yield* threads
@@ -407,10 +416,24 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         !run ||
         run.threadId !== identity.threadId ||
         run.providerInstanceId !== identity.providerInstanceId ||
-        owner?.providerSessionId !== identity.providerSessionId
+        owner?.providerSessionId == null ||
+        owner.providerInstanceId !== identity.providerInstanceId
       )
         return { offered: false };
-      return { offered: rememberAssignment(run, input.text) };
+      // The MCP credential ID and the projected provider runtime session ID come from separate allocators.
+      const credential = yield* mcpSessions.value.read(identity.threadId);
+      if (
+        credential?.providerSessionId !== identity.providerSessionId ||
+        credential.providerInstanceId !== identity.providerInstanceId ||
+        credential.environmentId !== scope.environmentId
+      )
+        return { offered: false };
+      const offered = rememberAssignment(run, input.text);
+      if (offered && stateDir)
+        yield* Effect.promise(() =>
+          persistOpportunity(stateDir, run, input.text.trim()).catch(() => {}),
+        );
+      return { offered };
     }),
   ),
   t3_submit_output: McpToolAccess.actsAsCaller((input) =>
@@ -605,3 +628,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     }),
   ),
 });
+
+export const layer = McpToolAccess.toLayer(
+  ThreadToolkit,
+  Effect.gen(function* () {
+    const sessions = yield* Effect.serviceOption(McpProviderSessions);
+    const config = yield* Effect.serviceOption(ServerConfig);
+    return makeHandlers(sessions, Option.getOrUndefined(config)?.stateDir);
+  }),
+);

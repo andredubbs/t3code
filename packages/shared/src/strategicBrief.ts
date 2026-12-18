@@ -305,7 +305,7 @@ export function turnContext(
         !item.workflowScript &&
         !item.idleCompaction,
     )
-    .slice(-22);
+    .slice(-126);
   const recent = [...before, ask, answer];
   const boundary = runs.findLast(
     (item) => item.threadId === run.threadId && item.ordinal <= origin.ordinal && item.freshContext,

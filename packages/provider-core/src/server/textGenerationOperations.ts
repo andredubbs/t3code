@@ -253,6 +253,14 @@ export function fromRunner(
     generateBranchName,
     generateThreadTitle,
     generateReviewGuide,
+    generateOpportunity: (input) =>
+      run({
+        operation: "generateOpportunity",
+        cwd: input.cwd,
+        modelSelection: input.modelSelection,
+        prompt: input.prompt,
+        outputSchema: Schema.Struct({ text: Schema.String }),
+      }),
     generateTranscriptionPostProcessing,
   } satisfies ProviderTextGeneration;
 }

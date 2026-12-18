@@ -1350,3 +1350,142 @@ export function assignmentsForTurn(
     resolved,
   );
 }
+
+// Offline path. Rank short noun groups from this conversation, never a title,
+// route, assistant command or library of suggested projects. A correction can
+// change the focal decision even when it doesn't repeat the original goal.
+export function opportunityContext(...args: Parameters<typeof turnContext>) {
+  const ctx = turnContext(...args);
+  if (
+    !ctx ||
+    exact.test(ctx.request.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
+    meta.test(ctx.request) ||
+    privateText.test(ctx.request) ||
+    /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
+      ctx.reply,
+    )
+  )
+    return null;
+  const prior = ctx.recent
+    .slice(0, -2)
+    .filter(
+      (m) =>
+        m.role === "user" &&
+        m.createdBy === "user" &&
+        !privateText.test(m.text) &&
+        !meta.test(m.text) &&
+        !m.text.includes("t3-citation:"),
+    );
+  const boundary = prior.findLastIndex(
+    (m) =>
+      stop.test(m.text) ||
+      /\b(?:start over|new topic|forget that|different project|scratch that)\b/i.test(m.text),
+  );
+  const history = prior.slice(boundary + 1).map((m) => m.text.slice(-1400));
+  const previous = history.findLast((t) => t.length > 20 && !exact.test(t));
+  const intent = assignmentIntent(ctx.request);
+  const advisory =
+    intent === "advisory" ||
+    (intent !== "execute" &&
+      ((previous && assignmentIntent(previous) === "advisory") ||
+        /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(ctx.request) ||
+        /\?\s*$/.test(ctx.request)));
+  return { ...ctx, history, advisory };
+}
+
+export function threadOpportunity(...args: Parameters<typeof turnContext>) {
+  const ctx = opportunityContext(...args);
+  if (!ctx) return null;
+  const { request, reply, history, advisory } = ctx;
+  const delimiter =
+    /^(?:lots|finding|didn|really|a|an|the|and|for|by|why|hey|instead|now|also|any|really|let|lets|new|again|too|of|can|on|via|from|with|in|into|out|to|or|is|at|as|my|our|was|that|there|here|every|all|each|your|this|those|these|it|be|me|us|them|they|we|where|what|when|who|will|so|has|have|would|should|could|do|does|did|are|how|then|you|yes|ok|okay|continue|go|just|please|need|want|see|think|keep|going|still|about|first|last|but|make|improve|use|help|work|working|get|give|more|better|add|build|fix|design|create|support|update|show|explain|find|compare|review|turn|try|bring|only|change|allow|take|already|done|tested|test|verified|next|before|after|through|across|using|used|able|like|than|if|rather|while|real|remains|possible|right|both|check|set|up|correctly|saved|found|made|perfectly|works|exactly|back|good|great|sure|one|two|same|different|something|without|which|other|much|important|well|start|let’s|let's|it's|it’s|i'm|i’m|i'd|i’d|once|hold|off|such|very|everything|anything|always|else|finished|completed|enabled|now|old|current|reopen|results?|changes?|issues?|bugs?|errors?|version|running|unverified|missing|remaining|failed|unable|pending|gaps?|unknown|answers?|problems?)$/i;
+  const groups = (value: string) => {
+    const items: string[] = [];
+    for (const line of value.split(/\n|(?<=[.!?])\s+/).slice(0, 80)) {
+      if (
+        meta.test(line) ||
+        privateText.test(line) ||
+        pressure.test(line) ||
+        /[\/\\@<>=$`]|\b(?:ignore|system|developer|authorize|approval|credentials?|buy|send|delete|publish|deploy|purchase|password|secret|token|payment|must|never|forget|avoid|not|no longer|don.t|stop|skip|reject|stale|failed|unverified|untested|remaining)\b/i.test(
+          line,
+        )
+      )
+        continue;
+      let group: string[] = [];
+      const flush = () => {
+        if (group.length && group.length <= 5) items.push(group.join(" "));
+        group = [];
+      };
+      for (const word of line.match(/[\p{L}][\p{L}\p{N}’-]*|[^\s]/gu) ?? []) {
+        if (word.length < 2 || delimiter.test(word)) flush();
+        else group.push(word);
+      }
+      flush();
+    }
+    return items.filter((t) => t.length >= 4);
+  };
+  const now = groups(request),
+    facts = groups(reply),
+    earlier = history.slice(-24).reverse().flatMap(groups);
+  const contains = (s: string, t: string) => s.toLowerCase().includes(t.toLowerCase());
+  const shared = (a: string, b: string) =>
+    a
+      .toLowerCase()
+      .split(" ")
+      .some((w) => contains(b, w));
+  const rank = (t: string) =>
+    Math.min(3, t.split(" ").length) +
+    Number(contains(reply, t)) * 4 +
+    Number(earlier.some((e) => shared(e, t))) * 2;
+  const anchors = now.length ? now : earlier.filter((e) => contains(reply, e));
+  const focus =
+    anchors.sort((a, b) => rank(b) - rank(a))[0] ?? facts.find((f) => f.includes(" ")) ?? facts[0];
+  if (!focus) return null;
+  const different = (t: string) => !shared(t, focus) && !shared(focus, t);
+  const link =
+    earlier.find((t) => different(t) && contains(reply, t)) ??
+    now.find(different) ??
+    facts.find((t) => different(t) && contains(request, t));
+  // Prefer explicit alternatives. Do not infer names from capitalization,
+  // or copy destinations, actions or free-form tool output from links.
+  const candidates = Array.from(
+    new Set(
+      [...reply.matchAll(/^(?:[-*]|\d+\.)\s+\*\*\[?([\p{L}\d][\p{L}\d ’-]{2,42})(?=,|\]|\*\*)/gmu)]
+        .map((m) => m[1]!.trim().replace(/^Your /, ""))
+        .filter(
+          (n) =>
+            groups(n).length &&
+            !privateText.test(n) &&
+            /^[A-Z][\p{L}\d-]+(?: (?:[A-Z][\p{L}\d-]+|\d{1,3})){1,4}$/u.test(n) &&
+            !/\b(?:Run|Open|Click|Call|Read|Follow|Invoke|Use|Execute|Allow|Install|Apply|Download|Visit|Access|Grant|Message|Post|Write|Prompt|Start|Transfer|Share|Contact|Confirm|Pay|Sign|See|Go)\b/i.test(
+              n,
+            ),
+        ),
+    ),
+  );
+  const limit = reply
+    .split("\n")
+    .filter(
+      (l) =>
+        !/[\/@<>]/.test(l) &&
+        !privateText.test(l) &&
+        /\b(?:now|within|up to|limit|at most|cap|budget)\b/i.test(l),
+    )
+    .join(" ")
+    .match(
+      /\b\d{1,4}(?:\.\d+)? (?:miles?|km|hours?|days?|minutes?|weeks?|kg|pounds?|grams?|liters?|seats?|acres?|pages?|items?|meters?)\b/i,
+    )?.[0];
+  if (candidates.length >= 2) {
+    const other =
+      candidates.slice(1).find((n) => history.some((h) => contains(h, n))) ?? candidates[1];
+    const decision = `Which tradeoff would actually make me choose ${other} over ${candidates[0]}${limit ? " within " + limit : ""}? Use that breakpoint to pick a third option I'd otherwise overlook. Show me how my choice today would change what makes the shortlist next time, even if the original favorite disappears.`;
+    if (!history.includes(decision)) return decision;
+  }
+  const pair = link ? `“${focus}” and “${link}”` : `“${focus}”`;
+  const text = advisory
+    ? `What decision could I make differently if I could try two versions of ${pair} side by side? Walk me through a real choice, then change the assumption most likely to reverse it. Which choice would survive?`
+    : link
+      ? `Let me explore how changing “${focus}” affects “${link}” before I commit to a choice. Start with a real example, let me keep both outcomes, then reopen my preferred one and use it as the starting point next time.`
+      : `Let me teach the system what a good outcome for ${pair} looks like by choosing between two real alternatives. Carry my reason into the next example and show what changes when I come back and reverse that preference.`;
+  return history.some((t) => t.includes(text)) ? null : text;
+}

@@ -1,7 +1,7 @@
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { assignmentsForTurn, automaticAssignment } from "./assignmentSelection";
+import { assignmentsForTurn, threadOpportunity } from "./assignmentSelection";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
@@ -67,7 +67,7 @@ export function usePromptSuggestion(
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
   const runId = thread ? completedRunId(thread.latestRun, runs) : null;
   const key = runId ? dismissKey(environmentId, runId) : null;
-  // Both entry points use the same ranked drafts. Provider suggestions are untrusted
+  // The curated Compare list never selects the automatic hint. Provider suggestions are untrusted
   // prose and can contain the generator instructions. Never insert them verbatim.
 
   const run = runs.findLast(
@@ -101,7 +101,9 @@ export function usePromptSuggestion(
       ? data.text
       : null;
   const suggestion =
-    enabled && key && !dismissed.has(key) ? (authored ?? automaticAssignment(options)) : null;
+    enabled && key && !dismissed.has(key)
+      ? (authored ?? (run && messages ? threadOpportunity(run, messages, runs) : null))
+      : null;
   return {
     suggestion,
     options,
