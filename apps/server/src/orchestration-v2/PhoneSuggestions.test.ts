@@ -93,12 +93,8 @@ describe("phoneSuggestion", () => {
       runs: [older.run, run],
       messages: [older.ask, older.answer, ask, answer],
     });
-    expect(suggestion).toMatchObject({ runId: run.id });
-    expect(suggestion?.text).toBeTruthy();
-    expect(suggestion?.text).not.toBe(first?.text);
-    expect(suggestion?.text).not.toContain(request);
-    expect(suggestion?.text).not.toBe(request);
-    expect(suggestion?.text).not.toContain(reply);
+    // When Turn 2 repeats the same turn and only ungrounded generic templates remain, fail closed to null.
+    expect(suggestion).toBeNull();
   });
 
   it("uses the original request and the completed reply after a restart", () => {
@@ -481,7 +477,7 @@ it.effect(
           ],
         };
         const proposal =
-          "Borrow botanical phenology degree-day curves so the reusable misting schedule anticipates bud-break moisture spikes instead of reacting after a dry reading. The insight here is that saved bay thresholds stay static across spring light shifts, so treat it as a failure if scheduled runs stay green while foliage still curls. Run it on next week's forecast and reopen to verify the curve adapts.";
+          "Borrow botanical phenology degree-day curves so the reusable misting schedule anticipates bud-break moisture spikes instead of reacting after a dry reading. Saved bay thresholds stay static across spring light shifts, so treat it as a failure if scheduled runs stay green while foliage still curls. Run it on next week's forecast and reopen to verify the curve adapts.";
         let capturedPrompt = "";
         let capturedModel = "";
         type Params = Parameters<typeof subscribePhoneSuggestions>;
@@ -561,7 +557,7 @@ it.effect(
     }),
 );
 
-it("advances offline threadOpportunity on reopen after a reusable capability is delivered", () => {
+it("fails closed to null rather than emitting Mad-Lib capability templates offline", () => {
   const firstTurn = turn(711);
   const secondTurn = turn(712);
   const firstSuggestion = phoneSuggestion({
@@ -571,9 +567,8 @@ it("advances offline threadOpportunity on reopen after a reusable capability is 
       { ...firstTurn.ask, text: "Compare our acoustic foam panels for the recording booth." },
       { ...firstTurn.answer, text: "Completed the acoustic foam panel table for the recording booth." },
     ],
-  })?.text;
-  expect(firstSuggestion).toBeTruthy();
-  expect(firstSuggestion).toMatch(/fail|failure/i);
+  });
+  expect(firstSuggestion).toBeNull();
   const secondSuggestion = phoneSuggestion({
     thread,
     runs: [firstTurn.run, secondTurn.run],
@@ -589,11 +584,8 @@ it("advances offline threadOpportunity on reopen after a reusable capability is 
         text: "Built the reusable room-tuning calculator workflow and saved the booth presets.",
       },
     ],
-  })?.text;
-  expect(secondSuggestion).toBeTruthy();
-  expect(secondSuggestion).not.toBe(firstSuggestion);
-  expect(secondSuggestion).toMatch(/Build on|Extend the new/i);
-  expect(secondSuggestion).toMatch(/fail|failure|reject/i);
+  });
+  expect(secondSuggestion).toBeNull();
 });
 
 it.effect(
@@ -695,6 +687,77 @@ it.effect(
           ),
         );
         expect(fresh.at(-1)).toMatchObject({ text: offer2, authored: true });
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);
+
+it.effect(
+  "drops to empty (null) at runtime when the phone generator returns a lazy Mad-Lib or off-topic fallback",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "opportunity-drop-empty-"));
+      try {
+        const t1 = turn(901);
+        const records = {
+          thread,
+          runs: [t1.run],
+          messages: [
+            { ...t1.ask, text: "Why is fseventsd eating 28 GB of RAM on my Mac?" },
+            {
+              ...t1.answer,
+              text: "opencode background watchers and throwaway builds.XXXXXX folders leaked 28 GB in fseventsd.",
+            },
+          ],
+        };
+        const lazyOutputs = [
+          'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.',
+          "Find the moments where my only contribution was to tell the system to keep going. Reconstruct the last stalled handoffs and separate real decisions only I can make from waits where the next safe action was already known.",
+          "Run the next tests and check the logs on the Mac to see if fseventsd stopped growing.",
+        ];
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        for (const bad of lazyOutputs) {
+          const runtime = {
+            stateDir: mkdtempSync(join(stateDir, "case-")),
+            providerInstances: {
+              getInstance: () =>
+                Effect.succeed({
+                  enabled: true,
+                  snapshot: {
+                    getSnapshot: Effect.succeed({
+                      driver: "codex",
+                      auth: { type: "chatgpt", status: "authenticated" },
+                    }),
+                  },
+                  textGeneration: {
+                    generateOpportunity: () => Effect.succeed({ text: bad }),
+                  },
+                }),
+            },
+          } as unknown as Params[4];
+          const emitted = Array.from(
+            yield* Stream.runCollect(
+              subscribePhoneSuggestions(
+                thread.id,
+                { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+                {
+                  latestApplicationSequence: Effect.succeed(1),
+                  streamProjectedApplicationEvents: () => Stream.empty,
+                },
+                {
+                  getSettings: Effect.succeed({
+                    ...DEFAULT_SERVER_SETTINGS,
+                    promptSuggestionsEnabled: true,
+                  }),
+                  subscribeChanges: Effect.succeed(Stream.empty),
+                },
+                runtime,
+              ),
+            ),
+          );
+          expect(emitted.at(-1), bad).toBeNull();
+        }
       } finally {
         rmSync(stateDir, { recursive: true, force: true });
       }

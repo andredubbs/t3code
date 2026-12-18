@@ -569,6 +569,7 @@ const promptEditor = vi.hoisted(() =>
     ) => Promise<string>
   >(),
 );
+const upgradeEvents = vi.hoisted(() => vi.fn());
 const promptSuggester = vi.hoisted(() =>
   vi
     .fn<
@@ -582,12 +583,12 @@ const promptSuggester = vi.hoisted(() =>
         signal: AbortSignal,
       ) => Promise<string>
     >()
-    .mockResolvedValue(""),
+    .mockRejectedValue(new Error("Editor unavailable")),
 );
 vi.mock("./chat/upgradeClient", () => ({
   requestUpgrade: promptEditor,
   requestSuggestion: promptSuggester,
-  reportUpgradeEvent: vi.fn(),
+  reportUpgradeEvent: upgradeEvents,
   desktopEditor: true,
 }));
 
@@ -704,7 +705,7 @@ it("carries a post-success suggestion from preview through Tab, Upgrade, Undo, a
     },
   ];
   const cycle1Suggestion =
-    "Borrow actuarial reserve banding from insurance so dry weeks trigger preventive pruning before canopy wilt appears. The insight from this case is that average rainfall hides clustered dry spells, so treat it as a failure if logged checks look busy while trees still wilt.";
+    "Borrow actuarial reserve banding from insurance so dry weeks trigger preventive pruning before canopy wilt appears. Average rainfall across the three orchard blocks hides clustered dry spells, so treat it as a failure if logged checks look busy while trees still wilt.";
   const upgradedBrief =
     "Build a reusable orchard stress-banding tool using actuarial reserve thresholds from this rainfall table. Verify that clustered dry spells trigger preventive pruning without waiting for manual inspection, and fail the design if scheduled checks stay green while canopy wilt still occurs.";
   promptSuggester.mockResolvedValueOnce(cycle1Suggestion);
@@ -1299,23 +1300,56 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   await using _viewport = {
     [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
   };
-  const thread = threadWithHistory("thread-desktop-suggestion", 1);
-  using _environment = installFakeEnvironment([thread], {
+  const base = threadWithHistory("thread-desktop-suggestion", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Check the composer rollout across desktop and iPhone.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("desktop-suggestion-answer"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Desktop composer is updated, while iPhone build parity remains unverified.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  const suggestionText =
+    "Compare the installed desktop composer against the iPhone build on a reopened thread and treat it as a failure if automated checks pass while the iPhone composer still drops the suggestion.";
+  using _environment = installFakeEnvironment([{ ...base, messages }], {
     settings: { promptSuggestionsEnabled: true },
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make({
-      runId: thread.runs[0]!.id,
-      text: "Run the checks",
+      runId: run.id,
+      text: suggestionText,
       authored: true as const,
     }).pipe(Stream.concat(Stream.never)),
   );
   await page.viewport(1280, 800);
-  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${base.id}`);
   await page.getByRole("button", { name: "Use suggested prompt" }).click();
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toHaveFocus();
-  await expect.element(editor).toHaveTextContent("Run the checks");
+  await expect.element(editor).toHaveTextContent(suggestionText);
 });
 
 it.each([true, false, "authored"] as const)(
@@ -1833,7 +1867,7 @@ it("loads a multi-move /suggest set into Tab and Compare without aborting on com
   const move2 =
     "Eliminate the manual per-app consumer bump by checking every consumer against the published package manifest on each release and surfacing drift automatically.";
   const move3 =
-    "Borrow federated evaluation from multi-tenant telemetry so non-client apps share aggregate scoring signals while keeping raw user feedback isolated per app.";
+    "Borrow federated evaluation from multi-tenant telemetry so non-client consumer apps share aggregate module scoring signals while keeping raw user feedback isolated per app.";
   deferred.resolve(
     JSON.stringify({
       text: move1,
@@ -1867,6 +1901,84 @@ it("loads a multi-move /suggest set into Tab and Compare without aborting on com
   await page.getByRole("button", { name: "Automate consumer bumps" }).click();
   await expect.element(page.getByText(/Eliminate the manual per-app consumer bump/)).toBeVisible();
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+});
+
+it("drops to an empty composer and logs quality_rejected when /suggest returns lazy or Mad-Lib prompts", async () => {
+  await page.viewport(1400, 900);
+  upgradeEvents.mockClear();
+  const base = threadWithHistory("drop-to-empty-quality-gate", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Why is fseventsd eating 28 GB of RAM on my Mac?",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("drop-empty-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "opencode background watchers and throwaway builds.XXXXXX folders leaked 28 GB in fseventsd.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  promptSuggester.mockResolvedValueOnce(
+    JSON.stringify({
+      text: 'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.',
+      options: [
+        {
+          move: "carry_goal",
+          label: "Extend finish capability",
+          reason: "Mad-Lib fallback",
+          text: 'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.',
+        },
+        {
+          move: "remove_recurrence",
+          label: "Off-topic handoff",
+          reason: "Generic template",
+          text: "Find the moments where my only contribution was to tell the system to keep going. Reconstruct the last stalled handoffs and separate real decisions only I can make from waits where the next safe action was already known.",
+        },
+      ],
+    }),
+  );
+  using _environment = installFakeEnvironment([{ ...base, messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${base.id}.`)).toBeVisible();
+  await vi.waitFor(() =>
+    expect(upgradeEvents).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "quality_rejected", rule: "mad_lib_template" }),
+    ),
+  );
+  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).not.toBeInTheDocument();
 });
 
 it("a confirmed sidebar rename shows the new title while the server is saving it", async () => {

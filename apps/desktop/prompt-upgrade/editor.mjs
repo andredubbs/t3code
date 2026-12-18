@@ -1,5 +1,5 @@
 import { followFrontend } from "./frontend.mjs";
-import { userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
+import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -19,9 +19,11 @@ const counters = {
   rewritten: 0,
   model_no_change: 0,
   scope_rejected: 0,
+  quality_rejected: 0,
   http_4xx: 0,
   error: 0,
   scope_rejections_by_rule: {},
+  quality_rejections_by_rule: {},
 };
 
 function recordEvent(event) {
@@ -36,6 +38,10 @@ function recordEvent(event) {
       counters.scope_rejected += 1;
       const rule = entry.rule || "unknown";
       counters.scope_rejections_by_rule[rule] = (counters.scope_rejections_by_rule[rule] || 0) + 1;
+    } else if (entry.outcome === "quality_rejected") {
+      counters.quality_rejected += 1;
+      const rule = entry.rule || "unknown";
+      counters.quality_rejections_by_rule[rule] = (counters.quality_rejections_by_rule[rule] || 0) + 1;
     } else if (entry.httpStatus >= 400 && entry.httpStatus < 500) counters.http_4xx += 1;
     else if (entry.outcome === "error" || entry.httpStatus >= 500) counters.error += 1;
     const tmp = NodePath.join(stateDir, ".status." + NodeCrypto.randomUUID() + ".tmp");
@@ -243,7 +249,17 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorCapabilities,
         priorSuggestions,
       };
-      const cacheId = mac("cache:v2:" + runKey + ":" + JSON.stringify(payload));
+      const qualityContext = {
+        goal,
+        originalGoal,
+        reply: result,
+        turnKind,
+        unfinished,
+        advisory,
+        priorSuggestions,
+        sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
+      };
+      const cacheId = mac("cache:v3:" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -253,8 +269,25 @@ const server = NodeHttp.createServer(async (req, res) => {
       };
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
-        const validOptions = cached.options.filter((item) => validSuggestion(item.text, advisory));
-        const validText = cached.text && validSuggestion(cached.text, advisory) ? cached.text : "";
+        const validOptions = cached.options.filter((item) =>
+          validSuggestion(item.text, advisory, qualityContext),
+        );
+        const validText =
+          cached.text && validSuggestion(cached.text, advisory, qualityContext)
+            ? cached.text
+            : validOptions[0]?.text ?? "";
+        if (!validText && cached.text) {
+          const rule = suggestionQualityFailure(cached.text, qualityContext) || "invalidSuggestion";
+          recordEvent({
+            endpoint: "/suggest",
+            method: "suggest",
+            httpStatus: 200,
+            outcome: "quality_rejected",
+            rule,
+            ms: 0,
+            cached: true,
+          });
+        }
         return respondSuggest({
           text: validText,
           options: validText ? validOptions : [],
@@ -268,25 +301,52 @@ const server = NodeHttp.createServer(async (req, res) => {
         }
         const t0 = Date.now();
         pending = generateDetailed(payload, "suggest", undefined)
-          .then(async ({ text, options = [], warmUsed, fallbackCold, scopeRejection, modelNoChange }) => {
-            const validOptions = options.filter((item) => validSuggestion(item.text, advisory));
-            const validText = text && validSuggestion(text, advisory) ? text : validOptions[0]?.text ?? "";
-            const entry = { text: validText, options: validText ? validOptions : [] };
-            if (validText) await writeSuggestCache(cacheId, entry);
-            recordEvent({
-              endpoint: "/suggest",
-              method: "suggest",
-              httpStatus: 200,
-              outcome: validText ? "rewritten" : scopeRejection ? "scope_rejected" : "model_no_change",
-              rule: scopeRejection || (!validText && !modelNoChange ? "invalidSuggestion" : null),
-              ms: Date.now() - t0,
+          .then(
+            async ({
+              text,
+              options = [],
               warmUsed,
               fallbackCold,
-              outputChars: validText.length,
-              optionCount: entry.options.length,
-            });
-            return entry;
-          })
+              scopeRejection,
+              qualityRejection,
+              modelNoChange,
+            }) => {
+              const validOptions = options.filter((item) =>
+                validSuggestion(item.text, advisory, qualityContext),
+              );
+              const validText =
+                text && validSuggestion(text, advisory, qualityContext)
+                  ? text
+                  : validOptions[0]?.text ?? "";
+              const entry = { text: validText, options: validText ? validOptions : [] };
+              if (validText) await writeSuggestCache(cacheId, entry);
+              const extraQualityRule =
+                !validText && text ? suggestionQualityFailure(text, qualityContext) : null;
+              const finalQualityRule = qualityRejection || extraQualityRule;
+              recordEvent({
+                endpoint: "/suggest",
+                method: "suggest",
+                httpStatus: 200,
+                outcome: validText
+                  ? "rewritten"
+                  : finalQualityRule
+                    ? "quality_rejected"
+                    : scopeRejection
+                      ? "scope_rejected"
+                      : "model_no_change",
+                rule:
+                  finalQualityRule ||
+                  scopeRejection ||
+                  (!validText && !modelNoChange ? "invalidSuggestion" : null),
+                ms: Date.now() - t0,
+                warmUsed,
+                fallbackCold,
+                outputChars: validText.length,
+                optionCount: entry.options.length,
+              });
+              return entry;
+            },
+          )
           .finally(() => suggestInFlight.delete(cacheId));
         suggestInFlight.set(cacheId, pending);
       }

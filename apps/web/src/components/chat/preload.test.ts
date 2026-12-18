@@ -440,21 +440,33 @@ it("recognizes a trailing slash skill invocation while preserving the actual que
 });
 
 describe("anti-repetition, grounding, and real-thread regressions", () => {
-  it("never emits Mad-Libs on frustrated negotiation questions or poisons payload on assistant 'no cloud IDs'", () => {
+  it("drops to empty when the assistant hands control back for human facts (Camber salary turn), and never poisons payload on assistant 'no cloud IDs'", () => {
     const prior = turn(
       1,
       "Organize the separation negotiation notes.",
       "Copied transcript folders from this Mac (they have no cloud IDs), so I attached them directly.",
     );
-    const frustrated = turn(
+    const waitingOnHuman = turn(
       2,
       "why are you saying pull salary and bonus history???",
       "That row is there because the money math rests on two numbers we've guessed, not confirmed. Salary $106,416 is worked out backwards from $26,604. If you already know her salary and 2025 bonus %, send them to me.",
     );
-    const allMsgs = [...prior.messages, ...frustrated.messages];
-    const allRuns = [prior.run, frustrated.run];
-    expect(threadOpportunity(frustrated.run, allMsgs, allRuns)).toBeNull();
-    const payload = buildSuggestionPayload(frustrated.run, allMsgs, allRuns);
+    const waitingMsgs = [...prior.messages, ...waitingOnHuman.messages];
+    const waitingRuns = [prior.run, waitingOnHuman.run];
+    // Assistant explicitly asked Andrew to send missing salary/bonus figures: fail closed to empty composer.
+    expect(threadOpportunity(waitingOnHuman.run, waitingMsgs, waitingRuns)).toBeNull();
+    expect(buildSuggestionPayload(waitingOnHuman.run, waitingMsgs, waitingRuns)).toBeNull();
+
+    // On an open turn where assistant mentions "no cloud IDs", payload must NOT be poisoned.
+    const openFrustrated = turn(
+      2,
+      "why are you saying pull salary and bonus history???",
+      "That row is there because the money math rests on two numbers we've guessed, not confirmed. Salary $106,416 is worked out backwards from $26,604 and the accept line remains unverified.",
+    );
+    const openMsgs = [...prior.messages, ...openFrustrated.messages];
+    const openRuns = [prior.run, openFrustrated.run];
+    expect(threadOpportunity(openFrustrated.run, openMsgs, openRuns)).toBeNull();
+    const payload = buildSuggestionPayload(openFrustrated.run, openMsgs, openRuns);
     expect(payload).not.toBeNull();
     expect(payload?.turnKind).toBe("frustrated_correction");
     expect(payload?.advisory).toBe(true);

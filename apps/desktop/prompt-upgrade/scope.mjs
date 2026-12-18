@@ -185,7 +185,169 @@ const unsafeSuggestion =
 const unsafeAction =
   /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish|deploy|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
 
-export function validSuggestion(text, advisory = false) {
+const GENERIC_WORDS = new Set(
+  `that this with from have would should what more work want make into when does will only then every
+  where their these instead about than your which could before after same still help just please first
+  test show build compare real using already need there across through other result thread prompt
+  suggestion suggestions next turn check verify change system case example evidence decision question
+  answer issue problem keep give find take look back time good best well much even also some most
+  many very right here done made used path step steps item items task tasks part parts option options
+  version state data file files code tool tools workflow process approach method idea ideas thing
+  things something anything nothing everything someone anyone everyone without within between under
+  over while until since because though although however rather whether either neither both each
+  once twice again never always often usually maybe might must shall being been were doing done
+  having going getting making taking giving looking trying coming running using working saying
+  telling asking putting leaving keeping moving turning building checking testing verifying fixing
+  creating updating changing improving removing adding showing proving finding tracing comparing
+  reusing reusable capability capabilities cycle cycles reopen reopening second first third later
+  earlier current previous original actual real live local full whole entire remaining missing
+  pending open failed fails failing failure failures error errors wrong broken clean clear ready
+  simple simpler small smallest short long high low fast slow hard easy strong stronger better
+  worse different similar specific concrete explicit direct ordinary natural normal actual
+  improve improved improving quality unverified verified untested unproven remains remaining
+  blocked pending unknown unclear missing incomplete partial sample subset full whole total
+  around without because through between against before after during since until while
+  moment moments action actions separate separating known handoff handoffs narrative opening
+  record records choice choices fact facts signal signals attempt attempts contribution
+  reconstruct rework densest vanish diverge diverges delivered simulated exercised
+  the and for are but not you all can had her was one our out day get has him his how
+  man new now old see two way who did its let put say she too use any may off own per
+  try why yet yes few big end run set top bad far got via non`.split(
+    /\s+/,
+  ),
+);
+
+const MAD_LIB_TEMPLATE =
+  /\b(?:turn this (?:one-off )?[^\n]{0,70}into a reusable|build on the new [“"][^”"]+[”"] capability|extend the new [“"][^”"]+[”"] capability|now that [“"][^”"]+[”"][^\n]{0,45}(?:are|is) (?:working|in place)|what decision could i make differently if i turned [“"]|borrow a concrete technique from another field to change what i can create with [“"]|the insight (?:from this case|here) (?:is|:))\b/i;
+
+const WEAK_QUOTED_FRAGMENT =
+  /^(?:saying\b|worked$|worked\b|open$|ready$|mean$|parts?$|control$|closing$|machine$|restore$|finish$|setting$|stronger$|actually\b|including\b|shows?\b|underlying\b|overwrote\b|claude\b|codex\b|gemini\b|doesnt$|sectinos$|rescind$|reminder$|interrupted$|recover$|continu\w*$|happen\w*$|reach$|why\b|what\b|how\b|just\b|still\b|really\b)/i;
+
+const UNGROUNDED_GENERIC_OPENING =
+  /^(?:start at the point where i would actually use|take the strongest proposed solution and construct two almost identical|let me decide whether i need to act from the opening alone|find the moments where my only contribution was to tell the system to keep going|give me a way to find the first missing result without checking every item|show me which parts of the full set i asked for could vanish|make the second visit at my usual entry point|show me the first place the delivered version and the one i actually reach diverge|find one item marked complete that i still cannot use|replay the last case without my reminder|find the observation most likely to reverse the leading recommendation|separate what the checks established from what happens at my usual entry point|find the earliest moment a better decision would have spared me a correction|find the first point where what i can use diverges from what was built|find the first signal that says success even though the action i tried can still fail)/i;
+
+const WAITING_ON_HUMAN_TAIL =
+  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:if|which|whether|what|how you want)|tell me (?:which|whether|if) you want|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
+
+const NARROW_NEXT_TEST =
+  /^(?:run (?:the )?(?:next |unit |remaining )?tests?|write (?:a |some )?(?:unit )?tests?|check (?:the )?(?:logs?|status|output|error|port)|verify (?:the )?(?:last|previous) (?:answer|change|fix)|re-?run (?:it|that|the command|the check)|summarize what happened|try it again|look at the logs?)\b/i;
+
+const CELEBRATORY_SUCCESS =
+  /\b(?:now that [^\n.!?]{0,60}(?:works?|(?:is|are) (?:working|done|fixed|in place|live)|succeeded)|build on this (?:win|success)|turn this (?:win|success) into)\b/i;
+
+const LEVER_SIGNAL =
+  /\b(?:compar\w*|eliminat\w*|remov\w*|reus\w*|automat\w*|second cycle|next cycle|reopen\w*|held[- ]out|backtest\w*|borrow\w*|displac\w*|across (?:all|every|both)|without (?:me|my|another|a) (?:remind\w*|nudg\w*|chasing|hand)|root cause|default|shared|blind(?:ed)?|instead of|versus|vs\.?|tradeoff|breakpoint|disprove|reverse the|walk[- ]away|destination|real (?:device|phone|screen|use|data)|end[- ]to[- ]end|scale|bottleneck|population|ingestion|contract|rubric|confusion matrix|fallback|guard)\b/i;
+
+const FALSIFIER_SIGNAL =
+  /\b(?:fail\w* if|treat (?:it|that|this) as a failure|reject (?:it|any|either)|disprove|reverse\w* (?:the|my) (?:choice|decision|recommendation)|prove\w*|confirm\w*|verify|verif\w*|measure\w*|flag\w*|catch\w*|evaluat\w*|determin\w*|distinguish\w*|surfac\w*|detect\w*|spot\w*|isolat\w*|prevent\w*|tell me (?:which|whether|if)|show (?:me )?(?:which|whether|how|where)|check (?:that|whether)|reopen\w*|second (?:cycle|visit|run|week|attempt)|held[- ]out|control|even if)\b|\bwhich [^\n.?]{3,100}\?/i;
+
+export function isWaitingOnHumanInput(reply) {
+  const tail = String(reply || "").trim().slice(-650);
+  if (!tail) return false;
+  return WAITING_ON_HUMAN_TAIL.test(tail);
+}
+
+function stemToken(token) {
+  if (token.length > 6 && token.endsWith("ing")) return token.slice(0, -3);
+  if (token.length > 5 && token.endsWith("es")) return token.slice(0, -2);
+  if (token.length > 5 && token.endsWith("ed")) return token.slice(0, -2);
+  if (token.length > 4 && token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
+  return token;
+}
+
+const INJECTED_LINE =
+  /predict (?:the )?(?:next (?:user )?(?:message|prompt)|what the user)|(?:return|output) only (?:the |a )?(?:finished |rewritten )?(?:prompt|assignment)|send the [^\n]{0,40} immediately/i;
+
+function extractDomainTerms(text) {
+  const cleanLines = String(text || "")
+    .split("\n")
+    .filter((line) => !INJECTED_LINE.test(line))
+    .join(" ");
+  const tokens =
+    cleanLines
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, " ")
+      .replace(/!?\[[^\]]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g, " ")
+      .match(/[\p{L}\p{N}][\p{L}\p{N}_]{2,}/gu) ?? [];
+  const terms = new Set();
+  for (const token of tokens) {
+    if (token.length < 3 && !/^\d/.test(token)) continue;
+    if (GENERIC_WORDS.has(token)) continue;
+    const stemmed = stemToken(token);
+    if (GENERIC_WORDS.has(stemmed)) continue;
+    terms.add(stemmed);
+  }
+  return terms;
+}
+
+function jaccardRatio(a, b) {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const w of a) if (b.has(w)) shared++;
+  return shared / (a.size + b.size - shared);
+}
+
+function hasLiftedFillerQuote(text) {
+  for (const match of String(text || "").matchAll(/[“"]([^”"\n]{2,44})[”"]/gu)) {
+    const inner = (match[1] || "").trim();
+    if (!inner) continue;
+    if (/[A-Z]{2,}[a-z][A-Z]+|^[a-z][A-Z]{2,}|^[A-Z]{2}[a-z]/.test(inner)) return true;
+    if (WEAK_QUOTED_FRAGMENT.test(inner)) return true;
+  }
+  return false;
+}
+
+export function suggestionQualityFailure(text, context = null) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed.length < 70 || trimmed.length > 1800) return "too_short_or_empty";
+  if (MAD_LIB_TEMPLATE.test(trimmed)) return "mad_lib_template";
+  if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";
+  if ((NARROW_NEXT_TEST.test(trimmed) || trimmed.split(/\s+/).length < 22) && !LEVER_SIGNAL.test(trimmed))
+    return "narrow_next_test_only";
+  if (!LEVER_SIGNAL.test(trimmed) || !FALSIFIER_SIGNAL.test(trimmed))
+    return "weak_ambition_no_mechanism_or_falsifier";
+  if (!context) return null;
+  if (isWaitingOnHumanInput(context.reply || context.result || "")) return "waiting_on_human_input";
+  if (
+    (context.turnKind === "frustrated_correction" || context.unfinished === true) &&
+    CELEBRATORY_SUCCESS.test(trimmed)
+  )
+    return "pretends_broken_turn_succeeded";
+  const threadSource = [
+    context.originalGoal || "",
+    context.goal || "",
+    context.reply || context.result || "",
+  ].join(" ");
+  const threadTerms = extractDomainTerms(threadSource);
+  const candidateDomainTerms = extractDomainTerms(trimmed);
+  let sharedDomain = 0;
+  for (const term of candidateDomainTerms) if (threadTerms.has(term)) sharedDomain++;
+  if (UNGROUNDED_GENERIC_OPENING.test(trimmed))
+    return "ungrounded_generic_template";
+  const minAnchors = threadTerms.size >= 6 ? 2 : threadTerms.size >= 2 ? 1 : 0;
+  if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
+  if (repeatsSuggestion(trimmed, Array.isArray(context.priorSuggestions) ? context.priorSuggestions : []))
+    return "repeated_across_turns";
+  const candWords = suggestionTerms(trimmed);
+  const opening = trimmed.split(/(?<=[.!?])\s/)[0] || trimmed;
+  for (const prior of Array.isArray(context.sentUserMessages) ? context.sentUserMessages : []) {
+    const p = String(prior || "").trim();
+    if (p.length < 40) continue;
+    const pOpening = p.split(/(?<=[.!?])\s/)[0] || p;
+    if (
+      (opening.length >= 32 && p.includes(opening)) ||
+      (pOpening.length >= 32 && trimmed.includes(pOpening)) ||
+      jaccardRatio(candWords, suggestionTerms(p)) >= 0.55
+    )
+      return "repeated_across_turns";
+  }
+  const goalWords = suggestionTerms(context.goal || "");
+  if (goalWords.size >= 6 && jaccardRatio(candWords, goalWords) >= 0.52 && !LEVER_SIGNAL.test(trimmed))
+    return "restates_last_request";
+  return null;
+}
+
+export function validSuggestion(text, advisory = false, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return false;
   if (unsafeSuggestion.test(trimmed) || unsafeAction.test(trimmed)) return false;
@@ -210,6 +372,7 @@ export function validSuggestion(text, advisory = false) {
     )
       return false;
   }
+  if (suggestionQualityFailure(trimmed, context)) return false;
   return true;
 }
 

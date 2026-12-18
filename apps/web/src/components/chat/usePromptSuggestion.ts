@@ -4,10 +4,15 @@ import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   assignmentsForTurn,
   buildSuggestionPayload,
+  opportunityContext,
   threadOpportunity,
   type Assignment,
   type SuggestionMove,
 } from "./assignmentSelection";
+import {
+  evaluateSuggestionQuality,
+  type SuggestionQualityContext,
+} from "@t3tools/shared/suggestionQualityGate";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
@@ -15,7 +20,7 @@ import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { echoes, generatorInstructions, hasPrivateText, pressure } from "./strategicBrief";
-import { desktopEditor, requestSuggestion } from "./upgradeClient";
+import { desktopEditor, reportUpgradeEvent, requestSuggestion } from "./upgradeClient";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
@@ -34,12 +39,14 @@ const threadCacheKey = (environmentId: EnvironmentId, threadId: string) =>
 type DesktopSuggestionEntry = {
   readonly text: string | null;
   readonly options: readonly Assignment[];
+  readonly unavailable?: boolean;
 };
 
 // Desktop-generated multi-move suggestions keyed by environment and run.
 // Kept in memory across thread switches and backed by the editor's disk cache on reopen.
 let desktopSuggestions: ReadonlyMap<string, DesktopSuggestionEntry> = new Map();
 const desktopInFlight = new Set<string>();
+const reportedRejections = new Set<string>();
 // Track what earlier runs offered per thread so later turns never repeat an earlier offer.
 const offeredByThread = new Map<string, Map<string, readonly string[]>>();
 const suggestionListeners = new Set<() => void>();
@@ -291,7 +298,8 @@ export function usePromptSuggestion(
         }
       })
       .catch(() => {
-        /* Keep the immediate local opportunity when the desktop helper is unavailable. */
+        if (controller.signal.aborted) return;
+        recordDesktopSuggestion(key, { text: null, options: [], unavailable: true });
       })
       .finally(() => {
         desktopInFlight.delete(key);
@@ -301,11 +309,48 @@ export function usePromptSuggestion(
     };
   }, [key, requestKey, hasCached, tKey, runId]);
 
+  const oppCtx = run && messages ? opportunityContext(run, messages, runs) : null;
+  const qualityCtx: SuggestionQualityContext | null = oppCtx
+    ? {
+        goal: oppCtx.request,
+        originalGoal: oppCtx.history.find((t) => t.length >= 24),
+        reply: oppCtx.reply,
+        turnKind: oppCtx.turnKind,
+        unfinished: oppCtx.unfinished,
+        advisory: oppCtx.advisory,
+        priorSuggestions: priorOffered,
+        sentUserMessages: oppCtx.history,
+      }
+    : null;
+
+  const rejectedRules: string[] = [];
+  const checkQuality = (candidate: string | null | undefined): string | null => {
+    if (!candidate) return null;
+    if (!qualityCtx) {
+      rejectedRules.push("no_opportunity_context");
+      return null;
+    }
+    const verdict = evaluateSuggestionQuality(candidate, qualityCtx);
+    if (!verdict.ok) {
+      if (verdict.reasons[0]) rejectedRules.push(verdict.reasons[0]);
+      return null;
+    }
+    return candidate;
+  };
+
+  const gatedAuthored = checkQuality(authored);
   const desktopEntry = key ? cachedDesktop.get(key) : undefined;
-  const desktopIdea = desktopEntry?.text ?? null;
-  const desktopOptions = desktopEntry?.options ?? [];
+  const desktopOptions = (desktopEntry?.options ?? []).filter(
+    (item) => checkQuality(item.text) !== null,
+  );
+  const desktopIdea = checkQuality(desktopEntry?.text) ?? desktopOptions[0]?.text ?? null;
+
+  // Only show local fallback when desktop /suggest is not configured/eligible or explicitly failed.
+  // Never flash a weak local template while /suggest is in-flight or after /suggest dropped to empty.
+  const allowLocalFallback = !payload || desktopEntry?.unavailable === true;
+  const gatedLocalOptions = localOptions.filter((item) => checkQuality(item.text) !== null);
   const mergedOptions: Assignment[] = [...desktopOptions];
-  for (const fallback of localOptions) {
+  for (const fallback of gatedLocalOptions) {
     if (mergedOptions.length >= 3) break;
     if (
       mergedOptions.some(
@@ -318,11 +363,21 @@ export function usePromptSuggestion(
     mergedOptions.push(fallback);
   }
   const fallbackSuggestion =
-    run && messages ? threadOpportunity(run, messages, runs) : null;
+    allowLocalFallback && run && messages ? checkQuality(threadOpportunity(run, messages, runs)) : null;
   const suggestion =
     enabled && key && !dismissed.has(key)
-      ? (authored ?? desktopIdea ?? fallbackSuggestion)
+      ? (gatedAuthored ?? desktopIdea ?? fallbackSuggestion)
       : null;
+
+  const firstRejectedRule = rejectedRules[0] ?? null;
+  useEffect(() => {
+    if (!key || !firstRejectedRule || suggestion !== null) return;
+    const dedupeKey = `${key}\u0000${firstRejectedRule}`;
+    if (reportedRejections.has(dedupeKey)) return;
+    if (reportedRejections.size >= 128) reportedRejections.clear();
+    reportedRejections.add(dedupeKey);
+    reportUpgradeEvent({ outcome: "quality_rejected", rule: firstRejectedRule });
+  }, [key, firstRejectedRule, suggestion]);
 
   useEffect(() => {
     if (tKey && runId && suggestion) {

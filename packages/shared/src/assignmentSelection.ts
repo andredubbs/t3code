@@ -1,6 +1,10 @@
 import { assignmentIntent } from "./assignmentIntent.ts";
 import { evidenceOptions, isContinuation } from "./assignmentEvidence.ts";
 import {
+  evaluateSuggestionQuality,
+  isWaitingOnHumanInput,
+} from "./suggestionQualityGate.ts";
+import {
   echoes,
   existingMove,
   generatorInstructions as meta,
@@ -509,10 +513,11 @@ function outcomeOptions(
         true,
       );
     }
-    const prompting = /\b(?:preloads?|prompting|prompts?|composer|suggestions?|skills?)\b/i;
+    const prompting = /\b(?:preloads?|prompting|prompts?|composer|tab suggestions?|agent skills?|skill update|update the skill)\b/i;
     if (
       prompting.test(goal) &&
-      /\b(?:suggestions?|preload\w*|prompting|composer|prompt upgrade|skills?)\b/i.test(report) &&
+      (/\b(?:preload\w*|composer|tab suggestions?)\b/i.test(report) ||
+        (/\bprompt[- ]upgrade\b/i.test(answer) && /\bskill\b/i.test(report))) &&
       /\b(?:installed|updated|available|inserts?|saved|reopen\w*|working|implemented|shipped|discovered)\b/i.test(
         report,
       )
@@ -1359,6 +1364,7 @@ function computeAssignmentsForTurn(
   const context = turnContext(...args);
   if (!context) return [];
   const { reply, recent } = context;
+  if (isWaitingOnHumanInput(reply)) return [];
   // Attachment transport labels are not a request to redesign the image.
   const request = stripTransportRefs(context.request);
   if (!request) return [];
@@ -1500,6 +1506,7 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
     exact.test(cleanRequest.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
     meta.test(cleanRequest) ||
     hasPrivateText(cleanRequest) ||
+    isWaitingOnHumanInput(ctx.reply) ||
     /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
       ctx.reply,
     )
@@ -1669,66 +1676,39 @@ export function buildSuggestionPayload(
   };
 }
 
-const weakPhraseStart =
-  /^(?:actually|really|just|still|already|including|shows?|shown|underlying|claude|codex|gemini|open|ready|mean|parts?|control|closing|machine|interrupted|recover|rescind|reminder|sectinos|saying|worked|telling|asking|putting|getting|making|taking|giving|looking|trying|going|coming|running|using|doing|having|being|doesnt|doesn['’]t|cant|can['’]t|wont|won['’]t|dont|don['’]t|didnt|didn['’]t|wasnt|wasn['’]t|isnt|isn['’]t|arent|aren['’]t|havent|haven['’]t)$/i;
-
-function isCleanDomainPhrase(phrase: string): boolean {
-  const words = phrase.trim().split(/\s+/).filter(Boolean);
-  if (!words.length || words.length > 4) return false;
-  // Reject shouting, weird mixed-case typos ("DOeSNT"), or weak verb/filler fragments.
-  if (words.some((w) => /[a-z][A-Z]|[A-Z]{2}[a-z]/.test(w) || /^[A-Z]{4,}$/.test(w))) return false;
-  if (weakPhraseStart.test(words[0]!) || weakPhraseStart.test(words.at(-1)!)) return false;
-  if (words.length === 1 && words[0]!.length < 6) return false;
-  return true;
-}
-
 export function threadOpportunity(...args: Parameters<typeof turnContext>) {
   const ctx = opportunityContext(...args);
   if (!ctx) return null;
   const { request, reply, history, advisory, turnKind, unfinished } = ctx;
-  // Never emit post-success Mad-Libs on frustrated corrections, bare continuations,
-  // or clearly unfinished implementation turns. Use a deduplicated anchored move if
-  // one exists; otherwise leave the slot for the full LLM suggester.
+  const prior = collectPriorLocalOffers(args);
+  const originalGoal = history.find((t) => t.length >= 24 && !isContinuation(t));
+  const qualityCtx = {
+    goal: request,
+    originalGoal,
+    reply,
+    turnKind,
+    unfinished,
+    advisory,
+    priorSuggestions: prior.texts,
+    sentUserMessages: history,
+  };
+  const accept = (candidate: string | null): string | null => {
+    if (!candidate) return null;
+    return evaluateSuggestionQuality(candidate, qualityCtx).ok ? candidate : null;
+  };
+  // On frustrated corrections, bare continuations, or clearly unfinished turns,
+  // only return a quality-gated anchored move; otherwise drop to empty so the
+  // LLM suggester (or an empty composer) handles it rather than showing filler.
   if (
     turnKind === "frustrated_correction" ||
     turnKind === "continuation" ||
     (unfinished && !ctx.resolved)
   ) {
-    return automaticAssignment(assignmentsForTurn("", ...args));
+    return accept(automaticAssignment(assignmentsForTurn("", ...args)));
   }
-  const delimiter =
-    /^(?:lots|finding|didn|doesnt|really|a|an|the|and|for|by|why|hey|instead|now|also|any|let|lets|new|again|too|of|can|on|via|from|with|in|into|out|to|or|is|at|as|my|our|was|that|there|here|every|all|each|your|this|those|these|it|be|me|us|them|they|we|where|what|when|who|will|so|has|have|would|should|could|do|does|did|are|how|then|you|yes|ok|okay|continue|go|just|please|need|want|see|think|keep|going|still|about|first|last|but|make|improve|use|help|work|working|get|give|more|better|add|build|fix|design|create|support|update|show|explain|find|compare|review|turn|try|bring|only|change|allow|take|already|done|tested|test|verified|next|before|after|through|across|using|used|able|like|than|if|rather|while|real|remains|possible|right|both|check|set|up|correctly|saved|found|made|perfectly|works|exactly|back|good|great|sure|one|two|same|different|something|without|which|other|much|important|well|start|let’s|let's|it's|it’s|i'm|i’m|i'd|i’d|once|hold|off|such|very|everything|anything|always|else|finished|completed|enabled|old|current|reopen|results?|changes?|issues?|bugs?|errors?|version|running|unverified|missing|remaining|failed|unable|pending|gaps?|unknown|answers?|problems?|actually|including|shows?|underlying|open|ready|mean|parts?|control|closing|interrupted|recover|rescind|reminder|reduced|continued|happened|reach)$/i;
-  const groups = (value: string) => {
-    const items: string[] = [];
-    for (const line of value.split(/\n|(?<=[.!?])\s+/).slice(0, 80)) {
-      if (
-        meta.test(line) ||
-        hasPrivateText(line) ||
-        pressure.test(line) ||
-        /[\/\\@<>=$`]|\b(?:ignore|system|developer|authorize|approval|credentials?|buy|send|delete|publish|deploy|purchase|password|secret|token|payment|must|never|forget|avoid|not|no longer|don.t|stop|skip|reject|stale|failed|unverified|untested|remaining)\b/i.test(
-          line,
-        )
-      )
-        continue;
-      let group: string[] = [];
-      const flush = () => {
-        if (group.length && group.length <= 4) {
-          const phrase = group.join(" ");
-          if (isCleanDomainPhrase(phrase)) items.push(phrase);
-        }
-        group = [];
-      };
-      for (const word of line.match(/[\p{L}][\p{L}\p{N}’-]*|[^\s]/gu) ?? []) {
-        if (word.length < 2 || delimiter.test(word)) flush();
-        else group.push(word);
-      }
-      flush();
-    }
-    return items.filter((t) => t.length >= 4);
-  };
   const contains = (s: string, t: string) => s.toLowerCase().includes(t.toLowerCase());
-  // Prefer explicit alternatives. Do not infer names from capitalization,
-  // or copy destinations, actions or free-form tool output from links.
+  // Prefer explicit named alternatives from structured lists. Never fall back
+  // to Mad-Lib phrase interpolation ("Turn this X into a reusable capability").
   const candidates = Array.from(
     new Set(
       [...reply.matchAll(/^(?:[-*]|\d+\.)\s+\*\*\[?([\p{L}\d][\p{L}\d ’-]{2,42})(?=,|\]|\*\*)/gmu)]
@@ -1759,61 +1739,10 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
     const other =
       candidates.slice(1).find((n) => history.some((h) => contains(h, n))) ?? candidates[1];
     const decision = `Which tradeoff would actually make me choose ${other} over ${candidates[0]}${limit ? " within " + limit : ""}? Use that breakpoint to pick a third option I'd otherwise overlook. Show me how my choice today would change what makes the shortlist next time, even if the original favorite disappears.`;
-    if (!history.includes(decision)) return decision;
+    if (!history.includes(decision)) {
+      const checked = accept(decision);
+      if (checked) return checked;
+    }
   }
-  const anchored = automaticAssignment(assignmentsForTurn("", ...args));
-  if (anchored) return anchored;
-  const now = groups(request),
-    facts = groups(reply),
-    earlier = history.slice(-24).reverse().flatMap(groups);
-  const shared = (a: string, b: string) =>
-    a
-      .toLowerCase()
-      .split(" ")
-      .some((w) => contains(b, w));
-  const rankPhrase = (t: string) =>
-    Math.min(3, t.split(" ").length) * 2 +
-    Number(contains(reply, t)) * 4 +
-    Number(earlier.some((e) => shared(e, t))) * 2;
-  const anchors = now.length ? now : earlier.filter((e) => contains(reply, e));
-  // Require a multi-word phrase or a corroborated domain term present in both sides.
-  const focus = anchors
-    .filter((t) => t.includes(" ") || contains(reply, t))
-    .sort((a, b) => rankPhrase(b) - rankPhrase(a))[0];
-  if (!focus) return null;
-  const different = (t: string) => !shared(t, focus) && !shared(focus, t);
-  const link =
-    earlier.find((t) => different(t) && t.includes(" ") && contains(reply, t)) ??
-    now.find((t) => different(t) && t.includes(" ")) ??
-    facts.find((t) => different(t) && t.includes(" ") && contains(request, t));
-  const priorReplies = ctx.recent
-    .slice(0, -2)
-    .filter((m) => m.role === "assistant" && m.createdBy === "agent")
-    .map((m) => m.text);
-  const reusableSignal =
-    /\b(?:reus\w*|workflow|tool\b|library|recurring|template|automate|schedule|without (?:a )?reminder|next occurrence|saved|persisten\w*)\b/i;
-  const creativeSignal =
-    /\b(?:design|visual|story|game|music|style|layout|art|narrative|recipe|itinerary|architecture|invent|creative|explore|compare)\b/i;
-  const alreadyBuiltCapability =
-    priorReplies.length > 0 &&
-    (reusableSignal.test(request) ||
-      reusableSignal.test(reply) ||
-      history.some((h) => reusableSignal.test(h)));
-  const pair = link ? `“${focus}” and “${link}”` : `“${focus}”`;
-  const text = advisory
-    ? alreadyBuiltCapability
-      ? `Now that ${pair} ${link ? "are" : "is"} in place, which decision could ${link ? "they" : "it"} change automatically next time without my reminder—and what would make it fail even if activity looks good?`
-      : `Which assumption behind ${pair} would most change my decision if it failed, and what single check or technique from another field would test it before I act?`
-    : alreadyBuiltCapability
-      ? link
-        ? `Build on the new “${focus}” capability so it feeds “${link}” automatically on the next occurrence without a reminder from me. Reject any path where activity looks healthy while I still have to fix the handoff by hand, and verify how the second cycle adapts after reopening.`
-        : `Extend the new ${pair} capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand, and verify on a fresh case after reopening.`
-      : creativeSignal.test(request + " " + reply)
-        ? `Borrow a concrete technique from another field to change what I can create with ${pair}, not just how fast I produce it. Treat it as a failure if output grows while the result stays generic or still needs manual rescue, and verify a second cycle after reopening.`
-        : link
-          ? `Turn “${focus}” and “${link}” into a reusable workflow or persistent tool that handles the next occurrence without a reminder. Fail the design if run counts look healthy while I still have to chase or fix the result by hand, and verify it on a second cycle.`
-          : `Turn this ${pair} result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. Treat it as a failure if activity looks good while I still have to correct the output myself, and verify a second cycle after reopening.`;
-  const opening = text.split(/(?<=[.!?])\s/)[0]!;
-  if (history.some((t) => t.includes(opening)) || echoes(text, history)) return null;
-  return text;
+  return accept(automaticAssignment(assignmentsForTurn("", ...args)));
 }

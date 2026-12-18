@@ -1,0 +1,233 @@
+import {
+  MessageId,
+  RunId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import {
+  evaluateSuggestionQuality,
+  hasLiftedFillerQuote,
+  isWaitingOnHumanInput,
+} from "@t3tools/shared/suggestionQualityGate";
+import {
+  assignmentsForTurn,
+  buildSuggestionPayload,
+  threadOpportunity,
+} from "./assignmentSelection";
+import { makeThreadProjectionFixture } from "../../test-fixtures";
+
+const { thread, updatedAt } = makeThreadProjectionFixture();
+
+function makeTurn(ordinal: number, request: string, reply: string) {
+  const run: OrchestrationV2Run = {
+    id: RunId.make(`qgate-${ordinal}`),
+    threadId: thread.id,
+    ordinal,
+    providerInstanceId: thread.providerInstanceId,
+    modelSelection: thread.modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make(`qgate-u-${ordinal}`),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "completed",
+    requestedAt: updatedAt,
+    startedAt: updatedAt,
+    completedAt: updatedAt,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  const messages: OrchestrationV2ConversationMessage[] = [
+    {
+      id: run.userMessageId,
+      threadId: run.threadId,
+      runId: run.id,
+      nodeId: null,
+      role: "user",
+      text: request,
+      attachments: [],
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: updatedAt,
+      updatedAt,
+    },
+    {
+      id: MessageId.make(`qgate-a-${ordinal}`),
+      threadId: run.threadId,
+      runId: run.id,
+      nodeId: null,
+      role: "assistant",
+      text: reply,
+      attachments: [],
+      streaming: false,
+      createdBy: "agent",
+      creationSource: "provider",
+      createdAt: updatedAt,
+      updatedAt,
+    },
+  ];
+  return { run, messages };
+}
+
+describe("suggestion quality gate (release checks against real failure classes)", () => {
+  it("rejects the real Camber salary Mad-Lib, lifted filler quotes, and waiting-on-human leak", () => {
+    const camberCtx = {
+      goal: "why are you saying pull salary and bonus history???",
+      originalGoal: "Organize the Camber separation negotiation prep and verify the severance math.",
+      reply:
+        "Salary $106,416 is worked out backwards from $26,604. If you or Jules already know her salary and her 2025 bonus percentage, send them to me. If you'd rather keep it, I can cut it down.",
+      turnKind: "frustrated_correction",
+      unfinished: true,
+      advisory: true,
+    };
+    const complainedOutput =
+      'What decision could I make differently if I turned “saying pull salary” and “worked” into a reusable capability—or borrowed a technique from another field to rethink what I create here?';
+    const verdict = evaluateSuggestionQuality(complainedOutput, camberCtx);
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons).toContain("mad_lib_template");
+    expect(verdict.reasons).toContain("lifted_filler_phrase");
+    expect(verdict.reasons).toContain("waiting_on_human_input");
+    expect(isWaitingOnHumanInput(camberCtx.reply)).toBe(true);
+  });
+
+  it("rejects all mined Mad-Lib capability templates and mixed-case lifted typos", () => {
+    const cases = [
+      {
+        suggestion:
+          'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.',
+        goal: "Finish setting up Helium on my Mac.",
+        reply: "Helium browser setup is complete.",
+      },
+      {
+        suggestion:
+          'Now that “restore” is in place, which decision could it change automatically next time without my reminder—and what would make it fail even if activity looks good?',
+        goal: "Restore the final Cornell submission files.",
+        reply: "Restored the submission PDFs into the Cornell folder.",
+      },
+      {
+        suggestion:
+          'Now that “stronger” is in place, which decision could it change automatically next time without my reminder—and what would make it fail even if activity looks good?',
+        goal: "Make our Midjourney design scaling process stronger.",
+        reply: "Added the stricter style-consistency checks to the Midjourney pipeline.",
+      },
+      {
+        suggestion:
+          'Turn this “DOeSNT” result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder.',
+        goal: "It DOeSNT work when I click upgrade.",
+        reply: "Investigated the Upgrade button failure.",
+      },
+    ];
+    for (const item of cases) {
+      const verdict = evaluateSuggestionQuality(item.suggestion, {
+        goal: item.goal,
+        reply: item.reply,
+      });
+      expect(verdict.ok, item.suggestion).toBe(false);
+      expect(
+        verdict.reasons.some((r) => r === "mad_lib_template" || r === "lifted_filler_phrase"),
+      ).toBe(true);
+    }
+    // Legitimate CamelCase/PascalCase names in quotes must not false-positive.
+    expect(hasLiftedFillerQuote('Compare "TestFlight" delivery against "RouteLLM" routing.')).toBe(
+      false,
+    );
+    expect(hasLiftedFillerQuote('Turn “DOeSNT” into a workflow.')).toBe(true);
+  });
+
+  it("rejects ungrounded off-topic static templates seen on fseventsd and OBLITERATUS threads", () => {
+    const fseventsdVerdict = evaluateSuggestionQuality(
+      "Find the moments where my only contribution was to tell the system to keep going. Reconstruct the last stalled handoffs. Separate real decisions only I can make from waits where the next safe action was already known.",
+      {
+        goal: "Why is fseventsd eating 28 GB of RAM and 100% CPU on my Mac?",
+        reply:
+          "fseventsd leaked 28 GB due to opencode background server watchers and throwaway builds.XXXXXX folders. Restart fseventsd and reuse fixed build directories.",
+      },
+    );
+    expect(fseventsdVerdict.ok).toBe(false);
+    expect(fseventsdVerdict.reasons).toContain("ungrounded_generic_template");
+    expect(fseventsdVerdict.reasons).toContain("low_topic_grounding");
+
+    const obliteratusVerdict = evaluateSuggestionQuality(
+      "Let me decide whether I need to act from the opening alone. Rework the densest example around the one fact that changes my choice. Compare a short narrative with showing only exceptions and keeping the evidence behind each.",
+      {
+        goal: "Fix OBLITERATUS model misalignment after LoRA abliteration on Colab.",
+        reply:
+          "The orthogonal projection shifted activation norms in layers 18 to 26. Compare rank-1 projection with layer-weighted scaling on held-out refusal prompts.",
+      },
+    );
+    expect(obliteratusVerdict.ok).toBe(false);
+    expect(obliteratusVerdict.reasons).toContain("ungrounded_generic_template");
+    expect(obliteratusVerdict.reasons).toContain("low_topic_grounding");
+  });
+
+  it("rejects narrow next-test prompts, restated asks, repeated offers, fake success, and weak filler", () => {
+    const baseCtx = {
+      goal: "Make T3 preloaded suggestions stop slipping into lazy repeats across Mac and iPhone.",
+      reply:
+        "Desktop frontend has the updated filter, but MacBook Pro server is still on build 638604 and iPhone display is unverified.",
+      turnKind: "frustrated_correction",
+      unfinished: true,
+    };
+
+    const narrow = evaluateSuggestionQuality(
+      "Run the next tests and check the logs to see if the build passes on MacBook Pro.",
+      baseCtx,
+    );
+    expect(narrow.ok).toBe(false);
+    expect(narrow.reasons).toContain("narrow_next_test_only");
+
+    const restated = evaluateSuggestionQuality(
+      "Make T3 preloaded suggestions stop slipping into lazy repeats on MacBook Pro and iPhone right now.",
+      baseCtx,
+    );
+    expect(restated.ok).toBe(false);
+    expect(restated.reasons).toContain("restates_last_request");
+
+    const fakeSuccess = evaluateSuggestionQuality(
+      "Now that T3 preloaded suggestions are working across MacBook Pro and iPhone, compare adding a second model tier and verify latency.",
+      baseCtx,
+    );
+    expect(fakeSuccess.ok).toBe(false);
+    expect(fakeSuccess.reasons).toContain("pretends_broken_turn_succeeded");
+
+    const weakNoLever = evaluateSuggestionQuality(
+      "Look at the MacBook Pro server version 638604 and tell me what files changed between that build and the newer iPhone release.",
+      baseCtx,
+    );
+    expect(weakNoLever.ok).toBe(false);
+    expect(weakNoLever.reasons).toContain("weak_ambition_no_mechanism_or_falsifier");
+
+    const goodPrompt =
+      "Eliminate the build drift between the desktop composer and the MacBook Pro server 638604 by routing both through one shared quality gate and a release corpus test over 60 saved threads. Treat it as a failure if automated unit tests stay green while a real reopened iPhone or desktop turn still surfaces a Mad-Lib or off-topic fallback.";
+    const repeated = evaluateSuggestionQuality(goodPrompt, {
+      ...baseCtx,
+      priorSuggestions: [goodPrompt],
+    });
+    expect(repeated.ok).toBe(false);
+    expect(repeated.reasons).toContain("repeated_across_turns");
+
+    // Without prior repetition, the genuinely ambitious, anchored prompt passes!
+    const passed = evaluateSuggestionQuality(goodPrompt, baseCtx);
+    expect(passed.ok).toBe(true);
+    expect(passed.reasons).toEqual([]);
+  });
+
+  it("drops to empty composer (null) at runtime for fseventsd, OBLITERATUS, and waiting-on-human threads", () => {
+    const fseventsd = makeTurn(
+      1,
+      "Why is fseventsd using 28 GB of RAM and 100% CPU?",
+      "opencode's background server and throwaway builds.XXXXXX directories opened 39,000 watchers and leaked 28 GB in fseventsd. Restart fseventsd and reuse fixed build folders.",
+    );
+    expect(threadOpportunity(fseventsd.run, fseventsd.messages, [fseventsd.run])).toBeNull();
+
+    const waiting = makeTurn(
+      2,
+      "why are you saying pull salary and bonus history???",
+      "Salary $106,416 is worked out backwards from $26,604. If you already know her salary and 2025 bonus %, send them to me.",
+    );
+    expect(threadOpportunity(waiting.run, waiting.messages, [waiting.run])).toBeNull();
+    expect(assignmentsForTurn("Camber", waiting.run, waiting.messages, [waiting.run])).toEqual([]);
+    expect(buildSuggestionPayload(waiting.run, waiting.messages, [waiting.run])).toBeNull();
+  });
+});

@@ -63,10 +63,10 @@ NodeTest.test("suggest mode defines distinct strategic moves, non-repetition, fa
   NodeAssert.match(methods.suggest, /verify_cycle/);
   NodeAssert.match(methods.suggest, /parallel_leverage/);
   NodeAssert.match(methods.suggest, /priorSuggestions/);
-  NodeAssert.match(methods.suggest, /fail even if activity looks good/);
+  NodeAssert.match(methods.suggest, /even if activity looks (?:good|healthy)/);
   NodeAssert.equal(
     validSuggestion(
-      "Turn the wardrobe packing checklist into a reusable travel library that adjusts automatically when laundry intervals change. Drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",
+      "Build a travel packing workflow that adjusts automatically when laundry intervals change. Drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",
       false,
     ),
     true,
@@ -74,7 +74,7 @@ NodeTest.test("suggest mode defines distinct strategic moves, non-repetition, fa
   // Ordinary currency, rates, and domain terms ("approval queue", "token budget") must not falsely reject.
   NodeAssert.equal(
     validSuggestion(
-      "Compare keeping the $17,700 severance floor against structuring a 3.75 CU/hr approval queue cap so routine reviews clear automatically without inflating token budgets.",
+      "Compare keeping the $17,700 severance floor against structuring a 3.75 CU/hr approval queue cap so routine reviews clear automatically without inflating token budgets, and verify exceptions are still flagged on a second pass.",
       false,
     ),
     true,
