@@ -960,11 +960,15 @@ export function UsageLimitsPooled({
                 const hasPercent =
                   window.hasPercent !== false &&
                   window.status !== "unknown" &&
-                  window.status !== "unreachable";
+                  window.status !== "unreachable" &&
+                  window.status !== "estimated";
                 const basisText =
                   window.valueText ??
                   (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
-                const refreshedMs = Date.parse(window.lastRefreshedAt ?? source.checkedAt);
+                const rawRefreshed =
+                  window.lastRefreshedAt ??
+                  (window.status === "live" || window.status == null ? source.checkedAt : undefined);
+                const refreshedMs = rawRefreshed ? Date.parse(rawRefreshed) : Number.NaN;
                 const refreshedAge = Number.isFinite(refreshedMs)
                   ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
                   : gt`Never refreshed`;
@@ -1020,11 +1024,7 @@ export function UsageLimitsPooled({
                           aria-hidden
                           className={cn(
                             "h-full rounded-full",
-                            window.status === "stale"
-                              ? "bg-amber-500/60"
-                              : window.status === "estimated"
-                                ? "bg-muted-foreground/50"
-                                : "bg-primary/60",
+                            window.status === "stale" ? "bg-amber-500/60" : "bg-primary/60",
                           )}
                           style={{ width: `${value}%` }}
                         />
@@ -1033,9 +1033,11 @@ export function UsageLimitsPooled({
                       <span className="text-xs text-muted-foreground">
                         {window.status === "unreachable"
                           ? gt`No live reading (unreachable)`
-                          : window.status === "unknown"
-                            ? gt`No percentage available`
-                            : gt`Balance only (no fixed cap)`}
+                          : window.status === "estimated"
+                            ? gt`Estimated (no live meter)`
+                            : window.status === "unknown"
+                              ? gt`No percentage available`
+                              : gt`Balance only (no fixed cap)`}
                       </span>
                     )}
                     <span className="flex flex-col text-xs text-muted-foreground tabular-nums sm:text-end">
