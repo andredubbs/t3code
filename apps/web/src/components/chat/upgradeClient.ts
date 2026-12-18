@@ -1,4 +1,7 @@
 export const desktopEditor = location.protocol === "t3code:" && location.hostname === "app";
+export function isDesktopEditor(): boolean {
+  return desktopEditor;
+}
 export type UpgradeInput = { draft: string; history: readonly { role: string; text: string }[] };
 export type SuggestInput = {
   runKey: string;

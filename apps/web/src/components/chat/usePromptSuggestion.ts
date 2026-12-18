@@ -20,7 +20,12 @@ import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { echoes, generatorInstructions, hasPrivateText, pressure } from "./strategicBrief";
-import { desktopEditor, reportUpgradeEvent, requestSuggestion } from "./upgradeClient";
+import {
+  desktopEditor,
+  isDesktopEditor,
+  reportUpgradeEvent,
+  requestSuggestion,
+} from "./upgradeClient";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
@@ -258,9 +263,10 @@ export function usePromptSuggestion(
       : null;
 
   const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
+  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   const payload =
     enabled &&
-    desktopEditor &&
+    desktopActive &&
     typeof requestSuggestion === "function" &&
     !authored &&
     key &&
@@ -345,10 +351,13 @@ export function usePromptSuggestion(
   );
   const desktopIdea = checkQuality(desktopEntry?.text) ?? desktopOptions[0]?.text ?? null;
 
-  // Only show local fallback when desktop /suggest is not configured/eligible or explicitly failed.
-  // Never flash a weak local template while /suggest is in-flight or after /suggest dropped to empty.
-  const allowLocalFallback = !payload || desktopEntry?.unavailable === true;
-  const gatedLocalOptions = localOptions.filter((item) => checkQuality(item.text) !== null);
+  // On desktop (t3code://app), NEVER fall back to static keyword-triggered templates from
+  // assignmentSelection.ts—not while /suggest is in-flight, not after abstention, and not on
+  // transient /suggest errors or aborts. An empty composer beats a canned or off-topic prompt.
+  const allowLocalFallback = !desktopActive;
+  const gatedLocalOptions = allowLocalFallback
+    ? localOptions.filter((item) => checkQuality(item.text) !== null)
+    : [];
   const mergedOptions: Assignment[] = [...desktopOptions];
   for (const fallback of gatedLocalOptions) {
     if (mergedOptions.length >= 3) break;

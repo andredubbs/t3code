@@ -252,6 +252,9 @@ const GENERIC_WORDS = new Set(
 const MAD_LIB_TEMPLATE =
   /\b(?:turn this (?:one-off )?[^\n]{0,70}into a reusable|build on the new [“"][^”"]+[”"] capability|extend the new [“"][^”"]+[”"] capability|now that [“"][^”"]+[”"][^\n]{0,45}(?:are|is) (?:working|in place)|what decision could i make differently if i turned [“"]|borrow a concrete technique from another field to change what i can create with [“"]|the insight (?:from this case|here) (?:is|:))\b/i;
 
+const CANNED_KEYWORD_TEMPLATE =
+  /^(?:which pack would i actually enjoy carrying for a full day and still get into the cabin|turn my wardrobe into a day-by-day outfit plan|could i live out of this bag for a week at home before i leave|what if a correction could improve the very next decision without another scheduled review|what if reopening a thread gave me the best new use for the work we just finished|make the composer suggest something i can do for the first time because the last assignment succeeded|use our separate votes to invent a day neither of us would have planned alone|let me step back into the same observation on my next visit and see what changed|which listings are worth a trip once i count the full round trip|what would make this used (?:pack|item) worth|how could one store visit make the whole secondhand search smarter|use the map to find two projects that could make something together neither could deliver alone|give me two ways into the next shortlist|turn the latest research result into a choice we couldn[’']t have put on the shortlist|choose by the finished fabric|let me predict the next action from what moved|find the first question i could answer by recognition and still get wrong in the field)/i;
+
 const WEAK_QUOTED_FRAGMENT =
   /^(?:saying\b|worked$|worked\b|open$|ready$|mean$|parts?$|control$|closing$|machine$|restore$|finish$|setting$|stronger$|actually\b|including\b|shows?\b|underlying\b|overwrote\b|claude\b|codex\b|gemini\b|doesnt$|sectinos$|rescind$|reminder$|interrupted$|recover$|continu\w*$|happen\w*$|reach$|why\b|what\b|how\b|just\b|still\b|really\b)/i;
 
@@ -333,6 +336,7 @@ export function suggestionQualityFailure(text, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > 1800) return "too_short_or_empty";
   if (MAD_LIB_TEMPLATE.test(trimmed)) return "mad_lib_template";
+  if (CANNED_KEYWORD_TEMPLATE.test(trimmed)) return "canned_keyword_template";
   if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";
   if ((NARROW_NEXT_TEST.test(trimmed) || trimmed.split(/\s+/).length < 22) && !LEVER_SIGNAL.test(trimmed))
     return "narrow_next_test_only";

@@ -460,6 +460,19 @@ it("keeps the original human prompt across a server restart, then dismisses the 
     [{ ...thread, runs: [{ ...original, status: "cancelled" }, resumed], messages }, other],
     { settings: { promptSuggestionsEnabled: true } },
   );
+  promptSuggester.mockResolvedValueOnce(
+    JSON.stringify({
+      text: "Let the composer suggestions turn a successful result into a reusable benchmark across every provider, and treat it as a failure if local checks pass while a restarted session loses the original human goal.",
+      options: [
+        {
+          move: "verify_cycle",
+          label: "Verify across providers",
+          reason: "Research quality remains unverified across providers.",
+          text: "Let the composer suggestions turn a successful result into a reusable benchmark across every provider, and treat it as a failure if local checks pass while a restarted session loses the original human goal.",
+        },
+      ],
+    }),
+  );
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make(null).pipe(Stream.concat(Stream.never)),
   );
@@ -569,6 +582,7 @@ const promptEditor = vi.hoisted(() =>
     ) => Promise<string>
   >(),
 );
+const desktopEditorMock = vi.hoisted(() => ({ value: true }));
 const upgradeEvents = vi.hoisted(() => vi.fn());
 const promptSuggester = vi.hoisted(() =>
   vi
@@ -590,6 +604,7 @@ vi.mock("./chat/upgradeClient", () => ({
   requestSuggestion: promptSuggester,
   reportUpgradeEvent: upgradeEvents,
   desktopEditor: true,
+  isDesktopEditor: () => desktopEditorMock.value,
 }));
 
 it("rewrites inline for a follow-up or an existing draft without sending or losing edits", async () => {
@@ -1355,6 +1370,13 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
 it.each([true, false, "authored"] as const)(
   "accepts full briefs on touch composers (native suggestion: %s)",
   async (native) => {
+    const prevDesktop = desktopEditorMock.value;
+    desktopEditorMock.value = false;
+    await using _restoreDesktop = {
+      [Symbol.asyncDispose]: async () => {
+        desktopEditorMock.value = prevDesktop;
+      },
+    };
     const viewport = { width: window.innerWidth, height: window.innerHeight };
     await using _viewport = {
       [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
@@ -1979,6 +2001,64 @@ it("drops to an empty composer and logs quality_rejected when /suggest returns l
     ),
   );
   await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).not.toBeInTheDocument();
+});
+
+it("never falls back to hard-coded canned templates like 'still get into the cabin' on desktop when /suggest fails", async () => {
+  await page.viewport(1400, 900);
+  const base = threadWithHistory("asia-trip-no-canned-fallback", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Update our Asia Trip Packing Plan with our backpacks and Jules's accommodation spreadsheet.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("asia-trip-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Starting with the backpacks you already own. The framed trekking pack research and Lao Airlines' cabin restrictions are linked as options, not a shopping list.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  promptSuggester.mockRejectedValueOnce(new Error("Editor unavailable"));
+  using _environment = installFakeEnvironment([{ ...base, messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${base.id}.`)).toBeVisible();
+  await expect.element(page.getByText(/still get into the cabin/i)).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
+  await expect.element(page.getByText(/Fit the load and the cabin/i)).not.toBeInTheDocument();
+  await expect.element(page.getByText(/Type the outcome you want/)).toBeVisible();
 });
 
 it("a confirmed sidebar rename shows the new title while the server is saving it", async () => {

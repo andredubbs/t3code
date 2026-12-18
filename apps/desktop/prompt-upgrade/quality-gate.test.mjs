@@ -62,6 +62,17 @@ NodeTest.test("desktop suggestion quality gate catches every real complained-abo
     "weak_ambition_no_mechanism_or_falsifier",
   );
 
+  const cabinCanned =
+    "Which pack would I actually enjoy carrying for a full day and still get into the cabin? Work backward from my heaviest travel day. Compare the load a real hip belt takes off my shoulders with the space a rigid frame costs. Show how the shortlist changes when I remove a layer. Keep this advisory.";
+  NodeAssert.equal(
+    suggestionQualityFailure(cabinCanned, {
+      goal: "Update our Asia Trip Packing Plan with our backpacks and Jules's accommodation spreadsheet.",
+      reply:
+        "Starting with the backpacks you already own. Framed trekking pack research and Lao Airlines' cabin restrictions are linked as options, not a shopping list.",
+    }),
+    "canned_keyword_template",
+  );
+
   const strongPrompt =
     "Unify the MacBook Pro server 638604 and desktop composer behind one shared fail-closed quality gate and run a 60-thread saved-corpus check before any release ships. Treat it as a failure if unit tests pass while a real reopened iPhone or desktop turn still surfaces a Mad-Lib or ungrounded template.";
   NodeAssert.equal(

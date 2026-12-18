@@ -230,4 +230,21 @@ describe("suggestion quality gate (release checks against real failure classes)"
     expect(assignmentsForTurn("Camber", waiting.run, waiting.messages, [waiting.run])).toEqual([]);
     expect(buildSuggestionPayload(waiting.run, waiting.messages, [waiting.run])).toBeNull();
   });
+
+  it("rejects hard-coded canned keyword templates like 'still get into the cabin' on Asia Trip Packing Plan", () => {
+    const asiaTrip = makeTurn(
+      1,
+      "Update our Asia Trip Packing Plan with our backpacks and Jules's accommodation spreadsheet.",
+      "And yes, we're starting with the backpacks and shoes you already own. The framed trekking pack research, Lao Airlines' cabin restrictions, Marketplace listings and saved searches are linked as options, not a shopping list. I recreated the accommodation spreadsheet Jules liked and wired trip-pair jules.",
+    );
+    const cannedCabinPrompt =
+      "Which pack would I actually enjoy carrying for a full day and still get into the cabin?\n\nWork backward from my heaviest travel day. Compare the load a real hip belt takes off my shoulders with the space a rigid frame costs. Include a smaller pack paired with a different laundry plan.\n\nGive me a weighted try-on and overhead-bin test I can do before committing. Show how the shortlist changes when I remove a layer or the frame is too tall even with the top empty. Keep this advisory.";
+    const verdict = evaluateSuggestionQuality(cannedCabinPrompt, {
+      goal: asiaTrip.messages[0]!.text,
+      reply: asiaTrip.messages[1]!.text,
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons).toContain("canned_keyword_template");
+    expect(threadOpportunity(asiaTrip.run, asiaTrip.messages, [asiaTrip.run])).toBeNull();
+  });
 });
