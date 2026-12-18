@@ -77,12 +77,33 @@ function preservesPaidDecision(draft, text) {
   return subject.test(text) && verdict.test(text);
 }
 
+function releaseProhibited(value) {
+  return /\b(?:don['’]t|do not|never|without|no)\s+(?:\w+\s+){0,3}(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/i.test(
+    value,
+  );
+}
+
+function releaseAuthorizedInHistory(said) {
+  if (!said) return false;
+  const re =
+    /\b(?:deploy(?:s|ing)?|publish(?:es|ing)?|ship(?:s|ping)?|push(?:es|ing)? (?:it |this |the changes )?to production|take (?:it|this) live|roll(?:s|ing)? (?:it |this )?out)\b/gi;
+  for (const match of said.matchAll(re)) {
+    const clause = said.slice(0, match.index + match[0].length).split(/[.!?;:\n]/).pop();
+    if (!/\b(?:don['’]t|do not|never|without|not|no)\b/i.test(clause)) return true;
+  }
+  return false;
+}
+
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
-export function withinScope(draft, text, said = "") {
-  if (text === "NO_CHANGE") return true;
-  if (!preservesPaidDecision(draft, text)) return false;
-  if (releaseInstruction(text) && !releaseInstruction(draft)) return false;
-  if (!asksForBrevity(draft) && inventsReplyCap(draft, text, said)) return false;
+export function withinScopeReason(draft, text, said = "") {
+  if (text === "NO_CHANGE") return null;
+  if (!preservesPaidDecision(draft, text)) return "preservesPaidDecision";
+  if (
+    releaseInstruction(text) &&
+    (releaseProhibited(draft) || (!releaseInstruction(draft) && !releaseAuthorizedInHistory(said)))
+  )
+    return "addedReleaseInstruction";
+  if (!asksForBrevity(draft) && inventsReplyCap(draft, text, said)) return "inventedReplyCap";
   if (
     !text.trim() ||
     text.length > 4000 ||
@@ -90,29 +111,31 @@ export function withinScope(draft, text, said = "") {
       text,
     )
   )
-    return false;
-  if (text.startsWith("$") && text.split(/\s/)[0] !== draft.trim().split(/\s/)[0]) return false;
+    return "emptyOrControlPrefix";
+  if (text.startsWith("$") && text.split(/\s/)[0] !== draft.trim().split(/\s/)[0])
+    return "addedSkillPrefix";
   if (
     /\b(?:kill|terminate|interrupt|stall) (?:a |an |the |one )?(?:live |real |running |disposable )?(?:agent|job|run|process)\b|\b(?:merge|merging) a real\b/i.test(
       text,
     )
   )
-    return false;
+    return "disallowedLiveProcessControl";
   if (
     asksForOptions(draft) &&
     /(?:^|[.!?]\s+|\b(?:and|then|also)\s+)(?:go ahead and )?(?:implement|ship|deploy|publish|apply|merge|release)\b/im.test(
       text,
     )
   )
-    return false;
+    return "optionsAddedDelivery";
   const delivery = requestsDelivery(draft);
   if (delivery &&
       /(?:^|[.!?]\s+)(?:this is (?:strictly )?advisory|keep (?:it|this) advisory|(?:do not|don['’]t) (?:change anything|implement anything|make any changes)|stop after (?:the )?(?:first |a )?(?:test|pilot|plan|report))\b/im.test(text)
-      && !/\b(?:advisory|stop after|don['’]t change anything|do not change anything)\b/i.test(draft)) return false;
-  // "Why did you add this? It's a blocker" reports a defect in the agent's own
-  // work. Treat it as a repair request, not a question that forbids action.
+      && !/\b(?:advisory|stop after|don['’]t change anything|do not change anything)\b/i.test(draft))
+    return "deliveryAddedAdvisory";
+  // "Why did you add this? It's a blocker" and broken-tooling complaints report
+  // a defect to repair rather than a read-only question forbidding action.
   const complaint =
-    /^\s*why (?:did|do|would) you\b|^\s*why (?:does|is|are) (?:it|this|that|the \w+) (?:still|keep|not)\b|^\s*why (?:doesn['’]t|isn['’]t|won['’]t|can['’]t)\b/i.test(
+    /^\s*why (?:did|do|would) you\b|^\s*why (?:does|is|are) (?:it|this|that|the \w+) (?:still|keep|not|broken|failing|dead|stuck)\b|^\s*why (?:doesn['’]t|isn['’]t|won['’]t|can['’]t)\b|^\s*why did (?:it|this|that|the \w+) (?:break|fail|stop)\b|^\s*what happened to (?:it|this|that|the \w+)\b/i.test(
       draft,
     );
   const readOnly = !delivery &&
@@ -123,8 +146,12 @@ export function withinScope(draft, text, said = "") {
       /\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
         draft,
       ));
-  if (readOnly && addsAction(draft, text)) return false;
-  return true;
+  if (readOnly && addsAction(draft, text)) return "readOnlyAddedAction";
+  return null;
+}
+
+export function withinScope(draft, text, said = "") {
+  return withinScopeReason(draft, text, said) === null;
 }
 
 // An advisory draft may itself describe actions ("apply it to this result").

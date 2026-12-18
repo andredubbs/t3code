@@ -1,7 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { editInstructions, methods } from "./generate.mjs";
-import { asksForOptions, validSuggestion, withinScope } from "./scope.mjs";
+import { asksForOptions, validSuggestion, withinScope, withinScopeReason } from "./scope.mjs";
 NodeTest.test("asking what else could improve does not grant permission to deploy", () => {
   const draft = "what other improvements can you make across the entire site. too many clicks";
   NodeAssert.ok(asksForOptions(draft));
@@ -159,4 +159,23 @@ NodeTest.test("a prohibition list that names deployment is not a release instruc
   NodeAssert.ok(withinScope(ask, "Recommend the changes. Do not make changes, deploy anything, or contact anyone."));
   NodeAssert.equal(withinScope("Implement it.", "Don't wait for me; deploy it."), false);
   NodeAssert.equal(withinScope("GO GO GO GO implement ambitiously!!!!", "Implement it and then publish it."), false);
+  // A follow-up draft may carry a release verb already authorized in earlier user words.
+  NodeAssert.equal(
+    withinScope("Great, continue!", "Fix the sync and publish it into each harness.", "Build a deterministic sync that publishes it into each harness."),
+    true,
+  );
+  // Explicit prohibition in the follow-up still overrides an earlier release verb.
+  NodeAssert.equal(
+    withinScope("Fix it, do not publish yet.", "Fix it and publish it.", "Publish it into each harness."),
+    false,
+  );
+  NodeAssert.equal(withinScopeReason("Implement it.", "Don't wait for me; deploy it."), "addedReleaseInstruction");
+});
+
+NodeTest.test("broken-tooling complaints are repair requests and withinScopeReason names the rejecting rule", () => {
+  NodeAssert.equal(withinScope("Why is the button broken?", "Fix the button and verify it works."), true);
+  NodeAssert.equal(withinScope("What happened to the button?", "Diagnose the button and apply the fix."), true);
+  NodeAssert.equal(withinScope("Why did the sync break?", "Repair the sync and remove the duplicate entry."), true);
+  NodeAssert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
+  NodeAssert.equal(withinScopeReason("Why is this limit so low?", "Raise the limit now."), "readOnlyAddedAction");
 });

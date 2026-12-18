@@ -1,12 +1,54 @@
 import { followFrontend } from "./frontend.mjs";
-import { userWords, validSuggestion, withinScope } from "./scope.mjs";
+import { userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { generate, keepWarm, stopWarm } from "./generate.mjs";
+import { generateDetailed, keepWarm, stopWarm } from "./generate.mjs";
+
+// Privacy-safe structured event log (metadata and rejection rule names only—
+// never draft text, history text, or rewrites) so silent failures are diagnosable.
+const stateDir = NodePath.join(NodeOS.homedir(), ".local/state/t3-prompt-upgrade");
+const eventsFile = NodePath.join(stateDir, "events.jsonl");
+const statusFile = NodePath.join(stateDir, "status.json");
+const startedAt = new Date().toISOString();
+const counters = {
+  total: 0,
+  rewritten: 0,
+  model_no_change: 0,
+  scope_rejected: 0,
+  http_4xx: 0,
+  error: 0,
+  scope_rejections_by_rule: {},
+};
+
+function recordEvent(event) {
+  try {
+    NodeFS.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const entry = { at: new Date().toISOString(), ...event };
+    NodeFS.appendFileSync(eventsFile, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    counters.total += 1;
+    if (entry.outcome === "rewritten") counters.rewritten += 1;
+    else if (entry.outcome === "model_no_change") counters.model_no_change += 1;
+    else if (entry.outcome === "scope_rejected") {
+      counters.scope_rejected += 1;
+      const rule = entry.rule || "unknown";
+      counters.scope_rejections_by_rule[rule] = (counters.scope_rejections_by_rule[rule] || 0) + 1;
+    } else if (entry.httpStatus >= 400 && entry.httpStatus < 500) counters.http_4xx += 1;
+    else if (entry.outcome === "error" || entry.httpStatus >= 500) counters.error += 1;
+    const tmp = NodePath.join(stateDir, ".status." + NodeCrypto.randomUUID() + ".tmp");
+    NodeFS.writeFileSync(
+      tmp,
+      JSON.stringify({ pid: process.pid, port, startedAt, lastEvent: entry, counters }, null, 2) + "\n",
+      { mode: 0o600, flag: "wx" },
+    );
+    NodeFS.renameSync(tmp, statusFile);
+  } catch {
+    /* Telemetry is best-effort; never fail an upgrade click on logging. */
+  }
+}
 
 // Desktop-only. The selected local frontend and this job share a per-install
 // capability. Authenticate the helper before releasing any draft content.
@@ -151,11 +193,26 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
-        if (suggestInFlight.size >= 2) return end(429);
-        pending = generate(payload, "suggest", undefined)
-          .then(async (text) => {
+        if (suggestInFlight.size >= 2) {
+          recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 429, outcome: "busy", rule: null, ms: 0 });
+          return end(429);
+        }
+        const t0 = Date.now();
+        pending = generateDetailed(payload, "suggest", undefined)
+          .then(async ({ text, warmUsed, fallbackCold, scopeRejection, modelNoChange }) => {
             const valid = text && validSuggestion(text, advisory) ? text : "";
             if (valid) await writeSuggestCache(cacheId, valid);
+            recordEvent({
+              endpoint: "/suggest",
+              method: "suggest",
+              httpStatus: 200,
+              outcome: valid ? "rewritten" : scopeRejection ? "scope_rejected" : "model_no_change",
+              rule: scopeRejection || (!valid && !modelNoChange ? "invalidSuggestion" : null),
+              ms: Date.now() - t0,
+              warmUsed,
+              fallbackCold,
+              outputChars: valid.length,
+            });
             return valid;
           })
           .finally(() => suggestInFlight.delete(cacheId));
@@ -171,7 +228,14 @@ const server = NodeHttp.createServer(async (req, res) => {
       ]);
       return end(200, text);
     }
+    const t0 = Date.now();
     const { draft, history, time, repair = false } = JSON.parse(body);
+    const method = repair ? "repair" : "rewrite";
+    const draftChars = typeof draft === "string" ? draft.length : -1;
+    const historyCount = Array.isArray(history) ? history.length : -1;
+    const historyChars = Array.isArray(history)
+      ? history.reduce((n, m) => n + (typeof m?.text === "string" ? m.text.length : 0), 0)
+      : -1;
     if (
       typeof repair !== "boolean" ||
       !Number.isSafeInteger(time) ||
@@ -181,21 +245,78 @@ const server = NodeHttp.createServer(async (req, res) => {
       !Array.isArray(history) ||
       history.length > 60 ||
       !history.every((m) => ["user", "assistant"].includes(m.role) && typeof m.text === "string") ||
-      history.reduce((n, m) => n + m.text.length, 0) > 3500 ||
+      historyChars > 3500 ||
       (!draft.trim() && !history.length)
-    )
+    ) {
+      recordEvent({
+        endpoint: "/upgrade",
+        method,
+        httpStatus: 400,
+        outcome: "invalid_payload",
+        rule: Math.abs(time - Date.now()) > 15000 ? "clockSkew" : historyChars > 3500 ? "historyBudgetExceeded" : "schema",
+        ms: Date.now() - t0,
+        draftChars,
+        historyCount,
+        historyChars,
+      });
       return end(400);
-    if (busy) return end(429);
-    if (!claudeEditorConfigured()) return end(409);
+    }
+    if (busy) {
+      recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
+      return end(429);
+    }
+    if (!claudeEditorConfigured()) {
+      recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
+      return end(409);
+    }
     busy = owns = true;
-    const text = await generate(
+    const { text, warmUsed, fallbackCold, scopeRejection, modelNoChange } = await generateDetailed(
       { draft, history },
-      repair ? "repair" : "rewrite",
+      method,
       controller.signal,
     );
-    if (!withinScope(draft, text, userWords(history))) return end(200, "NO_CHANGE");
+    const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
+    if (extraReason) {
+      recordEvent({
+        endpoint: "/upgrade",
+        method,
+        httpStatus: 200,
+        outcome: "scope_rejected",
+        rule: extraReason,
+        ms: Date.now() - t0,
+        warmUsed,
+        fallbackCold,
+        draftChars,
+        historyCount,
+        historyChars,
+        outputChars: 0,
+      });
+      return end(200, "NO_CHANGE");
+    }
+    recordEvent({
+      endpoint: "/upgrade",
+      method,
+      httpStatus: 200,
+      outcome: text === "NO_CHANGE" || modelNoChange ? "model_no_change" : "rewritten",
+      rule: null,
+      ms: Date.now() - t0,
+      warmUsed,
+      fallbackCold,
+      draftChars,
+      historyCount,
+      historyChars,
+      outputChars: text === "NO_CHANGE" ? 0 : text.length,
+    });
     end(200, text);
-  } catch {
+  } catch (err) {
+    recordEvent({
+      endpoint: req.url,
+      method: "unknown",
+      httpStatus: res.headersSent ? 0 : 503,
+      outcome: controller.signal.aborted ? "aborted" : "error",
+      rule: err?.message ? String(err.message).slice(0, 80) : "exception",
+      ms: 0,
+    });
     if (!res.headersSent) end(503);
   } finally {
     if (owns) busy = false;

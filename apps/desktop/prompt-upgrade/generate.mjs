@@ -1,4 +1,4 @@
-import { asksForOptions, asksForPaidDecision, userWords, validSuggestion, withinScope } from "./scope.mjs";
+import { asksForOptions, asksForPaidDecision, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
@@ -199,17 +199,22 @@ function takeWarm(effort, systemPrompt) {
 
 // Run one request. A warm process is used when one matches this exact prompt;
 // otherwise the original one-shot launch runs. Either way the caller sees the
-// CLI's JSON result object.
-function invoke(effort, systemPrompt, inputText, signal, timeout) {
+// CLI's JSON result object plus whether a warm process answered.
+async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout) {
   const handle = takeWarm(effort, systemPrompt);
   if (handle) {
     // A warm process that dies before answering falls back to a normal launch.
-    return useWarm(handle, inputText, signal, timeout).catch((error) => {
+    try {
+      const result = await useWarm(handle, inputText, signal, timeout);
+      return { result, warmUsed: true, fallbackCold: false };
+    } catch (error) {
       if (error.message !== "Editor failed" || signal?.aborted) throw error;
-      return invokeCold(effort, systemPrompt, inputText, signal, timeout);
-    });
+      const result = await invokeCold(effort, systemPrompt, inputText, signal, timeout);
+      return { result, warmUsed: false, fallbackCold: true };
+    }
   }
-  return invokeCold(effort, systemPrompt, inputText, signal, timeout);
+  const result = await invokeCold(effort, systemPrompt, inputText, signal, timeout);
+  return { result, warmUsed: false, fallbackCold: false };
 }
 function useWarm(handle, inputText, signal, timeout) {
   handle.used = true;
@@ -278,7 +283,7 @@ export function stopWarm() {
   warm.clear();
 }
 
-export async function generate(input, method, signal) {
+export async function generateDetailed(input, method, signal) {
   const retry = method === "rewrite" ? beginRewrite(input) : null;
   const systemPrompt =
     method === "suggest"
@@ -288,7 +293,7 @@ export async function generate(input, method, signal) {
   // A rejected first attempt is retried with repair. Start that process while
   // the rewrite is generating so the retry does not pay startup either.
   if (method === "rewrite") prewarm("medium", editInstructions(input.draft, methods.repair));
-  const result = await invoke(
+  const { result, warmUsed, fallbackCold } = await invokeWithMeta(
     effort,
     systemPrompt,
     JSON.stringify(input),
@@ -306,8 +311,10 @@ export async function generate(input, method, signal) {
     )
       throw new Error("Invalid suggestion");
     text = parsed.winner === "none" ? "" : parsed.text.trim();
-    if (!text || !validSuggestion(text, Boolean(input.advisory))) return "";
-    return text;
+    if (!text) return { text: "", warmUsed, fallbackCold, scopeRejection: null, modelNoChange: true };
+    if (!validSuggestion(text, Boolean(input.advisory)))
+      return { text: "", warmUsed, fallbackCold, scopeRejection: "invalidSuggestion", modelNoChange: false };
+    return { text, warmUsed, fallbackCold, scopeRejection: null, modelNoChange: false };
   }
   if (method === "compare") {
     const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
@@ -320,8 +327,18 @@ export async function generate(input, method, signal) {
       throw new Error("Invalid options");
     text = parsed.assignment.trim();
   }
-  if (method !== "compare" && !withinScope(input.draft, text, userWords(input.history)))
-    return "NO_CHANGE";
+  if (method !== "compare") {
+    if (text === "NO_CHANGE")
+      return { text: "NO_CHANGE", warmUsed, fallbackCold, scopeRejection: null, modelNoChange: true };
+    const reason = withinScopeReason(input.draft, text, userWords(input.history));
+    if (reason)
+      return { text: "NO_CHANGE", warmUsed, fallbackCold, scopeRejection: reason, modelNoChange: false };
+  }
   if (text !== "NO_CHANGE" && !signal?.aborted) retry?.complete();
+  return { text, warmUsed, fallbackCold, scopeRejection: null, modelNoChange: false };
+}
+
+export async function generate(input, method, signal) {
+  const { text } = await generateDetailed(input, method, signal);
   return text;
 }
