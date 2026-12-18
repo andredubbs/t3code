@@ -419,6 +419,44 @@ function outcomeOptions(
         true,
       );
     }
+    // Once the plan exists, a second cycle needs a different decision.
+    // Distinguish hypothetical schedules from observations the user has made.
+    if (
+      wardrobe.test(goal) &&
+      /\b(?:laundry|wash day|drying|rewear)\b/i.test(goal) &&
+      /\b(?:tees?|shirts?|pants|trousers|shorts|socks|layers?|garments?|jackets?)\b/i.test(
+        report,
+      ) &&
+      /\b(?:wear|outfits?|laundry|packing|wardrobe)\b/i.test(report)
+    ) {
+      propose(
+        "Rehearse the trip at home",
+        "study",
+        60,
+        "Could I live out of this bag for a week at home before I leave?",
+        "Give me a rehearsal using the proposed clothes. Pick the days most likely to change what I pack, including a late wash and a long walk. Track what I actually reach for, what stays wet and what I miss.",
+        "Show how I’d use those observations to drop one item without losing an outfit. Reopen the plan for a different forecast and show which choices I can trust from experience. Keep this advisory.",
+        false,
+        true,
+      );
+    }
+    if (
+      /\b(?:automations?|scheduled tasks?|background jobs?|recurring checks?)\b/i.test(goal) &&
+      /\b(?:point|purpose|better way|why|rethink|worth)\b/i.test(goal) &&
+      /\b(?:wakes?|scheduled|launchd|poll\w*|runs?|batch)\b/i.test(report) &&
+      /\b(?:feedback|corrections?|learning|learns?|hints?|labels?)\b/i.test(report)
+    ) {
+      propose(
+        "Learn from corrections at the moment of use",
+        "initiative",
+        58,
+        "What if a correction could improve the very next decision without another scheduled review?",
+        "Take a recurring correction and a similar case where the opposite choice was right. Describe the signal that separates them and the smallest useful hint to surface when that choice comes up again.",
+        "Replay both cases and one later conversation. Compare changed decisions, unwanted interruptions and unnecessary background runs. Keep this advisory.",
+        false,
+        true,
+      );
+    }
     const prompting = /\b(?:preloads?|prompting|prompts?|composer|suggestions?|skills?)\b/i;
     if (
       prompting.test(goal) &&
@@ -495,6 +533,25 @@ function outcomeOptions(
     const local = /\b(?:local|nearby|in.store|stores?|try on|pickup)\b/i;
     const catalog =
       /\b(?:listings?|marketplace|matches|hunts?|watchlist|inventory|offers?|shortlist)\b/i;
+    if (
+      /\b(?:too far|nearby|local|drive|driving|pick.?up|distance|miles?|can['’]t (?:go|travel|get)|cannot (?:go|travel|get))\b/i.test(
+        goal,
+      ) &&
+      /\b(?:miles?|radius|distance|travel time|driving|drive time)\b/i.test(report) &&
+      /\b(?:listed|listings?|marketplace|pickup|hunts?|sellers?)\b/i.test(report) &&
+      /\b(?:price|value|cost|cheaper|compar\w*|offers?)\b/i.test(report)
+    ) {
+      propose(
+        "Separate market evidence from reachable options",
+        "service",
+        59,
+        "Which listings are worth a trip once I count the full round trip and the chance of coming home empty-handed?",
+        "Keep distant listings as price evidence. Rank nearby options by the time and cost of getting there, what I can check before leaving and whether pickup fits a trip I already make.",
+        "Compare a cheap detour with a more expensive local find. Show what would change if I were already heading that way, then use the same rule on the next listing. Keep this advisory.",
+        false,
+        true,
+      );
+    }
     if (
       price.test(goal) &&
       /\b(?:retail|new)\b/i.test(report) &&

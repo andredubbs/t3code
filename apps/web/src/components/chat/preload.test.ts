@@ -404,3 +404,32 @@ describe("new value on short follow-ups", () => {
     ).toBeNull();
   });
 });
+
+it("moves beyond an accepted packing plan and uses new constraints without quoting them", () => {
+  const plan = turn(1, "Use my wardrobe photos to plan my trip.", "I saved the wardrobe photos.");
+  const accepted = automaticAssignment(preloads(plan));
+  expect(accepted).toContain("day-by-day");
+  const next = turn(
+    2,
+    accepted!,
+    "I recommend three tees and long pants. Here is the laundry schedule and what to wear.",
+  );
+  expect(automaticAssignment(preloads(next, plan))).toContain("week at home");
+  const correction = turn(
+    3,
+    "I can’t go to that town.",
+    "Distant listings are price comparisons. The pickup radius is set.",
+  );
+  const offer = automaticAssignment(preloads(correction));
+  expect(offer).toContain("round trip");
+  expect(offer).not.toContain("that town");
+});
+
+it("recognizes a trailing slash skill invocation while preserving the actual question", () => {
+  const answer = "A scheduled job wakes an agent to check previous corrections for useful hints.";
+  for (const tag of ["", "/prompt-upgrade", " $prompt-upgrade"]) {
+    const options = preloads(turn(1, "What is the point of this automation?" + tag, answer));
+    expect(automaticAssignment(options)).toContain("very next decision");
+  }
+  expect(automaticAssignment(preloads(turn(1, "/prompt-upgrade", answer)))).toBeNull();
+});

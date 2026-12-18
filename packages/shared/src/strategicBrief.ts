@@ -259,7 +259,7 @@ export function turnContext(
   // A skill invocation on a substantive task is transport, not a request to
   // generate another prompt. Keep the actual generator and exact-output guards.
   const request = humanText(ask.text, run.threadId)
-    .replace(/(?:^|\s)\$prompt-upgrade(?=\s|[.!?]*$)/gi, " ")
+    .replace(/(?:^|\s|(?<=[?!]))[$/]prompt-upgrade(?=\s|[.!?]*$)/gi, " ")
     .trim()
     .slice(-3000);
   const reply = answer.text.trim().slice(-8000);
