@@ -209,7 +209,7 @@ export function AssignmentPicker({
       key={runKey}
       prompt={prompt}
       messages={messages}
-      suggestedPrompt={suggestedPrompt}
+      suggestedPrompt={suggestedPrompt ?? null}
       onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
     >
       {picker}
