@@ -148,3 +148,28 @@ NodeTest.test(
     NodeAssert.equal(resumeEvaluation("Continue making labels", history), "NO_CHANGE");
   },
 );
+
+NodeTest.test(
+  "anchored suggestion upgrade preserves the latest completed exchange and founding turn even with novel cross-field terms",
+  () => {
+    const firstAsk = { role: "user", text: "Map the seasonal rainfall across our three orchard blocks." };
+    const firstReply = { role: "assistant", text: "Saved the seasonal rainfall table for all three blocks." };
+    const secondAsk = { role: "user", text: "Turn that rainfall table into a reusable irrigation calendar." };
+    const secondReply = { role: "assistant", text: "Built the reusable irrigation calendar with automatic dry-spell triggers." };
+    const crossFieldDraft =
+      "Borrow actuarial reserve banding from insurance so arid periods prompt preventive pruning before canopy wilt appears.";
+    NodeAssert.deepEqual(
+      selectUpgradeHistory(crossFieldDraft, [firstAsk, firstReply, secondAsk, secondReply]),
+      [],
+    );
+    const anchored = selectUpgradeHistory(
+      crossFieldDraft,
+      [firstAsk, firstReply, secondAsk, secondReply],
+      { anchorLatest: true },
+    );
+    NodeAssert.deepEqual(
+      anchored.map((m) => m.text),
+      [firstAsk.text, firstReply.text, secondAsk.text, secondReply.text],
+    );
+  },
+);

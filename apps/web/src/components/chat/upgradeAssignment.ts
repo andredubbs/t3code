@@ -155,6 +155,7 @@ function reportExcerpt(text: string, limit: number, proposal = false): string {
 export function selectUpgradeHistory(
   draft: string,
   messages: readonly { role: string; text: string }[],
+  options?: { readonly anchorLatest?: boolean },
 ): UpgradeHistoryMessage[] {
   const draftText = plainHistoryText(draft);
   if (
@@ -249,13 +250,15 @@ export function selectUpgradeHistory(
   const scores = turns.map((candidate, index) =>
     resume ? Number(index >= anchor) : turnScore(candidate),
   );
+  const anchorLatest = options?.anchorLatest === true;
   const bestScore = scores.reduce((best, score) => Math.max(best, score), 0);
-  if (bestScore === 0 && !extendLatest) return [];
+  if (bestScore === 0 && !extendLatest && !anchorLatest) return [];
   const relevant: boolean[] = [];
   for (const [index, candidate] of turns.entries()) {
     const user = history[candidate.user]!;
     relevant.push(
-      ((followLatest || extendLatest) && candidate === latestUserTurn) ||
+      ((followLatest || extendLatest || anchorLatest) && candidate === latestUserTurn) ||
+        (anchorLatest && index === 0) ||
         (bestScore > 0 && scores[index]! >= bestScore * 0.5) ||
         (candidate.followsUser &&
           relevant[index - 1] === true &&
@@ -282,10 +285,10 @@ export function selectUpgradeHistory(
     selectedText.add(key);
     remaining -= clipped.length;
   };
-  if (extendLatest) {
+  if (extendLatest || anchorLatest) {
     add(latestUserTurn.user, CORRECTION_BUDGET);
     const report = latestUserTurn.attempts.at(-1);
-    if (report !== undefined) add(report, 900);
+    if (report !== undefined) add(report, anchorLatest ? 1_200 : 900);
   }
   if (goal) add(goal.user, GOAL_BUDGET);
 

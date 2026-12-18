@@ -1,7 +1,8 @@
 import { followFrontend } from "./frontend.mjs";
-import { withinScope } from "./scope.mjs";
+import { validSuggestion, withinScope } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -14,7 +15,55 @@ const { key, port } = JSON.parse(
 );
 const mac = (data) => NodeCrypto.createHmac("sha256", key).update(data).digest("hex");
 const host = "127.0.0.1";
+const cacheDir = new URL("./suggest-cache/", import.meta.url);
 let busy = false;
+const suggestInFlight = new Map();
+
+async function readSuggestCache(cacheId) {
+  try {
+    const file = new URL(cacheId + ".json", cacheDir);
+    const parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
+    return typeof parsed.text === "string" ? parsed.text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSuggestCache(cacheId, text) {
+  try {
+    await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    const file = new URL(cacheId + ".json", cacheDir);
+    const tmp = new URL(cacheId + "." + NodeCrypto.randomUUID() + ".tmp", cacheDir);
+    await NodeFSP.writeFile(tmp, JSON.stringify({ text, at: Date.now() }), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    await NodeFSP.rename(tmp, file);
+    const names = (await NodeFSP.readdir(cacheDir)).filter((n) => n.endsWith(".json"));
+    if (names.length > 256) {
+      const stats = await Promise.all(
+        names.map(async (name) => ({
+          name,
+          mtime: (await NodeFSP.stat(new URL(name, cacheDir)).catch(() => null))?.mtimeMs ?? 0,
+        })),
+      );
+      stats.sort((a, b) => a.mtime - b.mtime);
+      for (const old of stats.slice(0, names.length - 256))
+        await NodeFSP.rm(new URL(old.name, cacheDir), { force: true }).catch(() => {});
+    }
+  } catch {
+    /* Cache is best-effort; never fail a suggestion on cache write. */
+  }
+}
+
+function claudeEditorConfigured() {
+  const settings = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json"), "utf8"),
+  );
+  const selection = settings.textGenerationModelSelection;
+  return selection?.instanceId === "claudeAgent" && selection.model === "claude-sonnet-5-5";
+}
+
 const server = NodeHttp.createServer(async (req, res) => {
   const end = (status, text = "") => {
     res.writeHead(status);
@@ -22,7 +71,7 @@ const server = NodeHttp.createServer(async (req, res) => {
   };
   if (
     req.headers.host !== host + ":" + port ||
-    req.url !== "/upgrade" ||
+    (req.url !== "/upgrade" && req.url !== "/suggest") ||
     (req.headers.origin && req.headers.origin !== "t3code://app")
   )
     return end(403);
@@ -52,11 +101,76 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     if (/^[0-9a-f-]{36}$/.test(body)) return end(200, mac("server:" + body));
     const proof = String(req.headers["x-t3-edit"] ?? "");
+    const prefix = req.url === "/suggest" ? "suggest:" : "draft:";
     if (
       !/^[a-f0-9]{64}$/.test(proof) ||
-      !NodeCrypto.timingSafeEqual(Buffer.from(proof), Buffer.from(mac("draft:" + body)))
+      !NodeCrypto.timingSafeEqual(Buffer.from(proof), Buffer.from(mac(prefix + body)))
     )
       return end(403);
+    if (req.url === "/suggest") {
+      const {
+        runKey,
+        threadArc = [],
+        goal,
+        result,
+        advisory = false,
+        priorCapabilities = [],
+        time,
+      } = JSON.parse(body);
+      if (
+        typeof runKey !== "string" ||
+        !runKey.trim() ||
+        runKey.length > 256 ||
+        typeof advisory !== "boolean" ||
+        !Number.isSafeInteger(time) ||
+        Math.abs(time - Date.now()) > 15000 ||
+        typeof goal !== "string" ||
+        !goal.trim() ||
+        goal.length > 3500 ||
+        typeof result !== "string" ||
+        !result.trim() ||
+        result.length > 4500 ||
+        !Array.isArray(threadArc) ||
+        threadArc.length > 40 ||
+        !threadArc.every(
+          (m) => ["user", "assistant"].includes(m?.role) && typeof m.text === "string",
+        ) ||
+        threadArc.reduce((n, m) => n + m.text.length, 0) > 6000 ||
+        !Array.isArray(priorCapabilities) ||
+        priorCapabilities.length > 12 ||
+        !priorCapabilities.every((item) => typeof item === "string" && item.length <= 500)
+      )
+        return end(400);
+      if (!claudeEditorConfigured()) return end(409);
+      const payload = { threadArc, goal, result, advisory, priorCapabilities };
+      const cacheId = mac("cache:v1:" + runKey + ":" + JSON.stringify(payload));
+      const cached = await readSuggestCache(cacheId);
+      if (cached !== null) {
+        if (!cached || !validSuggestion(cached, advisory)) return end(200, "");
+        return end(200, cached);
+      }
+      let pending = suggestInFlight.get(cacheId);
+      if (!pending) {
+        if (suggestInFlight.size >= 2) return end(429);
+        pending = generate(payload, "suggest", undefined)
+          .then(async (text) => {
+            const valid = text && validSuggestion(text, advisory) ? text : "";
+            await writeSuggestCache(cacheId, valid);
+            return valid;
+          })
+          .finally(() => suggestInFlight.delete(cacheId));
+        suggestInFlight.set(cacheId, pending);
+      }
+      const text = await Promise.race([
+        pending,
+        new Promise((_, reject) => {
+          controller.signal.addEventListener("abort", () => reject(new Error("Aborted")), {
+            once: true,
+          });
+        }),
+      ]);
+      return end(200, text);
+    }
     const { draft, history, time, repair = false } = JSON.parse(body);
     if (
       typeof repair !== "boolean" ||
@@ -72,12 +186,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     )
       return end(400);
     if (busy) return end(429);
-    const settings = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json"), "utf8"),
-    );
-    const selection = settings.textGenerationModelSelection;
-    if (selection?.instanceId !== "claudeAgent" || selection.model !== "claude-sonnet-5-5")
-      return end(409);
+    if (!claudeEditorConfigured()) return end(409);
     busy = owns = true;
     const text = await generate(
       { draft, history },

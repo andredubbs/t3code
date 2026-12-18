@@ -16,12 +16,14 @@ export function AssignmentPicker({
   prompt,
   options,
   messages,
+  suggestedPrompt,
   onReplace,
 }: {
   readonly runKey: string | null;
   readonly prompt: string;
   readonly messages: readonly Message[] | undefined;
   readonly options: readonly Assignment[];
+  readonly suggestedPrompt?: string | null;
   readonly onReplace: (
     expected: string,
     start: number,
@@ -207,6 +209,7 @@ export function AssignmentPicker({
       key={runKey}
       prompt={prompt}
       messages={messages}
+      suggestedPrompt={suggestedPrompt}
       onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
     >
       {picker}

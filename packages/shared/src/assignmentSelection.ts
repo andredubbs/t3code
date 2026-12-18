@@ -1393,6 +1393,85 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
   return { ...ctx, history, advisory };
 }
 
+export type SuggestionPayload = {
+  readonly runKey: string;
+  readonly threadArc: readonly { readonly role: "user" | "assistant"; readonly text: string }[];
+  readonly goal: string;
+  readonly result: string;
+  readonly advisory: boolean;
+  readonly priorCapabilities: readonly string[];
+};
+
+const localOnlyBoundary =
+  /\b(?:local.only|offline.only|on.device only|no cloud|do not (?:share|upload|send)|keep (?:this |it )?(?:private|local))\b/i;
+
+export function buildSuggestionPayload(
+  ...args: Parameters<typeof turnContext>
+): SuggestionPayload | null {
+  const ctx = opportunityContext(...args);
+  if (!ctx) return null;
+  if (ctx.recent.some((m) => localOnlyBoundary.test(m.text))) return null;
+  const clean = (value: string) =>
+    value
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
+      .replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "")
+      .split("\n")
+      .filter(
+        (line) =>
+          !privateText.test(line) &&
+          !meta.test(line) &&
+          !/https?:|(?:^|\s)[~/]\w|<[^>]*>|\b(?:password|token|pin|credentials?|passcode|secret|api[ _-]?key|system prompt)\b/i.test(
+            line,
+          ),
+      )
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const goal = clean(ctx.request);
+  const result = clean(ctx.reply);
+  if (!goal || !result) return null;
+  const past = ctx.recent.slice(0, -2);
+  const lastAssistantByRun = new Map(
+    past.filter((m) => m.role === "assistant" && m.runId).map((m) => [m.runId, m]),
+  );
+  const rawArc = past
+    .filter(
+      (m) =>
+        (m.role === "user" && m.createdBy === "user" && !m.text.includes("t3-citation:")) ||
+        (m.role === "assistant" &&
+          m.createdBy === "agent" &&
+          (!m.runId || lastAssistantByRun.get(m.runId) === m)),
+    )
+    .map((m) => ({
+      role: m.role as "user" | "assistant",
+      text: clean(m.text).slice(0, 360),
+    }))
+    .filter((m) => m.text.length > 0);
+  const boundedArc: { role: "user" | "assistant"; text: string }[] = [];
+  let budget = 5_400;
+  const kept = rawArc.filter(
+    (_, i) => i < 2 || i >= rawArc.length - 12 || i % Math.max(1, Math.ceil(rawArc.length / 6)) === 0,
+  );
+  for (const item of kept) {
+    if (item.text.length > budget) break;
+    boundedArc.push(item);
+    budget -= item.text.length;
+  }
+  const priorCapabilities = boundedArc
+    .filter((item) => item.role === "assistant")
+    .slice(-4)
+    .map((item) => item.text.slice(0, 260));
+  const [run] = args;
+  return {
+    runKey: `${run.threadId}:${run.id}:${run.ordinal}`,
+    threadArc: boundedArc,
+    goal: goal.slice(-2800),
+    result: result.slice(-3600),
+    advisory: ctx.advisory,
+    priorCapabilities,
+  };
+}
+
 export function threadOpportunity(...args: Parameters<typeof turnContext>) {
   const ctx = opportunityContext(...args);
   if (!ctx) return null;
@@ -1481,11 +1560,32 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
     const decision = `Which tradeoff would actually make me choose ${other} over ${candidates[0]}${limit ? " within " + limit : ""}? Use that breakpoint to pick a third option I'd otherwise overlook. Show me how my choice today would change what makes the shortlist next time, even if the original favorite disappears.`;
     if (!history.includes(decision)) return decision;
   }
+  const priorReplies = ctx.recent
+    .slice(0, -2)
+    .filter((m) => m.role === "assistant" && m.createdBy === "agent")
+    .map((m) => m.text);
+  const reusableSignal =
+    /\b(?:reus\w*|workflow|tool\b|library|recurring|template|automate|schedule|without (?:a )?reminder|next occurrence|saved|persisten\w*)\b/i;
+  const creativeSignal =
+    /\b(?:design|visual|story|game|music|style|layout|art|narrative|recipe|itinerary|architecture|invent|creative|explore|compare)\b/i;
+  const alreadyBuiltCapability =
+    priorReplies.length > 0 &&
+    (reusableSignal.test(request) ||
+      reusableSignal.test(reply) ||
+      history.some((h) => reusableSignal.test(h)));
   const pair = link ? `“${focus}” and “${link}”` : `“${focus}”`;
   const text = advisory
-    ? `What decision could I make differently if I could try two versions of ${pair} side by side? Walk me through a real choice, then change the assumption most likely to reverse it. Which choice would survive?`
-    : link
-      ? `Let me explore how changing “${focus}” affects “${link}” before I commit to a choice. Start with a real example, let me keep both outcomes, then reopen my preferred one and use it as the starting point next time.`
-      : `Let me teach the system what a good outcome for ${pair} looks like by choosing between two real alternatives. Carry my reason into the next example and show what changes when I come back and reverse that preference.`;
+    ? alreadyBuiltCapability
+      ? `Now that ${pair} ${link ? "are" : "is"} working, what new decision could ${link ? "they" : "it"} drive automatically on the next occurrence without my reminder—or which technique from another field would let me create a different kind of result altogether? Show the specific insight from this thread that favors the stronger path, and what would make it fail even if activity looks good.`
+      : `What decision could I make differently if I turned ${pair} into a reusable capability—or borrowed a technique from another field to rethink what I create here? Walk through the stronger path using this thread's evidence, name what would make it fail even if activity looks good, and show what changes on the next cycle.`
+    : alreadyBuiltCapability
+      ? link
+        ? `Build on the new “${focus}” capability so it feeds “${link}” automatically on the next occurrence without a reminder from me. Use the specific pattern that worked here to connect both stages, and treat it as a failure if activity looks busy while I still have to chase or correct the handoff. Carry it through a real run, reopen it, and show how the second cycle adapts.`
+        : `Extend the new ${pair} capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Ground the rule in what actually worked in this thread, and reject any shortcut where metrics look healthy while I still have to fix the output by hand. Run it on a fresh case and reopen it to verify what changed.`
+      : creativeSignal.test(request + " " + reply)
+        ? `Borrow a concrete technique from another field to change what I can create with ${pair}, not just how fast I produce it. Ground the transfer in the specific constraint from this exchange, and treat the idea as a failure if output volume rises while the result stays generic or still needs manual rescue. Build a reusable version I can run, reopen, and evolve on the next cycle.`
+        : link
+          ? `Turn this one-off result for “${focus}” and “${link}” into a reusable workflow or persistent tool that handles the next occurrence without a reminder. Keep the specific insight from this exchange that separated the real outcome from busywork, and fail the design if run counts look healthy while I still have to chase or fix the result by hand. Deliver something I can run now and visibly build on when I reopen this thread.`
+          : `Turn this one-off ${pair} result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. Anchor it in the specific insight from this exchange, and treat it as a failure if activity looks good while I still have to correct the output myself. Build it so running it leaves a usable artifact that unlocks a stronger move when I reopen this thread.`;
   return history.some((t) => t.includes(text)) ? null : text;
 }

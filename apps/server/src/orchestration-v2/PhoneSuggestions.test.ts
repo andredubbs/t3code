@@ -446,3 +446,143 @@ it.effect(
       }
     }),
 );
+
+it.effect(
+  "falls back to the configured text-generation provider when the thread provider lacks generateOpportunity and carries prior capabilities",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "opportunity-fallback-"));
+      try {
+        const firstTurn = turn(701, {
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+        });
+        const secondTurn = turn(702, {
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+        });
+        const records = {
+          thread,
+          runs: [firstTurn.run, secondTurn.run],
+          messages: [
+            { ...firstTurn.ask, text: "Summarize our weekly greenhouse moisture logs." },
+            { ...firstTurn.answer, text: "Built a moisture summary for the three greenhouse bays." },
+            { ...secondTurn.ask, text: "Turn that summary into a reusable misting schedule tool." },
+            {
+              ...secondTurn.answer,
+              text: "Delivered the reusable misting schedule tool with saved bay thresholds.",
+            },
+          ],
+        };
+        const proposal =
+          "Borrow botanical phenology degree-day curves so the reusable misting schedule anticipates bud-break moisture spikes instead of reacting after a dry reading. The insight here is that saved bay thresholds stay static across spring light shifts, so treat it as a failure if scheduled runs stay green while foliage still curls. Run it on next week's forecast and reopen to verify the curve adapts.";
+        let capturedPrompt = "";
+        let capturedModel = "";
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        const runtime = {
+          stateDir,
+          providerInstances: {
+            getInstance: (id: string) =>
+              id === "antigravity"
+                ? Effect.succeed({
+                    enabled: true,
+                    snapshot: {
+                      getSnapshot: Effect.succeed({
+                        driver: "antigravity",
+                        auth: { type: "oauth", status: "authenticated" },
+                      }),
+                    },
+                    textGeneration: {},
+                  })
+                : Effect.succeed({
+                    enabled: true,
+                    snapshot: {
+                      getSnapshot: Effect.succeed({
+                        driver: "claudeAgent",
+                        auth: { type: "max", status: "authenticated" },
+                      }),
+                    },
+                    textGeneration: {
+                      generateOpportunity: ({
+                        prompt,
+                        modelSelection,
+                      }: {
+                        prompt: string;
+                        modelSelection: { model: string };
+                      }) =>
+                        Effect.sync(() => {
+                          capturedPrompt = prompt;
+                          capturedModel = modelSelection.model;
+                          return { text: proposal };
+                        }),
+                    },
+                  }),
+          },
+        } as unknown as Params[4];
+        const emitted = Array.from(
+          yield* Stream.runCollect(
+            subscribePhoneSuggestions(
+              thread.id,
+              { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+              {
+                latestApplicationSequence: Effect.succeed(1),
+                streamProjectedApplicationEvents: () => Stream.empty,
+              },
+              {
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  promptSuggestionsEnabled: true,
+                  textGenerationModelSelection: {
+                    instanceId: ProviderInstanceId.make("claudeAgent"),
+                    model: "claude-sonnet-5-5",
+                  },
+                }),
+                subscribeChanges: Effect.succeed(Stream.empty),
+              },
+              runtime,
+            ),
+          ),
+        );
+        expect(emitted.at(-1)).toMatchObject({ text: proposal, authored: true });
+        expect(capturedModel).toBe("claude-sonnet-5-5");
+        expect(capturedPrompt).toContain("priorCapabilities");
+        expect(capturedPrompt).toContain("two competing futures");
+        expect(capturedPrompt).toContain("fail even if activity looks good");
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);
+
+it("advances offline threadOpportunity on reopen after a reusable capability is delivered", () => {
+  const firstTurn = turn(711);
+  const secondTurn = turn(712);
+  const firstSuggestion = phoneSuggestion({
+    thread,
+    runs: [firstTurn.run],
+    messages: [
+      { ...firstTurn.ask, text: "Compare our acoustic foam panels for the recording booth." },
+      { ...firstTurn.answer, text: "Completed the acoustic foam panel table for the recording booth." },
+    ],
+  })?.text;
+  expect(firstSuggestion).toBeTruthy();
+  expect(firstSuggestion).toMatch(/fail|failure/i);
+  const secondSuggestion = phoneSuggestion({
+    thread,
+    runs: [firstTurn.run, secondTurn.run],
+    messages: [
+      { ...firstTurn.ask, text: "Compare our acoustic foam panels for the recording booth." },
+      { ...firstTurn.answer, text: "Completed the acoustic foam panel table for the recording booth." },
+      {
+        ...secondTurn.ask,
+        text: "Turn the acoustic foam table into a reusable room-tuning calculator workflow.",
+      },
+      {
+        ...secondTurn.answer,
+        text: "Built the reusable room-tuning calculator workflow and saved the booth presets.",
+      },
+    ],
+  })?.text;
+  expect(secondSuggestion).toBeTruthy();
+  expect(secondSuggestion).not.toBe(firstSuggestion);
+  expect(secondSuggestion).toMatch(/Build on|Extend the new/i);
+  expect(secondSuggestion).toMatch(/fail|failure|reject/i);
+});

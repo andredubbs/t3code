@@ -2,7 +2,7 @@ const requestPrefix =
   /^(?:(?:please|just|only|first|next|then|also|actually|but)\b[,\s]*|(?:i (?:want|need) you to|i'd like you to|go ahead and)\s+)+/i;
 
 const deliveryVerb =
-  /^(?:build|implement|fix|repair|make|redesign|wire|integrate|change|create|deliver|add|update|edit|write|remove|replace|refactor|ship|deploy|publish|run|test|verify)\b/i;
+  /^(?:build|implement|fix|repair|make|redesign|wire|integrate|change|create|deliver|add|update|edit|write|remove|replace|refactor|ship|deploy|publish|run|test|verify|extend|convert|automate|turn(?=[^\n.!?]{1,120}\binto\b))\b/i;
 const deliveryObject =
   /^(?!(?:is|are|was|were|will|would|can|could|should|must|might|and|or)\b)\S/i;
 const pendingApproval =

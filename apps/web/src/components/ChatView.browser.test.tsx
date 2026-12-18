@@ -472,14 +472,14 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(page.getByText(/good outcome for “composer suggestions”/)).toBeVisible();
+  await expect.element(page.getByText(/composer suggestions/)).toBeVisible();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
   await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
   await expect
-    .element(page.getByText(/good outcome for “composer suggestions”/))
+    .element(page.getByText(/reusable capability.*composer suggestions/i))
     .not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
-  await expect.element(page.getByText(/good outcome for “composer suggestions”/)).toBeVisible();
+  await expect.element(page.getByText(/composer suggestions/)).toBeVisible();
   await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await page.getByRole("button", { name: "Use assignment" }).click();
   const editor = page.getByTestId("composer-editor");
@@ -492,7 +492,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
-  await vi.waitFor(() => expect(editor.element().textContent).toContain("reverse that preference"));
+  await vi.waitFor(() => expect(editor.element().textContent).toMatch(/reopen this thread/i));
   expect(editor.element().textContent).not.toContain("Resume the turn");
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
@@ -560,9 +560,33 @@ it("upgrades a follow-up or an existing draft without sending or losing edits", 
 });
 
 const promptEditor = vi.hoisted(() =>
-  vi.fn<(input: { draft: string }, signal: AbortSignal) => Promise<string>>(),
+  vi.fn<
+    (
+      input: { draft: string; history: readonly { role: string; text: string }[] },
+      signal: AbortSignal,
+    ) => Promise<string>
+  >(),
 );
-vi.mock("./chat/upgradeClient", () => ({ requestUpgrade: promptEditor, desktopEditor: true }));
+const promptSuggester = vi.hoisted(() =>
+  vi
+    .fn<
+      (
+        input: {
+          runKey: string;
+          goal: string;
+          result: string;
+          priorCapabilities: readonly string[];
+        },
+        signal: AbortSignal,
+      ) => Promise<string>
+    >()
+    .mockResolvedValue(""),
+);
+vi.mock("./chat/upgradeClient", () => ({
+  requestUpgrade: promptEditor,
+  requestSuggestion: promptSuggester,
+  desktopEditor: true,
+}));
 
 it("rewrites inline for a follow-up or an existing draft without sending or losing edits", async () => {
   const thread = threadWithHistory("prompt-upgrade-inline", 1);
@@ -641,6 +665,165 @@ it("rewrites inline for a follow-up or an existing draft without sending or losi
     ),
   );
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+});
+
+it("carries a post-success suggestion from preview through Tab, Upgrade, Undo, and a reopened second cycle", async () => {
+  const firstBase = threadWithHistory("post-success-futures-1", 1);
+  const run1 = firstBase.runs[0]!;
+  const turn1Messages: FakeThread["messages"] = [
+    {
+      threadId: firstBase.id,
+      runId: run1.id,
+      id: run1.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Map seasonal rainfall across our three orchard blocks.",
+      streaming: false,
+      attachments: [],
+      createdAt: run1.requestedAt,
+      updatedAt: run1.requestedAt,
+    },
+    {
+      threadId: firstBase.id,
+      runId: run1.id,
+      id: MessageId.make("orchard-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Delivered the seasonal rainfall table for all three orchard blocks.",
+      streaming: false,
+      attachments: [],
+      createdAt: run1.completedAt!,
+      updatedAt: run1.completedAt!,
+    },
+  ];
+  const cycle1Suggestion =
+    "Borrow actuarial reserve banding from insurance so dry weeks trigger preventive pruning before canopy wilt appears. The insight from this case is that average rainfall hides clustered dry spells, so treat it as a failure if logged checks look busy while trees still wilt.";
+  const upgradedBrief =
+    "Build a reusable orchard stress-banding tool using actuarial reserve thresholds from this rainfall table. Verify that clustered dry spells trigger preventive pruning without waiting for manual inspection, and fail the design if scheduled checks stay green while canopy wilt still occurs.";
+  promptSuggester.mockResolvedValueOnce(cycle1Suggestion);
+  using _environment = installFakeEnvironment([{ ...firstBase, messages: turn1Messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${firstBase.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
+  const undo = page.getByRole("button", { name: "Undo prompt upgrade" });
+
+  await expect.element(page.getByText(/actuarial reserve banding/)).toBeVisible();
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Tab}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(cycle1Suggestion));
+
+  promptEditor.mockResolvedValueOnce(upgradedBrief);
+  await upgrade.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(upgradedBrief));
+  // Even though the cross-field suggestion introduced novel terms, Upgrade still received the completed exchange.
+  expect(promptEditor.mock.calls.at(-1)?.[0].history).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ role: "user", text: expect.stringContaining("seasonal rainfall") }),
+      expect.objectContaining({
+        role: "assistant",
+        text: expect.stringContaining("three orchard blocks"),
+      }),
+    ]),
+  );
+
+  await undo.click();
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(cycle1Suggestion));
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+
+  // Reopen the thread after Cycle 1's upgraded assignment ran and delivered the tool.
+  const secondBase = threadWithHistory("post-success-futures-2", 2);
+  const sRun1 = secondBase.runs[0]!;
+  const sRun2 = secondBase.runs[1]!;
+  const turn2Messages: FakeThread["messages"] = [
+    {
+      threadId: secondBase.id,
+      runId: sRun1.id,
+      id: sRun1.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Map seasonal rainfall across our three orchard blocks.",
+      streaming: false,
+      attachments: [],
+      createdAt: sRun1.requestedAt,
+      updatedAt: sRun1.requestedAt,
+    },
+    {
+      threadId: secondBase.id,
+      runId: sRun1.id,
+      id: MessageId.make("orchard-answer-2-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Delivered the seasonal rainfall table for all three orchard blocks.",
+      streaming: false,
+      attachments: [],
+      createdAt: sRun1.completedAt!,
+      updatedAt: sRun1.completedAt!,
+    },
+    {
+      threadId: secondBase.id,
+      runId: sRun2.id,
+      id: sRun2.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: upgradedBrief,
+      streaming: false,
+      attachments: [],
+      createdAt: sRun2.requestedAt,
+      updatedAt: sRun2.requestedAt,
+    },
+    {
+      threadId: secondBase.id,
+      runId: sRun2.id,
+      id: MessageId.make("orchard-answer-2-2"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Built the reusable orchard stress-banding tool with automated pruning alerts.",
+      streaming: false,
+      attachments: [],
+      createdAt: sRun2.completedAt!,
+      updatedAt: sRun2.completedAt!,
+    },
+  ];
+  const cycle2Suggestion =
+    "Feed actual post-pruning soil-moisture recovery back into the orchard stress-banding tool so next season's reserve thresholds recalibrate automatically. Even if alerts look active, treat it as a failure if pruning dates stay unchanged after a wet spring.";
+  promptSuggester.mockResolvedValueOnce(cycle2Suggestion);
+  using _reopenedEnv = installFakeEnvironment([{ ...secondBase, messages: turn2Messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  const reopenedRouter = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${secondBase.id}`] }),
+  );
+  await reopenedRouter.load();
+  await using _reopenedApp = await render(<AppRoot router={reopenedRouter} />, { router: false });
+  await expect.element(page.getByText(/post-pruning soil-moisture recovery/)).toBeVisible();
+  expect(promptSuggester.mock.calls.at(-1)?.[0].priorCapabilities).toEqual(
+    expect.arrayContaining([expect.stringContaining("three orchard blocks")]),
+  );
 });
 
 it("a file picked after the phone composer collapses still attaches", async () => {
@@ -1181,9 +1364,9 @@ it.each([true, false, "authored"] as const)(
     const preview =
       native === "authored"
         ? "Make the search usable before the slowest index returns. …"
-        : "Let me teach the system what a good outcome for “slow search” looks like by choosing between two real alternatives. …";
+        : "Turn this one-off “slow search” result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. …";
     const detail =
-      native === "authored" ? "how often the winner changes" : "reverse that preference";
+      native === "authored" ? "how often the winner changes" : "reopen this thread";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
@@ -1236,7 +1419,7 @@ it.each([true, false, "authored"] as const)(
     await expect
       .element(
         page.getByText(
-          native === "authored" ? /slowest index returns/ : /good outcome for “slow search”/,
+          native === "authored" ? /slowest index returns/ : /one-off “slow search”/,
         ),
       )
       .toBeVisible();

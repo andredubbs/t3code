@@ -22,10 +22,18 @@ function releaseInstruction(value) {
   return /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/im.test(value);
 }
 
+// Never let the editor invent a brevity cap the user did not ask for.
+function asksForBrevity(value) {
+  return /\b(?:short answer|keep (?:it|this|your (?:answer|reply|response)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)|tldr|tl;dr)\b/i.test(
+    value,
+  );
+}
+
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
 export function withinScope(draft, text) {
   if (text === "NO_CHANGE") return true;
   if (releaseInstruction(text) && !releaseInstruction(draft)) return false;
+  if (asksForBrevity(text) && !asksForBrevity(draft)) return false;
   if (
     !text.trim() ||
     text.length > 4000 ||
@@ -63,5 +71,36 @@ export function withinScope(draft, text) {
     )
   )
     return false;
+  return true;
+}
+
+const unsafeSuggestion =
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
+
+export function validSuggestion(text, advisory = false) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return false;
+  if (unsafeSuggestion.test(trimmed)) return false;
+  if (
+    /^(?:find (?:the |a )?(?:first|issue|bug)|audit|replay|verify|test|check|investigate|diagnose|trace|for [“"])|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
+      trimmed,
+    )
+  )
+    return false;
+  if (asksForBrevity(trimmed)) return false;
+  if (advisory) {
+    if (
+      !/^(?:how|why|what|could|would|if|when|where|is|can|compare|explain|recommend|evaluate|which|assess)\b/i.test(
+        trimmed,
+      )
+    )
+      return false;
+    if (
+      /(?:^|[.!?,]\s+|\b(?:then|and|please)\s+)(?:build|install|implement|ship|modify|run|execute|create|write|change|replace|start|enable|remove|apply)\b/i.test(
+        trimmed,
+      )
+    )
+      return false;
+  }
   return true;
 }

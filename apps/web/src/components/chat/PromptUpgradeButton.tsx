@@ -48,12 +48,14 @@ const reference = /!?\[[^\]\n]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
 export function PromptUpgradeButton({
   prompt,
   messages,
+  suggestedPrompt,
   children,
   onReplace,
 }: {
   readonly prompt: string;
   readonly children: React.ReactNode;
   readonly messages: readonly Message[] | undefined;
+  readonly suggestedPrompt?: string | null;
   readonly onReplace: (expected: string, replacement: string) => boolean;
 }) {
   const gt = useGT();
@@ -131,7 +133,14 @@ export function PromptUpgradeButton({
         !m.delegatedCompletion &&
         (m.role === "assistant" || m.createdBy === "user"),
     );
-    const history = selectUpgradeHistory(draft || "continue this", human);
+    const fromSuggestion =
+      !!suggestedPrompt &&
+      !!draft &&
+      (draft.includes(suggestedPrompt.slice(0, 60)) ||
+        suggestedPrompt.includes(draft.slice(0, 60)));
+    const history = selectUpgradeHistory(draft || "continue this", human, {
+      anchorLatest: fromSuggestion,
+    });
     if (!draft && !history.length) {
       toastManager.add({ type: "info", title: gt`Write an idea first` });
       return;

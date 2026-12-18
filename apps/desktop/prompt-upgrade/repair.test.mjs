@@ -1,7 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { editInstructions, methods } from "./generate.mjs";
-import { asksForOptions, withinScope } from "./scope.mjs";
+import { asksForOptions, validSuggestion, withinScope } from "./scope.mjs";
 NodeTest.test("asking what else could improve does not grant permission to deploy", () => {
   const draft = "what other improvements can you make across the entire site. too many clicks";
   NodeAssert.ok(asksForOptions(draft));
@@ -35,4 +35,59 @@ NodeTest.test("implementation alone does not authorize releasing the result", ()
   NodeAssert.ok(withinScope(draft, "Remove the repeated steps and measure the change."));
   for (const mode of [methods.rewrite, methods.repair])
     NodeAssert.match(editInstructions(draft, mode), /Implementation alone does not request deployment/);
+});
+
+NodeTest.test("editor rejects invented brevity caps while preserving explicit brevity requests", () => {
+  const open = "Is the Stencil Pass subscription actually worth paying for?";
+  NodeAssert.equal(
+    withinScope(open, "Compare what the paid tier unlocks against my current tools. Give me a short answer."),
+    false,
+  );
+  NodeAssert.equal(
+    withinScope(open, "Compare the tiers and keep it brief."),
+    false,
+  );
+  NodeAssert.equal(
+    withinScope("Give me a short answer on whether Stencil Pass is worth it.", "Compare the paid tier to my current tools and give me a short answer."),
+    true,
+  );
+  NodeAssert.equal(
+    withinScope(open, "Compare what paying unlocks against my current tools and show what evidence would reverse the recommendation."),
+    true,
+  );
+});
+
+NodeTest.test("suggest mode defines two competing futures, specific insight, failure mode and guards", () => {
+  NodeAssert.match(methods.suggest, /reusable_capability/);
+  NodeAssert.match(methods.suggest, /cross_field_technique/);
+  NodeAssert.match(methods.suggest, /fail even if activity looks good/);
+  NodeAssert.match(methods.suggest, /reopening the thread/);
+  NodeAssert.equal(
+    validSuggestion(
+      "Turn the wardrobe packing checklist into a reusable travel library that adjusts automatically when laundry intervals change. The insight from this trip is that drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",
+      false,
+    ),
+    true,
+  );
+  NodeAssert.equal(
+    validSuggestion(
+      "Turn the wardrobe packing checklist into a reusable travel library. Give me a short answer.",
+      false,
+    ),
+    false,
+  );
+  NodeAssert.equal(
+    validSuggestion(
+      "Build a reusable library from this analysis and save it to disk right now so the next trip is easier.",
+      true,
+    ),
+    false,
+  );
+  NodeAssert.equal(
+    validSuggestion(
+      "Which drying-time threshold from this trip would let a reusable travel library eliminate bulky swaps on future trips—even if activity looks good because item counts fell while packing still felt manual?",
+      true,
+    ),
+    true,
+  );
 });

@@ -5534,6 +5534,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <AssignmentPicker
                     runKey={activeThread?.latestRun?.runId ?? null}
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
+                    suggestedPrompt={freshSessionArmed ? null : promptSuggestion}
                     key={JSON.stringify([environmentId, composerDraftTargetKey, freshSessionArmed])}
                     prompt={prompt}
                     options={

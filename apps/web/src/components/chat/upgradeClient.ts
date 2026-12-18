@@ -1,9 +1,19 @@
 export const desktopEditor = location.protocol === "t3code:" && location.hostname === "app";
 export type UpgradeInput = { draft: string; history: readonly { role: string; text: string }[] };
-export async function requestUpgrade(
-  input: UpgradeInput,
+export type SuggestInput = {
+  runKey: string;
+  threadArc: readonly { role: "user" | "assistant"; text: string }[];
+  goal: string;
+  result: string;
+  advisory: boolean;
+  priorCapabilities: readonly string[];
+};
+
+async function callLocalEditor(
+  endpoint: "/upgrade" | "/suggest",
+  proofPrefix: "draft:" | "suggest:",
+  payload: Record<string, unknown>,
   signal: AbortSignal,
-  repair = false,
 ): Promise<string> {
   if (location.protocol !== "t3code:" || location.hostname !== "app")
     throw new Error("Desktop required");
@@ -24,7 +34,7 @@ export async function requestUpgrade(
     return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
   }
   const post = async (body: string, proof?: string) => {
-    const response = await fetch("http://127.0.0.1:" + port + "/upgrade", {
+    const response = await fetch("http://127.0.0.1:" + port + endpoint, {
       method: "POST",
       redirect: "error",
       credentials: "omit",
@@ -32,7 +42,7 @@ export async function requestUpgrade(
       headers: { "Content-Type": "application/json", ...(proof ? { "X-T3-Edit": proof } : {}) },
       body,
     });
-    if (!response.ok) throw new Error("Upgrade unavailable");
+    if (!response.ok) throw new Error("Editor unavailable");
     return response.text();
   };
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
@@ -40,6 +50,21 @@ export async function requestUpgrade(
   ).join("");
   if ((await post(nonce)) !== (await sign("server:" + nonce)))
     throw new Error("Unrecognized editor");
-  const body = JSON.stringify({ ...input, repair, time: Date.now() });
-  return post(body, await sign("draft:" + body));
+  const body = JSON.stringify({ ...payload, time: Date.now() });
+  return post(body, await sign(proofPrefix + body));
+}
+
+export async function requestUpgrade(
+  input: UpgradeInput,
+  signal: AbortSignal,
+  repair = false,
+): Promise<string> {
+  return callLocalEditor("/upgrade", "draft:", { ...input, repair }, signal);
+}
+
+export async function requestSuggestion(
+  input: SuggestInput,
+  signal: AbortSignal,
+): Promise<string> {
+  return callLocalEditor("/suggest", "suggest:", input, signal);
 }
