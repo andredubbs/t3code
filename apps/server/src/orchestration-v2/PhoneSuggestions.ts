@@ -293,7 +293,7 @@ function generation(
             ? m.createdBy === "user" && ctx.history.includes(m.text.slice(-1400))
             : m.role === "assistant" && m.createdBy === "agent" && lastByRun.get(m.runId) === m),
       )
-      .map((m) => [m.role, clean(m.text).slice(0, 420)])
+      .map((m) => [m.role, clean(m.text).slice(0, 420)] as const)
       .filter((x) => x[1]);
     const priorCapabilities = history
       .filter(([role]) => role === "assistant")
