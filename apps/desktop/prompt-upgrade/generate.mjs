@@ -1,4 +1,4 @@
-import { asksForPaidDecision, asksForOptions, validSuggestion, withinScope } from "./scope.mjs";
+import { asksForOptions, asksForPaidDecision, userWords, validSuggestion, withinScope } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
@@ -237,7 +237,10 @@ function invokeCold(effort, systemPrompt, inputText, signal, timeout) {
           claudeArgs(effort, systemPrompt, false),
           { cwd, env: claudeEnv(), signal, timeout, maxBuffer: 1024 * 1024 },
           (error, stdout) => {
-            if (error) return reject(new Error(error.killed ? "Timeout" : "Editor failed"));
+            if (error)
+              return reject(
+                new Error(signal?.aborted ? "Aborted" : error.killed ? "Timeout" : "Editor failed"),
+              );
             try {
               resolve(JSON.parse(stdout));
             } catch (e) {
@@ -317,7 +320,8 @@ export async function generate(input, method, signal) {
       throw new Error("Invalid options");
     text = parsed.assignment.trim();
   }
-  if (method !== "compare" && !withinScope(input.draft, text)) return "NO_CHANGE";
+  if (method !== "compare" && !withinScope(input.draft, text, userWords(input.history)))
+    return "NO_CHANGE";
   if (text !== "NO_CHANGE" && !signal?.aborted) retry?.complete();
   return text;
 }

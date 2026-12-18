@@ -1,5 +1,5 @@
 import { followFrontend } from "./frontend.mjs";
-import { validSuggestion, withinScope } from "./scope.mjs";
+import { userWords, validSuggestion, withinScope } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -193,7 +193,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       repair ? "repair" : "rewrite",
       controller.signal,
     );
-    if (!withinScope(draft, text)) return end(200, "NO_CHANGE");
+    if (!withinScope(draft, text, userWords(history))) return end(200, "NO_CHANGE");
     end(200, text);
   } catch {
     if (!res.headersSent) end(503);

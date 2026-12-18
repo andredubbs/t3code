@@ -136,3 +136,27 @@ NodeTest.test("a decision survives rewrite and repair, even when a feature summa
   NodeAssert.ok(withinScope("What does this subscription cost?", "Check the monthly and annual price."));
   NodeAssert.ok(withinScope('Translate "Should I subscribe?" to Spanish.', "Translate this sentence to Spanish."));
 });
+
+NodeTest.test("describing behavior briefly or quoting the user's one-sentence goal is not an invented cap", () => {
+  // Replayed Dec 17: these rewrites were discarded and the button kept the draft.
+  const blocker = "why did you add this stupid shit?? this is just a fucking blocker";
+  NodeAssert.ok(
+    withinScope(blocker, "Remove the picker. If nothing better is possible, leave my text untouched and say briefly why."),
+  );
+  const ongoing = "yes, but how does it work in an ongoing thread though?";
+  const said = "I want to express an unfinished thought in one sentence and get extraordinary work back.";
+  NodeAssert.ok(
+    withinScope(ongoing, "How does this work in an ongoing thread, given that I want to express a thought in one sentence?", said),
+  );
+  // A cap the user wrote earlier may be carried; an invented one may not.
+  NodeAssert.ok(withinScope("Compare the tiers.", "Compare the tiers and give me a short answer.", "Give me a short answer."));
+  NodeAssert.equal(withinScope("Compare the tiers.", "Compare the tiers and give me a short answer."), false);
+});
+
+NodeTest.test("a prohibition list that names deployment is not a release instruction", () => {
+  const ask = "what other improvements can you make across the entire site experience";
+  NodeAssert.ok(withinScope(ask, "Which changes would remove the most clicks? Don't implement, deploy, or change anything yet."));
+  NodeAssert.ok(withinScope(ask, "Recommend the changes. Do not make changes, deploy anything, or contact anyone."));
+  NodeAssert.equal(withinScope("Implement it.", "Don't wait for me; deploy it."), false);
+  NodeAssert.equal(withinScope("GO GO GO GO implement ambitiously!!!!", "Implement it and then publish it."), false);
+});

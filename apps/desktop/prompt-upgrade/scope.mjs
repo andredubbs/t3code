@@ -18,8 +18,16 @@ export function asksForOptions(draft) {
 
 // An implementation verb does not imply a release. Match action clauses,
 // allowing reports about deployments and explicit negative boundaries.
+// A prohibition list ("Don't implement, deploy or change anything") names a
+// release only to forbid it.
 function releaseInstruction(value) {
-  return /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/im.test(value);
+  const release =
+    /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
+  for (const match of value.matchAll(release)) {
+    const clause = value.slice(0, match.index + match[0].length).split(/[.!?;:\n]/).pop();
+    if (!/\b(?:don['’]t|do not|never|without|not|no)\b/i.test(clause)) return true;
+  }
+  return false;
 }
 
 // Never let the editor invent a brevity cap the user did not ask for.
@@ -27,6 +35,17 @@ function asksForBrevity(value) {
   return /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)|tldr|tl;dr)\b/i.test(
     value,
   );
+}
+
+// Caps on the executing agent's reply that the editor might invent. "Briefly"
+// and "one sentence" also describe ordinary behavior ("say briefly why", "an
+// idea in one sentence"), so they do not count here. A cap the user already
+// wrote in this thread is theirs to keep.
+const replyCap =
+  /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|tldr|tl;dr)\b/gi;
+function inventsReplyCap(draft, text, said) {
+  const own = (draft + "\n" + said).toLowerCase();
+  return [...text.matchAll(replyCap)].some((m) => !own.includes(m[0].toLowerCase()));
 }
 
 // A paid choice and a factual pricing lookup have different deliverables.
@@ -59,11 +78,11 @@ function preservesPaidDecision(draft, text) {
 }
 
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
-export function withinScope(draft, text) {
+export function withinScope(draft, text, said = "") {
   if (text === "NO_CHANGE") return true;
   if (!preservesPaidDecision(draft, text)) return false;
   if (releaseInstruction(text) && !releaseInstruction(draft)) return false;
-  if (asksForBrevity(text) && !asksForBrevity(draft)) return false;
+  if (!asksForBrevity(draft) && inventsReplyCap(draft, text, said)) return false;
   if (
     !text.trim() ||
     text.length > 4000 ||
@@ -165,4 +184,14 @@ export function validSuggestion(text, advisory = false) {
       return false;
   }
   return true;
+}
+
+// The user's own words in the history sent to the editor.
+export function userWords(history) {
+  return Array.isArray(history)
+    ? history
+        .filter((m) => m?.role === "user" && typeof m.text === "string")
+        .map((m) => m.text)
+        .join("\n")
+    : "";
 }
