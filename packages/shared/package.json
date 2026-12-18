@@ -4,6 +4,10 @@
   "type": "module",
   "exports": {
     "./strategicBrief": "./src/strategicBrief.ts",
+    "./promptUpgradeGuard": {
+      "types": "./src/promptUpgradeGuard.d.ts",
+      "import": "./src/promptUpgradeGuard.js"
+    },
     "./assignmentEvidence": "./src/assignmentEvidence.ts",
     "./assignmentSelection": "./src/assignmentSelection.ts",
     "./suggestionQualityGate": "./src/suggestionQualityGate.ts",

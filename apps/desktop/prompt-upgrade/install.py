@@ -1,4 +1,10 @@
-"""Install the private editor alongside a local T3 Nightly custom frontend."""
+"""Install the private prompt-upgrade editor and doctor on macOS (Pro or Air).
+
+Usage:
+  python3 install.py <managed-frontend-dir>   # attach to a managed customFrontend
+  python3 install.py --standalone             # packaged T3 Code app mode (uses ElectronProtocol fallback)
+  python3 install.py                          # auto-detect customFrontend from desktop-settings.json or standalone
+"""
 import json
 import os
 from pathlib import Path
@@ -8,34 +14,97 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 os.umask(0o077)
 home = Path.home()
 root = home / ".local/share/t3-mods"
 app = root / "prompt-upgrade"
-frontend = Path(sys.argv[1]).resolve(strict=True)
-if frontend.parent != (root / "frontends").resolve() or not (frontend / "index.html").is_file():
-    raise SystemExit("Expected a managed desktop asset directory")
-selected = json.loads((home / ".t3/userdata/desktop-settings.json").read_text())["customFrontend"]
-if selected.get("directory") != str(frontend):
-    raise SystemExit("Select this managed frontend in T3 before installation")
-app.mkdir(mode=0o700, exist_ok=True)
+bin_dir = home / ".local/bin"
+
+standalone = "--standalone" in sys.argv[1:]
+positional = [a for a in sys.argv[1:] if not a.startswith("--")]
+
+if positional:
+    frontend = Path(positional[0]).resolve(strict=True)
+    if frontend.parent != (root / "frontends").resolve() or not (frontend / "index.html").is_file():
+        raise SystemExit("Expected a managed desktop asset directory")
+    selected = json.loads((home / ".t3/userdata/desktop-settings.json").read_text()).get("customFrontend") or {}
+    if selected.get("directory") != str(frontend):
+        raise SystemExit("Select this managed frontend in T3 before installation")
+elif not standalone:
+    settings_path = home / ".t3/userdata/desktop-settings.json"
+    if settings_path.exists():
+        selected = json.loads(settings_path.read_text()).get("customFrontend") or {}
+        if selected.get("directory"):
+            frontend = Path(selected["directory"]).resolve(strict=True)
+            if frontend.parent != (root / "frontends").resolve() or not (frontend / "index.html").is_file():
+                raise SystemExit("Expected a managed desktop asset directory")
+
+root.mkdir(parents=True, mode=0o700, exist_ok=True)
+app.mkdir(parents=True, mode=0o700, exist_ok=True)
 source = Path(__file__).resolve().parent
-for name in ["editor.mjs", "generate.mjs", "scope.mjs", "frontend.mjs"]:
-    shutil.copyfile(source / name, app / (name + ".new"))
-    (app / (name + ".new")).replace(app / name)
+shared_guard = source.parents[2] / "packages/shared/src/promptUpgradeGuard.js"
+
+files_to_copy = [
+    (source / "editor.mjs", app / "editor.mjs"),
+    (source / "generate.mjs", app / "generate.mjs"),
+    (source / "scope.mjs", app / "scope.mjs"),
+    (source / "frontend.mjs", app / "frontend.mjs"),
+    (source / "doctor.mjs", app / "doctor.mjs"),
+    (source / "regression-corpus.json", app / "regression-corpus.json"),
+    (shared_guard, app / "client-guard.mjs"),
+]
+for src, dst in files_to_copy:
+    tmp = dst.with_name(dst.name + ".new")
+    shutil.copyfile(src, tmp)
+    tmp.replace(dst)
+(app / "doctor.mjs").chmod(0o700)
+
+bin_dir.mkdir(parents=True, exist_ok=True)
+doctor_link = bin_dir / "t3-upgrade-doctor"
+if doctor_link.exists() or doctor_link.is_symlink():
+    doctor_link.unlink()
+doctor_link.symlink_to(app / "doctor.mjs")
+
 config = app / "upgrade-local.json"
 if not config.exists():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        config.write_text(json.dumps(dict(port=sock.getsockname()[1],key=secrets.token_hex(32))))
+        config.write_text(json.dumps(dict(port=sock.getsockname()[1], key=secrets.token_hex(32))))
 config.chmod(0o600)
+
+node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
 label = "com.andrewfuller.t3-prompt-upgrade"
 domain = f"gui/{os.getuid()}"
 agent = home / "Library/LaunchAgents" / (label + ".plist")
-agent.write_bytes(plistlib.dumps(dict(Label=label,ProgramArguments=["/opt/homebrew/bin/node",str(app/"editor.mjs")],
-    KeepAlive=True,RunAtLoad=True,ProcessType="Interactive",ThrottleInterval=15)))
+agent.parent.mkdir(parents=True, exist_ok=True)
+agent.write_bytes(
+    plistlib.dumps(
+        dict(
+            Label=label,
+            ProgramArguments=[node_bin, str(app / "editor.mjs")],
+            KeepAlive=True,
+            RunAtLoad=True,
+            ProcessType="Interactive",
+            ThrottleInterval=15,
+        )
+    )
+)
 target = domain + "/" + label
-if subprocess.run(["launchctl","print",target],capture_output=True).returncode==0:
-    subprocess.run(["launchctl","bootout",target],check=True)
-subprocess.run(["launchctl","bootstrap",domain,str(agent)],check=True)
+if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
+    subprocess.run(["launchctl", "bootout", target], capture_output=True)
+    for _ in range(20):
+        if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)
+for attempt in range(5):
+    res = subprocess.run(["launchctl", "bootstrap", domain, str(agent)], capture_output=True, text=True)
+    if res.returncode == 0:
+        break
+    if attempt == 4:
+        raise SystemExit(f"launchctl bootstrap failed: {res.stderr.strip() or res.stdout.strip()}")
+    time.sleep(0.5)
+subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True)
+print(f"Installed prompt-upgrade editor + doctor to {app} ({label})")

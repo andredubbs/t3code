@@ -10,6 +10,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
 import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
@@ -180,7 +183,23 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
     readPath = resolved;
   }
   const contents = yield* fileSystem.readFile(readPath).pipe(Effect.orElseSucceed(() => null));
-  if (contents === null) return new Response(null, { status: 404 });
+  if (contents === null) {
+    // Allow the user's private local prompt-upgrade editor capability to work
+    // directly from the packaged t3code://app desktop build without requiring a
+    // customFrontend directory (so Air and post-update Nightly installs stay wired).
+    if (pathname === "/upgrade-local.json" && url.protocol === `${DESKTOP_PRODUCTION_SCHEME}:`) {
+      const localCfg = readPrivateUpgradeLocalConfig();
+      if (localCfg !== null) {
+        return new Response(request.method === "HEAD" ? null : localCfg, {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+    }
+    return new Response(null, { status: 404 });
+  }
   // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
   const body =
     contents.buffer instanceof ArrayBuffer
@@ -192,6 +211,37 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
     },
   });
 });
+
+function readPrivateUpgradeLocalConfig(): string | null {
+  try {
+    const file = NodePath.join(
+      NodeOS.homedir(),
+      ".local",
+      "share",
+      "t3-mods",
+      "prompt-upgrade",
+      "upgrade-local.json",
+    );
+    const stat = NodeFS.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return null;
+    if (stat.mode & 0o077) return null;
+    const raw = NodeFS.readFileSync(file, "utf8");
+    const parsed = JSON.parse(raw) as { port?: unknown; key?: unknown };
+    if (
+      !Number.isInteger(parsed.port) ||
+      (parsed.port as number) < 1024 ||
+      (parsed.port as number) > 65535 ||
+      typeof parsed.key !== "string" ||
+      !/^[a-f0-9]{64}$/.test(parsed.key)
+    ) {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
 
 function isDocumentRequest(request: Request) {
   const destination = request.headers.get("sec-fetch-dest");

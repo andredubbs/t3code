@@ -173,3 +173,29 @@ NodeTest.test(
     );
   },
 );
+
+NodeTest.test(
+  "selectUpgradeHistory preserves real task boundaries like do not send the email and --local-only",
+  () => {
+    const setup = {
+      role: "user",
+      text: "Draft the client email update for the Q4 audit report.",
+    };
+    const boundary = {
+      role: "user",
+      text: "Important: do not send the email, do not share this outside, and run audit checks with --local-only.",
+    };
+    const fillerReply = {
+      role: "assistant",
+      text: "Drafted the Q4 audit report email. " + filler,
+    };
+    const result = selectUpgradeHistory(
+      "Tighten the opening paragraph of the Q4 audit email.",
+      [setup, fillerReply, boundary, { role: "assistant", text: "Kept all boundaries intact." }],
+    );
+    NodeAssert.ok(
+      result.some((m) => m.role === "user" && m.text.includes("do not send the email") && m.text.includes("--local-only")),
+      "Expected task boundary message to be carried into selected upgrade history",
+    );
+  },
+);

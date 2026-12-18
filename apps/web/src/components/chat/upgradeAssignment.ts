@@ -41,6 +41,11 @@ const AUTO_RESUME = /^Continue where you left off\. Your last turn was cut short
 const CONTINUATION = /\b(?:it|that|this|same|again|above|earlier|previous|continue|retry)\b/i;
 const CORRECTION =
   /^(?:(?:actually|no|instead|wait)[,\s:]|i (?:meant|said|asked|wanted)\b|(?:you|we) (?:missed|already|forgot)\b|(?:only|keep|preserve|don't|do not|rather than)\b)|\b(?:instead of|i meant|not what i|rather than)\b/i;
+// Real task boundaries (not sending emails, not sharing externally, not
+// uploading, local-only operation, unpushed branches) must survive into the
+// selected history so rewrites never drop an active constraint.
+const BOUNDARY_CONSTRAINT =
+  /\b(?:do not|don['’]t|never)\s+(?:send|share|upload|push|publish|deploy|submit|email|message|post|delete|modify|change)\b|--local-only\b|\blocal[- ]only\b|\bunpushed\b|\bread[- ]only\b|\badvice\s+only\b|\breview\s+only\b/i;
 const CORRECTION_WITHOUT_TOPIC =
   /^(?:(?:actually|no|instead|wait)[,\s:]+)*(?:i (?:meant|said|asked|wanted)\b|(?:only|keep|preserve|don't|do not)\b)/i;
 const INJECTED_SENDER =
@@ -168,8 +173,13 @@ export function selectUpgradeHistory(
 
   const action = followUpAction(draftText);
   const resume = action || RESUME.test(draftText);
-  const turns: { user: number; attempts: number[]; correction: boolean; followsUser: boolean }[] =
-    [];
+  const turns: {
+    user: number;
+    attempts: number[];
+    correction: boolean;
+    boundary: boolean;
+    followsUser: boolean;
+  }[] = [];
   const history: (UpgradeHistoryMessage & { words: Set<string> })[] = [];
   let turn: (typeof turns)[number] | undefined;
   for (const message of messages) {
@@ -190,6 +200,7 @@ export function selectUpgradeHistory(
         user: index,
         attempts: [],
         correction: CORRECTION.test(text),
+        boundary: BOUNDARY_CONSTRAINT.test(text),
         followsUser: turn !== undefined,
       };
       turns.push(turn);
@@ -305,7 +316,11 @@ export function selectUpgradeHistory(
   );
 
   for (const [index, candidate] of newestFirst) {
-    if (relevant[index] && candidate.correction && remaining > ATTEMPT_BUDGET + 100)
+    if (
+      relevant[index] &&
+      (candidate.correction || candidate.boundary) &&
+      remaining > ATTEMPT_BUDGET + 100
+    )
       add(candidate.user, Math.min(CORRECTION_BUDGET, remaining - ATTEMPT_BUDGET));
   }
   if (newestAttempt) addAttempt(newestAttempt[1], Math.min(action ? 3_000 : 1_700, remaining));

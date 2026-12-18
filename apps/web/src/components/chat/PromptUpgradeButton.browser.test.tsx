@@ -323,7 +323,7 @@ it("still holds drafts locally when the thread bans cloud models or includes a c
   const replace = vi.fn(() => true);
   await using _screen = await render(
     <PromptUpgradeButton
-      prompt={`Summarize this credential ${"password"}:example-placeholder-value`}
+      prompt={`Summarize this credential ${"password"}=Tr0ub4dor!9`}
       messages={undefined}
       onReplace={replace}
     >
@@ -333,4 +333,49 @@ it("still holds drafts locally when the thread bans cloud models or includes a c
   await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
   expect(requestUpgrade).not.toHaveBeenCalled();
   expect(replace).not.toHaveBeenCalled();
+});
+
+it("allows 9231-char drafts with 'nothing else changed', 'local-only' prose, and 'Strategic Imagination'", async () => {
+  vi.clearAllMocks();
+  const { thread, updatedAt } = makeThreadProjectionFixture();
+  const message = (
+    role: "user" | "assistant",
+    text: string,
+  ): OrchestrationV2ConversationMessage => ({
+    id: MessageId.make(text.slice(0, 48) + role),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    role,
+    text,
+    attachments: [],
+    streaming: false,
+    createdBy: role === "user" ? "user" : "agent",
+    creationSource: role === "user" ? "web" : "provider",
+    createdAt: updatedAt,
+    updatedAt,
+  });
+  const longDraft =
+    "Use Strategic Imagination to update the tables. " +
+    "Verify every row against the local-only offline store and confirm no plaintext bearer token remains. ".repeat(
+      90,
+    ) +
+    "Confirm table formatting is intact, and nothing else changed. Do not upload or share this outside.";
+  const messages = [
+    message("user", "Do not send the email or upload anything."),
+    message("assistant", "Understood. Earlier rules also mentioned no cloud models as an example."),
+  ];
+  const rewrite =
+    "Update every table against the offline store, verify formatting is intact with nothing else changed, and do not send, upload, or share anything externally.";
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce(rewrite);
+  await using _screen = await render(
+    <PromptUpgradeButton prompt={longDraft} messages={messages} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(requestUpgrade).toHaveBeenCalledTimes(1);
+  expect(replace).toHaveBeenCalledExactlyOnceWith(longDraft, rewrite);
 });

@@ -146,7 +146,7 @@ const server = NodeHttp.createServer(async (req, res) => {
   if (
     req.method !== "POST" ||
     req.headers["content-type"] !== "application/json" ||
-    !(Number(req.headers["content-length"]) <= 64000)
+    !(Number(req.headers["content-length"]) <= 128000)
   ) {
     recordEvent({ endpoint: req.url, method: "guard", httpStatus: 400, outcome: "http_400", rule: "methodOrHeaders", ms: 0 });
     return end(400);
@@ -159,7 +159,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     req.setEncoding("utf8");
     for await (const part of req) {
       body += part;
-      if (body.length > 64000) {
+      if (body.length > 128000) {
         recordEvent({ endpoint: req.url, method: "guard", httpStatus: 413, outcome: "http_413", rule: "bodyTooLarge", ms: 0 });
         return end(413);
       }
@@ -373,7 +373,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       !Number.isSafeInteger(time) ||
       Math.abs(time - Date.now()) > 15000 ||
       typeof draft !== "string" ||
-      draft.length > 8000 ||
+      draft.length > 48000 ||
       !Array.isArray(history) ||
       history.length > 60 ||
       !history.every((m) => ["user", "assistant"].includes(m.role) && typeof m.text === "string") ||

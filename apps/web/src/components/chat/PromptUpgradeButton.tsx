@@ -6,59 +6,14 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
+import {
+  evaluateClientAcceptance,
+  evaluateClientGuard,
+} from "@t3tools/shared/promptUpgradeGuard";
 import { recoverUpgrade, selectUpgradeHistory } from "./upgradeAssignment";
-import { generatorInstructions } from "./strategicBrief";
 import { reportUpgradeEvent, requestUpgrade } from "./upgradeClient";
 
 type Revision = { original: string; upgraded: string; restored?: string };
-const containsCredential =
-  /\b(?:password|secret|api[_ -]?key|(?:access|auth)[_ -]?token)\s*[:=]|\bbearer\s+[\w.-]+|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}/i;
-// Block explicit cloud-model bans without poisoning threads that say
-// "do not send the email", "do not share this outside", or "--local-only".
-const cloudBan =
-  /(?<!-)\blocal[- ]only\b|\bon[- ]device only\b|\bno (?:cloud|remote) (?:models?|providers?)\b|\bdo not (?:send|upload|share)\s+(?:(?:this|it|my|the|any)\s+)?(?:(?:draft|prompt|data|files?|content|thread|conversation|text|anything)\s+)?to\s+(?:the\s+)?(?:cloud|remote|external|third[- ]party|claude|anthropic|openai|gemini|any\s+(?:ai|llm|model|provider|server|api))\b/i;
-// Only hold pure stops/acknowledgments or explicit literal-only requests locally.
-// Multi-part drafts starting with "Stop doing X and fix Y" or "Thanks, now..."
-// should still upgrade normally.
-const localStopOnly =
-  /^\s*(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)[.!?,\s]*$|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b/i;
-// The explicit editor accepts discussion of the feature itself. Keep Tab's
-// stricter instruction and tone filters out of ordinary product vocabulary.
-const meta = (text: string) =>
-  generatorInstructions.test(text.replace(/\bprompt[- ]upgrade\b/gi, "editor"));
-const permission =
-  /\b(?:i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
-// The user's own earlier words may carry an instruction such as "go ahead".
-// Quoting that back is faithful. Inventing it is not.
-const authorization = /^(?:just do it|go ahead|do it already)$/i;
-function rejectionReason(text: string, draft: string, said = ""): string | null {
-  const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
-  if (!text.trim()) return "empty";
-  if (text.trim() === "NO_CHANGE") return "no_change";
-  if (normalize(text) === normalize(draft)) return "unchanged";
-  if (meta(text)) return "meta";
-  if (permission.test(text)) return "permission";
-  if (containsCredential.test(text)) return "credential";
-  if (/^(?:\s*[/<$])|t3-context:/i.test(text)) return "control_prefix";
-  // Tab suppresses even ordinary phrases like "you still". Here the user
-  // explicitly asked for an edit, so only reject new insults or pressure.
-  const terms =
-    text.match(
-      /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already)\b/gi,
-    ) ?? [];
-  const own = said.toLowerCase();
-  const rejected = terms.find(
-    (term) =>
-      !(
-        draft.toLowerCase().includes(term.toLowerCase()) ||
-        (authorization.test(term) && own.includes(term.toLowerCase()))
-      ),
-  );
-  return rejected ? "pressure_or_insult" : null;
-}
-function acceptable(text: string, draft: string, said = "") {
-  return rejectionReason(text, draft, said) === null;
-}
 const reference = /!?\[[^\n]*?\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
 
 export function PromptUpgradeButton({
@@ -168,33 +123,21 @@ export function PromptUpgradeButton({
       toastManager.add({ type: "info", title: gt`Write an idea first` });
       return;
     }
-    const localBlockReason = meta(draft)
-      ? "meta"
-      : localStopOnly.test(draft)
-        ? "stop"
-        : containsCredential.test(draft)
-          ? "credential_draft"
-          : cloudBan.test(draft)
-            ? "cloud_ban_draft"
-            : human.some((m) => m.role === "user" && cloudBan.test(m.text))
-              ? "cloud_ban_history"
-              : history.some((m) => containsCredential.test(m.text) || cloudBan.test(m.text))
-                ? "restricted_selected_history"
-                : draft.length > 8000
-                  ? "too_long"
-                  : draft.includes("t3-context:")
-                    ? "t3_context"
-                    : null;
-    if (localBlockReason) {
+    const latestUserText = human.findLast((m) => m.role === "user")?.text ?? "";
+    const localBlock = evaluateClientGuard({ draft, history, latestUserText });
+    if (localBlock) {
       reportUpgradeEvent({
         outcome: "client_local_blocked",
-        rule: localBlockReason,
+        rule: localBlock.rule,
         draftChars: draft.length,
         historyCount: history.length,
       });
       toastManager.add({
         type: "info",
-        title: gt`This draft needs local editing. Nothing was sent.`,
+        title:
+          localBlock.rule === "draft_too_long"
+            ? gt`This draft is too long for inline upgrade. Nothing was sent.`
+            : gt`This draft needs local editing. Nothing was sent.`,
       });
       return;
     }
@@ -202,7 +145,7 @@ export function PromptUpgradeButton({
       .filter((m) => m.role === "user")
       .map((m) => m.text)
       .join("\n");
-    const fits = (candidate: string) => acceptable(candidate, draft, said);
+    const fits = (candidate: string) => evaluateClientAcceptance(candidate, draft, said) === null;
     setKept(null);
     const controller = new AbortController();
     active.current = { source: prompt, controller };
@@ -235,7 +178,7 @@ export function PromptUpgradeButton({
       }
       if (controller.signal.aborted) return;
       if (!fits(text)) {
-        const finalReason = rejectionReason(text, draft, said);
+        const finalReason = evaluateClientAcceptance(text, draft, said)?.rule ?? "rejected";
         text = recoverUpgrade(draft, history);
         if (!fits(text)) {
           reportUpgradeEvent({

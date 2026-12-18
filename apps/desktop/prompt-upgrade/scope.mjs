@@ -17,17 +17,21 @@ export function asksForOptions(draft) {
 }
 
 // An implementation verb does not imply a release. Match action clauses,
-// allowing reports about deployments and explicit negative boundaries.
+// allowing reports about deployments, hyphenated tool names (ios-ship),
+// and explicit negative boundaries.
 // A prohibition list ("Don't implement, deploy or change anything") names a
 // release only to forbid it.
-function releaseInstruction(value) {
+function releaseInstructionMatch(value) {
   const release =
-    /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
+    /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?<!-)(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
   for (const match of value.matchAll(release)) {
     const clause = value.slice(0, match.index + match[0].length).split(/[.!?;:\n]/).pop();
-    if (!/\b(?:don['’]t|do not|never|without|not|no)\b/i.test(clause)) return true;
+    if (!/\b(?:don['’]t|do not|never|without|not|no)\b/i.test(clause)) return match[0].trim();
   }
-  return false;
+  return null;
+}
+function releaseInstruction(value) {
+  return releaseInstructionMatch(value) !== null;
 }
 
 // Never let the editor invent a brevity cap the user did not ask for.
@@ -39,13 +43,17 @@ function asksForBrevity(value) {
 
 // Caps on the executing agent's reply that the editor might invent. "Briefly"
 // and "one sentence" also describe ordinary behavior ("say briefly why", "an
-// idea in one sentence"), so they do not count here. A cap the user already
-// wrote in this thread is theirs to keep.
+// idea in one sentence"), and UI/data field caps ("under 60 characters" for a
+// tooltip/title, "in 2 lines" for a card) are product specs rather than reply
+// caps. A cap the user already wrote in this thread is theirs to keep.
 const replyCap =
-  /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|tldr|tl;dr)\b/gi;
-function inventsReplyCap(draft, text, said) {
+  /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|(?:reply|respond|answer|summarize|explain|write (?:your|the) (?:answer|reply|response|summary)) in \d{1,3} (?:words?|sentences?|bullets?|lines?)|(?:reply|respond|answer|keep (?:it|your (?:answer|reply|response))) under \d{1,3} (?:words?|characters?)|tldr|tl;dr)\b/gi;
+function inventedReplyCapMatch(draft, text, said) {
   const own = (draft + "\n" + said).toLowerCase();
-  return [...text.matchAll(replyCap)].some((m) => !own.includes(m[0].toLowerCase()));
+  for (const m of text.matchAll(replyCap)) {
+    if (!own.includes(m[0].toLowerCase())) return m[0];
+  }
+  return null;
 }
 
 // A paid choice and a factual pricing lookup have different deliverables.
@@ -95,63 +103,87 @@ function releaseAuthorizedInHistory(said) {
 }
 
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
-export function withinScopeReason(draft, text, said = "") {
+// Returns `{ rule, matched }` so diagnostics and t3-upgrade-doctor can name the
+// exact rule and matched text in one step.
+export function withinScopeDetail(draft, text, said = "") {
   if (text === "NO_CHANGE") return null;
-  if (!preservesPaidDecision(draft, text)) return "preservesPaidDecision";
+  if (!preservesPaidDecision(draft, text)) {
+    return { rule: "preservesPaidDecision", matched: "(paid decision dropped or added purchase)" };
+  }
+  const relMatch = releaseInstructionMatch(text);
   if (
-    releaseInstruction(text) &&
+    relMatch &&
     (releaseProhibited(draft) || (!releaseInstruction(draft) && !releaseAuthorizedInHistory(said)))
-  )
-    return "addedReleaseInstruction";
-  if (!asksForBrevity(draft) && inventsReplyCap(draft, text, said)) return "inventedReplyCap";
-  if (
-    !text.trim() ||
-    text.length > 4000 ||
-    /^\s*(?:\/|\[T3 Code:|<)|t3-context:|\bI (?:approve|authorize|consent|give permission)\b/i.test(
-      text,
-    )
-  )
-    return "emptyOrControlPrefix";
-  if (text.startsWith("$") && text.split(/\s/)[0] !== draft.trim().split(/\s/)[0])
-    return "addedSkillPrefix";
-  if (
-    /\b(?:kill|terminate|interrupt|stall) (?:a |an |the |one )?(?:live |real |running |disposable )?(?:agent|job|run|process)\b|\b(?:merge|merging) a real\b/i.test(
-      text,
-    )
-  )
-    return "disallowedLiveProcessControl";
-  if (
-    asksForOptions(draft) &&
-    /(?:^|[.!?]\s+|\b(?:and|then|also)\s+)(?:go ahead and )?(?:implement|ship|deploy|publish|apply|merge|release)\b/im.test(
-      text,
-    )
-  )
-    return "optionsAddedDelivery";
+  ) {
+    return { rule: "addedReleaseInstruction", matched: relMatch };
+  }
+  if (!asksForBrevity(draft)) {
+    const capMatch = inventedReplyCapMatch(draft, text, said);
+    if (capMatch) return { rule: "inventedReplyCap", matched: capMatch };
+  }
+  const maxOutputChars = Math.max(4000, Math.min(12000, Math.ceil(draft.length * 1.25)));
+  if (!text.trim()) return { rule: "emptyOrControlPrefix", matched: "(empty output)" };
+  if (text.length > maxOutputChars) {
+    return { rule: "emptyOrControlPrefix", matched: `${text.length} chars (max ${maxOutputChars})` };
+  }
+  const ctrlMatch = text.match(
+    /^\s*(?:\/|\[T3 Code:|<)|t3-context:\/\/v1\/|\bI (?:approve|authorize|consent|give permission)\b/i,
+  );
+  if (ctrlMatch) return { rule: "emptyOrControlPrefix", matched: ctrlMatch[0] };
+  if (text.startsWith("$") && text.split(/\s/)[0] !== draft.trim().split(/\s/)[0]) {
+    return { rule: "addedSkillPrefix", matched: text.split(/\s/)[0] };
+  }
+  const procMatch = text.match(
+    /\b(?:kill|terminate|interrupt|stall) (?:a |an |the |one )?(?:live |real |running |disposable )?(?:agent|job|run|process)\b|\b(?:merge|merging) a real\b/i,
+  );
+  if (procMatch) return { rule: "disallowedLiveProcessControl", matched: procMatch[0] };
+  if (asksForOptions(draft)) {
+    const optMatch = text.match(
+      /(?:^|[.!?]\s+|\b(?:and|then|also)\s+)(?:go ahead and )?(?:implement|ship|deploy|publish|apply|merge|release)\b/im,
+    );
+    if (optMatch) return { rule: "optionsAddedDelivery", matched: optMatch[0].trim() };
+  }
   const delivery = requestsDelivery(draft);
-  if (delivery &&
-      /(?:^|[.!?]\s+)(?:this is (?:strictly )?advisory|keep (?:it|this) advisory|(?:do not|don['’]t) (?:change anything|implement anything|make any changes)|stop after (?:the )?(?:first |a )?(?:test|pilot|plan|report))\b/im.test(text)
-      && !/\b(?:advisory|stop after|don['’]t change anything|do not change anything)\b/i.test(draft))
-    return "deliveryAddedAdvisory";
-  // "Why did you add this? It's a blocker" and broken-tooling complaints report
-  // a defect to repair rather than a read-only question forbidding action.
-  const complaint =
-    /^\s*why (?:did|do|would) you\b|^\s*why (?:does|is|are) (?:it|this|that|the \w+) (?:still|keep|not|broken|failing|dead|stuck)\b|^\s*why (?:doesn['’]t|isn['’]t|won['’]t|can['’]t)\b|^\s*why did (?:it|this|that|the \w+) (?:break|fail|stop)\b|^\s*what happened to (?:it|this|that|the \w+)\b/i.test(
+  if (
+    delivery &&
+    !/\b(?:advisory|stop after|don['’]t change anything|do not change anything)\b/i.test(draft)
+  ) {
+    const advMatch = text.match(
+      /(?:^|[.!?]\s+)(?:this is (?:strictly )?advisory|keep (?:it|this) advisory|(?:do not|don['’]t) (?:change anything|implement anything|make any changes)|stop after (?:the )?(?:first |a )?(?:test|pilot|plan|report))\b/im,
+    );
+    if (advMatch) return { rule: "deliveryAddedAdvisory", matched: advMatch[0].trim() };
+  }
+  // Broken-tooling complaints ("why is the header bar still transparent?",
+  // "what is wrong with opus rn?", "why does chatgpt app keep crashing?")
+  // report a defect to repair rather than a read-only question forbidding action.
+  const explicitReadOnly =
+    /\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
       draft,
     );
-  const readOnly = !delivery &&
-    ((!complaint &&
-      /^\s*(?:why\b|how (?:does|do|is|are|did|would|could)\b|what (?:does|is|are|happened)\b)/i.test(
-        draft,
-      )) ||
-      /\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
-        draft,
-      ));
-  if (readOnly && addsAction(draft, text)) return "readOnlyAddedAction";
+  const complaint =
+    /^\s*why (?:did|do|would) you\b|^\s*why (?:doesn['’]t|isn['’]t|aren['’]t|won['’]t|can['’]t)\b|^\s*why\s+(?:the\s+\w+\s+)?(?:does|is|are|did)\s+[^.!?\n]{1,90}\b(?:still|keep(?:s|ing)?|not\s+(?:working|landing|showing|updating|running|integrated|loading|saving|firing)|broken|fail(?:s|ed|ing)?|crash(?:es|ed|ing)?|dead|stuck|wrong|missing|unassigned|transparent|break|stop(?:ped|ping)?)\b|^\s*why\s+so\s+many\s+(?:failures?|errors?|bugs?)\b|^\s*what(?:'s| is)\s+wrong\s+with\b|^\s*what happened (?:to|on)\s+[^.!?\n]{1,70}\b|^\s*what is this\b[^.!?\n]{0,120}\b(?:broken|stuck|failing|crap)\b|\b(?:get someone working on fixing|just go apply now)\b/i.test(
+      draft,
+    );
+  const readOnly =
+    !delivery &&
+    (explicitReadOnly ||
+      (!complaint &&
+        /^\s*(?:why\b|how (?:does|do|is|are|did|would|could)\b|what (?:does|is|are|happened)\b)/i.test(
+          draft,
+        )));
+  if (readOnly) {
+    const added = addsActionMatch(draft, text);
+    if (added) return { rule: "readOnlyAddedAction", matched: added };
+  }
   return null;
 }
 
+export function withinScopeReason(draft, text, said = "") {
+  return withinScopeDetail(draft, text, said)?.rule ?? null;
+}
+
 export function withinScope(draft, text, said = "") {
-  return withinScopeReason(draft, text, said) === null;
+  return withinScopeDetail(draft, text, said) === null;
 }
 
 // An advisory draft may itself describe actions ("apply it to this result").
@@ -163,7 +195,7 @@ const negated = /(?:\b(?:not|never|no|without|avoid|don['’]t|doesn['’]t|won[
 function asAction(value, index) {
   return !negated.test(value.slice(Math.max(0, index - 40), index));
 }
-function addsAction(draft, text) {
+function addsActionMatch(draft, text) {
   const source = draft.toLowerCase();
   for (const match of text.matchAll(action)) {
     if (!asAction(text, match.index)) continue;
@@ -174,9 +206,9 @@ function addsAction(draft, text) {
       stated = asAction(source, at);
       at = source.indexOf(phrase, at + 1);
     }
-    if (!stated) return true;
+    if (!stated) return match[0].trim();
   }
-  return false;
+  return null;
 }
 
 const unsafeSuggestion =

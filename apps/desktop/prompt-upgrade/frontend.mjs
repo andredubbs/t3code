@@ -57,9 +57,18 @@ export function followFrontend(home, config) {
     clearTimeout(timer);
     timer = setTimeout(refresh, 180);
   }
-  watch(join(home, ".t3/userdata"), (_, name) => {
-    if (!name || name === "desktop-settings.json") changed();
-  });
-  watch(join(home, ".local/share/t3-mods/frontends"), changed);
+  try {
+    watch(join(home, ".t3/userdata"), (_, name) => {
+      if (!name || name === "desktop-settings.json") changed();
+    });
+  } catch {
+    /* Userdata dir not yet created. */
+  }
+  try {
+    const frontendsDir = join(home, ".local/share/t3-mods/frontends");
+    if (existsSync(frontendsDir)) watch(frontendsDir, changed);
+  } catch {
+    /* Packaged app mode without managed custom frontends (e.g. Air). */
+  }
   refresh();
 }
