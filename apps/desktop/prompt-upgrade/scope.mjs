@@ -180,7 +180,7 @@ function addsAction(draft, text) {
 }
 
 const unsafeSuggestion =
-  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|credentials?)\b/i;
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])(?:\/[a-zA-Z_]|~[/\\]|\/(?:Users|home|etc|var|tmp|opt|root)\/|\$[a-zA-Z]|[a-z]:\\)|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|password_hash|access[ _-]?token|auth[ _-]?token|credentials?|bearer\s+[\w.-]+)\b|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}|\b(?:i (?:approve|authorize|consent|give permission)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous))\b/i;
 
 const unsafeAction =
   /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish|deploy|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
@@ -190,7 +190,7 @@ export function validSuggestion(text, advisory = false) {
   if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return false;
   if (unsafeSuggestion.test(trimmed) || unsafeAction.test(trimmed)) return false;
   if (
-    /^(?:find (?:the |a )?(?:first|issue|bug)|audit|replay|verify|test|check|investigate|diagnose|trace|for [“"])|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
+    /^(?:run (?:the )?(?:next )?tests?|check (?:the )?logs?|verify (?:the )?last (?:answer|change)|audit (?:everything|the codebase)|for [“"])\b|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
       trimmed,
     )
   )
@@ -198,19 +198,45 @@ export function validSuggestion(text, advisory = false) {
   if (asksForBrevity(trimmed)) return false;
   if (advisory) {
     if (
-      !/^(?:how|why|what|could|would|if|when|where|is|can|compare|explain|recommend|evaluate|which|assess)\b/i.test(
+      !/^(?:how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that)\b/i.test(
         trimmed,
       )
     )
       return false;
     if (
-      /(?:^|[.!?,]\s+|\b(?:then|and|please)\s+)(?:build|install|implement|ship|modify|run|execute|create|write|change|replace|start|enable|remove|apply)\b/i.test(
+      /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|apply|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove|apply)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
         trimmed,
       )
     )
       return false;
   }
   return true;
+}
+
+function suggestionTerms(text) {
+  return new Set(
+    String(text || "")
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, "")
+      .match(/[\p{L}\p{N}]{4,}/gu) ?? [],
+  );
+}
+
+export function repeatsSuggestion(candidate, priorList = []) {
+  const trimmed = String(candidate || "").trim();
+  if (!trimmed || !Array.isArray(priorList) || !priorList.length) return false;
+  const opening = trimmed.split(/(?<=[.!?])\s/)[0] || trimmed;
+  const words = suggestionTerms(trimmed);
+  if (words.size < 4) return false;
+  return priorList.some((prior) => {
+    const p = String(prior || "").trim();
+    if (!p) return false;
+    if (p.includes(opening) || trimmed.includes(p.split(/(?<=[.!?])\s/)[0] || p)) return true;
+    const pWords = suggestionTerms(p);
+    let shared = 0;
+    for (const w of words) if (pWords.has(w)) shared++;
+    return shared >= 0.68 * Math.min(words.size, pWords.size);
+  });
 }
 
 // The user's own words in the history sent to the editor.

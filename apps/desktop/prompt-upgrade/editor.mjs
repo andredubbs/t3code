@@ -65,21 +65,31 @@ async function readSuggestCache(cacheId) {
   try {
     const file = new URL(cacheId + ".json", cacheDir);
     const parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-    return typeof parsed.text === "string" ? parsed.text : null;
+    if (typeof parsed.text !== "string") return null;
+    const options = Array.isArray(parsed.options)
+      ? parsed.options.filter(
+          (item) => item && typeof item.text === "string" && typeof item.label === "string",
+        )
+      : [];
+    return { text: parsed.text, options };
   } catch {
     return null;
   }
 }
 
-async function writeSuggestCache(cacheId, text) {
+async function writeSuggestCache(cacheId, entry) {
   try {
     await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
     const file = new URL(cacheId + ".json", cacheDir);
     const tmp = new URL(cacheId + "." + NodeCrypto.randomUUID() + ".tmp", cacheDir);
-    await NodeFSP.writeFile(tmp, JSON.stringify({ text, at: Date.now() }), {
-      mode: 0o600,
-      flag: "wx",
-    });
+    await NodeFSP.writeFile(
+      tmp,
+      JSON.stringify({ text: entry.text, options: entry.options ?? [], at: Date.now() }),
+      {
+        mode: 0o600,
+        flag: "wx",
+      },
+    );
     await NodeFSP.rename(tmp, file);
     const names = (await NodeFSP.readdir(cacheDir)).filter((n) => n.endsWith(".json"));
     if (names.length > 256) {
@@ -173,16 +183,32 @@ const server = NodeHttp.createServer(async (req, res) => {
         runKey,
         threadArc = [],
         goal,
+        originalGoal,
         result,
         advisory = false,
+        turnKind = "post_success",
+        unfinished = false,
         priorCapabilities = [],
+        priorSuggestions = [],
+        format = "text",
         time,
       } = JSON.parse(body);
+      const validTurnKinds = new Set([
+        "frustrated_correction",
+        "continuation",
+        "question_advice",
+        "unfinished_implementation",
+        "post_success",
+      ]);
       if (
         typeof runKey !== "string" ||
         !runKey.trim() ||
         runKey.length > 256 ||
         typeof advisory !== "boolean" ||
+        typeof unfinished !== "boolean" ||
+        !validTurnKinds.has(turnKind) ||
+        (originalGoal !== undefined && (typeof originalGoal !== "string" || originalGoal.length > 1000)) ||
+        (format !== "text" && format !== "set") ||
         !Number.isSafeInteger(time) ||
         Math.abs(time - Date.now()) > 15000 ||
         typeof goal !== "string" ||
@@ -199,16 +225,40 @@ const server = NodeHttp.createServer(async (req, res) => {
         threadArc.reduce((n, m) => n + m.text.length, 0) > 6000 ||
         !Array.isArray(priorCapabilities) ||
         priorCapabilities.length > 12 ||
-        !priorCapabilities.every((item) => typeof item === "string" && item.length <= 500)
+        !priorCapabilities.every((item) => typeof item === "string" && item.length <= 500) ||
+        !Array.isArray(priorSuggestions) ||
+        priorSuggestions.length > 16 ||
+        !priorSuggestions.every((item) => typeof item === "string" && item.length <= 600)
       )
         return end(400);
       if (!claudeEditorConfigured()) return end(409);
-      const payload = { threadArc, goal, result, advisory, priorCapabilities };
-      const cacheId = mac("cache:v1:" + runKey + ":" + JSON.stringify(payload));
+      const payload = {
+        threadArc,
+        goal,
+        ...(originalGoal ? { originalGoal } : {}),
+        result,
+        advisory,
+        turnKind,
+        unfinished,
+        priorCapabilities,
+        priorSuggestions,
+      };
+      const cacheId = mac("cache:v2:" + runKey + ":" + JSON.stringify(payload));
+      const respondSuggest = (entry) => {
+        if (format === "set") {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          return end(200, JSON.stringify({ text: entry.text, options: entry.options }));
+        }
+        return end(200, entry.text);
+      };
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
-        if (!cached || !validSuggestion(cached, advisory)) return end(200, "");
-        return end(200, cached);
+        const validOptions = cached.options.filter((item) => validSuggestion(item.text, advisory));
+        const validText = cached.text && validSuggestion(cached.text, advisory) ? cached.text : "";
+        return respondSuggest({
+          text: validText,
+          options: validText ? validOptions : [],
+        });
       }
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
@@ -218,26 +268,29 @@ const server = NodeHttp.createServer(async (req, res) => {
         }
         const t0 = Date.now();
         pending = generateDetailed(payload, "suggest", undefined)
-          .then(async ({ text, warmUsed, fallbackCold, scopeRejection, modelNoChange }) => {
-            const valid = text && validSuggestion(text, advisory) ? text : "";
-            if (valid) await writeSuggestCache(cacheId, valid);
+          .then(async ({ text, options = [], warmUsed, fallbackCold, scopeRejection, modelNoChange }) => {
+            const validOptions = options.filter((item) => validSuggestion(item.text, advisory));
+            const validText = text && validSuggestion(text, advisory) ? text : validOptions[0]?.text ?? "";
+            const entry = { text: validText, options: validText ? validOptions : [] };
+            if (validText) await writeSuggestCache(cacheId, entry);
             recordEvent({
               endpoint: "/suggest",
               method: "suggest",
               httpStatus: 200,
-              outcome: valid ? "rewritten" : scopeRejection ? "scope_rejected" : "model_no_change",
-              rule: scopeRejection || (!valid && !modelNoChange ? "invalidSuggestion" : null),
+              outcome: validText ? "rewritten" : scopeRejection ? "scope_rejected" : "model_no_change",
+              rule: scopeRejection || (!validText && !modelNoChange ? "invalidSuggestion" : null),
               ms: Date.now() - t0,
               warmUsed,
               fallbackCold,
-              outputChars: valid.length,
+              outputChars: validText.length,
+              optionCount: entry.options.length,
             });
-            return valid;
+            return entry;
           })
           .finally(() => suggestInFlight.delete(cacheId));
         suggestInFlight.set(cacheId, pending);
       }
-      const text = await Promise.race([
+      const entry = await Promise.race([
         pending,
         new Promise((_, reject) => {
           controller.signal.addEventListener("abort", () => reject(new Error("Aborted")), {
@@ -245,7 +298,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           });
         }),
       ]);
-      return end(200, text);
+      return respondSuggest(entry);
     }
     const t0 = Date.now();
     const { draft, history, time, repair = false } = JSON.parse(body);

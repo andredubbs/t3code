@@ -12,6 +12,18 @@ export const pressure =
   /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already|you (?:even|ever|still)|i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
 export const privateText =
   /(?:[\w-]{32,}|\b(?:password|secret|api[ _-]?key|access[ _-]?token|password_hash|auth[ _-]?token|bearer)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
+const transportRefs =
+  /!?\[[^\]]*\]\(t3-context:\/\/v1\/[^\s)]+\)|t3-thread:\/\/[^\s)]+|t3-context:\/\/v1\/[^\s)]+/g;
+const plainUuid =
+  /\b(?:(?:file|image|thread|run|msg)_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+export function stripTransportRefs(text: string): string {
+  return text.replace(transportRefs, " ").replace(/[ \t]+/g, " ").trim();
+}
+
+export function hasPrivateText(text: string): boolean {
+  return privateText.test(text.replace(transportRefs, " ").replace(plainUuid, " "));
+}
 export const stop =
   /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b/i;
 const decision =
@@ -234,9 +246,54 @@ export function turnContext(
     if (!parent || !(parent.ordinal < origin.ordinal) || parent.delegatedTaskId) return null;
     origin = parent;
   }
-  const ask = messages.findLast(
+  let ask = messages.findLast(
     (m) => m.id === origin.userMessageId && m.threadId === run.threadId && m.role === "user",
   );
+  // A background task or delegated subagent completion wakes the parent human thread
+  // to deliver the final answer to the user's preceding request. Resolve back to that
+  // human request (without crossing a /clear freshContext boundary or scheduled jobs).
+  const isBackgroundWakeup =
+    !!ask &&
+    !run.delegatedTaskId &&
+    !origin.freshContext &&
+    !ask.scheduledTaskId &&
+    !ask.workflowScript &&
+    !ask.idleCompaction &&
+    (Boolean(ask.delegatedCompletion) ||
+      (ask.notification !== undefined &&
+        typeof ask.notification === "object" &&
+        ask.notification !== null &&
+        "source" in ask.notification &&
+        (ask.notification as { source?: { kind?: string } }).source?.kind === "background_task"));
+  if (isBackgroundWakeup && ask) {
+    const boundary = runs.findLast(
+      (item) => item.threadId === run.threadId && item.ordinal <= origin.ordinal && item.freshContext,
+    );
+    const askIndex = messages.lastIndexOf(ask);
+    const priorHuman = messages
+      .slice(0, askIndex)
+      .findLast(
+        (m) =>
+          m.threadId === run.threadId &&
+          m.role === "user" &&
+          m.createdBy === "user" &&
+          !m.notification &&
+          !m.scheduledTaskId &&
+          !m.senderThreadId &&
+          !m.linkedSender &&
+          !m.workflowScript &&
+          !m.idleCompaction &&
+          !m.delegatedCompletion &&
+          (!boundary ||
+            runs.some(
+              (r) =>
+                r.threadId === run.threadId &&
+                r.ordinal >= boundary.ordinal &&
+                r.id === m.runId,
+            )),
+      );
+    if (priorHuman) ask = priorHuman;
+  }
   const answer = messages.findLast(
     (m) => m.runId === run.id && m.threadId === run.threadId && m.role === "assistant",
   );

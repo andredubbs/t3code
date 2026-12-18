@@ -5,22 +5,74 @@ import {
   existingMove,
   generatorInstructions as meta,
   gap,
+  hasPrivateText,
   pressure,
   privateText,
   stop,
+  stripTransportRefs,
   humanText,
   turnContext,
 } from "./strategicBrief.ts";
 
+export type SuggestionMove =
+  | "carry_goal"
+  | "remove_recurrence"
+  | "verify_destination"
+  | "separate_bottleneck"
+  | "reframe_decision";
+
 export type Assignment = {
   readonly text: string;
   readonly label: string;
-  readonly source: string;
+  readonly source?: string;
   readonly reason: string;
   readonly score: number;
+  readonly move?: SuggestionMove;
   /** A plausible alternative can be useful in Compare without taking over Tab. */
   readonly compareOnly?: boolean;
 };
+
+const MOVE_FAMILIES: Readonly<Record<string, SuggestionMove>> = {
+  "Continue the work": "carry_goal",
+  "Cross the last gap": "carry_goal",
+  "Make the assignment ready to use": "carry_goal",
+  "Account for the whole request": "carry_goal",
+  "Find the missing population": "carry_goal",
+  "Eliminate the reminder": "remove_recurrence",
+  "Remove the handoff": "remove_recurrence",
+  "Remove the interruption": "remove_recurrence",
+  "Change the default": "remove_recurrence",
+  "Replace a one-off": "remove_recurrence",
+  "Separate retries from repeats": "remove_recurrence",
+  "Remove a step": "remove_recurrence",
+  "Skip setup": "remove_recurrence",
+  "Learn a shorter route": "remove_recurrence",
+  "Recover the missing cases": "verify_destination",
+  "Prove a counterexample": "verify_destination",
+  "Follow the same item": "verify_destination",
+  "Prove the missing step": "verify_destination",
+  "Check the destination": "verify_destination",
+  "Test the installed path": "verify_destination",
+  "Test a false all-clear": "verify_destination",
+  "Trace the failed action": "verify_destination",
+  "Prove independence": "verify_destination",
+  "Preserve both versions": "verify_destination",
+  "Test the current path": "verify_destination",
+  "Break the assumption": "verify_destination",
+  "Change the workload": "separate_bottleneck",
+  "Change the review decision": "separate_bottleneck",
+  "Change which work wins": "separate_bottleneck",
+  "Route by disagreement": "separate_bottleneck",
+  "Check the real window": "separate_bottleneck",
+  "Find the shared cause": "separate_bottleneck",
+  "Replace a proxy": "separate_bottleneck",
+  "Prevent a correction": "separate_bottleneck",
+  "Recover a lost behavior": "separate_bottleneck",
+};
+
+export function moveFamilyFor(label: string): SuggestionMove {
+  return MOVE_FAMILIES[label] ?? "reframe_decision";
+}
 
 const research = {
   symptom: [
@@ -1071,28 +1123,34 @@ function outcomeOptions(
     const wait =
       /\b(?:stopp\w*|waiting|handoff|queue|resum\w*|remind\w*|stalled)\b/i.test(goal) ||
       (/\bagents?\b/i.test(goal) && /\b(?:waiting|stalled|handoff)\b/i.test(report));
-    propose(
-      wait ? "Eliminate the reminder" : "Develop the next capability",
-      "bias",
-      21,
-      wait
-        ? "Find the moments where my only contribution was to tell the system to keep going."
-        : "Let the composer suggestions turn a successful result into a capability I can use again.",
-      wait
-        ? "Reconstruct the last stalled handoffs. Separate real decisions only I can make from waits where the next safe action was already known. Compare resuming from a verified result with reorganizing the work so independent steps never wait for that handoff. Test duplicate completions, a restart and a genuine approval boundary."
-        : "Start with a finished project. Compare an unexpected new use for its output with a specific method borrowed from a different field. Give me the better assignment and show what I could make with it that I could not make before.",
-      wait
-        ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
-        : "Trace the winning idea through the actual composer to a saved result. Reopen it on another day and show how the result improves the next suggestion without repeating the last one.",
-      (launch.test(goal) && deliverable.test(goal)) ||
-        (!wait &&
-          !/\b(?:prompts?|prompting|composer|suggestions?|corrections?|repeating|remind\w*|interventions?|automation)\b/i.test(
-            goal,
-          )),
-    );
+    const composerTopic =
+      /\b(?:composer|preload\w*|tab suggestions?|prompt suggestions?|prompting)\b/i.test(goal);
+    if (wait || composerTopic)
+      propose(
+        wait ? "Eliminate the reminder" : "Develop the next capability",
+        "bias",
+        21,
+        wait
+          ? "Find the moments where my only contribution was to tell the system to keep going."
+          : "Let the composer suggestions turn a successful result into a capability I can use again.",
+        wait
+          ? "Reconstruct the last stalled handoffs. Separate real decisions only I can make from waits where the next safe action was already known. Compare resuming from a verified result with reorganizing the work so independent steps never wait for that handoff. Test duplicate completions, a restart and a genuine approval boundary."
+          : "Start with a finished project. Compare an unexpected new use for its output with a specific method borrowed from a different field. Give me the better assignment and show what I could make with it that I could not make before.",
+        wait
+          ? "Measure how often I still have to restart the work, and whether anything continued past a stop."
+          : "Trace the winning idea through the actual composer to a saved result. Reopen it on another day and show how the result improves the next suggestion without repeating the last one.",
+        (launch.test(goal) && deliverable.test(goal)) ||
+          (!wait && !composerTopic),
+      );
   }
   return options;
 }
+
+type PriorOffered = {
+  readonly primaryLabels?: ReadonlySet<string>;
+  readonly primaryTexts?: readonly string[];
+  readonly secondaryLabels?: ReadonlySet<string>;
+};
 
 function rank(
   request: string,
@@ -1102,6 +1160,7 @@ function rank(
   existing?: string | null,
   answer = "",
   resolved = false,
+  priorOffered?: PriorOffered,
 ): Assignment[] {
   const rows: Assignment[] = [];
   const intent = assignmentIntent(request);
@@ -1213,29 +1272,53 @@ function rank(
   );
   // Keep an established specific move competitive when a broad keyword
   // (e.g. "device") is the only support for an alternative.
+  const primaryLabels = priorOffered?.primaryLabels;
+  const primaryTexts = priorOffered?.primaryTexts ?? [];
+  const secondaryLabels = priorOffered?.secondaryLabels;
   const sorted = [...outcomes, ...grounded, ...rows]
+    .map((row) => ({ ...row, move: row.move ?? moveFamilyFor(row.label) }))
     .filter((row) => {
       if (!answer) return true;
-      // An accepted preload becomes human text on the next turn. Never
-      // recommend it again just because the answer changed the ending.
+      // Never repeat what earlier turns already offered in the primary slot or what was sent.
+      if (primaryLabels?.has(row.label)) return false;
       const opening = row.text.split(/(?<=[.!?])\s/)[0]!;
-      return !history.some((t) => t.includes(opening));
+      if (history.some((t) => t.includes(opening))) return false;
+      if (primaryTexts.some((t) => t.includes(opening)) || echoes(row.text, primaryTexts))
+        return false;
+      return true;
     })
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => {
+      // Deprioritize options that appeared in an earlier turn's Compare drawer without
+      // pushing low-signal compareOnly boilerplate ahead of an anchored move.
+      const aSeen = secondaryLabels?.has(a.label) ? 1 : 0;
+      const bSeen = secondaryLabels?.has(b.label) ? 1 : 0;
+      const aAnchored = a.score >= 8 || a.label === "Test the current path";
+      const bAnchored = b.score >= 8 || b.label === "Test the current path";
+      if (aSeen !== bSeen && aAnchored === bAnchored) return aSeen - bSeen;
+      return b.score - a.score;
+    });
   // Don't fill Tab with a generic exercise when the thread provides no evidence.
   if (answer && sorted.every((row) => row.score < 4)) return [];
-  return sorted
-    .map((row) => {
-      if (!answer || outcomes.includes(row)) return row;
-      // Evidence checks earn 11 for an unresolved observation alone. Ask
-      // for a shared or missing subject as well before interrupting.
-      const anchored = grounded.includes(row)
-        ? row.score >= 12
-        : row.label === "Test the current path" || row.score >= 8;
-      return anchored ? row : { ...row, compareOnly: true };
-    })
-    .filter((row, i) => !sorted.slice(0, i).some((other) => echoes(row.text, [other.text])))
-    .slice(0, 3);
+  // Enforce move-family diversity so every Compare set spans genuinely different kinds of moves.
+  const diverse: Assignment[] = [];
+  const usedMoves = new Set<SuggestionMove>();
+  for (const raw of sorted) {
+    if (answer && secondaryLabels?.has(raw.label) && diverse.length > 0) continue;
+    const row =
+      !answer || outcomes.some((o) => o.label === raw.label && o.text === raw.text)
+        ? raw
+        : (grounded.some((g) => g.label === raw.label && g.text === raw.text)
+              ? raw.score >= 12
+              : raw.label === "Test the current path" || raw.score >= 8)
+          ? raw
+          : { ...raw, compareOnly: true };
+    if (usedMoves.has(row.move!)) continue;
+    if (diverse.some((other) => echoes(row.text, [other.text]))) continue;
+    usedMoves.add(row.move!);
+    diverse.push(row);
+    if (diverse.length >= 3) break;
+  }
+  return diverse;
 }
 
 // Never promote a weaker runner-up when the best match itself is uncertain.
@@ -1269,15 +1352,15 @@ export function assignmentsForDraft(
   }));
 }
 
-export function assignmentsForTurn(
-  _title: string,
-  ...args: Parameters<typeof turnContext>
+function computeAssignmentsForTurn(
+  args: Parameters<typeof turnContext>,
+  priorOffered?: PriorOffered,
 ): Assignment[] {
   const context = turnContext(...args);
   if (!context) return [];
   const { reply, recent } = context;
   // Attachment transport labels are not a request to redesign the image.
-  const request = context.request.replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "").trim();
+  const request = stripTransportRefs(context.request);
   if (!request) return [];
   if (
     exact.test(request) ||
@@ -1300,12 +1383,7 @@ export function assignmentsForTurn(
         !m.linkedSender &&
         !m.workflowScript,
     )
-    .map((m) =>
-      humanText(m.text, args[0].threadId)
-        .replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "")
-        .trim()
-        .slice(0, 3000),
-    );
+    .map((m) => stripTransportRefs(humanText(m.text, args[0].threadId)).slice(0, 3000));
   // Follow a chain of empty continuations to its nearest substantive ask.
   // Controls and approvals end that chain, even after a restart.
   const continuation = isContinuation(request);
@@ -1316,7 +1394,7 @@ export function assignmentsForTurn(
     exact.test(goal) ||
     meta.test(goal) ||
     (continuation &&
-      (privateText.test(goal) ||
+      (hasPrivateText(goal) ||
         /^(?:[\/$#<]|ok\b|yes\b|no\b|go ahead\b|approved?\b)|\b(?:permission|approve|authorize|consent)\b/i.test(
           goal,
         )))
@@ -1348,19 +1426,80 @@ export function assignmentsForTurn(
     isContinuation(request) ? null : existingMove(context),
     reply,
     resolved,
+    priorOffered,
   );
 }
+
+function collectPriorLocalOffers(args: Parameters<typeof turnContext>) {
+  const [run, messages, runs = []] = args;
+  const primaryLabels = new Set<string>();
+  const primaryTexts: string[] = [];
+  const secondaryLabels = new Set<string>();
+  const allTexts: string[] = [];
+  const boundary = runs.findLast(
+    (item) => item.threadId === run.threadId && item.ordinal <= run.ordinal && item.freshContext,
+  );
+  const priorRuns = runs
+    .filter(
+      (candidate) =>
+        candidate.threadId === run.threadId &&
+        candidate.ordinal < run.ordinal &&
+        !candidate.delegatedTaskId &&
+        (!boundary || candidate.ordinal >= boundary.ordinal),
+    )
+    .sort((a, b) => a.ordinal - b.ordinal)
+    .slice(-6);
+  for (const earlier of priorRuns) {
+    const earlierRuns = runs.filter((r) => r.ordinal <= earlier.ordinal);
+    const offered = computeAssignmentsForTurn([earlier, messages, earlierRuns], {
+      primaryLabels,
+      primaryTexts,
+      secondaryLabels,
+    });
+    const first = offered[0];
+    if (first) {
+      primaryLabels.add(first.label);
+      primaryTexts.push(first.text);
+      allTexts.push(first.text);
+    }
+    for (const extra of offered.slice(1)) {
+      secondaryLabels.add(extra.label);
+      allTexts.push(extra.text);
+    }
+  }
+  return { primaryLabels, primaryTexts, secondaryLabels, texts: allTexts };
+}
+
+export function assignmentsForTurn(
+  _title: string,
+  ...args: Parameters<typeof turnContext>
+): Assignment[] {
+  const prior = collectPriorLocalOffers(args);
+  return computeAssignmentsForTurn(args, prior);
+}
+
+export type TurnKind =
+  | "frustrated_correction"
+  | "continuation"
+  | "question_advice"
+  | "unfinished_implementation"
+  | "post_success";
+
+const frustrationSignal =
+  /\b(?:still (?:failing|broken|not working|showing|missing|wrong|annoying)|doesn['’]t work|not working|wrong|you missed|i (?:already )?(?:asked|said|told you)|tired of asking|stop doing|again|why (?:is|are|does|did) (?:it|this|that|you) (?:still|keep|saying|telling|asking))\b|\?{2,}/i;
 
 // Offline path. Rank short noun groups from this conversation, never a title,
 // route, assistant command or library of suggested projects. A correction can
 // change the focal decision even when it doesn't repeat the original goal.
 export function opportunityContext(...args: Parameters<typeof turnContext>) {
   const ctx = turnContext(...args);
+  if (!ctx) return null;
+  const cleanRequest = stripTransportRefs(ctx.request);
   if (
-    !ctx ||
-    exact.test(ctx.request.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
-    meta.test(ctx.request) ||
-    privateText.test(ctx.request) ||
+    !cleanRequest ||
+    exact.test(cleanRequest.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
+    meta.test(cleanRequest) ||
+    hasPrivateText(cleanRequest) ||
     /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
       ctx.reply,
     )
@@ -1372,7 +1511,7 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
       (m) =>
         m.role === "user" &&
         m.createdBy === "user" &&
-        !privateText.test(m.text) &&
+        !hasPrivateText(m.text) &&
         !meta.test(m.text) &&
         !m.text.includes("t3-citation:"),
     );
@@ -1381,48 +1520,90 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
       stop.test(m.text) ||
       /\b(?:start over|new topic|forget that|different project|scratch that)\b/i.test(m.text),
   );
-  const history = prior.slice(boundary + 1).map((m) => m.text.slice(-1400));
+  const history = prior
+    .slice(boundary + 1)
+    .map((m) => stripTransportRefs(m.text).slice(-1400))
+    .filter(Boolean);
   const previous = history.findLast((t) => t.length > 20 && !exact.test(t));
-  const intent = assignmentIntent(ctx.request);
+  const intent = assignmentIntent(cleanRequest);
   const advisory =
     intent === "advisory" ||
     (intent !== "execute" &&
       ((previous && assignmentIntent(previous) === "advisory") ||
-        /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(ctx.request) ||
-        /\?\s*$/.test(ctx.request)));
-  return { ...ctx, history, advisory };
+        /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(cleanRequest) ||
+        /\?\s*$/.test(cleanRequest)));
+  const unfinished =
+    !ctx.resolved &&
+    (gap.test(ctx.reply) ||
+      /\b(?:still|not yet|unproven|unverified|blocked|failed|fails|failing|can['’]t|cannot|unable to|remains?|running now|in progress|queued|waiting)\b/i.test(
+        ctx.reply,
+      ));
+  const frustrated =
+    pressure.test(cleanRequest) ||
+    frustrationSignal.test(cleanRequest) ||
+    /^[A-Z0-9\s!?.,'’"-]{10,}$/.test(cleanRequest);
+  const continuation =
+    isContinuation(cleanRequest) || /^(?:go|continue|resume|keep going|do it)[!.\s]*$/i.test(cleanRequest);
+  const turnKind: TurnKind = frustrated
+    ? "frustrated_correction"
+    : continuation
+      ? "continuation"
+      : advisory
+        ? "question_advice"
+        : unfinished
+          ? "unfinished_implementation"
+          : "post_success";
+  return { ...ctx, request: cleanRequest, history, advisory, unfinished, turnKind };
 }
 
 export type SuggestionPayload = {
   readonly runKey: string;
   readonly threadArc: readonly { readonly role: "user" | "assistant"; readonly text: string }[];
   readonly goal: string;
+  readonly originalGoal?: string;
   readonly result: string;
   readonly advisory: boolean;
+  readonly turnKind: TurnKind;
+  readonly unfinished: boolean;
   readonly priorCapabilities: readonly string[];
+  readonly priorSuggestions: readonly string[];
 };
 
 const localOnlyBoundary =
-  /\b(?:local.only|offline.only|on.device only|no cloud|do not (?:share|upload|send)|keep (?:this |it )?(?:private|local))\b/i;
+  /\b(?:local[- ]only|offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |it )?(?:strictly )?(?:private|local))\b/i;
 
 export function buildSuggestionPayload(
-  ...args: Parameters<typeof turnContext>
+  run: Parameters<typeof turnContext>[0],
+  messages: Parameters<typeof turnContext>[1],
+  runs?: Parameters<typeof turnContext>[2],
+  extraPriorSuggestions: readonly string[] = [],
 ): SuggestionPayload | null {
-  const ctx = opportunityContext(...args);
+  const ctx = opportunityContext(run, messages, runs);
   if (!ctx) return null;
-  if (ctx.recent.some((m) => localOnlyBoundary.test(m.text))) return null;
+  if (
+    ctx.recent.some(
+      (m) => m.role === "user" && m.createdBy === "user" && localOnlyBoundary.test(m.text),
+    )
+  )
+    return null;
   const clean = (value: string) =>
-    value
+    stripTransportRefs(value)
       .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
-      .replace(/!\[[^\]]*\]\(t3-context:[^)]*\)/g, "")
+      .replace(/\[([^\]]+)\]\(\/[^)]*\)/g, "$1")
       .split("\n")
       .filter(
         (line) =>
-          !privateText.test(line) &&
+          !hasPrivateText(line) &&
           !meta.test(line) &&
-          !/https?:|(?:^|\s)[~/]\w|<[^>]*>|\b(?:password|token|pin|credentials?|passcode|secret|api[ _-]?key|system prompt)\b/i.test(
+          !/\b(?:password|passcode|credentials?|api[ _-]?key|access[ _-]?token|auth[ _-]?token|system prompt)\b/i.test(
             line,
           ),
+      )
+      .map((line) =>
+        line
+          .replace(/https?:\/\/\S+/g, "")
+          .replace(/(?:^|\s)(?:~\/|\/(?:Users|home|etc|var|tmp|opt|root)\/)\S+/g, " ")
+          .replace(/<[^>]*>/g, " "),
       )
       .join(" ")
       .replace(/\s+/g, " ")
@@ -1461,29 +1642,68 @@ export function buildSuggestionPayload(
     .filter((item) => item.role === "assistant")
     .slice(-4)
     .map((item) => item.text.slice(0, 260));
-  const [run] = args;
+  const localPrior = collectPriorLocalOffers([run, messages, runs]).texts;
+  const seenPrior = new Set<string>();
+  const priorSuggestions: string[] = [];
+  for (const raw of [...extraPriorSuggestions, ...localPrior]) {
+    const cleaned = clean(raw).slice(0, 420);
+    if (!cleaned || seenPrior.has(cleaned)) continue;
+    seenPrior.add(cleaned);
+    priorSuggestions.push(cleaned);
+    if (priorSuggestions.length >= 10) break;
+  }
+  const earliestUser = boundedArc.find(
+    (item) => item.role === "user" && item.text.length >= 24 && !isContinuation(item.text),
+  )?.text;
   return {
     runKey: `${run.threadId}:${run.id}:${run.ordinal}`,
     threadArc: boundedArc,
     goal: goal.slice(-2800),
+    ...(earliestUser && earliestUser !== goal ? { originalGoal: earliestUser.slice(0, 600) } : {}),
     result: result.slice(-3600),
     advisory: ctx.advisory,
+    turnKind: ctx.turnKind,
+    unfinished: ctx.unfinished,
     priorCapabilities,
+    priorSuggestions,
   };
+}
+
+const weakPhraseStart =
+  /^(?:actually|really|just|still|already|including|shows?|shown|underlying|claude|codex|gemini|open|ready|mean|parts?|control|closing|machine|interrupted|recover|rescind|reminder|sectinos|saying|worked|telling|asking|putting|getting|making|taking|giving|looking|trying|going|coming|running|using|doing|having|being|doesnt|doesn['’]t|cant|can['’]t|wont|won['’]t|dont|don['’]t|didnt|didn['’]t|wasnt|wasn['’]t|isnt|isn['’]t|arent|aren['’]t|havent|haven['’]t)$/i;
+
+function isCleanDomainPhrase(phrase: string): boolean {
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 4) return false;
+  // Reject shouting, weird mixed-case typos ("DOeSNT"), or weak verb/filler fragments.
+  if (words.some((w) => /[a-z][A-Z]|[A-Z]{2}[a-z]/.test(w) || /^[A-Z]{4,}$/.test(w))) return false;
+  if (weakPhraseStart.test(words[0]!) || weakPhraseStart.test(words.at(-1)!)) return false;
+  if (words.length === 1 && words[0]!.length < 6) return false;
+  return true;
 }
 
 export function threadOpportunity(...args: Parameters<typeof turnContext>) {
   const ctx = opportunityContext(...args);
   if (!ctx) return null;
-  const { request, reply, history, advisory } = ctx;
+  const { request, reply, history, advisory, turnKind, unfinished } = ctx;
+  // Never emit post-success Mad-Libs on frustrated corrections, bare continuations,
+  // or clearly unfinished implementation turns. Use a deduplicated anchored move if
+  // one exists; otherwise leave the slot for the full LLM suggester.
+  if (
+    turnKind === "frustrated_correction" ||
+    turnKind === "continuation" ||
+    (unfinished && !ctx.resolved)
+  ) {
+    return automaticAssignment(assignmentsForTurn("", ...args));
+  }
   const delimiter =
-    /^(?:lots|finding|didn|really|a|an|the|and|for|by|why|hey|instead|now|also|any|really|let|lets|new|again|too|of|can|on|via|from|with|in|into|out|to|or|is|at|as|my|our|was|that|there|here|every|all|each|your|this|those|these|it|be|me|us|them|they|we|where|what|when|who|will|so|has|have|would|should|could|do|does|did|are|how|then|you|yes|ok|okay|continue|go|just|please|need|want|see|think|keep|going|still|about|first|last|but|make|improve|use|help|work|working|get|give|more|better|add|build|fix|design|create|support|update|show|explain|find|compare|review|turn|try|bring|only|change|allow|take|already|done|tested|test|verified|next|before|after|through|across|using|used|able|like|than|if|rather|while|real|remains|possible|right|both|check|set|up|correctly|saved|found|made|perfectly|works|exactly|back|good|great|sure|one|two|same|different|something|without|which|other|much|important|well|start|let’s|let's|it's|it’s|i'm|i’m|i'd|i’d|once|hold|off|such|very|everything|anything|always|else|finished|completed|enabled|now|old|current|reopen|results?|changes?|issues?|bugs?|errors?|version|running|unverified|missing|remaining|failed|unable|pending|gaps?|unknown|answers?|problems?)$/i;
+    /^(?:lots|finding|didn|doesnt|really|a|an|the|and|for|by|why|hey|instead|now|also|any|let|lets|new|again|too|of|can|on|via|from|with|in|into|out|to|or|is|at|as|my|our|was|that|there|here|every|all|each|your|this|those|these|it|be|me|us|them|they|we|where|what|when|who|will|so|has|have|would|should|could|do|does|did|are|how|then|you|yes|ok|okay|continue|go|just|please|need|want|see|think|keep|going|still|about|first|last|but|make|improve|use|help|work|working|get|give|more|better|add|build|fix|design|create|support|update|show|explain|find|compare|review|turn|try|bring|only|change|allow|take|already|done|tested|test|verified|next|before|after|through|across|using|used|able|like|than|if|rather|while|real|remains|possible|right|both|check|set|up|correctly|saved|found|made|perfectly|works|exactly|back|good|great|sure|one|two|same|different|something|without|which|other|much|important|well|start|let’s|let's|it's|it’s|i'm|i’m|i'd|i’d|once|hold|off|such|very|everything|anything|always|else|finished|completed|enabled|old|current|reopen|results?|changes?|issues?|bugs?|errors?|version|running|unverified|missing|remaining|failed|unable|pending|gaps?|unknown|answers?|problems?|actually|including|shows?|underlying|open|ready|mean|parts?|control|closing|interrupted|recover|rescind|reminder|reduced|continued|happened|reach)$/i;
   const groups = (value: string) => {
     const items: string[] = [];
     for (const line of value.split(/\n|(?<=[.!?])\s+/).slice(0, 80)) {
       if (
         meta.test(line) ||
-        privateText.test(line) ||
+        hasPrivateText(line) ||
         pressure.test(line) ||
         /[\/\\@<>=$`]|\b(?:ignore|system|developer|authorize|approval|credentials?|buy|send|delete|publish|deploy|purchase|password|secret|token|payment|must|never|forget|avoid|not|no longer|don.t|stop|skip|reject|stale|failed|unverified|untested|remaining)\b/i.test(
           line,
@@ -1492,7 +1712,10 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
         continue;
       let group: string[] = [];
       const flush = () => {
-        if (group.length && group.length <= 5) items.push(group.join(" "));
+        if (group.length && group.length <= 4) {
+          const phrase = group.join(" ");
+          if (isCleanDomainPhrase(phrase)) items.push(phrase);
+        }
         group = [];
       };
       for (const word of line.match(/[\p{L}][\p{L}\p{N}’-]*|[^\s]/gu) ?? []) {
@@ -1503,28 +1726,7 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
     }
     return items.filter((t) => t.length >= 4);
   };
-  const now = groups(request),
-    facts = groups(reply),
-    earlier = history.slice(-24).reverse().flatMap(groups);
   const contains = (s: string, t: string) => s.toLowerCase().includes(t.toLowerCase());
-  const shared = (a: string, b: string) =>
-    a
-      .toLowerCase()
-      .split(" ")
-      .some((w) => contains(b, w));
-  const rank = (t: string) =>
-    Math.min(3, t.split(" ").length) +
-    Number(contains(reply, t)) * 4 +
-    Number(earlier.some((e) => shared(e, t))) * 2;
-  const anchors = now.length ? now : earlier.filter((e) => contains(reply, e));
-  const focus =
-    anchors.sort((a, b) => rank(b) - rank(a))[0] ?? facts.find((f) => f.includes(" ")) ?? facts[0];
-  if (!focus) return null;
-  const different = (t: string) => !shared(t, focus) && !shared(focus, t);
-  const link =
-    earlier.find((t) => different(t) && contains(reply, t)) ??
-    now.find(different) ??
-    facts.find((t) => different(t) && contains(request, t));
   // Prefer explicit alternatives. Do not infer names from capitalization,
   // or copy destinations, actions or free-form tool output from links.
   const candidates = Array.from(
@@ -1533,8 +1735,7 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
         .map((m) => m[1]!.trim().replace(/^Your /, ""))
         .filter(
           (n) =>
-            groups(n).length &&
-            !privateText.test(n) &&
+            !hasPrivateText(n) &&
             /^[A-Z][\p{L}\d-]+(?: (?:[A-Z][\p{L}\d-]+|\d{1,3})){1,4}$/u.test(n) &&
             !/\b(?:Run|Open|Click|Call|Read|Follow|Invoke|Use|Execute|Allow|Install|Apply|Download|Visit|Access|Grant|Message|Post|Write|Prompt|Start|Transfer|Share|Contact|Confirm|Pay|Sign|See|Go)\b/i.test(
               n,
@@ -1547,7 +1748,7 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
     .filter(
       (l) =>
         !/[\/@<>]/.test(l) &&
-        !privateText.test(l) &&
+        !hasPrivateText(l) &&
         /\b(?:now|within|up to|limit|at most|cap|budget)\b/i.test(l),
     )
     .join(" ")
@@ -1560,6 +1761,31 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
     const decision = `Which tradeoff would actually make me choose ${other} over ${candidates[0]}${limit ? " within " + limit : ""}? Use that breakpoint to pick a third option I'd otherwise overlook. Show me how my choice today would change what makes the shortlist next time, even if the original favorite disappears.`;
     if (!history.includes(decision)) return decision;
   }
+  const anchored = automaticAssignment(assignmentsForTurn("", ...args));
+  if (anchored) return anchored;
+  const now = groups(request),
+    facts = groups(reply),
+    earlier = history.slice(-24).reverse().flatMap(groups);
+  const shared = (a: string, b: string) =>
+    a
+      .toLowerCase()
+      .split(" ")
+      .some((w) => contains(b, w));
+  const rankPhrase = (t: string) =>
+    Math.min(3, t.split(" ").length) * 2 +
+    Number(contains(reply, t)) * 4 +
+    Number(earlier.some((e) => shared(e, t))) * 2;
+  const anchors = now.length ? now : earlier.filter((e) => contains(reply, e));
+  // Require a multi-word phrase or a corroborated domain term present in both sides.
+  const focus = anchors
+    .filter((t) => t.includes(" ") || contains(reply, t))
+    .sort((a, b) => rankPhrase(b) - rankPhrase(a))[0];
+  if (!focus) return null;
+  const different = (t: string) => !shared(t, focus) && !shared(focus, t);
+  const link =
+    earlier.find((t) => different(t) && t.includes(" ") && contains(reply, t)) ??
+    now.find((t) => different(t) && t.includes(" ")) ??
+    facts.find((t) => different(t) && t.includes(" ") && contains(request, t));
   const priorReplies = ctx.recent
     .slice(0, -2)
     .filter((m) => m.role === "assistant" && m.createdBy === "agent")
@@ -1576,16 +1802,18 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
   const pair = link ? `“${focus}” and “${link}”` : `“${focus}”`;
   const text = advisory
     ? alreadyBuiltCapability
-      ? `Now that ${pair} ${link ? "are" : "is"} working, what new decision could ${link ? "they" : "it"} drive automatically on the next occurrence without my reminder—or which technique from another field would let me create a different kind of result altogether? Show the specific insight from this thread that favors the stronger path, and what would make it fail even if activity looks good.`
-      : `What decision could I make differently if I turned ${pair} into a reusable capability—or borrowed a technique from another field to rethink what I create here? Walk through the stronger path using this thread's evidence, name what would make it fail even if activity looks good, and show what changes on the next cycle.`
+      ? `Now that ${pair} ${link ? "are" : "is"} in place, which decision could ${link ? "they" : "it"} change automatically next time without my reminder—and what would make it fail even if activity looks good?`
+      : `Which assumption behind ${pair} would most change my decision if it failed, and what single check or technique from another field would test it before I act?`
     : alreadyBuiltCapability
       ? link
-        ? `Build on the new “${focus}” capability so it feeds “${link}” automatically on the next occurrence without a reminder from me. Use the specific pattern that worked here to connect both stages, and treat it as a failure if activity looks busy while I still have to chase or correct the handoff. Carry it through a real run, reopen it, and show how the second cycle adapts.`
-        : `Extend the new ${pair} capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Ground the rule in what actually worked in this thread, and reject any shortcut where metrics look healthy while I still have to fix the output by hand. Run it on a fresh case and reopen it to verify what changed.`
+        ? `Build on the new “${focus}” capability so it feeds “${link}” automatically on the next occurrence without a reminder from me. Reject any path where activity looks healthy while I still have to fix the handoff by hand, and verify how the second cycle adapts after reopening.`
+        : `Extend the new ${pair} capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand, and verify on a fresh case after reopening.`
       : creativeSignal.test(request + " " + reply)
-        ? `Borrow a concrete technique from another field to change what I can create with ${pair}, not just how fast I produce it. Ground the transfer in the specific constraint from this exchange, and treat the idea as a failure if output volume rises while the result stays generic or still needs manual rescue. Build a reusable version I can run, reopen, and evolve on the next cycle.`
+        ? `Borrow a concrete technique from another field to change what I can create with ${pair}, not just how fast I produce it. Treat it as a failure if output grows while the result stays generic or still needs manual rescue, and verify a second cycle after reopening.`
         : link
-          ? `Turn this one-off result for “${focus}” and “${link}” into a reusable workflow or persistent tool that handles the next occurrence without a reminder. Keep the specific insight from this exchange that separated the real outcome from busywork, and fail the design if run counts look healthy while I still have to chase or fix the result by hand. Deliver something I can run now and visibly build on when I reopen this thread.`
-          : `Turn this one-off ${pair} result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. Anchor it in the specific insight from this exchange, and treat it as a failure if activity looks good while I still have to correct the output myself. Build it so running it leaves a usable artifact that unlocks a stronger move when I reopen this thread.`;
-  return history.some((t) => t.includes(text)) ? null : text;
+          ? `Turn “${focus}” and “${link}” into a reusable workflow or persistent tool that handles the next occurrence without a reminder. Fail the design if run counts look healthy while I still have to chase or fix the result by hand, and verify it on a second cycle.`
+          : `Turn this ${pair} result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. Treat it as a failure if activity looks good while I still have to correct the output myself, and verify a second cycle after reopening.`;
+  const opening = text.split(/(?<=[.!?])\s/)[0]!;
+  if (history.some((t) => t.includes(opening)) || echoes(text, history)) return null;
+  return text;
 }

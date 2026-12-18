@@ -45,7 +45,7 @@ export function canSuggestPrompt(turn: {
 
 /** Instruction for providers that predict the next prompt by sampling a throwaway turn. */
 export const PROMPT_SUGGESTION_INSTRUCTION =
-  "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools.";
+  "Write one ready-to-send next prompt in the user's voice grounded in the thread's unfinished outcome—not a narrow test, not a repeat of earlier turns, and never mimicking automatic notifications. Carry the goal past the next step, remove a recurring manual step, or verify at the real destination. If no strong move exists, reply with nothing. Output only the message. Do not use tools.";
 
 const ATTACHMENT_PLACEHOLDER_OPENING = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.slice(
   0,

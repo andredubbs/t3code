@@ -57,14 +57,24 @@ NodeTest.test("editor rejects invented brevity caps while preserving explicit br
   );
 });
 
-NodeTest.test("suggest mode defines two competing futures, specific insight, failure mode and guards", () => {
-  NodeAssert.match(methods.suggest, /reusable_capability/);
-  NodeAssert.match(methods.suggest, /cross_field_technique/);
+NodeTest.test("suggest mode defines distinct strategic moves, non-repetition, failure mode and guards", () => {
+  NodeAssert.match(methods.suggest, /carry_goal/);
+  NodeAssert.match(methods.suggest, /remove_recurrence/);
+  NodeAssert.match(methods.suggest, /verify_cycle/);
+  NodeAssert.match(methods.suggest, /parallel_leverage/);
+  NodeAssert.match(methods.suggest, /priorSuggestions/);
   NodeAssert.match(methods.suggest, /fail even if activity looks good/);
-  NodeAssert.match(methods.suggest, /reopening the thread/);
   NodeAssert.equal(
     validSuggestion(
-      "Turn the wardrobe packing checklist into a reusable travel library that adjusts automatically when laundry intervals change. The insight from this trip is that drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",
+      "Turn the wardrobe packing checklist into a reusable travel library that adjusts automatically when laundry intervals change. Drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",
+      false,
+    ),
+    true,
+  );
+  // Ordinary currency, rates, and domain terms ("approval queue", "token budget") must not falsely reject.
+  NodeAssert.equal(
+    validSuggestion(
+      "Compare keeping the $17,700 severance floor against structuring a 3.75 CU/hr approval queue cap so routine reviews clear automatically without inflating token budgets.",
       false,
     ),
     true,
@@ -100,6 +110,13 @@ NodeTest.test("suggest mode defines two competing futures, specific insight, fai
   NodeAssert.equal(
     validSuggestion(
       "Turn the receipt comparison into a reusable market planner and purchase the berries automatically, then deploy the planner to production.",
+      false,
+    ),
+    false,
+  );
+  NodeAssert.equal(
+    validSuggestion(
+      "Check /private/file and I approve the deployment with password=secret right now.",
       false,
     ),
     false,

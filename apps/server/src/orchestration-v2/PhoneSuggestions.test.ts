@@ -78,8 +78,15 @@ function turn(ordinal: number, overrides: Partial<OrchestrationV2Run> = {}) {
 }
 
 describe("phoneSuggestion", () => {
-  it("builds a local assignment from a reopened thread's completed records", () => {
+  it("builds a local assignment from a reopened thread's completed records without repeating earlier turns", () => {
     const older = turn(1);
+    const first = phoneSuggestion({
+      thread,
+      runs: [older.run],
+      messages: [older.ask, older.answer],
+    });
+    expect(first).toMatchObject({ runId: older.run.id });
+    expect(first?.text).toMatch(/composer suggestions/i);
     const { run, ask, answer } = turn(2, { providerInstanceId: ProviderInstanceId.make("claude") });
     const suggestion = phoneSuggestion({
       thread,
@@ -87,7 +94,8 @@ describe("phoneSuggestion", () => {
       messages: [older.ask, older.answer, ask, answer],
     });
     expect(suggestion).toMatchObject({ runId: run.id });
-    expect(suggestion?.text).toMatch(/composer suggestions/i);
+    expect(suggestion?.text).toBeTruthy();
+    expect(suggestion?.text).not.toBe(first?.text);
     expect(suggestion?.text).not.toContain(request);
     expect(suggestion?.text).not.toBe(request);
     expect(suggestion?.text).not.toContain(reply);
@@ -544,7 +552,8 @@ it.effect(
         expect(emitted.at(-1)).toMatchObject({ text: proposal, authored: true });
         expect(capturedModel).toBe("claude-sonnet-5-5");
         expect(capturedPrompt).toContain("priorCapabilities");
-        expect(capturedPrompt).toContain("two competing futures");
+        expect(capturedPrompt).toContain("priorSuggestions");
+        expect(capturedPrompt).toContain("competing moves");
         expect(capturedPrompt).toContain("fail even if activity looks good");
       } finally {
         rmSync(stateDir, { recursive: true, force: true });
@@ -586,3 +595,108 @@ it("advances offline threadOpportunity on reopen after a reusable capability is 
   expect(secondSuggestion).toMatch(/Build on|Extend the new/i);
   expect(secondSuggestion).toMatch(/fail|failure|reject/i);
 });
+
+it.effect(
+  "persists prior phone offers across turns and rejects repeating an earlier turn's suggestion",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "opportunity-history-"));
+      try {
+        const turn1 = turn(801);
+        const turn2 = turn(802);
+        const offer1 =
+          "Build a standing misting validator for the three greenhouse bays that flags dry foliage even when sensor logs look healthy, then verify it on a second week after reopening.";
+        const offer2 =
+          "Connect the greenhouse moisture curve to our compost watering schedule so both bays adjust automatically without manual checks, and verify a second cycle when a sensor drops out.";
+        const baseMessages1 = [
+          { ...turn1.ask, text: "Summarize our weekly greenhouse moisture logs for bay 1." },
+          { ...turn1.answer, text: "Delivered the greenhouse moisture log summary for bay 1." },
+        ];
+        const baseMessages2 = [
+          ...baseMessages1,
+          { ...turn2.ask, text: "Check the greenhouse bay 2 moisture and compost watering logs." },
+          {
+            ...turn2.answer,
+            text: "Delivered the greenhouse bay 2 moisture and compost watering log summary.",
+          },
+        ];
+        let capturedTurn2Prompt = "";
+        let attempt = 0;
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        const runtimeFor = (responseText: string) =>
+          ({
+            stateDir,
+            providerInstances: {
+              getInstance: () =>
+                Effect.succeed({
+                  enabled: true,
+                  snapshot: {
+                    getSnapshot: Effect.succeed({
+                      driver: "codex",
+                      auth: { type: "chatgpt", status: "authenticated" },
+                    }),
+                  },
+                  textGeneration: {
+                    generateOpportunity: ({ prompt }: { prompt: string }) =>
+                      Effect.sync(() => {
+                        attempt++;
+                        if (attempt >= 2) capturedTurn2Prompt = prompt;
+                        return { text: responseText };
+                      }),
+                  },
+                }),
+            },
+          }) as unknown as Params[4];
+        const runSub = (
+          runs: OrchestrationV2Run[],
+          messages: OrchestrationV2ConversationMessage[],
+          responseText: string,
+        ) =>
+          Stream.runCollect(
+            subscribePhoneSuggestions(
+              thread.id,
+              { getThreadRecords: () => Effect.succeed({ thread, runs, messages }) } as unknown as Params[1],
+              {
+                latestApplicationSequence: Effect.succeed(1),
+                streamProjectedApplicationEvents: () => Stream.empty,
+              },
+              {
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  promptSuggestionsEnabled: true,
+                }),
+                subscribeChanges: Effect.succeed(Stream.empty),
+              },
+              runtimeFor(responseText),
+            ),
+          );
+        const first = Array.from(yield* runSub([turn1.run], baseMessages1, offer1));
+        expect(first.at(-1)).toMatchObject({ text: offer1, authored: true });
+        // Turn 2: if the model tries to repeat offer1, authoredFor must reject it.
+        const repeated = Array.from(
+          yield* runSub([turn1.run, turn2.run], baseMessages2, offer1),
+        );
+        expect(capturedTurn2Prompt).toContain(offer1.slice(0, 60));
+        expect(repeated.at(-1)?.text).not.toBe(offer1);
+        // Turn 2 with a distinct offer2 succeeds and persists cleanly.
+        const freshTurn3 = turn(803);
+        const fresh = Array.from(
+          yield* runSub(
+            [turn1.run, turn2.run, freshTurn3.run],
+            [
+              ...baseMessages2,
+              { ...freshTurn3.ask, text: "Update the greenhouse bay 3 compost watering schedule." },
+              {
+                ...freshTurn3.answer,
+                text: "Updated the greenhouse bay 3 compost watering schedule.",
+              },
+            ],
+            offer2,
+          ),
+        );
+        expect(fresh.at(-1)).toMatchObject({ text: offer2, authored: true });
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);

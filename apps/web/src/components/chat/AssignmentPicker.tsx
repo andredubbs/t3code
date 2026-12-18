@@ -159,15 +159,21 @@ export function AssignmentPicker({
               >
                 {row.text}
               </p>
-              <a
-                className="mt-3 flex gap-2 border-t pt-2 text-muted-foreground text-xs leading-relaxed hover:underline"
-                href={row.source}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <ExternalLinkIcon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
-                {row.reason}
-              </a>
+              {row.source ? (
+                <a
+                  className="mt-3 flex gap-2 border-t pt-2 text-muted-foreground text-xs leading-relaxed hover:underline"
+                  href={row.source}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalLinkIcon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+                  {row.reason}
+                </a>
+              ) : (
+                <p className="mt-3 border-t pt-2 text-muted-foreground text-xs leading-relaxed">
+                  {row.reason}
+                </p>
+              )}
             </div>
             <div className="mt-3 flex items-center justify-between gap-3">
               <span className="text-muted-foreground text-xs">

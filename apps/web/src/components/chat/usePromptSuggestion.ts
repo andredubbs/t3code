@@ -5,14 +5,16 @@ import {
   assignmentsForTurn,
   buildSuggestionPayload,
   threadOpportunity,
+  type Assignment,
+  type SuggestionMove,
 } from "./assignmentSelection";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
-import { generatorInstructions, pressure, privateText } from "./strategicBrief";
+import { echoes, generatorInstructions, hasPrivateText, pressure } from "./strategicBrief";
 import { desktopEditor, requestSuggestion } from "./upgradeClient";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
@@ -26,18 +28,62 @@ const subscribeDismissed = (listener: () => void) => {
 };
 const readDismissed = () => dismissedKeys;
 const dismissKey = (environmentId: EnvironmentId, runId: RunId) => `${environmentId}\u0000${runId}`;
+const threadCacheKey = (environmentId: EnvironmentId, threadId: string) =>
+  `${environmentId}\u0000${threadId}`;
 
-// Desktop-generated two-futures suggestions keyed by environment and run.
+type DesktopSuggestionEntry = {
+  readonly text: string | null;
+  readonly options: readonly Assignment[];
+};
+
+// Desktop-generated multi-move suggestions keyed by environment and run.
 // Kept in memory across thread switches and backed by the editor's disk cache on reopen.
-let desktopSuggestions: ReadonlyMap<string, string | null> = new Map();
+let desktopSuggestions: ReadonlyMap<string, DesktopSuggestionEntry> = new Map();
 const desktopInFlight = new Set<string>();
+// Track what earlier runs offered per thread so later turns never repeat an earlier offer.
+const offeredByThread = new Map<string, Map<string, readonly string[]>>();
 const suggestionListeners = new Set<() => void>();
 const subscribeDesktopSuggestions = (listener: () => void) => {
   suggestionListeners.add(listener);
   return () => suggestionListeners.delete(listener);
 };
 const readDesktopSuggestions = () => desktopSuggestions;
-function recordDesktopSuggestion(cacheKey: string, value: string | null) {
+
+function recordOfferedForRun(
+  tKey: string,
+  runId: string,
+  texts: readonly string[],
+) {
+  const clean = texts.map((t) => t.trim()).filter(Boolean);
+  if (!clean.length) return;
+  let byRun = offeredByThread.get(tKey);
+  if (!byRun) {
+    if (offeredByThread.size >= 128) {
+      const oldest = offeredByThread.keys().next().value;
+      if (oldest !== undefined) offeredByThread.delete(oldest);
+    }
+    byRun = new Map();
+    offeredByThread.set(tKey, byRun);
+  }
+  byRun.set(runId, clean);
+  if (byRun.size > 12) {
+    const oldestRun = byRun.keys().next().value;
+    if (oldestRun !== undefined) byRun.delete(oldestRun);
+  }
+}
+
+function priorOfferedForThread(tKey: string, currentRunId: string): string[] {
+  const byRun = offeredByThread.get(tKey);
+  if (!byRun) return [];
+  const prior: string[] = [];
+  for (const [rId, texts] of byRun) {
+    if (rId === currentRunId) continue;
+    for (const text of texts) prior.push(text);
+  }
+  return prior.slice(-10);
+}
+
+function recordDesktopSuggestion(cacheKey: string, value: DesktopSuggestionEntry) {
   const next = new Map(desktopSuggestions);
   if (next.size >= 128 && !next.has(cacheKey)) {
     const oldest = next.keys().next().value;
@@ -55,8 +101,75 @@ function validProposal(text: string | null | undefined, minLength = 1) {
     trimmed.length <= 1800 &&
     !generatorInstructions.test(trimmed) &&
     !pressure.test(trimmed) &&
-    !privateText.test(trimmed)
+    !hasPrivateText(trimmed)
   );
+}
+
+function toMove(raw: unknown): SuggestionMove {
+  switch (raw) {
+    case "carry_goal":
+    case "remove_recurrence":
+      return raw;
+    case "verify_cycle":
+    case "verify_destination":
+      return "verify_destination";
+    case "parallel_leverage":
+    case "separate_bottleneck":
+      return "separate_bottleneck";
+    default:
+      return "reframe_decision";
+  }
+}
+
+function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
+  const trimmed = raw.trim();
+  if (!trimmed) return { text: null, options: [] };
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        text?: unknown;
+        options?: readonly {
+          label?: unknown;
+          reason?: unknown;
+          text?: unknown;
+          move?: unknown;
+        }[];
+      };
+      const options: Assignment[] = [];
+      if (Array.isArray(parsed.options)) {
+        for (const [index, item] of parsed.options.entries()) {
+          if (!item || typeof item.text !== "string" || !validProposal(item.text, 70)) continue;
+          const text = item.text.trim();
+          const label =
+            typeof item.label === "string" && item.label.trim()
+              ? item.label.trim().slice(0, 60)
+              : `Option ${index + 1}`;
+          const reason =
+            typeof item.reason === "string" && item.reason.trim()
+              ? item.reason.trim().slice(0, 240)
+              : "Grounded in the current thread state.";
+          options.push({
+            label,
+            reason,
+            text,
+            move: toMove(item.move),
+            score: 100 - index,
+          });
+          if (options.length >= 3) break;
+        }
+      }
+      const primary =
+        typeof parsed.text === "string" && validProposal(parsed.text, 70)
+          ? parsed.text.trim()
+          : (options[0]?.text ?? null);
+      return { text: primary, options };
+    } catch {
+      /* Fall through to plain-text handling. */
+    }
+  }
+  return validProposal(trimmed, 70)
+    ? { text: trimmed, options: [] }
+    : { text: null, options: [] };
 }
 
 /**
@@ -105,6 +218,7 @@ export function usePromptSuggestion(
   const cachedDesktop = useSyncExternalStore(subscribeDesktopSuggestions, readDesktopSuggestions);
   const runId = thread ? completedRunId(thread.latestRun, runs) : null;
   const key = runId ? dismissKey(environmentId, runId) : null;
+  const tKey = thread ? threadCacheKey(environmentId, thread.id) : null;
   // The curated Compare list never selects the automatic hint. Provider suggestions are untrusted
   // prose and can contain the generator instructions. Never insert them verbatim.
 
@@ -114,7 +228,7 @@ export function usePromptSuggestion(
       candidate.threadId === thread?.id &&
       candidate.status === "completed",
   );
-  const options =
+  const localOptions =
     run && thread && messages ? assignmentsForTurn(thread.title, run, messages, runs) : [];
 
   const { data } = useEnvironmentQuery(
@@ -136,6 +250,7 @@ export function usePromptSuggestion(
       ? data.text.trim()
       : null;
 
+  const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
   const payload =
     enabled &&
     desktopEditor &&
@@ -145,18 +260,35 @@ export function usePromptSuggestion(
     !dismissed.has(key) &&
     run &&
     messages
-      ? buildSuggestionPayload(run, messages, runs)
+      ? buildSuggestionPayload(run, messages, runs, priorOffered)
       : null;
 
+  // Keep payload in a ref and key the effect on the stable runKey string so
+  // unrelated ChatComposer re-renders never abort an in-flight /suggest request.
+  const latestPayloadRef = useRef(payload);
+  latestPayloadRef.current = payload;
+  const requestKey = key && payload ? `${key}\u0000${payload.runKey}` : null;
+  const hasCached = key ? cachedDesktop.has(key) : false;
+
   useEffect(() => {
-    if (!key || !payload || cachedDesktop.has(key) || desktopInFlight.has(key)) return;
+    const activePayload = latestPayloadRef.current;
+    if (!key || !requestKey || !activePayload || hasCached || desktopInFlight.has(key)) return;
     desktopInFlight.add(key);
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(48000)]);
-    void requestSuggestion(payload, signal)
-      .then((text) => {
+    void requestSuggestion(activePayload, signal)
+      .then((raw) => {
         if (controller.signal.aborted) return;
-        recordDesktopSuggestion(key, validProposal(text, 70) ? text.trim() : null);
+        const parsed = parseDesktopResponse(raw);
+        recordDesktopSuggestion(key, parsed);
+        if (tKey && runId) {
+          const texts = parsed.options.length
+            ? parsed.options.map((o) => o.text)
+            : parsed.text
+              ? [parsed.text]
+              : [];
+          recordOfferedForRun(tKey, runId, texts);
+        }
       })
       .catch(() => {
         /* Keep the immediate local opportunity when the desktop helper is unavailable. */
@@ -167,16 +299,43 @@ export function usePromptSuggestion(
     return () => {
       controller.abort();
     };
-  }, [key, payload, cachedDesktop]);
+  }, [key, requestKey, hasCached, tKey, runId]);
 
-  const desktopIdea = key ? (cachedDesktop.get(key) ?? null) : null;
+  const desktopEntry = key ? cachedDesktop.get(key) : undefined;
+  const desktopIdea = desktopEntry?.text ?? null;
+  const desktopOptions = desktopEntry?.options ?? [];
+  const mergedOptions: Assignment[] = [...desktopOptions];
+  for (const fallback of localOptions) {
+    if (mergedOptions.length >= 3) break;
+    if (
+      mergedOptions.some(
+        (existing) =>
+          (existing.move && fallback.move && existing.move === fallback.move) ||
+          echoes(fallback.text, [existing.text]),
+      )
+    )
+      continue;
+    mergedOptions.push(fallback);
+  }
+  const fallbackSuggestion =
+    run && messages ? threadOpportunity(run, messages, runs) : null;
   const suggestion =
     enabled && key && !dismissed.has(key)
-      ? (authored ?? desktopIdea ?? (run && messages ? threadOpportunity(run, messages, runs) : null))
+      ? (authored ?? desktopIdea ?? fallbackSuggestion)
       : null;
+
+  useEffect(() => {
+    if (tKey && runId && suggestion) {
+      recordOfferedForRun(tKey, runId, [
+        suggestion,
+        ...mergedOptions.map((o) => o.text),
+      ]);
+    }
+  }, [tKey, runId, suggestion, mergedOptions.length]);
+
   return {
     suggestion,
-    options,
+    options: mergedOptions,
     dismiss: () => {
       if (!key || !suggestion) return;
       dismissedKeys = new Set(dismissedKeys).add(key);

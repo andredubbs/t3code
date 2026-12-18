@@ -7,7 +7,12 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadProjectionFixture } from "../../test-fixtures";
-import { assignmentsForTurn, automaticAssignment } from "./assignmentSelection";
+import {
+  assignmentsForTurn,
+  automaticAssignment,
+  buildSuggestionPayload,
+  threadOpportunity,
+} from "./assignmentSelection";
 
 const { thread, updatedAt } = makeThreadProjectionFixture();
 
@@ -432,4 +437,141 @@ it("recognizes a trailing slash skill invocation while preserving the actual que
     expect(automaticAssignment(options)).toContain("very next decision");
   }
   expect(automaticAssignment(preloads(turn(1, "/prompt-upgrade", answer)))).toBeNull();
+});
+
+describe("anti-repetition, grounding, and real-thread regressions", () => {
+  it("never emits Mad-Libs on frustrated negotiation questions or poisons payload on assistant 'no cloud IDs'", () => {
+    const prior = turn(
+      1,
+      "Organize the separation negotiation notes.",
+      "Copied transcript folders from this Mac (they have no cloud IDs), so I attached them directly.",
+    );
+    const frustrated = turn(
+      2,
+      "why are you saying pull salary and bonus history???",
+      "That row is there because the money math rests on two numbers we've guessed, not confirmed. Salary $106,416 is worked out backwards from $26,604. If you already know her salary and 2025 bonus %, send them to me.",
+    );
+    const allMsgs = [...prior.messages, ...frustrated.messages];
+    const allRuns = [prior.run, frustrated.run];
+    expect(threadOpportunity(frustrated.run, allMsgs, allRuns)).toBeNull();
+    const payload = buildSuggestionPayload(frustrated.run, allMsgs, allRuns);
+    expect(payload).not.toBeNull();
+    expect(payload?.turnKind).toBe("frustrated_correction");
+    expect(payload?.advisory).toBe(true);
+  });
+
+  it("enforces distinct move families within a set and never repeats earlier turns' primary offer", () => {
+    const t1 = turn(
+      1,
+      "Reconcile all 18 tasks across both desktop and phone devices.",
+      "Only a sample was checked on desktop. The remaining tasks are unverified and phone sync is still pending.",
+    );
+    const t2 = turn(
+      2,
+      "Check the remaining tasks across desktop and phone devices.",
+      "Still only a sample was checked. The remaining tasks are unverified and phone sync is pending.",
+    );
+    const set1 = preloads(t1);
+    expect(set1.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(set1.map((o) => o.move)).size).toBe(set1.length);
+    const set2 = preloads(t2, t1);
+    expect(new Set(set2.map((o) => o.move)).size).toBe(set2.length);
+    expect(set2.map((o) => o.label)).not.toContain(set1[0]?.label);
+  });
+
+  it("resolves background-task completion wakeups back to the human goal and preserves multi-line replies", () => {
+    const ask = turn(
+      1,
+      "Make our apps share one set of modules across the monorepo and verify every consumer.",
+      "Started background sweep across consumers.",
+    );
+    const wakeupRun: OrchestrationV2Run = {
+      ...ask.run,
+      id: RunId.make("preload-2"),
+      ordinal: 2,
+      userMessageId: MessageId.make("wakeup-2"),
+    };
+    const wakeupMsg: OrchestrationV2ConversationMessage = {
+      ...ask.messages[0]!,
+      id: wakeupRun.userMessageId,
+      runId: wakeupRun.id,
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Background task completed.",
+      notification: {
+        source: { kind: "background_task" },
+        outcome: "updated",
+        summary: "Background activity updated",
+      } as OrchestrationV2ConversationMessage["notification"],
+    };
+    const finalReply: OrchestrationV2ConversationMessage = {
+      ...ask.messages[1]!,
+      id: MessageId.make("answer-wakeup-2"),
+      runId: wakeupRun.id,
+      text: [
+        "All three shared packages built cleanly.",
+        "Contact owner@example.com for access to the private archive.",
+        "Remaining gap: 21 of 23 consumers are still on 1.3.0 until 1.4.0 lands.",
+      ].join("\n"),
+    };
+    const allMsgs = [...ask.messages, wakeupMsg, finalReply];
+    const allRuns = [ask.run, wakeupRun];
+    const payload = buildSuggestionPayload(wakeupRun, allMsgs, allRuns);
+    expect(payload).not.toBeNull();
+    expect(payload?.goal).toContain("share one set of modules");
+    expect(payload?.result).toContain("21 of 23 consumers");
+    expect(payload?.result).not.toContain("owner@example.com");
+  });
+
+  it("returns null rather than irrelevant Mad-Libs on a thin, low-context thread", () => {
+    const thin = turn(1, "Check port 3000.", "Port 3000 is open.");
+    expect(threadOpportunity(thin.run, thin.messages, [thin.run])).toBeNull();
+    expect(assignmentsForTurn("Port check", thin.run, thin.messages, [thin.run])).toEqual([]);
+  });
+
+  it("works identically across providers (Claude, Codex, Antigravity) including interrupted/restarted turns", () => {
+    for (const provider of ["claudeAgent", "codex-gmail", "antigravity-stunkcandy"]) {
+      const original = turn(
+        1,
+        "Verify every queued job across all three Colab accounts.",
+        "Checking accounts...",
+      );
+      const interruptedRun: OrchestrationV2Run = {
+        ...original.run,
+        providerInstanceId: provider as OrchestrationV2Run["providerInstanceId"],
+        status: "interrupted",
+      };
+      const resumedRun: OrchestrationV2Run = {
+        ...original.run,
+        id: RunId.make(`resumed-${provider}`),
+        ordinal: 2,
+        providerInstanceId: provider as OrchestrationV2Run["providerInstanceId"],
+        userMessageId: MessageId.make(`restart-notice-${provider}`),
+        restartContinuationOfRunId: interruptedRun.id,
+        status: "completed",
+      };
+      const restartNotice: OrchestrationV2ConversationMessage = {
+        ...original.messages[0]!,
+        id: resumedRun.userMessageId,
+        runId: resumedRun.id,
+        createdBy: "agent",
+        creationSource: "server",
+        text: "Continue where you left off. Your last turn was cut short.",
+      };
+      const finalAnswer: OrchestrationV2ConversationMessage = {
+        ...original.messages[1]!,
+        id: MessageId.make(`resumed-answer-${provider}`),
+        runId: resumedRun.id,
+        text: "Account 1 is active, but accounts 2 and 3 remain unverified.",
+      };
+      const payload = buildSuggestionPayload(
+        resumedRun,
+        [original.messages[0]!, original.messages[1]!, restartNotice, finalAnswer],
+        [interruptedRun, resumedRun],
+      );
+      expect(payload, provider).not.toBeNull();
+      expect(payload?.goal, provider).toContain("three Colab accounts");
+      expect(payload?.unfinished, provider).toBe(true);
+    }
+  });
 });

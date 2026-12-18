@@ -492,7 +492,9 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
-  await vi.waitFor(() => expect(editor.element().textContent).toMatch(/reopen this thread/i));
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toMatch(/composer suggestions turn a successful result/i),
+  );
   expect(editor.element().textContent).not.toContain("Resume the turn");
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
@@ -585,6 +587,7 @@ const promptSuggester = vi.hoisted(() =>
 vi.mock("./chat/upgradeClient", () => ({
   requestUpgrade: promptEditor,
   requestSuggestion: promptSuggester,
+  reportUpgradeEvent: vi.fn(),
   desktopEditor: true,
 }));
 
@@ -1364,9 +1367,9 @@ it.each([true, false, "authored"] as const)(
     const preview =
       native === "authored"
         ? "Make the search usable before the slowest index returns. …"
-        : "Turn this one-off “slow search” result into a reusable capability—a persistent tool, workflow or library item—that handles the next occurrence without a reminder. …";
+        : "Let me act on the first trustworthy match while the rest of the search is still running. …";
     const detail =
-      native === "authored" ? "how often the winner changes" : "reopen this thread";
+      native === "authored" ? "how often the winner changes" : "first trustworthy match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
@@ -1419,7 +1422,7 @@ it.each([true, false, "authored"] as const)(
     await expect
       .element(
         page.getByText(
-          native === "authored" ? /slowest index returns/ : /one-off “slow search”/,
+          native === "authored" ? /slowest index returns/ : /first trustworthy match/,
         ),
       )
       .toBeVisible();
@@ -1761,6 +1764,109 @@ it("F2 right after clicking the open thread's sidebar row still starts its renam
   );
   // The focused surface (a terminal, when one has focus) must not also receive the F2.
   expect(focusedKeys).toEqual([]);
+});
+
+it("loads a multi-move /suggest set into Tab and Compare without aborting on composer re-renders", async () => {
+  await page.viewport(1400, 900);
+  const base = threadWithHistory("multi-move-suggest", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Make our shared modules roll out cleanly across every consumer app.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("multi-move-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Two apps run 1.4.0 locally, while 21 consumers remain on 1.3.0 until the check lands.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  const deferred = Promise.withResolvers<string>();
+  let suggestSignal: AbortSignal | undefined;
+  promptSuggester.mockImplementationOnce((_payload, signal) => {
+    suggestSignal = signal;
+    return deferred.promise;
+  });
+  using _environment = installFakeEnvironment([{ ...base, messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await vi.waitFor(() => expect(suggestSignal).toBeDefined());
+  // Trigger composer re-renders while /suggest is in flight; signal must NOT abort.
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("a{Backspace}");
+  expect(suggestSignal?.aborted).toBe(false);
+
+  const move1 =
+    "Land the shared 1.4.0 source commit cleanly so all 21 remaining consumers can upgrade in waves, then verify Loupe and Candy Tunes keep their local overrides intact.";
+  const move2 =
+    "Eliminate the manual per-app consumer bump by checking every consumer against the published package manifest on each release and surfacing drift automatically.";
+  const move3 =
+    "Borrow federated evaluation from multi-tenant telemetry so non-client apps share aggregate scoring signals while keeping raw user feedback isolated per app.";
+  deferred.resolve(
+    JSON.stringify({
+      text: move1,
+      options: [
+        {
+          move: "carry_goal",
+          label: "Land shared 1.4.0",
+          reason: "21 of 23 consumers are still stuck on 1.3.0.",
+          text: move1,
+        },
+        {
+          move: "remove_recurrence",
+          label: "Automate consumer bumps",
+          reason: "Manual version bumps repeat on every package release.",
+          text: move2,
+        },
+        {
+          move: "parallel_leverage",
+          label: "Pool eval signals safely",
+          reason: "Cross-app scoring can compound without sharing raw feedback.",
+          text: move3,
+        },
+      ],
+    }),
+  );
+  await expect.element(page.getByText(/Land the shared 1\.4\.0 source commit/)).toBeVisible();
+  await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Land shared 1.4.0" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Automate consumer bumps" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Pool eval signals safely" })).toBeVisible();
+  await page.getByRole("button", { name: "Automate consumer bumps" }).click();
+  await expect.element(page.getByText(/Eliminate the manual per-app consumer bump/)).toBeVisible();
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
 });
 
 it("a confirmed sidebar rename shows the new title while the server is saving it", async () => {

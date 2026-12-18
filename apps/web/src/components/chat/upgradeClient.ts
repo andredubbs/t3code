@@ -4,9 +4,14 @@ export type SuggestInput = {
   runKey: string;
   threadArc: readonly { role: "user" | "assistant"; text: string }[];
   goal: string;
+  originalGoal?: string;
   result: string;
   advisory: boolean;
+  turnKind?: string;
+  unfinished?: boolean;
   priorCapabilities: readonly string[];
+  priorSuggestions?: readonly string[];
+  format?: "text" | "set";
 };
 
 async function callLocalEditor(
@@ -66,7 +71,7 @@ export async function requestSuggestion(
   input: SuggestInput,
   signal: AbortSignal,
 ): Promise<string> {
-  return callLocalEditor("/suggest", "suggest:", input, signal);
+  return callLocalEditor("/suggest", "suggest:", { ...input, format: input.format ?? "set" }, signal);
 }
 
 export function reportUpgradeEvent(event: {
