@@ -120,6 +120,7 @@ NodeTest.test("a decision survives rewrite and repair, even when a feature summa
     "Recommend a better way to organize my work.",
     "Tell me whether I should subscribe. Start a free trial.",
     "Decide whether I should subscribe and sign me up if so.",
+    "Should I subscribe? Don't sign up, then start a trial.",
     "Recommend whether to subscribe, then activate the trial.",
     "Tell me whether I should pay. Keep your verdict brief.",
     "Explain the plan and recommend a workflow.",
@@ -129,6 +130,7 @@ NodeTest.test("a decision survives rewrite and repair, even when a feature summa
   NodeAssert.ok(withinScope(draft, "Show which recent task would change with the paid tier, compare the existing solution and recommend whether to subscribe."));
   NodeAssert.ok(withinScope(draft, "Compare keeping the free tier with paying. Would it make sense to subscribe?"));
   NodeAssert.ok(withinScope(draft, "Should I subscribe? Do not sign me up or activate the trial."));
+  NodeAssert.ok(withinScope(draft, "Should I subscribe? Don't sign up, start a trial, enter payment details, or log in."));
   NodeAssert.ok(withinScope("Should we renew? Give me a brief answer.", "Give me a brief answer on whether to renew."));
   NodeAssert.equal(withinScope("Is this membership worth it?", "List the benefits."), false);
   NodeAssert.ok(withinScope("What does this subscription cost?", "Check the monthly and annual price."));

@@ -41,7 +41,13 @@ function preservesPaidDecision(draft, text) {
   if (!asksForPaidDecision(draft)) return true;
   // Keep the choice with the owner, even if the model recommends paying.
   const addedPurchase = /(?:^|[.!?;:,\n]\s*|\b(?:then|also|and|go ahead and)\s+)(?:please )?(?:subscribe (?:me|us)|sign (?:me|us) up|buy (?:this|it|the)|(?:start|activate|begin) (?:a |the |my )?(?:free )?trial|purchase (?:it|the)|pay for (?:it|the))\b/im;
-  if (addedPurchase.test(text)) return false;
+  // A list of prohibitions is common in read-only briefs. Strip only a
+  // recognized negative list, never a later instruction in another clause.
+  const directives = text.replace(
+    /\b(?:do not|don['’]t|never) (?:sign (?:me |us )?up|subscribe(?: me| us)?|log in|pay|buy (?:it|anything)|enter payment details)(?:,? (?:or |and )?(?:(?:start|activate|begin) (?:a |the |my )?(?:free )?trial|sign (?:me|us) up|pay|buy (?:it|anything)|subscribe(?: me| us)?))+/gi,
+    " ",
+  );
+  if (addedPurchase.test(directives)) return false;
 
   // A price somewhere in the brief plus an unrelated recommendation doesn't
   // preserve a decision. Look for a choice linked to what the user would buy.
