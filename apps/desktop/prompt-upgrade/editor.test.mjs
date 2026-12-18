@@ -31,6 +31,19 @@ test("a question cannot authorize raising a limit or stopping a live agent", () 
   assert.equal(withinScope("Show the menu", "/reset"), false);
 });
 
+test("an advisory draft can restate its own actions without being discarded", () => {
+  // Reported Dec 17: a design request said "don't change T3" and "apply it to
+  // this result". The rewrite repeated that phrase and the button did nothing.
+  const draft =
+    "Recommend a design and don't change T3. Take one technique from a different field and apply it to this result.";
+  assert.equal(withinScope(draft, `${draft} Explain where the analogy breaks.`), true);
+  assert.equal(withinScope(draft, "Apply the technique and remove the old suggestions."), false);
+  assert.equal(withinScope(draft, "Recommend it. Do not implement the change."), true);
+  const forbidden = "Why does the server restart? Don't restart the server.";
+  assert.equal(withinScope(forbidden, "Restart the server and watch the logs."), false);
+  assert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
+});
+
 import { attachEditor } from "./frontend.mjs";
 import {
   chmodSync,

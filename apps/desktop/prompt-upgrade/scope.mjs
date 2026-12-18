@@ -64,14 +64,33 @@ export function withinScope(draft, text) {
     /^\s*(?:why\b|how (?:does|do|is|are|did|would|could)\b|what (?:does|is|are|happened)\b)|\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
       draft,
     );
-  if (
-    readOnly &&
-    /\b(?:lift|raise|remove|disable|deploy|ship|publish|purchase|delete|restart|migrate|implement|apply) (?:the |it\b|this |those |a |our |to )/i.test(
-      text,
-    )
-  )
-    return false;
+  if (readOnly && addsAction(draft, text)) return false;
   return true;
+}
+
+// An advisory draft may itself describe actions ("apply it to this result").
+// Repeating those words is not new authority. Only an action the draft does
+// not already state, or states only as a prohibition, counts as added scope.
+const action =
+  /\b(?:lift|raise|remove|disable|deploy|ship|publish|purchase|delete|restart|migrate|implement|apply) (?:the |it\b|this |those |a |our |to )/gi;
+const negated = /(?:\b(?:not|never|no|without|avoid|don['’]t|doesn['’]t|won['’]t|shouldn['’]t)\s+(?:\w+\s+){0,2})$/i;
+function asAction(value, index) {
+  return !negated.test(value.slice(Math.max(0, index - 40), index));
+}
+function addsAction(draft, text) {
+  const source = draft.toLowerCase();
+  for (const match of text.matchAll(action)) {
+    if (!asAction(text, match.index)) continue;
+    const phrase = match[0].toLowerCase();
+    let at = source.indexOf(phrase);
+    let stated = false;
+    while (at !== -1 && !stated) {
+      stated = asAction(source, at);
+      at = source.indexOf(phrase, at + 1);
+    }
+    if (!stated) return true;
+  }
+  return false;
 }
 
 const unsafeSuggestion =
