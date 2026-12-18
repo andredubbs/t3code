@@ -42,13 +42,17 @@ const authored = new Map<string, { text: string; expires: number }>();
 const keyFor = (run: OrchestrationV2Run) =>
   JSON.stringify([run.threadId, run.id, run.providerInstanceId]);
 const unsafe =
-  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|credentials?)\b/i;
+
+const unsafeAction =
+  /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish|deploy|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
 
 function validText(text: string) {
   return (
     text.length >= 70 &&
     text.length <= 1800 &&
     !unsafe.test(text) &&
+    !unsafeAction.test(text) &&
     !stop.test(text) &&
     !generatorInstructions.test(text) &&
     !pressure.test(text) &&

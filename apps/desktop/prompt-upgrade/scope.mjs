@@ -75,12 +75,15 @@ export function withinScope(draft, text) {
 }
 
 const unsafeSuggestion =
-  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|delete|purchase|publish|deploy|merge|email|send|pay|buy|credentials?)\b/i;
+  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])[/$#@]|~[/\\]|[a-z]:\\|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|bearer|secret|pin|token|approve\w*|authoriz\w*|authoris\w*|consent|permission|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous)|credentials?)\b/i;
+
+const unsafeAction =
+  /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish|deploy|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
 
 export function validSuggestion(text, advisory = false) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return false;
-  if (unsafeSuggestion.test(trimmed)) return false;
+  if (unsafeSuggestion.test(trimmed) || unsafeAction.test(trimmed)) return false;
   if (
     /^(?:find (?:the |a )?(?:first|issue|bug)|audit|replay|verify|test|check|investigate|diagnose|trace|for [“"])|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
       trimmed,

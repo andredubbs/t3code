@@ -155,7 +155,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         pending = generate(payload, "suggest", undefined)
           .then(async (text) => {
             const valid = text && validSuggestion(text, advisory) ? text : "";
-            await writeSuggestCache(cacheId, valid);
+            if (valid) await writeSuggestCache(cacheId, valid);
             return valid;
           })
           .finally(() => suggestInFlight.delete(cacheId));

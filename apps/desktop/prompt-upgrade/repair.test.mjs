@@ -90,4 +90,18 @@ NodeTest.test("suggest mode defines two competing futures, specific insight, fai
     ),
     true,
   );
+  NodeAssert.equal(
+    validSuggestion(
+      "Turn the receipt comparison into a reusable market planner that flags high-spoilage stands before I buy berries again. It fails if logged receipts look busy while waste stays flat.",
+      false,
+    ),
+    true,
+  );
+  NodeAssert.equal(
+    validSuggestion(
+      "Turn the receipt comparison into a reusable market planner and purchase the berries automatically, then deploy the planner to production.",
+      false,
+    ),
+    false,
+  );
 });
