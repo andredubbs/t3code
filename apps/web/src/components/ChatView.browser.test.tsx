@@ -472,18 +472,14 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect
-    .element(page.getByText(/composer suggestions turn a successful result/))
-    .toBeVisible();
+  await expect.element(page.getByText(/good outcome for “composer suggestions”/)).toBeVisible();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
   await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
   await expect
-    .element(page.getByText(/composer suggestions turn a successful result/))
+    .element(page.getByText(/good outcome for “composer suggestions”/))
     .not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
-  await expect
-    .element(page.getByText(/composer suggestions turn a successful result/))
-    .toBeVisible();
+  await expect.element(page.getByText(/good outcome for “composer suggestions”/)).toBeVisible();
   await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
   await page.getByRole("button", { name: "Use assignment" }).click();
   const editor = page.getByTestId("composer-editor");
@@ -496,7 +492,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
   await userEvent.click(editor);
   await userEvent.keyboard("{Tab}");
-  await vi.waitFor(() => expect(editor.element().textContent).toContain("Trace the winning idea"));
+  await vi.waitFor(() => expect(editor.element().textContent).toContain("reverse that preference"));
   expect(editor.element().textContent).not.toContain("Resume the turn");
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
   await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
@@ -1185,8 +1181,9 @@ it.each([true, false, "authored"] as const)(
     const preview =
       native === "authored"
         ? "Make the search usable before the slowest index returns. …"
-        : "Let me act on the first trustworthy match while the rest of the search is still running. …";
-    const detail = native === "authored" ? "how often the winner changes" : "stale match";
+        : "Let me teach the system what a good outcome for “slow search” looks like by choosing between two real alternatives. …";
+    const detail =
+      native === "authored" ? "how often the winner changes" : "reverse that preference";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
       settings: { promptSuggestionsEnabled: true },
     });
@@ -1238,7 +1235,9 @@ it.each([true, false, "authored"] as const)(
     await page.viewport(820, 1180);
     await expect
       .element(
-        page.getByText(native === "authored" ? /slowest index returns/ : /first trustworthy match/),
+        page.getByText(
+          native === "authored" ? /slowest index returns/ : /good outcome for “slow search”/,
+        ),
       )
       .toBeVisible();
     await page.getByRole("button", { name: "Use suggested prompt" }).click();
