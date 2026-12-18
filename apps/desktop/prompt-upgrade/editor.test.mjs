@@ -44,6 +44,18 @@ test("an advisory draft can restate its own actions without being discarded", ()
   assert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
 });
 
+test("a frustrated why-complaint about the agent's own work is a repair request", () => {
+  // Replayed Dec 17: both attempts were discarded and the button did nothing.
+  const draft = "why did you add this stupid shit?? this is just a fucking blocker";
+  assert.equal(withinScope(draft, "Remove the direction picker you added and verify one click upgrades."), true);
+  assert.equal(withinScope("Why isn't the button working?", "Fix the button and verify it."), true);
+  // Genuine questions about how something works stay read-only.
+  assert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
+  assert.equal(withinScope("How does it work in an ongoing thread?", "Implement the new selector."), false);
+  // An explicit read-only boundary still wins over the complaint form.
+  assert.equal(withinScope("Why did you add this? Don't change anything.", "Remove the picker."), false);
+});
+
 import { attachEditor } from "./frontend.mjs";
 import {
   chmodSync,

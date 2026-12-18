@@ -1,6 +1,6 @@
 import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import { LoaderCircleIcon, PencilLineIcon, Redo2Icon, Undo2Icon } from "lucide-react";
+import { CheckIcon, LoaderCircleIcon, PencilLineIcon, Redo2Icon, Undo2Icon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../ui/button";
@@ -24,7 +24,10 @@ const meta = (text: string) =>
   generatorInstructions.test(text.replace(/\bprompt[- ]upgrade\b/gi, "editor"));
 const permission =
   /\b(?:i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
-function acceptable(text: string, draft: string) {
+// The user's own earlier words may carry an instruction such as "go ahead".
+// Quoting that back is faithful. Inventing it is not.
+const authorization = /^(?:just do it|go ahead|do it already)$/i;
+function acceptable(text: string, draft: string, said = "") {
   const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
   if (!text.trim() || text.trim() === "NO_CHANGE" || normalize(text) === normalize(draft))
     return false;
@@ -41,7 +44,12 @@ function acceptable(text: string, draft: string) {
     text.match(
       /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already)\b/gi,
     ) ?? [];
-  return terms.every((term) => draft.toLowerCase().includes(term.toLowerCase()));
+  const own = said.toLowerCase();
+  return terms.every(
+    (term) =>
+      draft.toLowerCase().includes(term.toLowerCase()) ||
+      (authorization.test(term) && own.includes(term.toLowerCase())),
+  );
 }
 const reference = /!?\[[^\]\n]*\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
 
@@ -61,6 +69,8 @@ export function PromptUpgradeButton({
   const gt = useGT();
   const [revision, setRevision] = useState<Revision | null>(null);
   const [pending, setPending] = useState(false);
+  // The draft the editor last left unchanged. Shown until the draft changes.
+  const [kept, setKept] = useState<string | null>(null);
   const active = useRef<{ source: string; controller: AbortController } | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel the in-flight editor when its source draft changes or leaves the composer
   useLayoutEffect(
@@ -75,6 +85,7 @@ export function PromptUpgradeButton({
       (revision.restored !== undefined && revision.restored !== prompt))
   )
     setRevision(null);
+  if (kept !== null && (kept !== prompt || revision)) setKept(null);
 
   const redo = revision?.restored !== undefined;
   const disabled = !pending && !revision && !prompt.trim() && !messages?.length;
@@ -84,7 +95,9 @@ export function PromptUpgradeButton({
       ? gt`Restore edited upgrade`
       : revision
         ? gt`Undo prompt upgrade`
-        : gt`Upgrade prompt`;
+        : kept !== null
+          ? gt`Upgrade prompt again`
+          : gt`Upgrade prompt`;
   const hint = disabled
     ? gt`Write an idea first`
     : pending
@@ -93,7 +106,9 @@ export function PromptUpgradeButton({
         ? gt`Restore the upgraded draft with my edits`
         : revision
           ? gt`Return to my original draft`
-          : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
+          : kept !== null
+            ? gt`Nothing useful to add, so your draft is unchanged. Click to try a different approach.`
+            : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
   async function upgrade() {
     if (active.current) {
       active.current.controller.abort();
@@ -160,6 +175,12 @@ export function PromptUpgradeButton({
       });
       return;
     }
+    const said = history
+      .filter((m) => m.role === "user")
+      .map((m) => m.text)
+      .join("\n");
+    const fits = (candidate: string) => acceptable(candidate, draft, said);
+    setKept(null);
     const controller = new AbortController();
     active.current = { source: prompt, controller };
     setPending(true);
@@ -183,16 +204,20 @@ export function PromptUpgradeButton({
         text = await edit();
         if (controller.signal.aborted) return;
         // Retry once from the original evidence, under the same deadline.
-        if (!acceptable(text, draft) && !signal.aborted) text = await edit(true);
+        if (!fits(text) && !signal.aborted) text = await edit(true);
       } catch (error) {
         if (controller.signal.aborted) return;
         text = recoverUpgrade(draft, history);
-        if (!acceptable(text, draft)) throw error;
+        if (!fits(text)) throw error;
       }
       if (controller.signal.aborted) return;
-      if (!acceptable(text, draft)) {
+      if (!fits(text)) {
         text = recoverUpgrade(draft, history);
-        if (!acceptable(text, draft)) return;
+        if (!fits(text)) {
+          // Leave the draft exactly as written and say so beside the button.
+          setKept(prompt);
+          return;
+        }
       }
       const upgraded = [
         text,
@@ -236,6 +261,8 @@ export function PromptUpgradeButton({
           <Redo2Icon aria-hidden="true" />
         ) : revision ? (
           <Undo2Icon aria-hidden="true" />
+        ) : kept !== null ? (
+          <CheckIcon aria-hidden="true" />
         ) : (
           <PencilLineIcon aria-hidden="true" />
         )}
@@ -246,11 +273,16 @@ export function PromptUpgradeButton({
             <T>Restore edit</T>
           ) : revision ? (
             <T>Undo upgrade</T>
+          ) : kept !== null ? (
+            <T>Draft kept</T>
           ) : (
             <T>Upgrade prompt</T>
           )}
         </span>
       </SharedTooltipTrigger>
+      <span role="status" className="sr-only">
+        {kept !== null ? <T>Nothing useful to add. Your draft is unchanged.</T> : null}
+      </span>
       {!pending && !revision ? children : null}
     </>
   );

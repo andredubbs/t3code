@@ -90,10 +90,20 @@ export function withinScope(draft, text) {
   if (delivery &&
       /(?:^|[.!?]\s+)(?:this is (?:strictly )?advisory|keep (?:it|this) advisory|(?:do not|don['’]t) (?:change anything|implement anything|make any changes)|stop after (?:the )?(?:first |a )?(?:test|pilot|plan|report))\b/im.test(text)
       && !/\b(?:advisory|stop after|don['’]t change anything|do not change anything)\b/i.test(draft)) return false;
-  const readOnly = !delivery &&
-    /^\s*(?:why\b|how (?:does|do|is|are|did|would|could)\b|what (?:does|is|are|happened)\b)|\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
+  // "Why did you add this? It's a blocker" reports a defect in the agent's own
+  // work. Treat it as a repair request, not a question that forbids action.
+  const complaint =
+    /^\s*why (?:did|do|would) you\b|^\s*why (?:does|is|are) (?:it|this|that|the \w+) (?:still|keep|not)\b|^\s*why (?:doesn['’]t|isn['’]t|won['’]t|can['’]t)\b/i.test(
       draft,
     );
+  const readOnly = !delivery &&
+    ((!complaint &&
+      /^\s*(?:why\b|how (?:does|do|is|are|did|would|could)\b|what (?:does|is|are|happened)\b)/i.test(
+        draft,
+      )) ||
+      /\b(?:review only|advice only|read[- ]only|do not (?:change|implement|execute)|don['’]t (?:change|implement|execute))\b/i.test(
+        draft,
+      ));
   if (readOnly && addsAction(draft, text)) return false;
   return true;
 }

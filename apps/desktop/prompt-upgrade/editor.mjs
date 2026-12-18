@@ -6,7 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { generate } from "./generate.mjs";
+import { generate, keepWarm, stopWarm } from "./generate.mjs";
 
 // Desktop-only. The selected local frontend and this job share a per-install
 // capability. Authenticate the helper before releasing any draft content.
@@ -202,4 +202,15 @@ const server = NodeHttp.createServer(async (req, res) => {
   }
 });
 server.requestTimeout = 10000;
-server.listen(port, host, () => followFrontend(NodeOS.homedir(), JSON.stringify({ port, key })));
+server.listen(port, host, () => {
+  followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
+  // Keep the editor's model process started ahead of the next click.
+  keepWarm();
+  setInterval(keepWarm, 60_000).unref();
+});
+for (const signal of ["SIGTERM", "SIGINT"])
+  process.on(signal, () => {
+    stopWarm();
+    process.exit(0);
+  });
+process.on("exit", stopWarm);

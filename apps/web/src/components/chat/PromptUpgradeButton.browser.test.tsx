@@ -126,12 +126,93 @@ it("keeps the draft without asking for a direction when neither edit is safe", a
   const upgrade = page.getByRole("button", { name: "Upgrade prompt", exact: true });
   await upgrade.click();
   await expect.poll(() => vi.mocked(requestUpgrade).mock.calls.length).toBe(2);
-  await expect.element(upgrade).toBeVisible();
+  // Visible, non-blocking: the button says the draft was kept and offers another try.
+  await expect.element(page.getByRole("button", { name: "Upgrade prompt again" })).toBeVisible();
+  await expect.element(page.getByText("Draft kept")).toBeVisible();
+  await expect
+    .element(page.getByRole("status"))
+    .toHaveTextContent("Nothing useful to add. Your draft is unchanged.");
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   await expect
     .element(page.getByRole("button", { name: "Clarify the outcome" }))
     .not.toBeInTheDocument();
   expect(replace).not.toHaveBeenCalled();
+});
+
+it("clears the kept notice as soon as the draft changes", async () => {
+  vi.clearAllMocks();
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce("NO_CHANGE").mockResolvedValueOnce("NO_CHANGE");
+  const button = (prompt: string) => (
+    <PromptUpgradeButton prompt={prompt} messages={undefined} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>
+  );
+  await using screen = await render(button(sortingDraft));
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByText("Draft kept")).toBeVisible();
+  await screen.rerender(button(sortingDraft + " Also by station."));
+  await expect
+    .element(page.getByRole("button", { name: "Upgrade prompt", exact: true }))
+    .toBeVisible();
+  await expect.element(page.getByText("Draft kept")).not.toBeInTheDocument();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("accepts a rewrite that quotes the user's own earlier go-ahead", async () => {
+  vi.clearAllMocks();
+  const { thread, updatedAt } = makeThreadProjectionFixture();
+  const message = (role: "user" | "assistant", text: string): OrchestrationV2ConversationMessage => ({
+    id: MessageId.make(text),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    role,
+    text,
+    attachments: [],
+    streaming: false,
+    createdBy: role === "user" ? "user" : "agent",
+    creationSource: role === "user" ? "web" : "provider",
+    createdAt: updatedAt,
+    updatedAt,
+  });
+  // Replayed Dec 17: "lets continue the work here!" failed silently because the
+  // rewrite repeated the user's own cut-off "go ahead and".
+  const messages = [
+    message("user", "Run the continuous learning experiment on both Macs."),
+    message("assistant", "It is running on both Macs with the training safeguards intact."),
+    message("user", "great, go ahead and"),
+  ];
+  const rewrite =
+    "Continue the experiment. My last message was cut off at 'go ahead and', so finish the plan you proposed.";
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce(rewrite);
+  await using _screen = await render(
+    <PromptUpgradeButton prompt="lets continue the work here!" messages={messages} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(requestUpgrade).toHaveBeenCalledTimes(1);
+  expect(replace).toHaveBeenCalledExactlyOnceWith("lets continue the work here!", rewrite);
+});
+
+it("still rejects a go-ahead the user never gave", async () => {
+  vi.clearAllMocks();
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade)
+    .mockResolvedValueOnce("Go ahead and ship the new sorter to everyone.")
+    .mockResolvedValueOnce(sortingRewrite);
+  await using _screen = await render(
+    <PromptUpgradeButton prompt={sortingDraft} messages={undefined} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(requestUpgrade).toHaveBeenCalledTimes(2);
+  expect(replace).toHaveBeenCalledExactlyOnceWith(sortingDraft, sortingRewrite);
 });
 
 it.each(["rejected", "unavailable", "echoed complaint"])(
