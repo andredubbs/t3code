@@ -113,10 +113,12 @@ const server = NodeHttp.createServer(async (req, res) => {
   };
   if (
     req.headers.host !== host + ":" + port ||
-    (req.url !== "/upgrade" && req.url !== "/suggest") ||
+    (req.url !== "/upgrade" && req.url !== "/suggest" && req.url !== "/client-event") ||
     (req.headers.origin && req.headers.origin !== "t3code://app")
-  )
+  ) {
+    recordEvent({ endpoint: String(req.url || "").slice(0, 32), method: "guard", httpStatus: 403, outcome: "http_403", rule: "hostOrOrigin", ms: 0 });
     return end(403);
+  }
   res.setHeader("Access-Control-Allow-Origin", "t3code://app");
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
@@ -129,8 +131,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     req.method !== "POST" ||
     req.headers["content-type"] !== "application/json" ||
     !(Number(req.headers["content-length"]) <= 64000)
-  )
+  ) {
+    recordEvent({ endpoint: req.url, method: "guard", httpStatus: 400, outcome: "http_400", rule: "methodOrHeaders", ms: 0 });
     return end(400);
+  }
   const controller = new AbortController();
   res.on("close", () => controller.abort());
   let owns = false;
@@ -139,16 +143,31 @@ const server = NodeHttp.createServer(async (req, res) => {
     req.setEncoding("utf8");
     for await (const part of req) {
       body += part;
-      if (body.length > 64000) return end(413);
+      if (body.length > 64000) {
+        recordEvent({ endpoint: req.url, method: "guard", httpStatus: 413, outcome: "http_413", rule: "bodyTooLarge", ms: 0 });
+        return end(413);
+      }
     }
     if (/^[0-9a-f-]{36}$/.test(body)) return end(200, mac("server:" + body));
     const proof = String(req.headers["x-t3-edit"] ?? "");
-    const prefix = req.url === "/suggest" ? "suggest:" : "draft:";
+    const prefix =
+      req.url === "/suggest" ? "suggest:" : req.url === "/client-event" ? "event:" : "draft:";
     if (
       !/^[a-f0-9]{64}$/.test(proof) ||
       !NodeCrypto.timingSafeEqual(Buffer.from(proof), Buffer.from(mac(prefix + body)))
-    )
+    ) {
+      recordEvent({ endpoint: req.url, method: "guard", httpStatus: 403, outcome: "http_403", rule: "badHmac", ms: 0 });
       return end(403);
+    }
+    if (req.url === "/client-event") {
+      const parsed = JSON.parse(body);
+      const outcome = typeof parsed.outcome === "string" && /^[a-z0-9_-]{1,40}$/.test(parsed.outcome) ? parsed.outcome : "client_unknown";
+      const rule = typeof parsed.rule === "string" && /^[a-zA-Z0-9_.:-]{1,64}$/.test(parsed.rule) ? parsed.rule : null;
+      const draftChars = Number.isSafeInteger(parsed.draftChars) ? parsed.draftChars : undefined;
+      const historyCount = Number.isSafeInteger(parsed.historyCount) ? parsed.historyCount : undefined;
+      recordEvent({ endpoint: "/client-event", method: "client", httpStatus: 204, outcome, rule, ms: 0, draftChars, historyCount });
+      return end(204);
+    }
     if (req.url === "/suggest") {
       const {
         runKey,

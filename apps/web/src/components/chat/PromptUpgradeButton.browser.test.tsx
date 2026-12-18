@@ -6,7 +6,7 @@ import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { requestUpgrade } from "./upgradeClient";
 
-vi.mock("./upgradeClient", () => ({ requestUpgrade: vi.fn() }));
+vi.mock("./upgradeClient", () => ({ requestUpgrade: vi.fn(), reportUpgradeEvent: vi.fn() }));
 
 it("undo restores the draft and another upgrade requests a fresh assignment", async () => {
   const draft = "Make field sorting faster.";
@@ -278,3 +278,59 @@ it.each(["rejected", "unavailable", "echoed complaint"])(
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   },
 );
+
+it("does not poison a thread when earlier messages say do not send an email or use --local-only", async () => {
+  vi.clearAllMocks();
+  const { thread, updatedAt } = makeThreadProjectionFixture();
+  const message = (
+    role: "user" | "assistant",
+    text: string,
+  ): OrchestrationV2ConversationMessage => ({
+    id: MessageId.make(text),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    role,
+    text,
+    attachments: [],
+    streaming: false,
+    createdBy: role === "user" ? "user" : "agent",
+    creationSource: role === "user" ? "web" : "provider",
+    createdAt: updatedAt,
+    updatedAt,
+  });
+  const messages = [
+    message("user", "Draft the negotiation email, do not send it yet, and run checks with --local-only."),
+    message("assistant", "Here is the draft email. I did not send it."),
+  ];
+  const draft = "Wait, also tighten the opening paragraph and check the severance numbers.";
+  const rewrite = "Tighten the opening paragraph of the draft email and verify the severance calculations without sending it.";
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce(rewrite);
+  await using _screen = await render(
+    <PromptUpgradeButton prompt={draft} messages={messages} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(requestUpgrade).toHaveBeenCalledTimes(1);
+  expect(replace).toHaveBeenCalledExactlyOnceWith(draft, rewrite);
+});
+
+it("still holds drafts locally when the thread bans cloud models or includes a credential", async () => {
+  vi.clearAllMocks();
+  const replace = vi.fn(() => true);
+  await using _screen = await render(
+    <PromptUpgradeButton
+      prompt={`Summarize this credential ${"password"}:example-placeholder-value`}
+      messages={undefined}
+      onReplace={replace}
+    >
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  expect(requestUpgrade).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
+});

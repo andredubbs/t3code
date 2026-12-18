@@ -10,8 +10,8 @@ export type SuggestInput = {
 };
 
 async function callLocalEditor(
-  endpoint: "/upgrade" | "/suggest",
-  proofPrefix: "draft:" | "suggest:",
+  endpoint: "/upgrade" | "/suggest" | "/client-event",
+  proofPrefix: "draft:" | "suggest:" | "event:",
   payload: Record<string, unknown>,
   signal: AbortSignal,
 ): Promise<string> {
@@ -67,4 +67,14 @@ export async function requestSuggestion(
   signal: AbortSignal,
 ): Promise<string> {
   return callLocalEditor("/suggest", "suggest:", input, signal);
+}
+
+export function reportUpgradeEvent(event: {
+  outcome: string;
+  rule?: string | null;
+  draftChars?: number;
+  historyCount?: number;
+}): void {
+  if (!desktopEditor) return;
+  void callLocalEditor("/client-event", "event:", event, AbortSignal.timeout(3000)).catch(() => {});
 }
