@@ -24,7 +24,7 @@ function releaseInstruction(value) {
 
 // Never let the editor invent a brevity cap the user did not ask for.
 function asksForBrevity(value) {
-  return /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|your (?:answer|reply|response)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)|tldr|tl;dr)\b/i.test(
+  return /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)|tldr|tl;dr)\b/i.test(
     value,
   );
 }
@@ -40,10 +40,16 @@ export function asksForPaidDecision(draft) {
 function preservesPaidDecision(draft, text) {
   if (!asksForPaidDecision(draft)) return true;
   // Keep the choice with the owner, even if the model recommends paying.
-  if (/(?:^|[.!?;:\n]\s*|\b(?:then|also|go ahead and)\s+)(?:please )?(?:subscribe me|sign (?:me|us) up|buy (?:this|it|the)|start (?:a |the |my )?(?:free )?trial|purchase (?:it|the)|pay for (?:it|the))\b/im.test(text)) return false;
-  const decision = /\b(?:recommend(?:ation|ations)?|verdict|worth|advise|should (?:I|we)|would you|whether (?:I|we|to|it)|make (?:a |the )?call|yes or no|choose between|decide (?:if|whether)|better off)\b/i.test(text);
-  const subject = /\b(?:subscrib\w*|subscription\w*|pay|paying|paid|renew\w*|buy\w*|purchas\w*|upgrade|membership|cost\w*|price|plan|tier|premium|money|free version)\b/i.test(text);
-  return decision && subject;
+  const addedPurchase = /(?:^|[.!?;:,\n]\s*|\b(?:then|also|and|go ahead and)\s+)(?:please )?(?:subscribe (?:me|us)|sign (?:me|us) up|buy (?:this|it|the)|(?:start|activate|begin) (?:a |the |my )?(?:free )?trial|purchase (?:it|the)|pay for (?:it|the))\b/im;
+  if (addedPurchase.test(text)) return false;
+
+  // A price somewhere in the brief plus an unrelated recommendation doesn't
+  // preserve a decision. Look for a choice linked to what the user would buy.
+  const choice = /\b(?:should (?:I|we)|would you|whether (?:I|we)(?: should)?|whether to|recommend(?: that (?:I|we))?|makes? sense to|better off|worth)\s+(?:(?:really|actually|still|not|keeping|going)\s+){0,2}(?:subscrib\w*|pay\w*|renew\w*|buy\w*|purchas\w*|upgrad\w*|switch\w*|keep paying|sign\w* up|skip\w*|cancel\w*|get (?:the |a )?(?:paid|premium))\b/i;
+  if (choice.test(text)) return true;
+  const subject = /\b(?:subscrib\w*|subscription\w*|pay|paying|paid|renew\w*|buy\w*|purchas\w*|upgrade|membership|cost\w*|price|plan|tier|premium|money|free version)\b/i;
+  const verdict = /\b(?:recommendations?|verdict|worth|make (?:a |the )?call|yes or no|choose between|better off|makes? sense|justify|justifies|buy or skip|subscribe or skip|subscribe, skip|recommend (?:the |a )?(?:free|paid|premium|subscription))\b/i;
+  return subject.test(text) && verdict.test(text);
 }
 
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
