@@ -473,6 +473,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         WHERE source.run_id = json_extract(candidate.payload_json, '$.sourceRunId')
           AND json_extract(source.payload_json, '$.delegatedTaskId') IS NOT NULL
       )
+      -- A newer start in this thread supersedes the cancelled run. Let
+      -- RestartContinuation discard the stale request ("newer-run") now,
+      -- or it holds the user's start behind unrelated recovery work.
+      OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs AS old_run
+        JOIN orchestration_v2_projection_runs AS newer
+          ON newer.thread_id = old_run.thread_id AND newer.ordinal > old_run.ordinal
+        WHERE old_run.run_id = json_extract(candidate.payload_json, '$.sourceRunId')
+          AND old_run.thread_id = candidate.thread_id AND old_run.completed_at IS NOT NULL
+          AND newer.status = 'starting' AND newer.completed_at IS NULL
+      )
       OR (
         (SELECT COUNT(*) FROM orchestration_v2_effect_outbox
          WHERE status = 'running' AND effect_type = 'provider-runtime.continue')

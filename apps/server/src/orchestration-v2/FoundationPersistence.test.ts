@@ -95,6 +95,38 @@ it.layer(layerTest)("Restart continuation claims", (it) => {
       const interactive = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
       assert.equal(interactive.id, "effect:interactive");
       yield* outbox.succeed({ workerId, effectId: interactive.id });
+      // The fifth recovery still waits, but a newer turn on the same
+      // thread must be able to clear its superseded predecessor.
+      const threadId = ThreadId.make("thread:replaced");
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES ('run:lost', ${threadId}, 1, 'codex', 'cancelled',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', '{}'),
+               ('run:fresh', ${threadId}, 2, 'codex', 'starting',
+                '2026-01-01T00:00:02Z', NULL, '{}')
+      `;
+      yield* outbox.enqueue([
+        {
+          id: "effect:stale",
+          commandId,
+          threadId,
+          request: { type: "provider-runtime.continue", sourceRunId: RunId.make("run:lost") },
+        },
+        {
+          id: "effect:fresh",
+          commandId,
+          threadId,
+          request: { type: "provider-turn.start", runId: RunId.make("run:fresh") },
+        },
+      ]);
+      for (const id of ["effect:stale", "effect:fresh"]) {
+        const effect = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+        assert.equal(effect.id, id);
+        yield* outbox.succeed({ workerId, effectId: id });
+      }
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}`;
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'
                  WHERE run_id = 'run:resumed'`;
       const next = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
