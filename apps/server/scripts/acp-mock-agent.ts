@@ -80,7 +80,9 @@ const advertisedAuthMethodId = process.env.T3_ACP_AUTH_METHOD_ID?.trim();
 const initializeAuthMethodId =
   advertisedAuthMethodId ?? (supportsSessionLifecycle ? "test" : undefined);
 const requiresAuthentication = process.env.T3_ACP_REQUIRE_AUTH === "1";
-const sessionId = "mock-session-1";
+// Replays run many agents at once; real session ids are unique, so theirs must be too.
+const sessionId =
+  process.env.T3_ACP_QUOTA_CONTROL_FILE === undefined ? "mock-session-1" : `mock-session-${process.pid}`;
 
 let currentModeId = antigravityProfile ? (process.env.T3_ACP_INITIAL_MODE ?? "default") : "ask";
 let currentModelId = antigravityProfile ? "gemini-test-low" : "default";
