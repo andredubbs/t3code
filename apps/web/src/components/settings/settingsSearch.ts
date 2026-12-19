@@ -1301,7 +1301,7 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       msg(
-        "usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove",
+        "usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove inactive keys audit expired stale unreachable rotate",
       ),
     ],
     providerSettingsOnly: true,

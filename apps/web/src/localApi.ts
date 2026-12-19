@@ -57,6 +57,14 @@ export function createLocalApi(): LocalApi {
           throw new Error(m(msg("Unable to open System Settings.")));
         }
       },
+      revealInactiveAudit: async () => {
+        if (!window.desktopBridge) return false;
+        return window.desktopBridge.revealInactiveAudit();
+      },
+      readInactiveAudit: async () => {
+        if (!window.desktopBridge) return null;
+        return window.desktopBridge.readInactiveAudit();
+      },
     },
     contextMenu: {
       show: async <T extends string>(

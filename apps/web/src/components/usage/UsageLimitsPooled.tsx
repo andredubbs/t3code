@@ -1,3 +1,4 @@
+import type { HttpPoolModelBreakdown } from "@t3tools/contracts";
 import {
   CHATGPT_USAGE_URL,
   collectHttpQuotaSources,
@@ -12,7 +13,8 @@ import {
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { T, Var, useGT, useMessages, plural, part } from "gt-react";
+import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
+import { T, Var, useGT, useLocale, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
@@ -850,16 +852,142 @@ function MissingAccounts({
   );
 }
 
+const COMPACT_MODEL_ROWS = 4;
+
+function PoolModelBreakdownStrip({
+  driver,
+  color,
+  breakdown,
+  now,
+}: {
+  readonly driver: LimitPool["driver"];
+  readonly color: string;
+  readonly breakdown: HttpPoolModelBreakdown | undefined;
+  readonly now: number;
+}) {
+  const gt = useGT();
+  const locale = useLocale();
+  const m = useMessages();
+  const [expanded, setExpanded] = useState(false);
+  const models = breakdown?.models ?? [];
+  const visibleModels = expanded ? models : models.slice(0, COMPACT_MODEL_ROWS);
+  const hiddenCount = Math.max(0, models.length - visibleModels.length);
+  const refreshedMs = breakdown?.lastRefreshedAt ? Date.parse(breakdown.lastRefreshedAt) : Number.NaN;
+  const refreshedLabel = Number.isFinite(refreshedMs)
+    ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
+    : null;
+  const headerWindow = breakdown?.window ?? "7d";
+  return (
+    <div
+      data-pool-model-breakdown={String(driver)}
+      className="flex flex-col gap-1.5 border-t border-border/50 pt-2.5"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+        <span className="font-medium text-muted-foreground">
+          {gt`Models (${{ window: headerWindow }})`}
+        </span>
+        <span className="text-muted-foreground tabular-nums">
+          {refreshedLabel ?? gt`No timestamp`}
+        </span>
+      </div>
+      {models.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          <T>No per-model data</T>
+          {breakdown?.note ? ` (${breakdown.note})` : ""}
+        </p>
+      ) : (
+        <div className="flex flex-col gap-1">
+          {visibleModels.map((model) => (
+            <div
+              key={model.id}
+              className="grid items-center gap-x-3 gap-y-0.5 text-xs sm:grid-cols-[minmax(0,1.4fr)_minmax(5rem,1fr)_13rem]"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-mono text-foreground">{model.id}</span>
+                {model.scope ? (
+                  <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-3xs font-medium text-muted-foreground">
+                    {model.scope}
+                  </span>
+                ) : null}
+              </span>
+              <div
+                aria-hidden
+                className="h-1.5 min-w-0 overflow-hidden rounded-full bg-muted-foreground/12"
+              >
+                <div
+                  className="h-full rounded-full opacity-60"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, model.sharePercent))}%`,
+                    backgroundColor: color,
+                  }}
+                />
+              </div>
+              <span className="grid grid-cols-[3rem_3.75rem_5.5rem] items-baseline justify-end gap-2 text-end whitespace-nowrap text-muted-foreground tabular-nums">
+                <span className="font-medium text-foreground">
+                  {model.sharePercent.toFixed(model.sharePercent >= 10 || model.sharePercent === 0 ? 0 : 1)}%
+                </span>
+                <span>{formatTokens(model.tokens, locale)}</span>
+                <span>{model.costUsd > 0 ? formatUsd(model.costUsd, locale) : ""}</span>
+              </span>
+            </div>
+          ))}
+          {models.length > COMPACT_MODEL_ROWS ? (
+            <div className="pt-0.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                className="-ms-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                {expanded
+                  ? gt`Show top ${{ count: COMPACT_MODEL_ROWS }}`
+                  : gt`Show all ${{ total: models.length }} models (${{ hidden: hiddenCount }} more)`}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function collectPoolModelBreakdown(
+  quotaSources: ReturnType<typeof collectHttpQuotaSources>,
+): Map<string, HttpPoolModelBreakdown> {
+  const map = new Map<string, HttpPoolModelBreakdown>();
+  for (const source of quotaSources) {
+    for (const entry of source.poolModelBreakdown ?? []) {
+      const prev = map.get(entry.driver);
+      if (!prev) {
+        map.set(entry.driver, entry);
+        continue;
+      }
+      const prevMs = prev.lastRefreshedAt ? Date.parse(prev.lastRefreshedAt) : Number.NaN;
+      const nextMs = entry.lastRefreshedAt ? Date.parse(entry.lastRefreshedAt) : Number.NaN;
+      if (
+        (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) ||
+        (prev.models.length === 0 && entry.models.length > 0)
+      ) {
+        map.set(entry.driver, entry);
+      }
+    }
+  }
+  return map;
+}
+
 function PoolSection({
   missing,
   pool,
   now,
   links,
+  modelBreakdown,
 }: {
   readonly missing: readonly MissingReading[];
   readonly pool: LimitPool;
   readonly now: number;
   readonly links: readonly ExternalUsageLink[];
+  readonly modelBreakdown?: HttpPoolModelBreakdown | undefined;
 }) {
   const color = barColor(pool.driver);
   const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
@@ -897,6 +1025,12 @@ function PoolSection({
           />
         );
       })}
+      <PoolModelBreakdownStrip
+        driver={pool.driver}
+        color={color}
+        breakdown={modelBreakdown}
+        now={now}
+      />
     </section>
   );
 }
@@ -1158,6 +1292,7 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const { pools, missing, inline } = limitCoverage(presentations, now);
   const quotaSources = collectHttpQuotaSources(presentations);
+  const modelBreakdowns = collectPoolModelBreakdown(quotaSources);
   const notices = collectLimitNotices(presentations, m, inline);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const usageScores = usageScoreByDriver(usageTotals);
@@ -1194,6 +1329,7 @@ export function UsageLimitsPooled({
                 pool={pool}
                 now={now}
                 links={externalLinks.filter((link) => link.driver === pool.driver)}
+                modelBreakdown={modelBreakdowns.get(String(pool.driver))}
               />
             </Fragment>
           ))}

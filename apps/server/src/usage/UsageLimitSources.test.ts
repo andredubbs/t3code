@@ -882,3 +882,133 @@ it.effect(
     });
   },
 );
+
+it.effect(
+  "forwards poolModelBreakdown and inactiveAudit from HTTP quota sources and preserves them on transient failure",
+  () => {
+    let attempt = 0;
+    const client = HttpClient.make((request) => {
+      attempt += 1;
+      if (attempt === 2) {
+        return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("unavailable", { status: 503 })));
+      }
+      const totalTokens = attempt === 1 ? 1000 : 2500;
+      const payload = {
+        version: 1,
+        accounts: [
+          {
+            id: "estate-tools",
+            label: "Coding",
+            windows: [
+              {
+                id: "github-core",
+                kind: "other",
+                label: "GitHub API (core)",
+                usedPercent: 10,
+                status: "live",
+                window: "core",
+                unit: "%",
+                basis: "remaining",
+                valueText: "90% left",
+                hasPercent: true,
+                lastRefreshedAt: "2026-12-19T20:00:00.000Z",
+                sourceName: "github_api",
+              },
+            ],
+          },
+        ],
+        poolModelBreakdown: [
+          {
+            driver: "claudeAgent",
+            window: "7d",
+            sourceName: "tokscale_daily_ledger",
+            lastRefreshedAt: `2026-12-19T20:0${attempt}:00.000Z`,
+            totalTokens,
+            totalCostUsd: attempt === 1 ? 4.5 : 11.2,
+            models: [
+              {
+                id: "claude-opus-5-5",
+                tokens: totalTokens,
+                costUsd: attempt === 1 ? 4.5 : 11.2,
+                messages: 10,
+                sharePercent: 100,
+                scope: "opus",
+              },
+            ],
+          },
+          {
+            driver: "cursor",
+            window: "7d",
+            sourceName: "tokscale_daily_ledger",
+            totalTokens: 0,
+            totalCostUsd: 0,
+            models: [],
+            note: "No activity in last 7 days (last seen 2026-10-13)",
+          },
+        ],
+        inactiveAudit: {
+          path: "/Users/example/.config/t3-limits-bridge/inactive-keys-audit.json",
+          count: 47,
+          generatedAt: "2026-12-19T20:00:00.000Z",
+        },
+      };
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+    });
+
+    return Effect.gen(function* () {
+      const sources = yield* UsageLimitSources.make;
+      yield* sources.refresh;
+      const first = (yield* sources.current)[0];
+      expect(first?.poolModelBreakdown).toHaveLength(2);
+      expect(first?.poolModelBreakdown?.[0]?.models[0]?.id).toBe("claude-opus-5-5");
+      expect(first?.poolModelBreakdown?.[0]?.totalTokens).toBe(1000);
+      expect(first?.poolModelBreakdown?.[1]?.models).toEqual([]);
+      expect(first?.inactiveAudit?.count).toBe(47);
+      expect(() =>
+        encodeConfigEvent({
+          version: 1,
+          type: "usageLimitSourcesUpdated",
+          payload: { sources: [first!] },
+        }),
+      ).not.toThrow();
+
+      // Transient 503 keeps metadata instead of dropping it.
+      yield* sources.refresh;
+      const failed = (yield* sources.current)[0];
+      expect(failed?.error).toContain("HTTP 503");
+      expect(failed?.poolModelBreakdown?.[0]?.totalTokens).toBe(1000);
+      expect(failed?.inactiveAudit?.count).toBe(47);
+
+      // Recovery refresh updates live breakdown.
+      yield* sources.refresh;
+      const recovered = (yield* sources.current)[0];
+      expect(recovered?.error).toBeUndefined();
+      expect(recovered?.poolModelBreakdown?.[0]?.totalTokens).toBe(2500);
+    }).pipe(
+      Effect.provide(
+        layerUsageTestEnv(
+          {
+            usageLimitSources: {
+              [UsageLimitSourceId.make("estate-limits")]: {
+                kind: "http",
+                label: "Estate limits",
+                url: "http://127.0.0.1:8790/quota",
+                managementKey: "test-key",
+                enabled: true,
+              },
+            },
+          },
+          client,
+        ),
+      ),
+    );
+  },
+);

@@ -11,6 +11,8 @@ import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   SystemSettingsPaneSchema,
   type DesktopEnvironmentBootstrap,
+  type InactiveAuditDocument,
+  type InactiveAuditEntry,
   type PickedThemeFile,
 } from "@t3tools/contracts/ipc";
 import { DatabaseMigrationProgress } from "@t3tools/contracts/server";
@@ -449,6 +451,108 @@ export const openExternal = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.window.openExternal")(function* (url) {
     const shell = yield* ElectronShell.ElectronShell;
     return yield* shell.openExternal(url);
+  }),
+});
+
+const INACTIVE_AUDIT_FILENAME = "inactive-keys-audit.json";
+const INACTIVE_AUDIT_MAX_BYTES = 512 * 1024;
+
+const InactiveAuditEntrySchema = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  account: Schema.NullOr(Schema.String),
+  status: Schema.String,
+  valueText: Schema.String,
+  reason: Schema.NullOr(Schema.String),
+  lastRefreshedAt: Schema.NullOr(Schema.String),
+  sourceName: Schema.String,
+});
+
+const InactiveAuditDocumentSchema = Schema.Struct({
+  path: Schema.String,
+  generatedAt: Schema.NullOr(Schema.String),
+  count: Schema.Number,
+  items: Schema.Array(InactiveAuditEntrySchema),
+});
+
+const resolveAllowlistedInactiveAuditPath = Effect.fn(
+  "desktop.ipc.window.resolveAllowlistedInactiveAuditPath",
+)(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = process.env.HOME;
+  if (!home) return Option.none<string>();
+  const expectedDir = path.join(home, ".config", "t3-limits-bridge");
+  const expectedFile = path.join(expectedDir, INACTIVE_AUDIT_FILENAME);
+  const realDir = yield* fs.realPath(expectedDir).pipe(Effect.option);
+  const realFile = yield* fs.realPath(expectedFile).pipe(Effect.option);
+  if (Option.isNone(realDir) || Option.isNone(realFile)) return Option.none<string>();
+  if (
+    path.dirname(realFile.value) !== realDir.value ||
+    path.basename(realFile.value) !== INACTIVE_AUDIT_FILENAME
+  ) {
+    return Option.none<string>();
+  }
+  return Option.some(realFile.value);
+});
+
+export const revealInactiveAudit = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.REVEAL_INACTIVE_AUDIT_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.window.revealInactiveAudit")(function* () {
+    const resolved = yield* resolveAllowlistedInactiveAuditPath();
+    if (Option.isNone(resolved)) return false;
+    const shell = yield* ElectronShell.ElectronShell;
+    yield* shell.showItemInFolder(resolved.value);
+    return true;
+  }),
+});
+
+function sanitizeAuditEntry(raw: unknown): InactiveAuditEntry | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const strOrNull = (v: unknown) => (typeof v === "string" && v.trim().length > 0 ? v : null);
+  return {
+    id: typeof r.id === "string" ? r.id : "",
+    label: typeof r.label === "string" ? r.label : typeof r.id === "string" ? r.id : "Unknown",
+    account: strOrNull(r.account),
+    status: typeof r.status === "string" ? r.status : "unknown",
+    valueText: typeof r.valueText === "string" ? r.valueText : "",
+    reason: strOrNull(r.reason),
+    lastRefreshedAt: strOrNull(r.lastRefreshedAt),
+    sourceName: typeof r.sourceName === "string" ? r.sourceName : "",
+  };
+}
+
+export const readInactiveAudit = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.READ_INACTIVE_AUDIT_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.NullOr(InactiveAuditDocumentSchema),
+  handler: Effect.fn("desktop.ipc.window.readInactiveAudit")(function* () {
+    const resolved = yield* resolveAllowlistedInactiveAuditPath();
+    if (Option.isNone(resolved)) return null;
+    const fs = yield* FileSystem.FileSystem;
+    const stat = yield* fs.stat(resolved.value).pipe(Effect.option);
+    if (Option.isNone(stat) || Number(stat.value.size) > INACTIVE_AUDIT_MAX_BYTES) return null;
+    const text = yield* fs.readFileString(resolved.value).pipe(Effect.option);
+    if (Option.isNone(text)) return null;
+    try {
+      const parsed = JSON.parse(text.value) as Record<string, unknown>;
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const items = rawItems
+        .map(sanitizeAuditEntry)
+        .filter((item): item is InactiveAuditEntry => item !== null);
+      const doc: InactiveAuditDocument = {
+        path: resolved.value,
+        generatedAt: typeof parsed.generatedAt === "string" ? parsed.generatedAt : null,
+        count: typeof parsed.count === "number" ? parsed.count : items.length,
+        items,
+      };
+      return doc;
+    } catch {
+      return null;
+    }
   }),
 });
 

@@ -1264,6 +1264,8 @@ export interface DesktopBridge {
   cancelProviderAuthCallback: (authorizationUrl: string) => Promise<void>;
   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
+  revealInactiveAudit: () => Promise<boolean>;
+  readInactiveAudit: () => Promise<InactiveAuditDocument | null>;
   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */
   readMedia: (url: string) => Promise<DesktopMediaRead | null>;
   /** Writes a PNG from the main process; the renderer's clipboard rejects writes while the window is unfocused. */
@@ -1508,6 +1510,24 @@ export interface ConfirmDialogOptions {
   readonly initialFocus?: "confirm" | "cancel";
 }
 
+export interface InactiveAuditEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly account: string | null;
+  readonly status: string;
+  readonly valueText: string;
+  readonly reason: string | null;
+  readonly lastRefreshedAt: string | null;
+  readonly sourceName: string;
+}
+
+export interface InactiveAuditDocument {
+  readonly path: string;
+  readonly generatedAt: string | null;
+  readonly count: number;
+  readonly items: readonly InactiveAuditEntry[];
+}
+
 export interface LocalApi {
   dialogs: {
     pickFolder: (options?: PickFolderOptions) => Promise<string | null>;
@@ -1516,6 +1536,8 @@ export interface LocalApi {
   shell: {
     openExternal: (url: string) => Promise<void>;
     openSystemSettings: (pane: SystemSettingsPane) => Promise<void>;
+    revealInactiveAudit: () => Promise<boolean>;
+    readInactiveAudit: () => Promise<InactiveAuditDocument | null>;
   };
   contextMenu: {
     show: <T extends string>(

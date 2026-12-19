@@ -1,6 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId, UsageLimitSourceId, type UsageLimitSourceSnapshot, } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -14,7 +14,7 @@ import {
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 
-const now = Date.parse("2026-01-01T00:00:00.000Z");
+const badgeNow = Date.parse("2026-01-01T00:00:00.000Z");
 
 function claude(instanceId: string, usedPercent: number, resetsAt: string): ServerProvider {
   return {
@@ -63,7 +63,7 @@ it.each([
   await using screen = await render(
     <RegistryContext.Provider value={appAtomRegistry}>
       <UsageLimitsPooled
-        now={now}
+        now={badgeNow}
         presentations={
           new Map([
             [
@@ -87,4 +87,155 @@ it.each([
     default: await popoverBadge(/12% left/, "12%"),
     second: await popoverBadge(/100% left/, "100%"),
   }).toEqual({ default: defaultBadge, second: secondBadge });
+});
+
+const environmentId = EnvironmentId.make("primary");
+const checkedAt = "2026-12-19T20:30:00.000Z";
+const breakdownNow = Date.parse("2026-12-19T20:35:00.000Z");
+
+function provider(
+  driver: string,
+  instanceId: string,
+  displayName: string,
+  windows: ServerProvider["usageLimits"] extends infer U
+    ? U extends { windows: infer W }
+      ? W
+      : never
+    : never,
+): ServerProvider {
+  return {
+    driver: ProviderDriverKind.make(driver),
+    checkedAt,
+    displayName,
+    instanceId: ProviderInstanceId.make(instanceId),
+    models: [],
+    slashCommands: [],
+    skills: [],
+    enabled: true,
+    installed: true,
+    version: null,
+    auth: { status: "authenticated" },
+    status: "ready",
+    usageLimits: {
+      checkedAt,
+      windows,
+    },
+  };
+}
+
+it("renders compact per-model breakdown per pool, expand toggle, and no per-model data state", async () => {
+  const source: UsageLimitSourceSnapshot = {
+    id: UsageLimitSourceId.make("estate-limits"),
+    kind: "http",
+    label: "Estate limits",
+    checkedAt,
+    accounts: [],
+    quotaAccounts: [
+      {
+        id: "estate-api",
+        label: "API & Credits",
+        windows: [
+          {
+            id: "kp-openrouter_benchmark_api_key",
+            kind: "other",
+            label: "OpenRouter (benchmark)",
+            usedPercent: 10,
+            status: "live",
+            window: "API key",
+            unit: "%",
+            basis: "remaining",
+            valueText: "90% left",
+            hasPercent: true,
+            lastRefreshedAt: checkedAt,
+            sourceName: "key_probe",
+          },
+        ],
+      },
+    ],
+    poolModelBreakdown: [
+      {
+        driver: "antigravity",
+        window: "7d",
+        sourceName: "tokscale_daily_ledger",
+        lastRefreshedAt: "2026-12-19T20:00:00.000Z",
+        totalTokens: 1000,
+        totalCostUsd: 12.5,
+        models: [
+          { id: "gemini-4-neon", tokens: 500, costUsd: 6, messages: 10, sharePercent: 50, scope: "gemini" },
+          { id: "gemini-4-helium", tokens: 200, costUsd: 3, messages: 5, sharePercent: 20, scope: "gemini" },
+          { id: "gemini-4-hydrogen", tokens: 120, costUsd: 1.5, messages: 3, sharePercent: 12, scope: "gemini" },
+          { id: "claude-opus-5-5", tokens: 100, costUsd: 1.2, messages: 2, sharePercent: 10, scope: "3p" },
+          { id: "gpt-6.2-sol", tokens: 80, costUsd: 0.8, messages: 1, sharePercent: 8, scope: "3p" },
+        ],
+      },
+      {
+        driver: "cursor",
+        window: "7d",
+        sourceName: "tokscale_daily_ledger",
+        totalTokens: 0,
+        totalCostUsd: 0,
+        models: [],
+        note: "No activity in last 7 days (last seen 2026-10-13)",
+      },
+    ],
+    inactiveAudit: {
+      path: "/Users/example/.config/t3-limits-bridge/inactive-keys-audit.json",
+      count: 47,
+      generatedAt: checkedAt,
+    },
+  };
+
+  const presentations = new Map([
+    [
+      environmentId,
+      {
+        entry: { target: { label: "Pro" } },
+        serverConfig: {
+          providers: [
+            provider("antigravity", "antigravity-stunkcandy", "stunkcandy", [
+              { id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 40 },
+            ]),
+            provider("cursor", "cursor", "Cursor", [
+              { id: "apiPercentUsed", kind: "monthly", label: "API", usedPercent: 100 },
+            ]),
+          ],
+          usageLimitSources: [source],
+        },
+      },
+    ],
+  ]);
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        presentations={presentations as never}
+        now={breakdownNow}
+        usageTotals={[
+          { provider: "antigravity", totalTokens: 5000, costUsd: 10 },
+          { provider: "cursor", totalTokens: 0, costUsd: 0 },
+        ]}
+      />
+    </RegistryContext.Provider>,
+  );
+
+  // Pools render before API sources.
+  const poolsEl = screen.container.querySelector('[data-limits-section="pools"]')!;
+  const apiEl = screen.container.querySelector('[data-limits-section="api-sources"]')!;
+  expect(poolsEl.compareDocumentPosition(apiEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  // Compact view shows top 4 models and expand toggle for the 5th.
+  const agBreakdown = screen.container.querySelector('[data-pool-model-breakdown="antigravity"]')!;
+  expect(agBreakdown.textContent).toContain("gemini-4-neon");
+  expect(agBreakdown.textContent).toContain("claude-opus-5-5");
+  expect(agBreakdown.textContent).not.toContain("gpt-6.2-sol");
+  expect(agBreakdown.textContent).toContain("Refreshed 35m ago");
+  expect(agBreakdown.textContent).not.toContain("\u00b7");
+
+  await screen.getByRole("button", { name: /Show all 5 models/ }).click();
+  expect(agBreakdown.textContent).toContain("gpt-6.2-sol");
+
+  // Empty driver shows explicit no per-model data state with honest note.
+  const cursorBreakdown = screen.container.querySelector('[data-pool-model-breakdown="cursor"]')!;
+  expect(cursorBreakdown.textContent).toContain("No per-model data");
+  expect(cursorBreakdown.textContent).toContain("2026-10-13");
 });

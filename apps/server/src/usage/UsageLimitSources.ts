@@ -246,7 +246,17 @@ export const make = Effect.gen(function* () {
           Effect.result,
         );
       if (result._tag === "Success") {
-        return { ...base, accounts: [], quotaAccounts: result.success.accounts };
+        return {
+          ...base,
+          accounts: [],
+          quotaAccounts: result.success.accounts,
+          ...(result.success.poolModelBreakdown !== undefined
+            ? { poolModelBreakdown: result.success.poolModelBreakdown }
+            : {}),
+          ...(result.success.inactiveAudit !== undefined
+            ? { inactiveAudit: result.success.inactiveAudit }
+            : {}),
+        };
       }
       const err = result.failure as {
         readonly _tag?: string;
@@ -283,6 +293,12 @@ export const make = Effect.gen(function* () {
         ...base,
         accounts: [],
         ...(staleQuotaAccounts?.length ? { quotaAccounts: staleQuotaAccounts } : {}),
+        ...(previousSource?.poolModelBreakdown !== undefined
+          ? { poolModelBreakdown: previousSource.poolModelBreakdown }
+          : {}),
+        ...(previousSource?.inactiveAudit !== undefined
+          ? { inactiveAudit: previousSource.inactiveAudit }
+          : {}),
         error: errorDetail,
       };
     }
