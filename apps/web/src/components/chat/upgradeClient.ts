@@ -198,6 +198,7 @@ export async function requestSuggestion(
 }
 
 export function reportUpgradeEvent(event: {
+  runKey?: string;
   outcome: string;
   rule?: string | null;
   lensId?: string;

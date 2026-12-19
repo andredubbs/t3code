@@ -7,7 +7,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { backendStatus, generateDetailed, keepWarm, stopWarm } from "./generate.mjs";
+import { backendStatus, generateDetailed, keepWarm, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -72,6 +72,18 @@ const cacheDir = new URL("./suggest-cache/", import.meta.url);
 let upgradeInFlight = 0;
 const MAX_UPGRADE_IN_FLIGHT = 3;
 const suggestInFlight = new Map();
+const previews = previewRewrites();
+let completions;
+let activeUntil = 0;
+function prepareUpgrade(input) {
+  if (upgradeInFlight || Date.now() >= activeUntil || !editorConfigured()) return;
+  const [seat] = previewSeats();
+  if (!(seat?.remainingPercent >= 20)) return;
+  const started = Date.now();
+  const work = previews.offer(input, seat);
+  if (work) void work.then(edit => recordEvent({ endpoint: "preview", method: "rewrite",
+    outcome: edit ? "prepared" : "skipped", ms: Date.now() - started }));
+}
 
 async function readSuggestCache(cacheId) {
   try {
@@ -197,6 +209,15 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     if (req.url === "/client-event") {
       const parsed = JSON.parse(body);
+      if (parsed.outcome === "suggestion_visible") {
+        if (typeof parsed.runKey !== "string" || parsed.runKey.length > 1024) return end(400);
+        activeUntil = Date.now() + 15 * 60_000;
+        // The run id stays local and out of event logs. Only previously
+        // validated server content can supply a draft on this path.
+        void completions?.remember({ runKey: parsed.runKey }, { text: "", options: [] })
+          .catch(() => recordEvent({ endpoint: "preload", method: "visible", outcome: "deferred" }));
+        return end(204);
+      }
       const outcome = typeof parsed.outcome === "string" && /^[a-z0-9_-]{1,40}$/.test(parsed.outcome) ? parsed.outcome : "client_unknown";
       const rule = typeof parsed.rule === "string" && /^[a-zA-Z0-9_.:-]{1,64}$/.test(parsed.rule) ? parsed.rule : null;
       const lensId = typeof parsed.lensId === "string" && /^[a-z0-9]+:[a-z0-9-]{2,80}$/.test(parsed.lensId) ? parsed.lensId : undefined;
@@ -245,6 +266,8 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorSuggestions = [],
         format = "text",
         reconnectToTurn = false,
+        background = false,
+        cacheOnly = false,
         time,
       } = JSON.parse(body);
       const validTurnKinds = new Set([
@@ -363,6 +386,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       };
       const cacheId = mac("cache:v6:" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
+        if (!background && !cacheOnly && entry.text && completions) {
+          activeUntil = Date.now() + 15 * 60_000;
+          setImmediate(() => void completions.remember(payload, entry).catch(() =>
+            recordEvent({ endpoint: "preload", method: "remember", outcome: "deferred" })));
+        }
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           return end(200, JSON.stringify({ text: entry.text, options: entry.options }));
@@ -392,6 +420,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         }
         if (validText) return respondSuggest({ text: validText, options: validOptions });
       }
+      if (cacheOnly) return respondSuggest({ text: "", options: [] });
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
         if (suggestInFlight.size >= 4) {
@@ -526,8 +555,11 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     upgradeInFlight += 1;
     owns = true;
+    activeUntil = Date.now() + 15 * 60_000;
+    const input = { draft, history };
+    const prepared = repair ? null : await previews.take(input, controller.signal, previewSeats());
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange } =
-      await generateDetailed({ draft, history }, method, controller.signal);
+      prepared ?? await generateDetailed(input, method, controller.signal);
     if (backend === "none") {
       recordEvent({
         endpoint: "/upgrade",
@@ -585,6 +617,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       draftChars,
       historyCount,
       historyChars,
+      prepared: !!prepared,
       outputChars: text === "NO_CHANGE" ? 0 : text.length,
     });
     end(200, text);
@@ -612,15 +645,15 @@ server.listen(port, host, () => {
   // thread. A background miss must never disable the interactive editor.
   import("./preload.mjs").then(({ observeCompletions }) => {
     const note = outcome => recordEvent({ endpoint: "preload", method: "prepare", outcome });
-    observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async payload => {
-      const body = JSON.stringify({ ...payload, format: "set", time: Date.now() });
+    completions = observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async (payload, cacheOnly = false) => {
+      const body = JSON.stringify({ ...payload, background: true, cacheOnly, format: "set", time: Date.now() });
       const response = await fetch("http://" + host + ":" + port + "/suggest", {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(245_000), body,
         headers: { "Content-Type": "application/json", Origin: "t3code://app", "X-T3-Edit": mac("suggest:" + body) },
       });
       if (!response.ok) throw new Error("Preload deferred");
       return response.json();
-    }, note);
+    }, note, prepareUpgrade);
   }).catch(() => recordEvent({ endpoint: "preload", method: "prepare", outcome: "unavailable" }));
   // Keep the editor's model process started ahead of the next click.
   keepWarm();

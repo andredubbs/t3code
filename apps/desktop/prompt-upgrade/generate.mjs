@@ -1,4 +1,4 @@
-import { matchCloudBan, matchCredential } from "./client-guard.mjs";
+import { evaluateClientAcceptance, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import {
   asksForOptions,
   asksForPaidDecision,
@@ -28,7 +28,7 @@ Recover the desired result from the draft, human requests and corrections. The d
 
 For a continuation recover the unfinished human outcome first. Treat the last report as evidence of progress and uncertainty. Carry the objective through the remaining work, including what comes after the next test. Verify existing progress before retrying interrupted work. Never import an agent's self-imposed stop or restart completed work. If stopped, complete, awaiting required consent with no independent work, or lacking a recoverable goal, return only NO_CHANGE.
 
-Write naturally. Lead with what the person should be able to do. Preserve requested output limits. Otherwise use the space needed up to 3800 characters. Never include editor instructions or analysis.`;
+Write naturally. Lead with what the person should be able to do. Preserve requested output limits. Make every sentence earn its place. Compress the wording, never the ambition, scope, specificity or proof. Prefer a tight paragraph or two when that carries the entire job. Combine related actions into one concrete workflow, cut repeated goals and generic process advice. Use as much space as the actual work needs up to 3800 characters. Never include editor instructions or analysis. Apply background operating rules silently. Do not turn them into a list of prohibitions, a handoff or an extra sign-off in my voice. Preserve explicit human boundaries.`;
 const ambition = `For open work, change what becomes possible. If the apparent fix worked perfectly tomorrow, what valuable result would still be missing? Build the assignment around that result and the specific mechanism that could unlock it. Treat an example as evidence of a class of problems. Discover the affected population, separate real limits from inherited assumptions, and address the next bottleneck exposed by success. A pilot can decide which approach wins. It cannot replace the requested outcome. When the problem recurs, design for the next cycle without another reminder. Make the decisive research or comparison change a concrete choice and carry that choice through the requested deliverable. For advice, develop the same ambition in the recommendation. Do not add unrelated work to exact or bounded requests.
 
 Before returning, compare your draft with the human objective. Reject a version that could succeed while leaving the original work undone. In particular, do not replace producing a requested artifact with studying the process, turn a supporting metric or resource constraint into the entire project, drop the central decision, or add an unrequested brevity cap such as "give me a short answer". Remove any new restriction that cannot be traced to a human instruction or a real permission boundary.`;
@@ -121,7 +121,7 @@ export function editInstructions(draft, instruction) {
       : "",
     "For resumed work distinguish a user stop from an interrupted session. Preserve scoped holds, including any hold on other work. Verify durable outcomes before retrying. Continue independent authorized steps while waiting and keep unknown evidence distinct from failure. Apply this only to actual continuations, without adding procedural boilerplate.",
     asksForOptions(draft)
-      ? "The user is asking for options. Phrase this as a question seeking recommendations and the tradeoffs that would change the choice. No implementation, deployment or external actions."
+      ? "The user is asking for options. Phrase this as a question seeking recommendations and the tradeoffs that would change the choice. Keep the assignment advisory by asking for the decision and evidence directly. Do not append a ban on building, printing, sending or any other action unless the human actually gave it."
       : "",
   ]
     .filter(Boolean)
@@ -700,8 +700,18 @@ function takeWarm(effort, systemPrompt, jsonSchema = null) {
 // otherwise the original one-shot launch runs. When Claude hits a usage/rate limit
 // or returns an empty error, fall back to Codex or configured text profiles so suggestions and
 // upgrades stay available across all threads.
-async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout, jsonSchema = null) {
+async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout, jsonSchema = null, previewSeat = null) {
+  if (previewSeat && previewSeat.id !== "claude-main") {
+    try {
+      const result = await invokeCodexOnce(previewSeat.dir, systemPrompt, inputText, signal, timeout, null);
+      return { result, backend: "codex:" + previewSeat.id, warmUsed: false, fallbackCold: true };
+    } catch (error) {
+      if (error.limited) codexBlockedUntil.set(previewSeat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
+      throw error;
+    }
+  }
   const tryFallback = async (fallbackResult, fallbackError) => {
+    if (previewSeat) throw new Error("Preview deferred");
     const codexOut = await invokeCodexFallback(
       systemPrompt,
       inputText,
@@ -862,7 +872,7 @@ export function stopWarm() {
   warm.clear();
 }
 
-export async function generateDetailed(input, method, signal) {
+export async function generateDetailed(input, method, signal, previewSeat = null) {
   if (method === "suggest" && isWaitingOnHumanInput(input.result)) {
     return {
       text: "",
@@ -934,8 +944,10 @@ export async function generateDetailed(input, method, signal) {
   const effort = "medium";
   // A rejected first attempt is retried with repair. Start that process while
   // the rewrite is generating so the retry does not pay startup either.
-  if (method === "rewrite") prewarm("medium", editInstructions(input.draft, methods.repair));
+  if (method === "rewrite" && !previewSeat) prewarm("medium", editInstructions(input.draft, methods.repair));
   const schema = method === "suggest" ? suggestSchema : null;
+  // Speculation uses only a known subscription seat with spare capacity.
+  // It cannot consume the interactive fallback chain or start a paid request.
   const { result, warmUsed, fallbackCold, backend } = await invokeWithMeta(
     effort,
     systemPrompt,
@@ -943,6 +955,7 @@ export async function generateDetailed(input, method, signal) {
     signal,
     method === "suggest" ? 50000 : 60000,
     schema,
+    previewSeat,
   );
   if (method === "rewrite" || method === "repair" || method === "suggest") {
     if (warmTimer) clearTimeout(warmTimer);
@@ -1191,9 +1204,10 @@ export async function generateDetailed(input, method, signal) {
         modelNoChange: false,
       };
   }
-  if (text !== "NO_CHANGE" && !signal?.aborted) retry?.complete();
+  if (!previewSeat && text !== "NO_CHANGE" && !signal?.aborted) retry?.complete();
   return {
     text,
+    ...(previewSeat ? { consume: retry.complete } : {}),
     warmUsed,
     fallbackCold,
     backend,
@@ -1206,4 +1220,62 @@ export async function generateDetailed(input, method, signal) {
 export async function generate(input, method, signal) {
   const { text } = await generateDetailed(input, method, signal);
   return text;
+}
+
+// Only model-authored Tab offers enter this pool. No composer drafts, disk
+// cache, approximate matching, or cross-request sharing of edited text.
+export function previewSeats() {
+  if (isClaudeBlocked()) return resolveCodexSeats();
+  const entry = readUsageTracker()?.providers?.find(p => p.id === "claude-main");
+  return [{ id: "claude-main", remainingPercent: poolWindowSummary(entry).minRemaining }];
+}
+
+export function previewRewrites(generate = generateDetailed, now = Date.now) {
+  const pool = new Map();
+  const key = NodeCrypto.randomBytes(32);
+  const idFor = ({draft, history}) => NodeCrypto.createHmac("sha256", key)
+    .update(JSON.stringify([directoryDigest(), draft, history.map(m => [m.role, m.text])])).digest("hex");
+  let busy = false;
+  return {
+    offer(input, seat) {
+      if (!seat || busy) return;
+      const id = idFor(input);
+      for (const [k, e] of pool) if (e.until <= now()) pool.delete(k);
+      if (pool.has(id)) return;
+      if (pool.size >= 24) pool.delete(pool.keys().next().value);
+      busy = true;
+      const entry = { seatId: seat.id, until: now() + 600_000 };
+      pool.set(id, entry);
+      const expire = setTimeout(() => {
+        if (pool.get(id) === entry) pool.delete(id);
+      }, 600_000);
+      expire.unref();
+      entry.work = generate(input, "rewrite", AbortSignal.timeout(45_000), seat)
+        .then(edit => edit.consume && !edit.scopeRejection && !edit.modelNoChange &&
+          !evaluateClientAcceptance(edit.text, input.draft, userWords(input.history)) ? edit : null)
+        .catch(() => null)
+        .finally(() => { busy = false; });
+      return entry.work;
+    },
+    async take(input, signal, seats) {
+      const id = idFor(input);
+      const entry = pool.get(id);
+      if (!entry || !entry.work || entry.until <= now() || !seats.some(s => s.id === entry.seatId)) return null;
+      const pending = entry.work;
+      entry.work = null;
+      // A click joins the exact job, including its original deadline.
+      // Never start a second generation while the first is still running.
+      signal?.throwIfAborted();
+      let cancel;
+      const cancelled = new Promise((_, reject) => {
+        cancel = () => reject(new Error("Aborted"));
+        signal?.addEventListener("abort", cancel, { once: true });
+      });
+      const edit = await Promise.race([pending, cancelled]).finally(() =>
+        signal?.removeEventListener("abort", cancel));
+      if (!edit) return null;
+      edit.consume();
+      return edit;
+    },
+  };
 }

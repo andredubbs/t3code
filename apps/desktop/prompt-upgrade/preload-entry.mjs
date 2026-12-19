@@ -2,7 +2,8 @@
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { buildSuggestionPayload } from "../../../packages/shared/src/assignmentSelection.ts";
 import { hasSecretText } from "../../../packages/shared/src/strategicBrief.ts";
-import { matchCloudBan, matchCredential } from "./client-guard.mjs";
+import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
+import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { authoredFor, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
@@ -24,7 +25,19 @@ function readRun(db, threadId) {
   if (row) return JSON.parse(row.payload_json);
 }
 
-export async function prepare(db, root, threadId, runId, request) {
+export function previewInput(draft, messages) {
+  // Match PromptUpgradeButton's history and privacy check. Only already
+  // submitted messages and a validated, generated suggestion are eligible.
+  const human = messages.filter(m => !m.streaming && !m.notification && !m.scheduledTaskId &&
+    !m.senderThreadId && !m.linkedSender && !m.workflowScript && !m.idleCompaction &&
+    !m.delegatedCompletion && (m.role === "assistant" || m.createdBy === "user"));
+  const history = selectUpgradeHistory(draft, human, { anchorLatest: true });
+  const latestUserText = human.findLast(m => m.role === "user")?.text ?? "";
+  if (evaluateClientGuard({ draft, history, latestUserText }) || hasSecretText(JSON.stringify(history))) return;
+  return { draft, history };
+}
+
+export async function prepare(db, root, threadId, runId, request, onReady) {
   const run = readRun(db, threadId);
   if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
   const parse = row => JSON.parse(row.payload_json);
@@ -38,12 +51,20 @@ export async function prepare(db, root, threadId, runId, request) {
       !messages.some(m => m.runId === runId && m.role === "assistant" && !m.streaming)) return "skip";
   const stored = await loadOpportunity(root, run);
   const accept = text => text && authoredFor(run, messages, runs, text, stored.priorSuggestions);
-  if (accept(stored.current)) return "ready";
   const input = buildSuggestionPayload(run, messages, runs);
   if (!input) return "skip";
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
   if (readRun(db, threadId)?.id !== runId || !enabled(root)) return "stale";
+  const offer = text => {
+    if (!onReady) return;
+    const preview = previewInput(text, messages);
+    if (preview) onReady(preview);
+  };
+  if (accept(stored.current)) {
+    offer(stored.current);
+    return "ready";
+  }
   const answer = await request(input);
   const choose = set => [set.text, ...set.options.map(o => o.text)].find(accept);
   let candidate = choose(answer);
@@ -55,32 +76,62 @@ export async function prepare(db, root, threadId, runId, request) {
   if (!candidate) return "abstained";
   // Do not clobber a new turn or a better proposal saved while generating.
   const current = await loadOpportunity(root, run);
-  if (accept(current.current)) return "ready";
   const latest = readRun(db, threadId);
   if (latest?.id !== runId || latest.status !== "completed" || !enabled(root)) return "stale";
+  if (accept(current.current)) {
+    offer(current.current);
+    return "ready";
+  }
   await persistOpportunity(root, run, candidate);
+  offer(candidate);
   return "prepared";
 }
 
-// Observe the indexed active set. No transcript scans, historical replay,
-// scheduled model turns, or writes to the orchestration database.
-export function observeCompletions(root, request, report) {
+// Opening a thread can be the first time a pre-watcher run gets a
+// suggestion. Give the server the same checked proposal on the next visit.
+export async function rememberOffer(db, root, payload, entry, onReady) {
+  const threadId = payload.runKey.split(":")[0];
+  const run = readRun(db, threadId);
+  if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return "stale";
+  return prepare(db, root, threadId, run.id, async input =>
+    input.runKey === payload.runKey && input.goal === payload.goal && input.result === payload.result &&
+    !input.reconnectToTurn ? entry : { text: "", options: [] }, onReady);
+}
+
+// Reconcile a restart against recent completed runs. Restore previous
+// cache hits locally. Never re-send historic conversations en masse.
+export function recentCompletions(db, since) {
+  return db.prepare(`SELECT r.thread_id,r.run_id,r.completed_at
+    FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_runs r
+    ON r.thread_id=t.thread_id AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs
+      WHERE thread_id=t.thread_id)
+    WHERE t.updated_at>=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND r.status='completed' AND r.completed_at>=? AND json_extract(t.payload_json,'$.createdBy')='user'
+    ORDER BY r.completed_at DESC LIMIT 128`).all(since, since);
+}
+
+export function observeCompletions(root, request, report, onReady) {
   const file = "statev2.sqlite";
   const db = new DatabaseSync(join(root, file), {readOnly: true});
   const active = db.prepare(`SELECT thread_id,run_id FROM orchestration_v2_projection_runs
     WHERE status IN ('queued','preparing','starting','running','waiting')`);
   let previous = new Map();
   const queue = new Map();
+  const recovery = new Map();
   let timer, busy = false;
   async function drain() {
     if (busy) return;
     busy = true;
     try {
-      while (queue.size) {
-        const [threadId, runId] = queue.entries().next().value;
-        queue.delete(threadId);
+      while (queue.size || recovery.size) {
+        const live = queue.size > 0;
+        const jobs = live ? queue : recovery;
+        const [threadId, runId] = jobs.entries().next().value;
+        jobs.delete(threadId);
         try {
-          const outcome = await prepare(db, root, threadId, runId, request);
+          const outcome = await prepare(db, root, threadId, runId,
+            live ? request : input => request(input, true), live ? onReady : undefined);
+          if (!live && outcome !== "prepared") continue;
           if (outcome !== "skip" && outcome !== "stale") report(outcome);
         } catch { report("deferred"); }
       }
@@ -102,5 +153,19 @@ export function observeCompletions(root, request, report) {
   });
   watcher.on("error", () => report("watch_failed"));
   refresh();
-  return () => { watcher.close(); clearTimeout(timer); queue.clear(); db.close(); };
+  try {
+    if (enabled(root)) {
+      const now = Date.now();
+      for (const row of recentCompletions(db, new Date(now - 2 * 3600_000).toISOString())) {
+        // Catch completions during a helper rotation even on a cache miss.
+        const jobs = Date.parse(row.completed_at) >= now - 120_000 ? queue : recovery;
+        jobs.set(row.thread_id, row.run_id);
+      }
+      void drain();
+    }
+  } catch { report("recovery_failed"); }
+  return {
+    remember: (payload, entry) => rememberOffer(db, root, payload, entry, onReady),
+    stop() { watcher.close(); clearTimeout(timer); queue.clear(); recovery.clear(); db.close(); },
+  };
 }

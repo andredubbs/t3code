@@ -482,6 +482,7 @@ export function usePromptSuggestion(
   return {
     suggestion,
     suggestionOption,
+    previewRunKey: desktopActive && suggestion ? preliminaryPayload?.runKey : undefined,
     options: mergedOptions,
     accept: (
       acceptedText: string,

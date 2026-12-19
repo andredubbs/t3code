@@ -1362,6 +1362,11 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   );
   await page.viewport(1280, 800);
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${base.id}`);
+  await expect.poll(() => upgradeEvents.mock.calls.some(([event]) =>
+    event.outcome === "suggestion_visible" &&
+    event.runKey === `${base.id}:${run.id}:${run.ordinal}` &&
+    Object.keys(event).length === 2,
+  )).toBe(true);
   await page.getByRole("button", { name: "Use suggested prompt" }).click();
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toHaveFocus();

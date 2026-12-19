@@ -418,6 +418,7 @@ import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { AssignmentPicker } from "./AssignmentPicker";
+import { reportUpgradeEvent } from "./upgradeClient";
 import { briefPreview } from "./strategicBrief";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -3308,6 +3309,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const {
     suggestion: promptSuggestion,
     suggestionOption: promptSuggestionOption,
+    previewRunKey,
     options: assignmentOptions,
     accept: acceptPromptSuggestion,
     submit: submitPromptSuggestion,
@@ -3331,6 +3333,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !showProviderUnavailable
       ? promptSuggestion
       : null;
+
+  // Server and memory hits bypass /suggest on return. Signal a visible
+  // preview by run only. Never send composer text ahead of a click.
+  useEffect(() => {
+    if (!previewRunKey || !offeredPromptSuggestion) return;
+    const timer = setTimeout(() => {
+      if (document.visibilityState === "visible") {
+        reportUpgradeEvent({ outcome: "suggestion_visible", runKey: previewRunKey });
+      }
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [previewRunKey, offeredPromptSuggestion]);
 
   const canRecallPromptHistory = useStableCallback(
     (targetKey: string, edge: "start" | "end") =>
