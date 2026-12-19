@@ -3645,6 +3645,46 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
   );
 
   it.effect(
+    "removes a finished detached command while a follow-up is still active",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-active-roster-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const first = yield* agy.thread.startTurn("first");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* first.awaitTerminal()).status, "completed");
+
+        yield* agy.thread.startTurn("follow-up");
+        yield* agy.harness.awaitEventOf(
+          "provider_turn.updated",
+          (e) => e.providerTurn.ordinal === 2 && e.providerTurn.status === "running",
+        );
+        const rosterBefore = new Set(agy.harness.eventsOf("provider_thread.updated"));
+        yield* agy.send(u.cmdDone(agy.command));
+        const updated = yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) => !rosterBefore.has(e) && e.providerThread.pendingBackgroundTasks?.length === 0,
+        );
+        assert.equal(updated.providerThread.status, "active");
+        yield* agy.releaseSteer;
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
     "drops a finished detached command from pendingBackgroundTasks when its wake ends without starting",
     () =>
       Effect.gen(function* () {

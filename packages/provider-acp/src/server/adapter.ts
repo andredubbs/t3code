@@ -3743,15 +3743,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             providerThread: refreshed,
           });
         });
-        // Drops specific finished detached awaited commands from a settled thread's roster when
-        // no wake turn will run to clear them, preserving still-running or separately-waking work.
-        const reconcileSettledDetachedAwaitedTasks = Effect.fnUntraced(function* (
+        // Drops finished commands while the current turn can handle their output or when no
+        // wake turn will run, preserving still-running or separately-waking work.
+        const reconcileFinishedDetachedAwaitedTasks = Effect.fnUntraced(function* (
           sessionId: string,
           endedToolCallIds: ReadonlySet<string>,
         ) {
           if (endedToolCallIds.size === 0) return;
           const active = yield* Ref.get(activeTurn);
-          if (active !== null && !active.finalized && active.nativeThreadId === sessionId) return;
+          const hasActiveTurn = active?.finalized === false && active.nativeThreadId === sessionId;
           if (sessionId !== (yield* Ref.get(activeSessionId))) return;
           const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId);
           if (previous === undefined) return;
@@ -3772,7 +3772,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const refreshed: OrchestrationV2ProviderThread = {
             ...previous,
             // The settled turn's snapshot is still cached as active; no turn runs now.
-            ...(previous.status === "active" ? { status: "idle" as const } : {}),
+            ...(!hasActiveTurn && previous.status === "active" ? { status: "idle" as const } : {}),
             pendingBackgroundTasks,
             updatedAt: yield* DateTime.now,
           };
@@ -7400,7 +7400,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               new Set(),
             );
             if (!(yield* Ref.get(stoppedRunQuarantine))) {
-              yield* reconcileSettledDetachedAwaitedTasks(sessionId, ownedEndedIds);
+              yield* reconcileFinishedDetachedAwaitedTasks(sessionId, ownedEndedIds);
               yield* refreshSettledGoal(sessionId, { allowBufferedWake: true });
             }
           });
@@ -7484,8 +7484,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               });
               // When continuations are enabled, the wake turn's finalize clears the roster once
               // the agent reacts; clearing early can finalize a delegated child before its reply.
-              if (active === null && !postSettleContinuationEnabled) {
-                yield* reconcileSettledDetachedAwaitedTasks(
+              if (
+                (active?.finalized === false && active.nativeThreadId === owner.nativeThreadId) ||
+                (active === null && !postSettleContinuationEnabled)
+              ) {
+                yield* reconcileFinishedDetachedAwaitedTasks(
                   owner.nativeThreadId,
                   new Set([update.toolCallId]),
                 );
@@ -8002,7 +8005,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       unassignedEndedDetachedAwaitedIds,
                       new Set(),
                     );
-                    yield* reconcileSettledDetachedAwaitedTasks(notification.sessionId, unassigned);
+                    yield* reconcileFinishedDetachedAwaitedTasks(notification.sessionId, unassigned);
                   }
                 }),
               );
