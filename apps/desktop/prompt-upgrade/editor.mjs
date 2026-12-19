@@ -68,7 +68,8 @@ const { key, port } = JSON.parse(
 const mac = (data) => NodeCrypto.createHmac("sha256", key).update(data).digest("hex");
 const host = "127.0.0.1";
 const cacheDir = new URL("./suggest-cache/", import.meta.url);
-let busy = false;
+let upgradeInFlight = 0;
+const MAX_UPGRADE_IN_FLIGHT = 3;
 const suggestInFlight = new Map();
 
 async function readSuggestCache(cacheId) {
@@ -462,7 +463,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       });
       return end(400);
     }
-    if (busy) {
+    if (upgradeInFlight >= MAX_UPGRADE_IN_FLIGHT) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return end(429);
     }
@@ -470,7 +471,8 @@ const server = NodeHttp.createServer(async (req, res) => {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return end(409);
     }
-    busy = owns = true;
+    upgradeInFlight += 1;
+    owns = true;
     const { text, warmUsed, fallbackCold, backend, scopeRejection, modelNoChange } =
       await generateDetailed({ draft, history }, method, controller.signal);
     const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
@@ -519,7 +521,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     });
     if (!res.headersSent) end(503);
   } finally {
-    if (owns) busy = false;
+    if (owns) upgradeInFlight = Math.max(0, upgradeInFlight - 1);
   }
 });
 server.requestTimeout = 10000;
