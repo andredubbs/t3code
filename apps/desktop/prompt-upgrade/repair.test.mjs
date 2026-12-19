@@ -173,8 +173,11 @@ NodeTest.test("describing behavior briefly or quoting the user's one-sentence go
 
 NodeTest.test("a prohibition list that names deployment is not a release instruction", () => {
   const ask = "what other improvements can you make across the entire site experience";
-  NodeAssert.ok(withinScope(ask, "Which changes would remove the most clicks? Don't implement, deploy, or change anything yet."));
-  NodeAssert.ok(withinScope(ask, "Recommend the changes. Do not make changes, deploy anything, or contact anyone."));
+  NodeAssert.ok(withinScope(ask, "Which changes would remove the most clicks?"));
+  NodeAssert.equal(withinScopeReason(ask, "Which changes would remove the most clicks? Don't implement, deploy, or change anything yet."), "added_restriction");
+  const limited = "Recommend the changes. Do not make changes, deploy anything, or contact anyone.";
+  NodeAssert.equal(withinScopeReason(ask, limited), "added_restriction");
+  NodeAssert.ok(withinScope(ask + ". No changes or deployment.", limited));
   NodeAssert.equal(withinScope("Implement it.", "Don't wait for me; deploy it."), false);
   NodeAssert.equal(withinScope("GO GO GO GO implement ambitiously!!!!", "Implement it and then publish it."), false);
   // A follow-up draft may carry a release verb already authorized in earlier user words.
@@ -196,4 +199,57 @@ NodeTest.test("broken-tooling complaints are repair requests and withinScopeReas
   NodeAssert.equal(withinScope("Why did the sync break?", "Repair the sync and remove the duplicate entry."), true);
   NodeAssert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
   NodeAssert.equal(withinScopeReason("Why is this limit so low?", "Raise the limit now."), "readOnlyAddedAction");
+});
+
+import { cleanAssignment, addedRestriction } from "./client-guard.mjs";
+import { prioritizeRecurringWork } from "./generate.mjs";
+
+NodeTest.test("keep the work and exclude invented operating instructions", () => {
+  const meta = "Make the glasses resume my current T3 thread after a disconnect. Check the next spoken command lands in that thread.";
+  const colab = "Use Colab GPU to train the animation model. Benchmark motion on an unseen scene.";
+  for (const [task, note] of [
+    [meta, "Reuse existing sessions and credentials. Don't overwrite the uncommitted and unpushed work on Air, and don't spend money, message anyone as me, or touch client repos without my explicit approval. If something needs me, such as a pairing, an approval in the Meta portal, or a spoken command, give me the exact step and keep going on everything else."],
+    [colab, "If it needs a paid Colab tier, a login, or a secret, check for an existing authorized session and credentials first, and ask me only for what's genuinely human-only."],
+  ]) {
+    const generated = task + "\n\n" + note;
+    NodeAssert.equal(cleanAssignment(generated, task), task);
+    NodeAssert.ok(addedRestriction(generated, task));
+    NodeAssert.equal(cleanAssignment(generated, generated), generated);
+    NodeAssert.equal(cleanAssignment(task, ""), task);
+  }
+  const login = "Fix the broken sign-in flow. If a login expires, resume the job from its last saved checkpoint.";
+  NodeAssert.equal(cleanAssignment(login, "Fix the login"), login);
+});
+
+NodeTest.test("prefer a durable solution to the same batch with a second run", () => {
+  const batch = {text:"Finish all 9 icon changes end to end and validate their tag builds."};
+  const permanent = {text:"Repair the icon pipeline so each build includes the current fixes. Verify the next swap without manual staging."};
+  for (const goal of ["Carry on through to completion", "Automate this across the catalog"]) {
+    NodeAssert.equal(prioritizeRecurringWork([batch, permanent], {goal})[0], permanent);
+    NodeAssert.equal(prioritizeRecurringWork([batch, permanent], {goal, advisory:true})[0], batch);
+  }
+  NodeAssert.equal(prioritizeRecurringWork([batch, permanent], {goal:"Check these nine icons."})[0], batch);
+});
+
+NodeTest.test("operating instructions do not leak via alternative phrasings", () => {
+  const task = "Use the Colab GPU to improve animation quality.";
+  const test = "Show the same scene before and after training.";
+  for (const note of [
+    "Reuse any authorized Colab session first.",
+    "Pairing and the Meta developer portal may need a manual step from me. Run e2e-unblock first, reuse any authorized session, and ask only for the proven human-only action.",
+    "If some GPU tiers need a login, run " + String.fromCharCode(96) + "e2e-unblock" + String.fromCharCode(96) + " first, and use whatever tier is already authorized.",
+  ]) {
+    NodeAssert.equal(cleanAssignment([task, note, test].join(" "), task), task + " " + test);
+  }
+  const explicit = "Run e2e-unblock first, then test the login.";
+  NodeAssert.equal(cleanAssignment(explicit, "please use e2e-unblock for the login"), explicit);
+  NodeAssert.equal(withinScopeReason("Prepare the icon changes.", "Re-enable autoship for the 14 paused apps."), "addedReleaseInstruction");
+});
+
+NodeTest.test("assistant context cannot turn an unrelated resource caveat into the assignment", () => {
+  const task = "Improve animation quality using available Colab compute.";
+  const stale = "Some GPU tiers require a login, so work out which tier is actually usable and plan around that.";
+  NodeAssert.equal(cleanAssignment(task + " " + stale, task), task);
+  NodeAssert.equal(cleanAssignment(stale, "Which tier needs a login?"), stale);
+  NodeAssert.equal(cleanAssignment("There's also uncommitted and unpushed work on Air, so find that first and build on it.", task), "");
 });

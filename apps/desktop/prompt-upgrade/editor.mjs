@@ -7,7 +7,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { backendStatus, generateDetailed, keepWarm, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
+import { backendStatus, generateDetailed, keepWarm, prioritizeRecurringWork, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -399,9 +399,9 @@ const server = NodeHttp.createServer(async (req, res) => {
       };
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
-        const validOptions = cached.options.filter((item) =>
+        const validOptions = prioritizeRecurringWork(cached.options.filter((item) =>
           validSuggestion(item.text, advisory, qualityContext),
-        );
+        ), qualityContext);
         const validText =
           cached.text && validSuggestion(cached.text, advisory, qualityContext)
             ? cached.text
@@ -418,7 +418,10 @@ const server = NodeHttp.createServer(async (req, res) => {
             cached: true,
           });
         }
-        if (validText) return respondSuggest({ text: validText, options: validOptions });
+        if (validText) {
+          const [best] = prioritizeRecurringWork([{ text: validText }, ...validOptions], qualityContext);
+          return respondSuggest({ text: best.text, options: validOptions });
+        }
       }
       if (cacheOnly) return respondSuggest({ text: "", options: [] });
       let pending = suggestInFlight.get(cacheId);

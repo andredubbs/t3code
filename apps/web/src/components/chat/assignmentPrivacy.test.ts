@@ -283,7 +283,7 @@ describe("assignment evidence", () => {
       [first.run, run],
     );
     expect(options.length).toBeGreaterThan(0);
-    for (const row of options) expect(row.text).toContain("Keep this advisory");
+    for (const row of options) expect(row.text).not.toMatch(/keep this advisory|advice only|do not change anything/i);
     expect(
       assignmentsForTurn(
         title,

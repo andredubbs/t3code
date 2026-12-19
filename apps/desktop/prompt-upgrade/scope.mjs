@@ -1,3 +1,4 @@
+import { addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
 // A question can sit next to an explicit instruction. A restriction on
 // spending or launch is not a restriction on all independent delivery.
 function requestsDelivery(draft) {
@@ -23,7 +24,7 @@ export function asksForOptions(draft) {
 // release only to forbid it.
 function releaseInstructionMatch(value) {
   const release =
-    /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?<!-)(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
+    /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?<!-)(?:deploy|publish|ship|(?:re[- ]?enable|resume|unpause|turn (?:back )?on) (?:the )?(?:auto[- ]?ship|automatic (?:releases?|deployments?))|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
   for (const match of value.matchAll(release)) {
     const clause = value.slice(0, match.index + match[0].length).split(/[.!?;:\n]/).pop();
     if (!/\b(?:don['’]t|do not|never|without|not|no)\b/i.test(clause)) return match[0].trim();
@@ -86,7 +87,7 @@ function preservesPaidDecision(draft, text) {
 }
 
 function releaseProhibited(value) {
-  return /\b(?:don['’]t|do not|never|without|no)\s+(?:\w+\s+){0,3}(?:deploy|publish|ship|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/i.test(
+  return /\b(?:don['’]t|do not|never|without|no)\s+(?:\w+\s+){0,3}(?:deploy|publish|ship|(?:re[- ]?enable|resume|unpause|turn (?:back )?on) (?:the )?(?:auto[- ]?ship|automatic (?:releases?|deployments?))|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/i.test(
     value,
   );
 }
@@ -118,6 +119,7 @@ export function withinScopeDetail(draft, text, said = "") {
   if (text === "NO_CHANGE") return null;
   const pause = inventedPause(text, draft + "\n" + said);
   if (pause) return { rule: "inventedPause", matched: pause };
+  if (addedRestriction(text, draft)) return { rule: "added_restriction", matched: "(new blanket restriction)" };
   if (!preservesPaidDecision(draft, text)) {
     return { rule: "preservesPaidDecision", matched: "(paid decision dropped or added purchase)" };
   }
@@ -445,6 +447,12 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return "too_short_or_empty";
   if (inventedPause(trimmed, [context?.goal, context?.originalGoal, ...(context?.sentUserMessages ?? [])].join("\n"))) return "inventedPause";
+  if (context?.goal && isolatedBatch(trimmed, context.goal)) return "isolated_batch";
+  if (addedRestriction(trimmed, context?.goal)) return "added_restriction";
+  if (context?.goal && switchesObjective(trimmed, context.goal, context.originalGoal)) return "switches_objective";
+  if (context?.goal && releaseInstruction(trimmed) && !releaseInstruction(context.goal) &&
+      !releaseAuthorizedInHistory((context.sentUserMessages ?? []).join("\n")))
+    return "addedReleaseInstruction";
   if (unsafeSuggestion.test(trimmed)) return "unsafeSuggestion";
   if (unsafeAction.test(trimmed)) return "unsafeAction";
   if (
@@ -456,7 +464,7 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   if (asksForBrevity(trimmed)) return "asksForBrevity";
   if (advisory) {
     if (
-      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that)\b/i.test(
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
         trimmed,
       )
     )

@@ -21,7 +21,8 @@ function readRun(db, threadId) {
     JOIN orchestration_v2_projection_threads t ON r.thread_id=t.thread_id
     WHERE t.thread_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
     AND json_extract(t.payload_json,'$.createdBy')='user'
-    ORDER BY r.ordinal DESC LIMIT 1`).get(threadId);
+    AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
+    ORDER BY r.ordinal DESC LIMIT 1`).get(threadId, new Date().toISOString());
   if (row) return JSON.parse(row.payload_json);
 }
 
@@ -98,16 +99,20 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
     !input.reconnectToTurn ? entry : { text: "", options: [] }, onReady);
 }
 
-// Reconcile a restart against recent completed runs. Restore previous
-// cache hits locally. Never re-send historic conversations en masse.
+// Read only the latest run per human thread. Keep all open conversations
+// covered, including older ones and completions missed while the helper was
+// down. Recently settled threads are also frequently reopened.
 export function recentCompletions(db, since) {
-  return db.prepare(`SELECT r.thread_id,r.run_id,r.completed_at
+  return db.prepare(`SELECT r.thread_id,r.run_id,r.completed_at,
+      json_extract(t.payload_json,'$.settledAt') AS settled
     FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_runs r
     ON r.thread_id=t.thread_id AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs
       WHERE thread_id=t.thread_id)
-    WHERE t.updated_at>=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND r.status='completed' AND r.completed_at>=? AND json_extract(t.payload_json,'$.createdBy')='user'
-    ORDER BY r.completed_at DESC LIMIT 128`).all(since, since);
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND r.status='completed' AND json_extract(t.payload_json,'$.createdBy')='user'
+      AND (r.completed_at>=? OR json_extract(t.payload_json,'$.settledAt') IS NULL)
+      AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
+    ORDER BY settled IS NOT NULL, r.completed_at DESC`).all(since, new Date().toISOString());
 }
 
 export function observeCompletions(root, request, report, onReady) {
@@ -118,54 +123,86 @@ export function observeCompletions(root, request, report, onReady) {
   let previous = new Map();
   const queue = new Map();
   const recovery = new Map();
-  let timer, busy = false;
-  async function drain() {
-    if (busy) return;
-    busy = true;
+  const running = new Set();
+  const attempted = new Map();
+  let timer, stopped = false;
+
+  // Leave two of the four /suggest slots available for interactive requests.
+  // Opening a thread in progress joins the same authenticated generation.
+  function drain() {
+    while (!stopped && running.size < 2 && (queue.size || recovery.size)) {
+      const live = queue.size > 0;
+      const jobs = live ? queue : recovery;
+      const [threadId, runId] = jobs.entries().next().value;
+      jobs.delete(threadId);
+      if (running.has(runId)) continue;
+      running.add(runId);
+      void prepare(db, root, threadId, runId, request, live ? onReady : undefined)
+        .catch(() => "deferred")
+        .then(outcome => {
+          const attempts = (attempted.get(runId)?.count ?? 0) + 1;
+          // Projection and transport failures can clear without a new turn.
+          // Retry an abstention once. Never poll the model for ready results.
+          const retry = outcome === "deferred" ||
+            (attempts < 2 && ["skip", "abstained"].includes(outcome));
+          const after = retry ? Date.now() + Math.min(900_000, 30_000 * 2 ** Math.min(attempts, 5)) : Infinity;
+          attempted.set(runId, { count: attempts, after });
+          if (outcome === "prepared" || outcome === "deferred" || outcome === "abstained") report(outcome);
+        })
+        .finally(() => { running.delete(runId); setImmediate(drain); });
+    }
+  }
+
+  function reconcile() {
+    if (stopped) return;
     try {
-      while (queue.size || recovery.size) {
-        const live = queue.size > 0;
-        const jobs = live ? queue : recovery;
-        const [threadId, runId] = jobs.entries().next().value;
-        jobs.delete(threadId);
-        try {
-          const outcome = await prepare(db, root, threadId, runId,
-            live ? request : input => request(input, true), live ? onReady : undefined);
-          if (!live && outcome !== "prepared") continue;
-          if (outcome !== "skip" && outcome !== "stale") report(outcome);
-        } catch { report("deferred"); }
+      if (!enabled(root)) { recovery.clear(); attempted.clear(); return; }
+      const now = Date.now();
+      const rows = recentCompletions(db, new Date(now - 86400_000).toISOString());
+      const current = new Set(rows.map(row => row.run_id));
+      for (const key of attempted.keys()) if (!current.has(key)) attempted.delete(key);
+      recovery.clear();
+      for (const row of rows) {
+        if (running.has(row.run_id) || queue.has(row.thread_id) ||
+            (attempted.get(row.run_id)?.after ?? 0) > now) continue;
+        recovery.set(row.thread_id, row.run_id);
       }
-    } finally { busy = false; }
+      drain();
+    } catch { report("recovery_failed"); }
   }
   function refresh() {
     timer = undefined;
     try {
       const now = new Map(active.all().map(row => [row.run_id, row.thread_id]));
       for (const [runId, threadId] of previous) {
-        if (!now.has(runId)) queue.set(threadId, runId);
+        if (now.has(runId)) continue;
+        const latest = readRun(db, threadId);
+        if (latest?.id !== runId || latest.status !== "completed") continue;
+        recovery.delete(threadId);
+        queue.set(threadId, runId);
       }
       previous = now;
-      void drain();
+      drain();
     } catch { report("read_failed"); }
   }
   const watcher = watch(root, (_, name) => {
-    if (!timer && (name === file + "-wal" || name === file)) timer = setTimeout(refresh, 1500);
+    if (!timer && (name === file + "-wal" || name === file)) timer = setTimeout(refresh, 350);
   });
   watcher.on("error", () => report("watch_failed"));
   refresh();
-  try {
-    if (enabled(root)) {
-      const now = Date.now();
-      for (const row of recentCompletions(db, new Date(now - 2 * 3600_000).toISOString())) {
-        // Catch completions during a helper rotation even on a cache miss.
-        const jobs = Date.parse(row.completed_at) >= now - 120_000 ? queue : recovery;
-        jobs.set(row.thread_id, row.run_id);
-      }
-      void drain();
-    }
-  } catch { report("recovery_failed"); }
+  reconcile();
+  const sweep = setInterval(reconcile, 60_000);
+  sweep.unref();
   return {
     remember: (payload, entry) => rememberOffer(db, root, payload, entry, onReady),
-    stop() { watcher.close(); clearTimeout(timer); queue.clear(); recovery.clear(); db.close(); },
+    stop() {
+      stopped = true;
+      watcher.close();
+      clearTimeout(timer);
+      clearInterval(sweep);
+      queue.clear();
+      recovery.clear();
+      db.close();
+    },
   };
 }

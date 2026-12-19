@@ -1,4 +1,9 @@
+import { addedRestriction, isolatedBatch, switchesObjective } from "./promptUpgradeGuard.js";
+
 export type SuggestionQualityFailure =
+  | "isolated_batch"
+  | "added_restriction"
+  | "switches_objective"
   | "too_short_or_empty"
   | "mad_lib_template"
   | "canned_keyword_template"
@@ -211,6 +216,9 @@ export function evaluateSuggestionQuality(
     reasons.push("waiting_on_human_input");
   }
 
+  if (isolatedBatch(trimmed, context.goal)) reasons.push("isolated_batch");
+  if (addedRestriction(trimmed, context?.goal)) reasons.push("added_restriction");
+  if (switchesObjective(trimmed, context.goal, context.originalGoal)) reasons.push("switches_objective");
   const threadSource = [context.originalGoal ?? "", context.goal, context.reply].join(" ");
   const threadTerms = extractDomainTerms(threadSource);
   const suggestionTerms = extractDomainTerms(trimmed);

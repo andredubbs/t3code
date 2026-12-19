@@ -2,6 +2,7 @@ import { assignmentIntent } from "./assignmentIntent.ts";
 import { evidenceOptions, isContinuation } from "./assignmentEvidence.ts";
 import {
   evaluateSuggestionQuality,
+  extractDomainTerms,
   isWaitingOnHumanInput,
 } from "./suggestionQualityGate.ts";
 import {
@@ -18,6 +19,7 @@ import {
   stripTransportRefs,
   humanText,
   turnContext,
+  turnExcerpt,
 } from "./strategicBrief.ts";
 
 export type SuggestionMove =
@@ -397,10 +399,10 @@ function outcomeOptions(
   const finish =
     advisory &&
     (!artifact || /\b(?:advisory|advice only|no changes|read.only|review only)\b/i.test(goal))
-      ? "Keep this advisory. Explain which evidence would change your recommendation without making changes."
+      ? "Explain what evidence would change your recommendation."
       : executable
-        ? "Use the result to finish the original work across the full requested scope. Fix the shared cause where it recurs and verify the next real case where I use it. Keep my constraints and decisions intact."
-        : "Stay within the original request and permissions. Show what the evidence supports.";
+        ? "Use the result to finish the original work across the full requested scope. Fix the shared cause where it recurs and verify the next real case where I use it."
+        : "Show what the evidence supports.";
   function propose(
     label: string,
     ref: keyof typeof research,
@@ -426,14 +428,7 @@ function outcomeOptions(
       text: [
         opening,
         mechanism,
-        decision +
-          (opportunity
-            ? advisory && !decision.endsWith("Keep this advisory.")
-              ? " Keep this advisory."
-              : ""
-            : resume
-              ? ""
-              : " " + finish),
+        decision + (opportunity || resume ? "" : " " + finish),
       ].join("\n\n"),
     });
   }
@@ -495,7 +490,7 @@ function outcomeOptions(
         60,
         "Could I live out of this bag for a week at home before I leave?",
         "Give me a rehearsal using the proposed clothes. Pick the days most likely to change what I pack, including a late wash and a long walk. Track what I actually reach for, what stays wet and what I miss.",
-        "Show how I’d use those observations to drop one item without losing an outfit. Reopen the plan for a different forecast and show which choices I can trust from experience. Keep this advisory.",
+        "Show how I’d use those observations to drop one item without losing an outfit. Reopen the plan for a different forecast and show which choices I can trust from experience.",
         false,
         true,
       );
@@ -512,7 +507,7 @@ function outcomeOptions(
         58,
         "What if a correction could improve the very next decision without another scheduled review?",
         "Take a recurring correction and a similar case where the opposite choice was right. Describe the signal that separates them and the smallest useful hint to surface when that choice comes up again.",
-        "Replay both cases and one later conversation. Compare changed decisions, unwanted interruptions and unnecessary background runs. Keep this advisory.",
+        "Replay both cases and one later conversation. Compare changed decisions, unwanted interruptions and unnecessary background runs.",
         false,
         true,
       );
@@ -608,7 +603,7 @@ function outcomeOptions(
         59,
         "Which listings are worth a trip once I count the full round trip and the chance of coming home empty-handed?",
         "Keep distant listings as price evidence. Rank nearby options by the time and cost of getting there, what I can check before leaving and whether pickup fits a trip I already make.",
-        "Compare a cheap detour with a more expensive local find. Show what would change if I were already heading that way, then use the same rule on the next listing. Keep this advisory.",
+        "Compare a cheap detour with a more expensive local find. Show what would change if I were already heading that way, then use the same rule on the next listing.",
         false,
         true,
       );
@@ -632,7 +627,7 @@ function outcomeOptions(
           (item === "pack"
             ? "whether the frame fits me under load."
             : "what I would spend getting it ready to use."),
-        "Give me a walk-away price and the one detail worth checking in person. Reprice it with that detail changed, then apply the same rule to the next listing. Keep this advisory.",
+        "Give me a walk-away price and the one detail worth checking in person. Reprice it with that detail changed, then apply the same rule to the next listing.",
         false,
         true,
       );
@@ -647,7 +642,7 @@ function outcomeOptions(
         56,
         "Which pack would I actually enjoy carrying for a full day and still get into the cabin?",
         "Work backward from my heaviest travel day. Compare the load a real hip belt takes off my shoulders with the space a rigid frame costs. Include a smaller pack paired with a different laundry plan.",
-        "Give me a weighted try-on and overhead-bin test I can do before committing. Show how the shortlist changes when I remove a layer or the frame is too tall even with the top empty. Keep this advisory.",
+        "Give me a weighted try-on and overhead-bin test I can do before committing. Show how the shortlist changes when I remove a layer or the frame is too tall even with the top empty.",
         false,
         true,
       );
@@ -662,7 +657,7 @@ function outcomeOptions(
         54,
         "How could one store visit make the whole secondhand search smarter?",
         "Pick the smallest set of things to try in person that would separate the leading options. Map each observation to the listings it would rule in or out, including older versions with different specs.",
-        "Walk through one poor fit, then a new listing the next day. Show which choices survive and what I can skip trying twice. Keep this advisory.",
+        "Walk through one poor fit, then a new listing the next day. Show which choices survive and what I can skip trying twice.",
         false,
         true,
       );
@@ -1175,10 +1170,10 @@ function rank(
   const intent = assignmentIntent(request);
   const execute = intent === "execute";
   const finish = execute
-    ? "Carry the better approach through the full original request and verify it where I use it. Keep every constraint and decision I reserved."
+    ? "Carry the better approach through the full original request and verify it where I use it."
     : intent === "advisory"
-      ? "Keep this advisory and show what would change the recommendation."
-      : "Preserve the original deliverable and permissions. Show the result on the difficult case.";
+      ? "Show what would change the recommendation."
+      : "Show the result on the difficult case.";
   const probe = probes.find(([pattern]) => pattern.test(request) && pattern.test(reply))?.[1];
   function add(label: string, ref: keyof typeof research, body: string, score: number) {
     if (echoes(body, history)) return;
@@ -1728,17 +1723,31 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
   // and the assistant already shipped/resolved the requested edit, treat the completed turn as
   // post_success rather than trapping it in advisory question_advice mode.
   const shippedResolved = produced.outcomeKind === "shipped_feature" && ctx.resolved;
-  const advisory =
+  // A completed diagnostic inside an active implementation project can
+  // suggest returning to that project. This only determines the next draft.
+  // It never runs it or overrides an ongoing hold or a decision reserved
+  // by the user. Require both a prior delivery instruction and a shared
+  // problem, not merely a shared project name.
+  const topic = extractDomainTerms(cleanRequest);
+  const persistentHold = /\b(?:until (?:i|we)|unless (?:i|we)|wait for|from now on|going forward|for the rest|throughout|permanently|pending (?:my|our)|never (?:change|implement)|before (?:changing|doing)|hold off|stop here|ask me first|don['’]t (?:implement|start|proceed)|do not (?:implement|start|proceed))\b/i;
+  const returnToProject = !failedRun && !shippedResolved && runStatus === "completed" &&
+    explicitAdviceOnly && !persistentHold.test(cleanRequest) && cleanRequest.includes("?") &&
+    /\b(?:still|keeps?|recurring|stalled|unresolved|remains?|unfixed)\b/i.test(ctx.reply) &&
+    prior.slice(boundary + 1).some(m =>
+      /\b(?:fix it for real|keep working on|carry (?:it|this) through|implement|automate|repair|build (?:it|this|the))\b/i.test(m.text) &&
+      assignmentIntent(m.text) === "execute" &&
+      [...extractDomainTerms(m.text)].filter(w => w.length > 4 && topic.has(w)).length >= 3);
+  const advisory = !returnToProject && (
     explicitAdviceOnly ||
     (!researchAnswer &&
       !shippedResolved &&
       (intent === "advisory" ||
         (intent !== "execute" &&
-          ((previous && assignmentIntent(previous) === "advisory") ||
+          ((isContinuation(cleanRequest) && previous && assignmentIntent(previous) === "advisory") ||
             /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(cleanRequest) ||
-            /\?\s*$/.test(cleanRequest)))));
+            /\?\s*$/.test(cleanRequest))))));
   const unfinished =
-    failedRun ||
+    returnToProject || failedRun ||
     (!ctx.resolved &&
       (gap.test(ctx.reply) ||
         /\b(?:still|not yet|unproven|unverified|blocked|failed|fails|failing|can['’]t|cannot|unable to|remains?|running now|in progress|queued|waiting)\b/i.test(
@@ -1893,9 +1902,9 @@ export function buildSuggestionPayload(
   return {
     runKey: `${run.threadId}:${run.id}:${run.ordinal}`,
     threadArc: boundedArc,
-    goal: goal.slice(-2800),
+    goal: turnExcerpt(goal, 2800),
     ...(earliestUser && earliestUser !== goal ? { originalGoal: earliestUser.slice(0, 600) } : {}),
-    result: result.slice(-3600),
+    result: turnExcerpt(result, 3600),
     advisory: ctx.advisory,
     turnKind: ctx.turnKind,
     unfinished: ctx.unfinished,

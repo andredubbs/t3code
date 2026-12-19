@@ -21,7 +21,7 @@ describe("assignment selection", () => {
     expect(new Set(rows.map((row) => row.label)).size).toBe(3);
     for (const row of rows) {
       expect(row.text.startsWith(prompt)).toBe(true);
-      expect(row.text).toContain("Keep this advisory");
+      expect(row.text).not.toMatch(/keep this advisory|advice only|do not change anything/i);
       expect(row.text).not.toMatch(/prompt-upgrade|return only|I approve/i);
     }
   });

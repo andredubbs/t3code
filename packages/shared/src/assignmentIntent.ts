@@ -50,6 +50,11 @@ export function assignmentIntent(request: string): "advisory" | "execute" | "neu
     const scope = trimmed.replace(/^please\b[,\s]*/i, "");
     if (reviewOnly.test(scope)) limitsToAdvice = true;
 
+    // "Tell me what changed" after a delivery request describes the
+    // receipt. It cannot demote "continue the unfinished work" to advice.
+    if (/^(?:please |then |now )?(?:pick up and carry on|carry (?:on|through)|continue (?:the |this |our )?(?:unfinished |remaining |original )?(?:work|implementation|project)|finish (?:the |this )?(?:unfinished |remaining )?work)\b/i.test(trimmed) &&
+        !trimmed.endsWith("?") && !pendingApproval.test(trimmed)) asksForDelivery = true;
+
     const isPoliteDirective = politeDirective.test(trimmed);
     if (!isPoliteDirective && (trimmed.endsWith("?") || question.test(trimmed))) {
       asksForAdvice = true;

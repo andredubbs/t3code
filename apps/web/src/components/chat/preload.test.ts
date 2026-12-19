@@ -232,7 +232,7 @@ it("distinguishes conditional fallback wording from a strict output boundary", (
   expect(text).toContain("repairs are still failing");
   expect(text).toContain("monitoring stopped");
   expect(text).toContain("protected conversation");
-  expect(text).toContain("advisory");
+  expect(text).not.toMatch(/keep this advisory|advice only/i);
   for (const ask of [
     "Return the report and nothing else.",
     "Write a report about silent failure. Nothing else.",
@@ -586,4 +586,30 @@ describe("anti-repetition, grounding, and real-thread regressions", () => {
       expect(payload?.unfinished, provider).toBe(true);
     }
   });
+});
+
+it("returns to unfinished work after a diagnostic and keeps the verdict and the caveats", () => {
+  const earlier = turn(1, "Automate storage upkeep across the fleet. Fix it for real.",
+    "The scheduled storage cleanup ran once.");
+  const answer = "The storage cleanup still misses persistent growth. " +
+    "daily measurements ".repeat(500) + "The cache figure includes overwrites.";
+  const request = "Would more memory fix the storage upkeep problem across the fleet? Advice only.";
+  const payload = (text: string) => {
+    const review = turn(2, text, answer);
+    return buildSuggestionPayload(review.run, [...earlier.messages, ...review.messages], [earlier.run, review.run]);
+  };
+  const next = payload(request);
+  expect(next?.turnKind).toBe("unfinished_implementation");
+  expect(next?.result).toContain("misses persistent growth");
+  expect(next?.result).toContain("includes overwrites");
+  expect(next?.result.length).toBeLessThanOrEqual(3600);
+  expect(payload(request + " Do not proceed until I approve.")).toBeNull();
+});
+
+it("a status report requested after finishing a project is not the deliverable", () => {
+  const next = turn(1,
+    "Pick up and carry on the work. Then continue the unfinished work through to completion. When you finish, tell me what remains.",
+    "Nine assets are staged. Release tags still mask newer fixes across the apps.");
+  const payload = buildSuggestionPayload(next.run, next.messages, [next.run]);
+  expect(payload?.advisory).toBe(false);
 });

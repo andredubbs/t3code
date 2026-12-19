@@ -256,6 +256,14 @@ export function humanText(text: string, threadId: string) {
   return result.includes("t3-citation:") ? "" : result;
 }
 
+// Long turns often state the objective or verdict up front and put
+// caveats at the end. Do not let an appendix become the whole assignment.
+export function turnExcerpt(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  const head = Math.floor(budget * 0.45);
+  return text.slice(0, head) + " … " + text.slice(head + 3 - budget);
+}
+
 export function turnContext(
   run: Turn,
   messages: readonly Message[],
@@ -345,11 +353,10 @@ export function turnContext(
 
   // A skill invocation on a substantive task is transport, not a request to
   // generate another prompt. Keep the actual generator and exact-output guards.
-  const request = humanText(ask.text, run.threadId)
+  const request = turnExcerpt(humanText(ask.text, run.threadId)
     .replace(/(?:^|\s|(?<=[?!]))[$/]prompt-upgrade(?=\s|[.!?]*$)/gi, " ")
-    .trim()
-    .slice(-3000);
-  const reply = answer.text.trim().slice(-8000);
+    .trim(), 3000);
+  const reply = turnExcerpt(answer.text.trim(), 8000);
   if (
     !request ||
     !reply ||

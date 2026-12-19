@@ -309,8 +309,8 @@ export function evidenceOptions(
           : "";
     const anchor = quantity || subject;
     const finish = advisory
-      ? "Keep this advisory. Do not change anything."
-      : "Preserve my original scope and permissions. Verify the result where I use it.";
+      ? "Recommend the approach that best fits the evidence."
+      : "Verify the result where I use it.";
     const [source, principle] = sources[check.source];
     candidates.push({
       label: check.label,

@@ -174,6 +174,76 @@ const PRESSURE_OR_INSULT_RE =
   /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already)\b/gi;
 const CONTROL_PREFIX_RE = /^(?:\s*[/<$])|t3-context:\/\/v1\//i;
 
+// A question asks for an answer. It isn't permission to add a standing
+// prohibition to the user's voice. Scope comes from the draft, not from a
+// previous summary, an assistant's caveat, or a different turn's analysis.
+const blanket = /(?:^|[.!?;]\s+|\n)(?:(?:this is |for )?(?:strictly )?(?:advice|advisory|review|analysis|recommendations?) only\b|(?:keep (?:it|this|the work) |this is )(?:strictly )?advisory\b|(?:keep (?:it|this|(?:any |all |the )?(?:checks|work|investigation)) |this is )?read[- ]only(?=[.!;,\s]*$|[.!;,]| (?:checks|work|investigation)\b)|(?:do not|don['’]t) (?:make (?:any )?changes|change anything|implement anything|implement,? deploy,? or change anything|delete,? move,? (?:reconfigure|modify)|take any action)\b|no changes(?: yet)?[.!]|use (?:only )?(?:the )?existing evidence and keep (?:any |all )?checks read[- ]only)/im;
+
+// Only inspect newly authored sentences. Never edit a message, history, or
+// an existing draft. Leave mixed-purpose sentences for a new model attempt.
+const operatingNotes = [
+  /^(?:some |certain |the |a |this |that )?(?:\w+ ){0,4}(?:tiers?|pairing|portal|access|compute)\b[^.!?]{0,70}\b(?:require|need)s? (?:a |an )?(?:login|sign[- ]?in|manual action|approval|paid plan)\b[^.!?]{0,150}[.!]?$/i,
+  /^(?:do everything else yourself,? and )?tell me exactly what i need to do(?: and when)?[.!]?$/i,
+  /^(?:there(?: is| are|['’]s) (?:also )?|protect |preserve |do not overwrite |don['’]t overwrite |keep )?(?:the |any )?(?:existing )?(?:uncommitted|unpushed) (?:and (?:uncommitted|unpushed) )?(?:work|changes)\b[^.!?]{0,180}[.!]?$/i,
+  /^(?:run|use|check|before|if|try|for|start with)\b[^.!?]{0,380}\b(?:e2e-unblock|human[- ]only (?:action|step)|spine (?:find|run)|approved (?:1password )?autofill)\b[^.!?]{0,200}[.!]?$/i,
+  /^(?:first,? )?(?:re)?use (?:any |an? |the )?(?:already )?(?:authorized|existing|saved) (?:[\w-]+ ){0,3}(?:session|credentials?|sign[- ]in)s?(?: first)?[.!]?$/i,
+  /^(?:if|when|should)\b[^.!?]{0,160}\b(?:need(?:s)? (?:me|my (?:help|approval))|requires? (?:me|my (?:help|approval)))\b[^.!?]{0,240}\b(?:tell me|ask me|give me|keep going|continue)\b[^.!?]{0,120}[.!?]?$/i,
+  /^(?:pairing|sign[- ]in|access|a login|approval)\b[^.!?]{0,140}\b(?:may|might|could) (?:still )?(?:need|require) (?:a |one )?(?:manual|human) (?:step|action)(?: from me)?[.!]?$/i,
+  /^tell me what changed, what you verified in actual use, and (?:anything|what) i (?:must|need to) do\b[^.!?]*[.!]?$/i,
+  /^(?:re)?use (?:the |any )?(?:existing|authorized|available|saved) (?:authorized )?(?:sessions?|credentials?)(?: and (?:saved )?(?:credentials?|sessions?))?(?: first)?[.!]?$/i,
+  /^(?:if|should|before|for)\b[^.!?]{0,180}\b(?:paid (?:\w+ )?tier|sign[- ]?in|login|credentials?|secrets?)\b[^.!?]{0,240}\b(?:human[- ]only|ask me only|authorized session|existing credentials)\b[^.!?]{0,150}[.!?]?$/i,
+  /^(?:if (?:something|anything|a step|any step) (?:really |truly |genuinely )?(?:needs|requires) me|anything that needs my approval)\b[^.!?]{0,300}\b(?:exact step|keep going|continue|leave (?:it|that) to me)\b[^.!?]{0,120}[.!?]?$/i,
+  /^(?:please )?(?:do not|don['’]t|never|avoid|no)\b(?=[^.!?]{0,250}\b(?:spend(?:ing)? money|client repos?|message anyone|messaging|external sends?)\b)[^.!?]{0,350}\b(?:explicit approval|without (?:asking|approval)|client repos?|as me|irreplaceable)[.!]?$/i,
+  /^(?:keep the earlier restrictions on this task in force|preserve (?:my|the) original (?:scope|deliverable) and permissions|stay within the original request and permissions)[.!]?$/i,
+];
+
+function generatedNote(sentence, source) {
+  if (source.includes(sentence)) return false;
+  // The same words can be the subject of an explicit request. Preserve
+  // them in that case, even if the user expressed the request differently.
+  for (const subject of [
+    /\b(?:login|sign[- ]?in|manual action|paid plan)\b/i,
+    /\be2e-unblock\b/i, /\b(?:autofill|spine (?:run|find))\b/i,
+    /\b(?:reuse|use|check) (?:my |the |any )?(?:existing|authorized|saved) (?:\w+ ){0,2}(?:session|credential)/i,
+    /\b(?:without (?:my )?(?:explicit )?approval|ask me (?:only|first)|client repos?|(?:don't|don’t|do not|never) spend)\b/i,
+  ]) if (subject.test(source) && subject.test(sentence)) return false;
+  return operatingNotes.some(rule => rule.test(sentence) && !source.split(/(?<=[.!?])\s+|\n+/).some(s => rule.test(s.trim())));
+}
+
+export function cleanAssignment(text, source = "") {
+  // Only discard complete, standalone boilerplate. A mixed instruction
+  // with a task-specific constraint must be rewritten, never half-deleted.
+  const parts = text.split(/((?<=[.!?])\s+|\n+)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const sentence = parts[i].trim();
+    if (!sentence || !generatedNote(sentence, source)) continue;
+    if (/\b(?:uncommitted|unpushed|overwrite)\b/i.test(sentence) && /\b(?:uncommitted|unpushed|overwrite)\b/i.test(source)) continue;
+    parts[i] = "";
+    if (i > 0) parts[i - 1] = "";
+  }
+  return parts.join("").trim();
+}
+
+export function addedRestriction(text, draft = "") {
+  if (text.trim() !== cleanAssignment(text, draft)) return true;
+  return blanket.test(text) && !blanket.test(draft) &&
+    !/\b(?:advice only|review only|read[- ]only|no changes|do not change anything|don['’]t change anything)\b/i.test(draft);
+}
+
+// Catch a proposed change of roles or a day-in-the-life exercise when
+// that scenario came from the answer rather than the person's question.
+export function switchesObjective(text, goal, originalGoal = "") {
+  const scenario = /\b(?:day (?:at home|away|in the life)|(?:typical|normal|ordinary) (?:work)?day|(?:primary|everyday|main|daily) (?:driver|laptop|machine|device|computer|workspace|tool)|(?:swap|switch|trade|reverse|split) (?:their |the )?roles|do (?:all )?the heavy lifting)\b/i;
+  if (!scenario.test(text) || scenario.test(goal) || scenario.test(originalGoal)) return false;
+  const opening = text.split(/[.!?](?:\s|$)/)[0];
+  const words = value => new Set((value.toLowerCase().match(/[a-z]{5,}/g) ?? [])
+    .filter(w => !/^(?:could|would|should|every|which|before|after|there|think|about|still|without|these|those|where|other|really|using|better|actually|problem|enough)$/.test(w)));
+  const start = words(goal.slice(0, 450));
+  const lead = words(opening);
+  const repeated = [...words(originalGoal)].filter(w => start.has(w));
+  return repeated.length > 0 && !repeated.some(w => lead.has(w));
+}
+
 /**
  * Evaluate a candidate rewrite returned by the editor on the client side.
  * Returns `{ rule, matched }` if the candidate should be rejected, or `null`.
@@ -183,6 +253,7 @@ export function evaluateClientAcceptance(text, draft, said = "") {
   if (!text || !text.trim()) return { rule: "empty", matched: "(empty response)" };
   if (text.trim() === "NO_CHANGE") return { rule: "no_change", matched: "NO_CHANGE" };
   if (normalize(text) === normalize(draft)) return { rule: "unchanged", matched: "(identical to draft)" };
+  if (addedRestriction(text, draft)) return { rule: "added_restriction", matched: "(new blanket restriction)" };
   const metaHit = matchMeta(text);
   if (metaHit) return metaHit;
   const perm = text.match(PERMISSION_RE);
@@ -202,4 +273,15 @@ export function evaluateClientAcceptance(text, draft, said = "") {
   );
   if (rejected) return { rule: "pressure_or_insult", matched: rejected };
   return null;
+}
+
+// A handoff listing the current batch is insufficient for an ongoing
+// delivery request. A bounded comparison requested by the user is fine.
+export function isolatedBatch(text, goal) {
+  if (!/\b(?:finish|complete|completion|across|every|systematic|automate|carry on|carry through|recurring|permanent)\b/i.test(goal)) return false;
+  if (/\b(?:advice only|review only|checklist only|only (?:list|compare|recommend))\b/i.test(goal)) return false;
+  const handoff = /^(?:recommend|advise|list|tell me|which|give me|rank|compare|decide)\b/i.test(text);
+  const batch = /\b(?:\d+ (?:[\w-]+ ){0,2}(?:icons?|apps?|files?|items?|projects?|builds?|jobs?|devices?)|each (?:one|app|file|item|project|build)|per[- ]\w+ verdict)\b/i.test(text);
+  const reused = /\b(?:automati\w*|automate\w*|reus\w+|shared|every (?:future|new|release|build)|next (?:batch|round|cycle|release|build|time)|pipeline|without (?:me|my|manual)|recurr\w+|integrat\w+|end[- ]to[- ]end|across (?:all|every))\b/i.test(text);
+  return batch && !reused && ((/\b(?:every|across|completion|systematic|automate)\b/i.test(goal) && /\b(?:staged winners|version bumps?|for each app|per[- ]app|retouch notes|asset swaps?)\b/i.test(text)) || handoff && /\b(?:checklist|pre[- ]build check|tell me whether|give me a list|verdict|which (?:ones?|of))\b/i.test(text));
 }

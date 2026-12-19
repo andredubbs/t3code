@@ -21,3 +21,8 @@ export declare function evaluateClientAcceptance(
   draft: string,
   said?: string,
 ): GuardMatch | null;
+
+export declare function cleanAssignment(text: string, source?: string): string;
+export declare function addedRestriction(text: string, draft?: string): boolean;
+export declare function switchesObjective(text: string, goal: string, originalGoal?: string): boolean;
+export declare function isolatedBatch(text: string, goal: string): boolean;
