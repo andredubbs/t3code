@@ -11,6 +11,7 @@ import type {
   UsageLimitSourceSnapshot,
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts/providerUsageLimits";
+import { isAboveModelFamily, modelFamilyOf } from "./modelFamilies.ts";
 import {
   type ServerProviderSlashCommand,
   type ServerProvider,
@@ -1000,6 +1001,12 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   const currentProvider = input.providers.find(
     (entry) => entry.instanceId === input.current.instanceId,
   );
+  // A fallback never introduces frontier: a frontier thread may stay frontier (same-model seats)
+  // or step down; every other thread is capped at workhorse. A T3 thread does not record the tier
+  // it was assigned, and cheap children often run a workhorse-tier task on a free model, so a
+  // low-cost origin may step up to workhorse but never past it.
+  const ceilingFamily: "workhorse" | "frontier" =
+    modelFamilyOf(input.current.model) === "frontier" ? "frontier" : "workhorse";
 
   // Build ordered configured candidates with non-free subscription entries ahead of auto-injected free OpenCode backstops.
   const rawConfigured: ModelSelection[] = [];
@@ -1064,6 +1071,16 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           });
           continue;
         }
+      }
+      // Tier ceiling: a fallback never climbs above the failing thread's model family.
+      if (isAboveModelFamily(candidate.model, ceilingFamily)) {
+        skipped.push({
+          instanceId: candidate.instanceId,
+          model: candidate.model,
+          tier: "configured",
+          reason: "above_tier",
+        });
+        continue;
       }
       const reason = fallbackCandidateRejectionReason({
         provider,
@@ -1240,6 +1257,10 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         if (!provider || !SUBSCRIPTION_FALLBACK_DRIVERS.has(provider.driver)) return [];
         const model = concreteModelForBucket(provider, bucket);
         if (model === null) return [];
+        if (isAboveModelFamily(model, ceilingFamily)) {
+          skipped.push({ instanceId: provider.instanceId, model, tier: "bridge", reason: "above_tier" });
+          return [];
+        }
         const reason = fallbackCandidateRejectionReason({
           provider,
           model,

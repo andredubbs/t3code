@@ -479,7 +479,10 @@ function makeProvider(
     checkedAt: "2026-10-19T11:55:00.000Z",
     models:
       driver === "antigravity"
-        ? [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null }]
+        ? [
+            { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+            { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+          ]
         : [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
     slashCommands: [],
     skills: [],
@@ -787,7 +790,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
     autoFallbackLimitedThreads: true,
     // The configured chain leads with another provider, and its order wins when that provider is open.
     fallbackModelSelections: [
-      { instanceId: antigravity.instanceId, model: "gemini-4-neon" },
+      { instanceId: antigravity.instanceId, model: "gemini-4-hydrogen" },
       { instanceId: opencode.instanceId, model: "opencode/deepseek-v4.1-flash-free" },
     ],
   };
@@ -1151,9 +1154,9 @@ describe("auto-fallback primary model return", () => {
 describe("limitFallbackCommand incident: each target once, in fallbackModelSelections order", () => {
   const chainSettings = [
     ["muse-api", "muse-ember-1.1"],
-    ["antigravity-stunkcandy", "gemini-4-neon"],
-    ["antigravity-icloud", "gemini-4-neon"],
-    ["antigravity", "gemini-4-neon"],
+    ["antigravity-stunkcandy", "gemini-4-hydrogen"],
+    ["antigravity-icloud", "gemini-4-hydrogen"],
+    ["antigravity", "gemini-4-hydrogen"],
     ["antigravity-stunkcandy", "gemini-4-carbon"],
     ["codex-cornell", "gpt-6.2-sol"],
     ["codex-gmail", "gpt-6.2-sol"],
@@ -1263,9 +1266,9 @@ describe("limitFallbackCommand incident: each target once, in fallbackModelSelec
       attempts.map((attempt) => `${attempt.instanceId}/${attempt.model}`),
       [
         "muse-api/muse-ember-1.1",
-        "antigravity-stunkcandy/gemini-4-neon",
-        "antigravity-icloud/gemini-4-neon",
-        "antigravity/gemini-4-neon",
+        "antigravity-stunkcandy/gemini-4-hydrogen",
+        "antigravity-icloud/gemini-4-hydrogen",
+        "antigravity/gemini-4-hydrogen",
       ],
     );
     assert.equal(new Set(attempts.map((a) => a.instanceId)).size, attempts.length);

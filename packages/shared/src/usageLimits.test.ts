@@ -1803,7 +1803,7 @@ describe("automatic usage-limit fallback selection", () => {
     [opencodePaid.instanceId]: { driver: opencodePaid.driver, enabled: true, config: {} },
   };
 
-  it("routes an exhausted interval through Cornell, then Neon, then waits for reset", () => {
+  it("routes an exhausted interval through Cornell, then Hydrogen (workhorse, never up to frontier), then waits for reset", () => {
     const resetAt = new Date(now + 3600000).toISOString();
     const input = {
       current: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
@@ -1814,7 +1814,7 @@ describe("automatic usage-limit fallback selection", () => {
         autoFallbackLimitedThreads: true,
         fallbackModelSelections: [
           { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
-          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
+          { instanceId: agIcloud.instanceId, model: "gemini-4-hydrogen" },
         ],
       },
       bridgeBuckets: [codexGmail, codexCornell, agIcloud].map((entry, i) => ({
@@ -2428,7 +2428,7 @@ describe("automatic usage-limit fallback selection", () => {
           { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
           {
             instanceId: agStunkcandy.instanceId,
-            model: "gemini-4-neon",
+            model: "gemini-4-hydrogen",
             options: [{ id: "thought_level", value: "high" }],
           },
         ],
@@ -2437,7 +2437,7 @@ describe("automatic usage-limit fallback selection", () => {
     });
     expect(resolved.selection).toEqual({
       instanceId: agStunkcandy.instanceId,
-      model: "gemini-4-neon",
+      model: "gemini-4-hydrogen",
       options: [{ id: "thought_level", value: "high" }],
     });
     expect(resolved.fallback?.provider.instanceId).toBe(codexCornell.instanceId);
@@ -2885,7 +2885,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
     const agStunkcandy = makeTestProvider({
       instanceId: "antigravity-stunkcandy",
       driver: "antigravity",
-      models: ["gemini-4-neon"],
+      models: ["gemini-4-hydrogen"],
       usedPercent: 10,
     });
     const enabledProviderInstances = {
@@ -2913,7 +2913,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         funding: "F2",
         status: "available",
         remainingPercent: 90,
-        models: ["gemini-4-neon"],
+        models: ["gemini-4-hydrogen"],
         blockers: [],
       },
     ];
@@ -2924,7 +2924,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
       },
       bridgeBuckets: buckets,
       preferFreeOpenCode: true,
@@ -2942,7 +2942,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
       },
       bridgeBuckets: buckets.map((bucket) =>
         bucket.funding === "F0"
@@ -2961,7 +2961,7 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
+        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
       },
       excludedInstanceIds: new Set([opencodeFree.instanceId]),
       bridgeBuckets: buckets,
@@ -3146,5 +3146,81 @@ describe("fallback reasoning ceiling", () => {
       now,
     });
     expect(resolution.selection).toEqual(opusAt("high"));
+  });
+});
+
+describe("fallback family ceiling (model-families tiers)", () => {
+  it("never climbs from a workhorse thread to a frontier fallback", () => {
+    const current = { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-5-5" };
+    const limited = provider({
+      instanceId: current.instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, usedPercent: 100 }],
+      },
+    });
+    const antigravity = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+    });
+    const opus = { instanceId: antigravity.instanceId, model: "claude-opus-5-5" };
+    const helium = { instanceId: antigravity.instanceId, model: "gemini-helium" };
+    const providers = [limited, antigravity];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+      ),
+      autoFallbackLimitedThreads: true,
+      fallbackModelSelections: [opus, helium],
+    };
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current,
+      providers,
+      settings,
+      now,
+      allowSiblingSeats: false,
+      allowBridgeDiscovery: false,
+    });
+    expect(resolution?.selection.model).toBe("gemini-helium");
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({ model: "claude-opus-5-5", reason: "above_tier" }),
+    );
+  });
+
+  it("lets a frontier thread fall back down, never up", () => {
+    const current = { instanceId: ProviderInstanceId.make("claude"), model: "claude-opus-5-5" };
+    const limited = provider({
+      instanceId: current.instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, usedPercent: 100 }],
+      },
+    });
+    const antigravity = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+    });
+    const providers = [limited, antigravity];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+      ),
+      autoFallbackLimitedThreads: true,
+      fallbackModelSelections: [{ instanceId: antigravity.instanceId, model: "gemini-helium" }],
+    };
+    expect(
+      resolveUsageLimitFallbackSelectionWithTrace({
+        current,
+        providers,
+        settings,
+        now,
+        allowSiblingSeats: false,
+        allowBridgeDiscovery: false,
+      }).resolution?.selection.model,
+    ).toBe("gemini-helium");
   });
 });

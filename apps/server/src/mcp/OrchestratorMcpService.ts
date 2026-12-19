@@ -198,6 +198,71 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import {
+  checkFrontierReason,
+  isAboveModelFamily,
+  type ModelFamily,
+  modelFamilyOf,
+  modelFamilyRank,
+} from "@t3tools/shared/modelFamilies";
+import {
+  clientForDriver,
+  familyMembers,
+  refreshModelFamilies,
+  writeTierReceipt,
+} from "../modelFamilyProjection.ts";
+
+/**
+ * The tier a new child, thread or scheduled run gets. An explicit model is its own family;
+ * otherwise `target.tier`, defaulting to workhorse rather than the parent's (possibly frontier)
+ * model. Frontier needs a short written reason. Andrew, 2026-12-19.
+ */
+const planTier = (target: {
+  readonly model?: string | undefined;
+  readonly tier?: ModelFamily | undefined;
+  readonly tierReason?: string | undefined;
+} | undefined):
+  | { readonly ok: true; readonly tier: ModelFamily; readonly source: "explicit" | "default" | "explicit-model"; readonly reason: string | null }
+  | { readonly ok: false; readonly error: string } => {
+  refreshModelFamilies();
+  const model = target?.model;
+  const tier: ModelFamily = model !== undefined ? modelFamilyOf(model) : (target?.tier ?? "workhorse");
+  const source = model !== undefined ? "explicit-model" : target?.tier !== undefined ? "explicit" : "default";
+  const checked = checkFrontierReason(tier, target?.tierReason);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      error:
+        model !== undefined
+          ? `${model} is a frontier model. Add target.tierReason (one short sentence on why a workhorse model can't do this), or drop target.model to get the workhorse default.`
+          : checked.error,
+    };
+  }
+  return { ok: true, tier, source, reason: checked.reason };
+};
+
+/** A provider's advertised models in `tier`, in model-families.json preference order. */
+const tierModelsFor = (
+  provider: { readonly driver: string; readonly models: ReadonlyArray<{ readonly slug: string }> },
+  tier: ModelFamily,
+): string[] => {
+  const client = clientForDriver(provider.driver);
+  const order = familyMembers(tier).filter((member) => member.client === client);
+  const rank = (slug: string): number => {
+    const lower = slug.toLowerCase();
+    const index = order.findIndex((member) =>
+      [member.line, ...member.tokens].some((token) => lower.includes(token.toLowerCase())),
+    );
+    return index < 0 ? Number.MAX_SAFE_INTEGER : index;
+  };
+  const slugs = provider.models.map((model) => model.slug);
+  const exact = slugs.filter((slug) => modelFamilyOf(slug) === tier).sort((l, r) => rank(l) - rank(r));
+  // Below the tier is allowed too (cheaper is fine), after the tier's own models.
+  const lower = slugs.filter(
+    (slug) => modelFamilyRank(modelFamilyOf(slug)) < modelFamilyRank(tier),
+  );
+  return [...exact, ...lower];
+};
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -2143,8 +2208,16 @@ const make = Effect.gen(function* () {
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
     readonly skipAgentModeRefusal?: boolean;
+    /** New threads created by an agent (create_threads) get a tier like delegated children. */
+    readonly applyTier?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
+    let tierCeiling: ModelFamily | undefined;
+    if (input.delegation !== undefined || input.applyTier === true) {
+      const plan = planTier(input.target);
+      if (!plan.ok) return yield* failure("invalid_request", plan.error);
+      tierCeiling = plan.tier;
+    }
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
     if (input.delegation !== undefined && !hasPinnedTarget(input.target)) {
@@ -2165,6 +2238,8 @@ const make = Effect.gen(function* () {
           continue;
         const advertised = advertisedModel(provider, recommendation.model);
         if (advertised === undefined) continue;
+        // Tier ceiling: a recommendation never lifts a child above its tier.
+        if (tierCeiling !== undefined && isAboveModelFamily(advertised.slug, tierCeiling)) continue;
         if (
           provider.driver === "opencode" &&
           /^(opencode|opencode-go)\//i.test(advertised.slug) &&
@@ -2344,6 +2419,52 @@ const make = Effect.gen(function* () {
           ? // A retry only replays its accepted command, so it resolves as before preferences.
             provider.models[0]?.slug
           : yield* instanceDefaultModel(provider));
+    if (
+      tierCeiling !== undefined &&
+      requestedModel === undefined &&
+      (model === undefined || isAboveModelFamily(model, tierCeiling))
+    ) {
+      // The inherited or default model would climb above the child's tier (an Opus parent, or a
+      // starred frontier default). Pick a model in the tier instead: the chosen provider first,
+      // then the others, so the child can land on Sonnet, Helium, Hydrogen or Sol.
+      const ceiling = tierCeiling;
+      const ordered = input.providers
+        .filter(
+          (candidate) =>
+            (requestedInstanceId === undefined || candidate.instanceId === requestedInstanceId) &&
+            (requestedDriver === undefined || candidate.driver === requestedDriver) &&
+            orchestrationCapableInstanceIds.has(candidate.instanceId) &&
+            providerConstraints(candidate, true).length === 0,
+        )
+        .sort(
+          (left, right) =>
+            Number(right.instanceId === instanceId) - Number(left.instanceId === instanceId),
+        );
+      for (const candidate of ordered) {
+        const enabled =
+          input.skipProjectEnablementFilter === true ||
+          (yield* threadManagement.isProviderInstanceEnabledForProject({
+            projectId: input.parent.thread.projectId,
+            instanceId: candidate.instanceId,
+          }));
+        if (!enabled) continue;
+        for (const slug of tierModelsFor(candidate, ceiling)) {
+          const resolved = yield* resolveTarget({
+            parent: input.parent,
+            providers: input.providers,
+            target: { ...input.target, providerInstanceId: candidate.instanceId, model: slug },
+            ...(input.skipProjectEnablementFilter === undefined
+              ? {}
+              : { skipProjectEnablementFilter: input.skipProjectEnablementFilter }),
+          }).pipe(Effect.option);
+          if (Option.isSome(resolved)) return resolved.value;
+        }
+      }
+      return yield* failure(
+        "model_unavailable",
+        `No ${ceiling} model is available right now. Name target.model, choose another tier, or wait for capacity; frontier needs target.tierReason.`,
+      );
+    }
     if (model === undefined) {
       return yield* failure(
         "model_unavailable",
@@ -3066,8 +3187,53 @@ const make = Effect.gen(function* () {
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
-      const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      // Every run of a scheduled task gets an explicit tier when it is created: the creating
+      // thread's model only when it is within that tier, else the project default.
+      const tierPlan = planTier({ tier: input.tier, tierReason: input.tierReason });
+      if (!tierPlan.ok) return yield* failure("invalid_request", tierPlan.error);
+      const parentSelection = parent?.thread.modelSelection;
+      const projectDefault = yield* projectDefaultModelSelection(project);
+      let modelSelection =
+        parentSelection !== undefined && !isAboveModelFamily(parentSelection.model, tierPlan.tier)
+          ? parentSelection
+          : projectDefault;
+      if (isAboveModelFamily(modelSelection.model, tierPlan.tier)) {
+        // The default itself is above the tier: run on that provider's model in the tier, else
+        // the first provider that has one. Never refuse a schedule just because a default is big.
+        const providers = yield* loadProviders;
+        const current = modelSelection;
+        const ordered = [...providers].sort(
+          (left, right) =>
+            Number(right.instanceId === current.instanceId) -
+            Number(left.instanceId === current.instanceId),
+        );
+        const picked = ordered
+          .map((provider) => ({ provider, slug: tierModelsFor(provider, tierPlan.tier)[0] }))
+          .find((entry) => entry.slug !== undefined);
+        if (picked === undefined || picked.slug === undefined) {
+          return yield* failure(
+            "invalid_request",
+            `No ${tierPlan.tier} model is available for this schedule. Pass tier "frontier" with tierReason, or set a ${tierPlan.tier} default model.`,
+          );
+        }
+        modelSelection = { instanceId: picked.provider.instanceId, model: picked.slug };
+      }
+      writeTierReceipt({
+        at: new Date().toISOString(),
+        kind: "schedule_task",
+        parentThreadId: parent?.thread.id,
+        parentModel: parentSelection?.model,
+        tier: tierPlan.tier,
+        tierSource: tierPlan.source,
+        reason: tierPlan.reason,
+        instanceId: modelSelection.instanceId,
+        model: modelSelection.model,
+        modelFamily: modelFamilyOf(modelSelection.model),
+        why:
+          modelSelection === parentSelection
+            ? "creating thread's model is within the tier"
+            : "creating thread is above the tier; project default used",
+      });
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -3684,6 +3850,26 @@ const make = Effect.gen(function* () {
               skipAgentModeRefusal: isRetryOfAcceptedDelegation,
             })
           : { modelSelection: committedChild.modelSelection, supportedRuntimeModes: undefined };
+      if (committedChild === null) {
+        const plan = planTier(input.target);
+        writeTierReceipt({
+          at: new Date().toISOString(),
+          kind: "delegate_task",
+          parentThreadId: parent.thread.id,
+          parentModel: parent.thread.modelSelection.model,
+          tier: plan.ok ? plan.tier : modelFamilyOf(target.modelSelection.model),
+          tierSource: plan.ok ? plan.source : "explicit-model",
+          reason: plan.ok ? plan.reason : null,
+          instanceId: target.modelSelection.instanceId,
+          model: target.modelSelection.model,
+          modelFamily: modelFamilyOf(target.modelSelection.model),
+          why: isRetryOfAcceptedDelegation
+            ? "retry of an accepted delegation, same model"
+            : input.target?.model !== undefined
+              ? "caller named the model"
+              : "first healthy model in the tier (pool recommendation or family order)",
+        });
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -4135,7 +4321,24 @@ const make = Effect.gen(function* () {
                 cwd,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
                 skipAgentModeRefusal: isRetryOfAcceptedCreation,
+                applyTier: !isRetryOfAcceptedCreation,
               });
+              if (!isRetryOfAcceptedCreation) {
+                const plan = planTier(request.target);
+                writeTierReceipt({
+                  at: new Date().toISOString(),
+                  kind: "delegate_task",
+                  parentThreadId: parent?.thread.id,
+                  parentModel: parent?.thread.modelSelection.model,
+                  tier: plan.ok ? plan.tier : modelFamilyOf(target.modelSelection.model),
+                  tierSource: plan.ok ? plan.source : "explicit-model",
+                  reason: plan.ok ? plan.reason : null,
+                  instanceId: target.modelSelection.instanceId,
+                  model: target.modelSelection.model,
+                  modelFamily: modelFamilyOf(target.modelSelection.model),
+                  why: "new agent-created thread: tier default instead of the parent's model",
+                });
+              }
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,
                 request.runtimeMode,

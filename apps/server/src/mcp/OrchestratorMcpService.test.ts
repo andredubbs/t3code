@@ -2963,7 +2963,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const delegation = service.delegateTask(scope, {
             task: "Review the change.",
-            target: { providerInstanceId: museInstanceId, model },
+            target: { providerInstanceId: museInstanceId, model, tierReason: "test: deliberate frontier pick with a reason" },
             mode: "async",
             clientRequestId: availability,
           });
@@ -4497,7 +4497,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       Effect.gen(function* () {
         const environmentDefault = {
           instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-5-5",
+          model: "claude-sonnet-5-5",
         };
         const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
@@ -4511,6 +4511,37 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           ),
         );
         yield* mcp.scheduleTask(client, { projectId, prompt: "Check the build", schedule });
+        assert.deepEqual(
+          (yield* Ref.get(inputs)).map((input) => input.modelSelection),
+          [environmentDefault],
+        );
+      }),
+    );
+
+    it.effect("keeps a frontier environment default only with tier frontier and a reason", () =>
+      Effect.gen(function* () {
+        const environmentDefault = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-5-5",
+        };
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(
+              masterRepository,
+              yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+              inputs,
+              { project: null, environment: environmentDefault },
+            ),
+          ),
+        );
+        yield* mcp.scheduleTask(client, {
+          projectId,
+          prompt: "Check the build",
+          schedule,
+          tier: "frontier",
+          tierReason: "test: weekly architecture review needs frontier judgment",
+        });
         assert.deepEqual(
           (yield* Ref.get(inputs)).map((input) => input.modelSelection),
           [environmentDefault],
@@ -4683,7 +4714,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           },
           {
             name: "Antigravity model with a thinking suffix",
-            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high" },
+            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high", tierReason: "test: deliberate frontier pick with a reason" },
             expected: {
               instanceId: antigravityId,
               model: "gemini-4-neon",
@@ -4695,6 +4726,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             target: {
               providerInstanceId: antigravityId,
               model: "gemini-4-neon-high",
+              tierReason: "test: deliberate frontier pick with a reason",
               options: { thought_level: "medium" },
             },
             expected: {
@@ -4705,7 +4737,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           },
           {
             name: "clear Antigravity suffix options",
-            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high", options: {} },
+            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high", tierReason: "test: deliberate frontier pick with a reason", options: {} },
             expected: { instanceId: antigravityId, model: "gemini-4-neon", options: [] },
           },
           {

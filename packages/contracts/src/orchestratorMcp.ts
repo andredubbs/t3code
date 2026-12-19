@@ -132,6 +132,17 @@ export const OrchestratorMcpTarget = Schema.Struct({
     }),
   ),
   model: Schema.optional(TrimmedNonEmptyString),
+  tier: Schema.optional(
+    Schema.Literals(["low-cost", "workhorse", "frontier"]).annotate({
+      description:
+        "Model family when no `model` is given. Default workhorse (Sonnet, Helium, Sol…), never the parent's frontier model. `frontier` needs `tierReason`.",
+    }),
+  ),
+  tierReason: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description: "Short written reason, required for tier `frontier` and logged.",
+    }),
+  ),
   options: Schema.optional(
     OrchestratorMcpTargetOptions.annotate({
       description:
@@ -1011,6 +1022,17 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   sendMode: Schema.optional(
     Schema.Literals(["queue", "auto"]).annotate({
       description: "Use `auto` when the bound thread's agent waits in one long turn.",
+    }),
+  ),
+  tier: Schema.optional(
+    Schema.Literals(["low-cost", "workhorse", "frontier"]).annotate({
+      description:
+        "Model family every run uses. Default workhorse, never the creating thread's frontier model. `frontier` needs `tierReason`.",
+    }),
+  ),
+  tierReason: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description: "Short written reason, required for tier `frontier` and logged.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),

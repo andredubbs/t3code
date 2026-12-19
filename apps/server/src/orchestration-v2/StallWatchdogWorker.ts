@@ -1,4 +1,5 @@
 import { codexProgressAt } from "./CodexProgress.ts";
+import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { canResumeTransport, isLostTransport, transportContinuation } from "./TransportRecovery.ts";
 import {
   CommandId,
@@ -286,6 +287,8 @@ export function buildDelegatedStallFallbackCommand(input: {
   }
   chain.excludedInstanceIds.add(candidate.modelSelection.instanceId);
 
+  // Families from model-families.json bound the fallback to the failing thread's tier.
+  refreshModelFamilies();
   const fallback = resolveUsageLimitFallbackSelection({
     current: candidate.modelSelection,
     providers,
@@ -466,6 +469,8 @@ export function buildRunIdleNudgeFallbackCommand(input: {
   }
   chain.excludedInstanceIds.add(candidate.modelSelection.instanceId);
 
+  // Families from model-families.json bound the fallback to the failing thread's tier.
+  refreshModelFamilies();
   const fallback = resolveUsageLimitFallbackSelection({
     current: candidate.modelSelection,
     providers,

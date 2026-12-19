@@ -11,6 +11,7 @@ import {
   type ServerProvider,
   type ServerSettings as ServerSettingsShape,
 } from "@t3tools/contracts/orchestrationV2";
+import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
@@ -343,6 +344,8 @@ export function limitFallbackDecision(input: {
   }
   chain.excludedInstanceIds.add(thread.modelSelection.instanceId);
 
+  // Families from model-families.json bound the fallback to the failing thread's tier.
+  refreshModelFamilies();
   const { resolution: fallback, trace } = resolveUsageLimitFallbackSelectionWithTrace({
     current: thread.modelSelection,
     providers,
