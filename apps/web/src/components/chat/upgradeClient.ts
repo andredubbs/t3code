@@ -12,6 +12,15 @@ export type SuggestInput = {
   advisory: boolean;
   turnKind?: string;
   unfinished?: boolean;
+  produced?: {
+    readonly outcomeKind: string;
+    readonly artifacts: readonly string[];
+    readonly routes: readonly string[];
+    readonly workflows: readonly string[];
+    readonly verifiedClaims: readonly string[];
+    readonly failureReason?: string;
+  };
+  priorProduced?: readonly string[];
   priorCapabilities: readonly string[];
   priorSuggestions?: readonly string[];
   format?: "text" | "set";

@@ -549,7 +549,8 @@ it.effect(
         expect(capturedModel).toBe("claude-sonnet-5-5");
         expect(capturedPrompt).toContain("priorCapabilities");
         expect(capturedPrompt).toContain("priorSuggestions");
-        expect(capturedPrompt).toContain("competing moves");
+        expect(capturedPrompt).toContain("produced");
+        expect(capturedPrompt).toContain("competing futures");
         expect(capturedPrompt).toContain("fail even if activity looks good");
       } finally {
         rmSync(stateDir, { recursive: true, force: true });

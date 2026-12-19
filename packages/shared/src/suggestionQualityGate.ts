@@ -9,6 +9,8 @@ export type SuggestionQualityFailure =
   | "restates_last_request"
   | "narrow_next_test_only"
   | "pretends_broken_turn_succeeded"
+  | "ignores_new_result"
+  | "research_stuck_in_advice"
   | "waiting_on_human_input"
   | "weak_ambition_no_mechanism_or_falsifier";
 
@@ -19,6 +21,15 @@ export type SuggestionQualityContext = {
   readonly turnKind?: string | undefined;
   readonly unfinished?: boolean | undefined;
   readonly advisory?: boolean | undefined;
+  readonly produced?: {
+    readonly outcomeKind?: string | undefined;
+    readonly artifacts?: readonly string[] | undefined;
+    readonly routes?: readonly string[] | undefined;
+    readonly workflows?: readonly string[] | undefined;
+    readonly verifiedClaims?: readonly string[] | undefined;
+    readonly failureReason?: string | undefined;
+  } | undefined;
+  readonly priorProduced?: readonly string[] | undefined;
   readonly priorSuggestions?: readonly string[] | undefined;
   readonly sentUserMessages?: readonly string[] | undefined;
 };
@@ -265,12 +276,50 @@ export function evaluateSuggestionQuality(
     reasons.push("narrow_next_test_only");
   }
 
-  // Never pretend a frustrated or clearly unfinished turn succeeded.
+  // Never pretend a failed, frustrated, or clearly unfinished turn succeeded.
   if (
-    (context.turnKind === "frustrated_correction" || context.unfinished === true) &&
+    (context.turnKind === "failed_run" ||
+      context.turnKind === "frustrated_correction" ||
+      context.unfinished === true) &&
     CELEBRATORY_SUCCESS.test(trimmed)
   ) {
     reasons.push("pretends_broken_turn_succeeded");
+  }
+
+  // A research answer (without an explicit advice-only ban) should lead to a decision
+  // or safe actionable next step rather than trapping the user in "advice only, no changes yet".
+  if (
+    context.turnKind === "research_answer" &&
+    !context.advisory &&
+    /\b(?:advice only,\s*no changes|keep this advisory|do not make any changes|no changes yet)\b/i.test(
+      trimmed,
+    )
+  ) {
+    reasons.push("research_stuck_in_advice");
+  }
+
+  // On Cycle 2+ after a shipped feature, when the latest exchange produced concrete new
+  // artifacts/routes/workflows/claims absent from prior turns, require anchoring to at least
+  // one new term so the second suggestion cannot swap places with the first.
+  if (
+    context.turnKind === "post_success" &&
+    context.produced &&
+    Array.isArray(context.priorProduced) &&
+    context.priorProduced.length > 0
+  ) {
+    const producedText = [
+      ...(context.produced.artifacts ?? []),
+      ...(context.produced.routes ?? []),
+      ...(context.produced.workflows ?? []),
+      ...(context.produced.verifiedClaims ?? []),
+    ].join(" ");
+    const priorTerms = extractDomainTerms(
+      [context.originalGoal ?? "", ...context.priorProduced].join(" "),
+    );
+    const newProducedTerms = [...extractDomainTerms(producedText)].filter((t) => !priorTerms.has(t));
+    if (newProducedTerms.length >= 2 && !newProducedTerms.some((t) => suggestionTerms.has(t))) {
+      reasons.push("ignores_new_result");
+    }
   }
 
   // Ceiling-floor bridge: require both a strategic lever and a falsifier/proof signal on short

@@ -205,7 +205,9 @@ function completedRunId(
         candidate.status === "cancelled" &&
         candidate.startedAt === null,
     );
-  return !skippedUnseenRun && run?.status === "completed" ? run.runId : null;
+  return !skippedUnseenRun && (run?.status === "completed" || run?.status === "failed")
+    ? run.runId
+    : null;
 }
 
 /**
@@ -239,7 +241,7 @@ export function usePromptSuggestion(
     (candidate) =>
       candidate.id === runId &&
       candidate.threadId === thread?.id &&
-      candidate.status === "completed",
+      (candidate.status === "completed" || candidate.status === "failed"),
   );
   const localOptions =
     run && thread && messages ? assignmentsForTurn(thread.title, run, messages, runs) : [];
@@ -265,6 +267,13 @@ export function usePromptSuggestion(
 
   const oppCtx = run && messages ? opportunityContext(run, messages, runs) : null;
   const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
+  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
+  const preliminaryPayload =
+    enabled &&
+    run &&
+    messages
+      ? buildSuggestionPayload(run, messages, runs, priorOffered)
+      : null;
   const qualityCtx: SuggestionQualityContext | null = oppCtx
     ? {
         goal: oppCtx.request,
@@ -273,6 +282,8 @@ export function usePromptSuggestion(
         turnKind: oppCtx.turnKind,
         unfinished: oppCtx.unfinished,
         advisory: oppCtx.advisory,
+        produced: oppCtx.produced,
+        priorProduced: preliminaryPayload?.priorProduced,
         priorSuggestions: priorOffered,
         sentUserMessages: oppCtx.history,
       }
@@ -298,17 +309,14 @@ export function usePromptSuggestion(
   // desktop must still request a fresh /suggest set rather than dropping to nothing.
   const gatedAuthored = checkQuality(authored);
 
-  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   const payload =
     enabled &&
     desktopActive &&
     typeof requestSuggestion === "function" &&
     !gatedAuthored &&
     key &&
-    !dismissed.has(key) &&
-    run &&
-    messages
-      ? buildSuggestionPayload(run, messages, runs, priorOffered)
+    !dismissed.has(key)
+      ? preliminaryPayload
       : null;
 
   // Keep payload in a ref and key the effect on the stable runKey string so

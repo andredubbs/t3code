@@ -1486,18 +1486,184 @@ export function assignmentsForTurn(
 
 export type TurnKind =
   | "frustrated_correction"
+  | "failed_run"
   | "continuation"
+  | "research_answer"
   | "question_advice"
   | "unfinished_implementation"
   | "post_success";
 
+export type ProducedOutcomeKind =
+  | "shipped_feature"
+  | "failed_run"
+  | "research_answer"
+  | "other";
+
+export type ProducedResult = {
+  readonly outcomeKind: ProducedOutcomeKind;
+  readonly artifacts: readonly string[];
+  readonly routes: readonly string[];
+  readonly workflows: readonly string[];
+  readonly verifiedClaims: readonly string[];
+  readonly failureReason?: string;
+};
+
 const frustrationSignal =
   /\b(?:still (?:failing|broken|not working|showing|missing|wrong|annoying)|doesn['’]t work|not working|wrong|you missed|i (?:already )?(?:asked|said|told you)|tired of asking|stop doing|again|why (?:is|are|does|did) (?:it|this|that|you) (?:still|keep|saying|telling|asking))\b|\?{2,}/i;
+
+const explicitAdviceOnlyBoundary =
+  /\b(?:advi(?:ce|sory) only|review only|ideas only|read[- ]only|no (?:edits|changes|implementation)|(?:do not|don['’]t) (?:implement|edit|change|modify|touch) (?:anything|files?|code|t3|it))\b/i;
+
+const researchRequestSignal =
+  /\b(?:research|compare|investigate|look up|survey|evaluate|benchmark|tradeoffs?|primary docs?|best (?:lightweight |way|approach|setup|tool|option|library|framework|database|architecture)|pros and cons)\b/i;
+
+const explicitRunFailureSignal =
+  /\b(?:(?:run|drill|build|test|deploy|migration|command|script|job|sync|failover|promotion|pipeline|check)\s+failed|failed\s+(?:with|during|on|to\s+(?:start|run|connect|promote|build|compile|migrate|deploy))|exited\s+with\s+(?:code\s+)?[1-9]\d*|permission denied|access denied|econnrefused|econnreset|etimedout|timed out|had to revert|reverted\s+(?:the|back)|rolled back|rollback|fatal error|unhandled (?:error|exception)|traceback|still broken|not working yet|no [a-z0-9_-]+ route is working)\b/i;
+
+const failureRecoveredSignal =
+  /\b(?:fixed\s+(?:the\s+)?(?:failure|error|issue|bug|permission)|now\s+(?:passing|passes|working|succeeds?)|after\s+fixing[^\n.!?]{0,60}(?:passed|verified|succeeded|works)|all\s+checks?\s+(?:now\s+)?pass(?:ed|ing)?|fully\s+recovered)\b/i;
+
+function sanitizeRouteCandidate(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const host = parsed.hostname.toLowerCase();
+    // Never leak localhost, private IPs, or Tailscale machine URLs.
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".ts.net") ||
+      /^(?:127\.|10\.|192\.168\.|100\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\])/.test(host)
+    )
+      return null;
+    const pathPart = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : "";
+    const label = `${host}${pathPart}`;
+    if (!label || label.length > 90 || hasPrivateText(label)) return null;
+    return label;
+  } catch {
+    return null;
+  }
+}
+
+export function extractProducedResult(
+  reply: string,
+  options?: { readonly runStatus?: string; readonly isResearchRequest?: boolean },
+): ProducedResult {
+  const safeText = stripTransportRefs(reply);
+  const runFailed = options?.runStatus === "failed";
+  const replyHasFailure =
+    explicitRunFailureSignal.test(safeText) && !failureRecoveredSignal.test(safeText.slice(-700));
+  const isFailed = runFailed || replyHasFailure;
+
+  const artifacts = new Set<string>();
+  const routes = new Set<string>();
+  const workflows = new Set<string>();
+  const verifiedClaims: string[] = [];
+
+  // 1. Canonical HTTPS routes (excluding machine/Tailscale/localhost URLs)
+  for (const match of safeText.matchAll(/https?:\/\/[^\s)>"'`]+/gi)) {
+    const cleaned = match[0].replace(/[.,;:!?]+$/, "");
+    const route = sanitizeRouteCandidate(cleaned);
+    if (route) routes.add(route);
+    if (routes.size >= 5) break;
+  }
+
+  // 2. Code artifacts, modules, scripts, library items, and service identifiers in backticks or paths
+  for (const match of safeText.matchAll(/`([^`\n]{3,90})`/g)) {
+    const token = (match[1] ?? "").trim();
+    if (!token || hasPrivateText(token) || /^~\/|^\/(?:Users|home|etc|var|tmp|opt|root)\//.test(token))
+      continue;
+    if (/\.(?:ts|tsx|js|mjs|cjs|py|sh|sql|json|yaml|yml|toml|go|rs|swift)\b/i.test(token)) {
+      artifacts.add(token);
+    } else if (/^\/[a-z][a-z0-9/_-]{2,60}$/i.test(token)) {
+      routes.add(token);
+    } else if (/^(?:com\.[a-z0-9.-]+|[a-z0-9-]+-[a-z0-9-]+)$/i.test(token) && token.length >= 6) {
+      workflows.add(token);
+    }
+    if (artifacts.size >= 6) break;
+  }
+
+  // 3. Recurring workflows, webhooks, libraries, timers, and persistent tools described in prose
+  const sentences = safeText
+    .replace(/https?:\/\/[^\s)>"'`]+/gi, (m) => sanitizeRouteCandidate(m.replace(/[.,;:!?]+$/, "")) ?? "")
+    .replace(/[*_]/g, "")
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 20 && !hasPrivateText(s) && !meta.test(s));
+
+  let failureReason: string | undefined;
+  for (const sentence of sentences) {
+    if (
+      !failureReason &&
+      isFailed &&
+      /\b(?:failed|error|exit(?:ed)? with|permission denied|timed out|econn|revert|rolled back|crash|unable to|broken|not working)\b/i.test(
+        sentence,
+      )
+    ) {
+      failureReason = sentence.slice(0, 240);
+    }
+    if (
+      workflows.size < 4 &&
+      /\b(?:launchd|cron|scheduled|recurring|nightly|weekly|daily|webhook|worker|sidecar|daemon|library module|reusable|persistent tool|cli tool|workflow|pipeline)\b/i.test(
+        sentence,
+      )
+    ) {
+      workflows.add(sentence.slice(0, 180));
+    }
+    if (
+      verifiedClaims.length < 4 &&
+      /\b(?:verified|confirmed|measured|observed|primary doc|documentation|benchmark|end-to-end|replay|rpo|latency|matched|flagged|caught|idempotent|zero duplicates)\b/i.test(
+        sentence,
+      ) &&
+      !/\b(?:unverified|not verified|untested|failed|did not|cannot|unable)\b/i.test(sentence)
+    ) {
+      verifiedClaims.push(sentence.slice(0, 220));
+    }
+  }
+
+  if (!failureReason && runFailed) {
+    failureReason = sentences[sentences.length - 1]?.slice(0, 240) ?? "The previous run failed before completing.";
+  }
+
+  const hasShippedArtifact =
+    !isFailed &&
+    (artifacts.size > 0 ||
+      routes.size > 0 ||
+      workflows.size > 0 ||
+      /\b(?:shipped|implemented|built|mounted|installed|created|deployed|wired|exposed|added)\b/i.test(
+        safeText,
+      ));
+  const hasResearchFindings =
+    !isFailed &&
+    Boolean(options?.isResearchRequest) &&
+    (verifiedClaims.length > 0 ||
+      /\b(?:primary doc|documentation|compared|tradeoff|failure mode|rpo|benchmark|verified claim|vs\.?|versus)\b/i.test(
+        safeText,
+      ));
+
+  const outcomeKind: ProducedOutcomeKind = isFailed
+    ? "failed_run"
+    : hasResearchFindings
+      ? "research_answer"
+      : hasShippedArtifact
+        ? "shipped_feature"
+        : "other";
+
+  return {
+    outcomeKind,
+    artifacts: [...artifacts].slice(0, 6),
+    routes: [...routes].slice(0, 5),
+    workflows: [...workflows].slice(0, 4),
+    verifiedClaims: verifiedClaims.slice(0, 4),
+    ...(failureReason ? { failureReason } : {}),
+  };
+}
 
 // Offline path. Rank short noun groups from this conversation, never a title,
 // route, assistant command or library of suggested projects. A correction can
 // change the focal decision even when it doesn't repeat the original goal.
 export function opportunityContext(...args: Parameters<typeof turnContext>) {
+  const [run] = args;
   const ctx = turnContext(...args);
   if (!ctx) return null;
   const cleanRequest = stripTransportRefs(ctx.request);
@@ -1533,34 +1699,62 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
     .filter(Boolean);
   const previous = history.findLast((t) => t.length > 20 && !exact.test(t));
   const intent = assignmentIntent(cleanRequest);
+  const explicitAdviceOnly = explicitAdviceOnlyBoundary.test(cleanRequest);
+  const isResearchRequest =
+    !explicitAdviceOnly &&
+    intent !== "execute" &&
+    researchRequestSignal.test(cleanRequest);
+  const runStatus =
+    "status" in run && typeof (run as { readonly status?: unknown }).status === "string"
+      ? ((run as { readonly status: string }).status)
+      : undefined;
+  const produced = extractProducedResult(ctx.reply, {
+    ...(runStatus ? { runStatus } : {}),
+    isResearchRequest,
+  });
+  const failedRun = produced.outcomeKind === "failed_run";
+  const researchAnswer =
+    !failedRun &&
+    !explicitAdviceOnly &&
+    produced.outcomeKind === "research_answer" &&
+    ctx.reply.length >= 160;
+  // A research answer without an explicit no-changes ban should be able to lead to
+  // a concrete decision or safe next action rather than endless meta-research.
   const advisory =
-    intent === "advisory" ||
-    (intent !== "execute" &&
-      ((previous && assignmentIntent(previous) === "advisory") ||
-        /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(cleanRequest) ||
-        /\?\s*$/.test(cleanRequest)));
+    explicitAdviceOnly ||
+    (!researchAnswer &&
+      (intent === "advisory" ||
+        (intent !== "execute" &&
+          ((previous && assignmentIntent(previous) === "advisory") ||
+            /^(?:why|how|which|what|should|may|can i|where|when)\b/i.test(cleanRequest) ||
+            /\?\s*$/.test(cleanRequest)))));
   const unfinished =
-    !ctx.resolved &&
-    (gap.test(ctx.reply) ||
-      /\b(?:still|not yet|unproven|unverified|blocked|failed|fails|failing|can['’]t|cannot|unable to|remains?|running now|in progress|queued|waiting)\b/i.test(
-        ctx.reply,
-      ));
+    failedRun ||
+    (!ctx.resolved &&
+      (gap.test(ctx.reply) ||
+        /\b(?:still|not yet|unproven|unverified|blocked|failed|fails|failing|can['’]t|cannot|unable to|remains?|running now|in progress|queued|waiting)\b/i.test(
+          ctx.reply,
+        )));
   const frustrated =
     pressure.test(cleanRequest) ||
     frustrationSignal.test(cleanRequest) ||
     /^[A-Z0-9\s!?.,'’"-]{10,}$/.test(cleanRequest);
   const continuation =
     isContinuation(cleanRequest) || /^(?:go|continue|resume|keep going|do it)[!.\s]*$/i.test(cleanRequest);
-  const turnKind: TurnKind = frustrated
-    ? "frustrated_correction"
-    : continuation
-      ? "continuation"
-      : advisory
-        ? "question_advice"
-        : unfinished
-          ? "unfinished_implementation"
-          : "post_success";
-  return { ...ctx, request: cleanRequest, history, advisory, unfinished, turnKind };
+  const turnKind: TurnKind = failedRun
+    ? "failed_run"
+    : frustrated
+      ? "frustrated_correction"
+      : continuation
+        ? "continuation"
+        : researchAnswer
+          ? "research_answer"
+          : advisory
+            ? "question_advice"
+            : unfinished
+              ? "unfinished_implementation"
+              : "post_success";
+  return { ...ctx, request: cleanRequest, history, advisory, unfinished, turnKind, produced };
 }
 
 export type SuggestionPayload = {
@@ -1572,6 +1766,8 @@ export type SuggestionPayload = {
   readonly advisory: boolean;
   readonly turnKind: TurnKind;
   readonly unfinished: boolean;
+  readonly produced: ProducedResult;
+  readonly priorProduced: readonly string[];
   readonly priorCapabilities: readonly string[];
   readonly priorSuggestions: readonly string[];
 };
@@ -1608,7 +1804,10 @@ export function buildSuggestionPayload(
       )
       .map((line) =>
         line
-          .replace(/https?:\/\/\S+/g, "")
+          .replace(/https?:\/\/[^\s)>"'`]+/gi, (m) => {
+            const route = sanitizeRouteCandidate(m.replace(/[.,;:!?]+$/, ""));
+            return route ?? "";
+          })
           .replace(/(?:^|\s)(?:~\/|\/(?:Users|home|etc|var|tmp|opt|root)\/)\S+/g, " ")
           .replace(/<[^>]*>/g, " "),
       )
@@ -1622,13 +1821,17 @@ export function buildSuggestionPayload(
   const lastAssistantByRun = new Map(
     past.filter((m) => m.role === "assistant" && m.runId).map((m) => [m.runId, m]),
   );
+  const pastAssistants = past.filter(
+    (m) =>
+      m.role === "assistant" &&
+      m.createdBy === "agent" &&
+      (!m.runId || lastAssistantByRun.get(m.runId) === m),
+  );
   const rawArc = past
     .filter(
       (m) =>
         (m.role === "user" && m.createdBy === "user" && !m.text.includes("t3-citation:")) ||
-        (m.role === "assistant" &&
-          m.createdBy === "agent" &&
-          (!m.runId || lastAssistantByRun.get(m.runId) === m)),
+        pastAssistants.includes(m),
     )
     .map((m) => ({
       role: m.role as "user" | "assistant",
@@ -1649,6 +1852,22 @@ export function buildSuggestionPayload(
     .filter((item) => item.role === "assistant")
     .slice(-4)
     .map((item) => item.text.slice(0, 260));
+  const priorProducedSet = new Set<string>();
+  for (const prev of pastAssistants.slice(-4)) {
+    const prevProd = extractProducedResult(prev.text);
+    for (const entry of [
+      ...prevProd.artifacts,
+      ...prevProd.routes,
+      ...prevProd.workflows,
+      ...prevProd.verifiedClaims,
+    ]) {
+      const cleaned = entry.slice(0, 220).trim();
+      if (cleaned) priorProducedSet.add(cleaned);
+      if (priorProducedSet.size >= 10) break;
+    }
+    if (priorProducedSet.size >= 10) break;
+  }
+  const priorProduced = [...priorProducedSet];
   const localPrior = collectPriorLocalOffers([run, messages, runs]).texts;
   const seenPrior = new Set<string>();
   const priorSuggestions: string[] = [];
@@ -1671,6 +1890,8 @@ export function buildSuggestionPayload(
     advisory: ctx.advisory,
     turnKind: ctx.turnKind,
     unfinished: ctx.unfinished,
+    produced: ctx.produced,
+    priorProduced,
     priorCapabilities,
     priorSuggestions,
   };
@@ -1700,6 +1921,7 @@ export function threadOpportunity(...args: Parameters<typeof turnContext>) {
   // only return a quality-gated anchored move; otherwise drop to empty so the
   // LLM suggester (or an empty composer) handles it rather than showing filler.
   if (
+    turnKind === "failed_run" ||
     turnKind === "frustrated_correction" ||
     turnKind === "continuation" ||
     (unfinished && !ctx.resolved)

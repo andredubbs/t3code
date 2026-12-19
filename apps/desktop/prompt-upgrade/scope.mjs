@@ -349,10 +349,20 @@ export function suggestionQualityFailure(text, context = null) {
   }
   if (isWaitingOnHumanInput(context.reply || context.result || "")) return "waiting_on_human_input";
   if (
-    (context.turnKind === "frustrated_correction" || context.unfinished === true) &&
+    (context.turnKind === "failed_run" ||
+      context.turnKind === "frustrated_correction" ||
+      context.unfinished === true) &&
     CELEBRATORY_SUCCESS.test(trimmed)
   )
     return "pretends_broken_turn_succeeded";
+  if (
+    context.turnKind === "research_answer" &&
+    !context.advisory &&
+    /\b(?:advice only,\s*no changes|keep this advisory|do not make any changes|no changes yet)\b/i.test(
+      trimmed,
+    )
+  )
+    return "research_stuck_in_advice";
   const threadSource = [
     context.originalGoal || "",
     context.goal || "",
@@ -366,6 +376,26 @@ export function suggestionQualityFailure(text, context = null) {
     return "ungrounded_generic_template";
   const minAnchors = threadTerms.size >= 6 ? 2 : threadTerms.size >= 2 ? 1 : 0;
   if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
+  if (
+    context.turnKind === "post_success" &&
+    context.produced &&
+    Array.isArray(context.priorProduced) &&
+    context.priorProduced.length > 0
+  ) {
+    const producedText = [
+      ...(Array.isArray(context.produced.artifacts) ? context.produced.artifacts : []),
+      ...(Array.isArray(context.produced.routes) ? context.produced.routes : []),
+      ...(Array.isArray(context.produced.workflows) ? context.produced.workflows : []),
+      ...(Array.isArray(context.produced.verifiedClaims) ? context.produced.verifiedClaims : []),
+    ].join(" ");
+    const priorTerms = extractDomainTerms(
+      [context.originalGoal || "", ...context.priorProduced].join(" "),
+    );
+    const newProducedTerms = [...extractDomainTerms(producedText)].filter((t) => !priorTerms.has(t));
+    if (newProducedTerms.length >= 2 && !newProducedTerms.some((t) => candidateDomainTerms.has(t))) {
+      return "ignores_new_result";
+    }
+  }
   const substantiveAnchored = wordCount >= 55 && sharedDomain >= 3;
   if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever || !hasFalsifier)
     return "weak_ambition_no_mechanism_or_falsifier";

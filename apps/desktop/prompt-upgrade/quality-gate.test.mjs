@@ -241,3 +241,132 @@ process.stdout.write(JSON.stringify(payload) + "\\n");
     NodeFS.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+NodeTest.test("failed_run rejects celebratory suggestions, Cycle 2 rejects ignoring new produced artifacts, and research_answer rejects unrequested advice-only", async () => {
+  const { buildSuggestionPayload, extractProducedResult } = await import(
+    "../../../packages/shared/src/assignmentSelection.ts"
+  );
+  const shipped = extractProducedResult(
+    "Shipped `apps/finance/src/reconcile/nightlySync.ts` and mounted https://stinkers.town/finance/webhooks/stripe with `packages/reconcile-rules/src/matcher.ts`. Verified 288 transactions with zero duplicates.",
+  );
+  NodeAssert.equal(shipped.outcomeKind, "shipped_feature");
+  NodeAssert.ok(shipped.routes.includes("stinkers.town/finance/webhooks/stripe"));
+  NodeAssert.ok(shipped.artifacts.some((a) => a.includes("matcher.ts")));
+
+  const failed = extractProducedResult(
+    "Attempted staging failover and the drill failed: `failover.ts` exited with code 1 because `pg_promote()` returned permission denied for `ops_monitor`. Reverted pool config.",
+  );
+  NodeAssert.equal(failed.outcomeKind, "failed_run");
+  NodeAssert.ok(failed.failureReason && /permission denied|failed/i.test(failed.failureReason));
+
+  const run1 = {
+    id: "r1",
+    threadId: "t-outcomes",
+    ordinal: 1,
+    status: "completed",
+    userMessageId: "u1",
+    startedAt: "2026-12-18T12:00:00Z",
+  };
+  const researchPayload = buildSuggestionPayload(
+    run1,
+    [
+      {
+        id: "u1",
+        threadId: "t-outcomes",
+        runId: "r1",
+        role: "user",
+        createdBy: "user",
+        text: "Research the best lightweight SQLite backup approach for our VPS. Compare Litestream, LiteFS, and periodic snapshots using primary docs.",
+      },
+      {
+        id: "a1",
+        threadId: "t-outcomes",
+        runId: "r1",
+        role: "assistant",
+        createdBy: "agent",
+        text: "Compared Litestream, LiteFS, and cron backups against primary documentation. Verified that Litestream streams WAL continuously to R2 with ~1s RPO and <30 MB RAM without FUSE, whereas LiteFS adds FUSE and lease overhead for single-node setups.",
+      },
+    ],
+    [run1],
+  );
+  NodeAssert.equal(researchPayload?.turnKind, "research_answer");
+  NodeAssert.equal(researchPayload?.advisory, false);
+  NodeAssert.equal(researchPayload?.produced.outcomeKind, "research_answer");
+
+  // Explicit advice-only research still stays strictly advisory.
+  const strictAdvisoryPayload = buildSuggestionPayload(
+    run1,
+    [
+      {
+        id: "u1",
+        threadId: "t-outcomes",
+        runId: "r1",
+        role: "user",
+        createdBy: "user",
+        text: "Research Litestream vs LiteFS. Advice only, do not change anything.",
+      },
+      {
+        id: "a1",
+        threadId: "t-outcomes",
+        runId: "r1",
+        role: "assistant",
+        createdBy: "agent",
+        text: "Compared Litestream and LiteFS against primary docs. Verified Litestream gives ~1s RPO with <30 MB RAM and no FUSE layer, while LiteFS requires FUSE and a lease server.",
+      },
+    ],
+    [run1],
+  );
+  NodeAssert.equal(strictAdvisoryPayload?.advisory, true);
+  NodeAssert.equal(strictAdvisoryPayload?.turnKind, "question_advice");
+
+  // Gate checks:
+  NodeAssert.equal(
+    suggestionQualityFailure(
+      "Now that failover.ts is working cleanly, turn this win into a weekly chaos drill across every database cluster and check whether alert counts stay quiet.",
+      {
+        goal: "Wire automatic failover in failover.ts and verify on staging",
+        reply: "failover.ts exited with code 1 because pg_promote() returned permission denied.",
+        turnKind: "failed_run",
+        unfinished: true,
+        advisory: false,
+      },
+    ),
+    "pretends_broken_turn_succeeded",
+  );
+
+  NodeAssert.equal(
+    suggestionQualityFailure(
+      "Before trusting Litestream, what pass/fail thresholds should a restore drill check for WAL checkpoints and R2 snapshots? Advice only, no changes yet.",
+      {
+        goal: "Research Litestream vs LiteFS for single-node SQLite backup",
+        reply: "Verified Litestream streams WAL to R2 with ~1s RPO and <30 MB RAM.",
+        turnKind: "research_answer",
+        unfinished: false,
+        advisory: false,
+      },
+    ),
+    "research_stuck_in_advice",
+  );
+
+  // Cycle 2 suggestion that ignores newly produced matcher/webhook/nightlySync artifacts fails ignores_new_result
+  NodeAssert.equal(
+    suggestionQualityFailure(
+      "Compare the October and November Stripe CSV exports again with synthetic partial refunds and verify that stripeImporter keeps the 142 charges matched without hiding edited amounts behind stripe_charge_id.",
+      {
+        goal: "Build recurring reconciliation worker with matcher library and webhook ingestion",
+        originalGoal: "Build Stripe CSV invoice importer",
+        reply: "Implemented nightlySync.ts with com.finance.stripe-reconcile, webhook ingestion at stinkers.town/finance/webhooks/stripe, and matcher.ts catching 4 fee-drift anomalies.",
+        turnKind: "post_success",
+        unfinished: false,
+        advisory: false,
+        produced: shipped,
+        priorProduced: [
+          "apps/finance/src/reconcile/stripeImporter.ts",
+          "stinkers.town/finance/reconcile",
+          "142 charges matched automatically with stripe_charge_id unique keys",
+        ],
+      },
+    ),
+    "ignores_new_result",
+  );
+});

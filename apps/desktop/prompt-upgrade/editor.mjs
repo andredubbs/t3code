@@ -194,6 +194,8 @@ const server = NodeHttp.createServer(async (req, res) => {
         advisory = false,
         turnKind = "post_success",
         unfinished = false,
+        produced = null,
+        priorProduced = [],
         priorCapabilities = [],
         priorSuggestions = [],
         format = "text",
@@ -201,11 +203,33 @@ const server = NodeHttp.createServer(async (req, res) => {
       } = JSON.parse(body);
       const validTurnKinds = new Set([
         "frustrated_correction",
+        "failed_run",
         "continuation",
+        "research_answer",
         "question_advice",
         "unfinished_implementation",
         "post_success",
       ]);
+      const validProduced =
+        produced === null ||
+        (typeof produced === "object" &&
+          ["shipped_feature", "failed_run", "research_answer", "other"].includes(
+            produced.outcomeKind,
+          ) &&
+          Array.isArray(produced.artifacts) &&
+          produced.artifacts.length <= 8 &&
+          produced.artifacts.every((s) => typeof s === "string" && s.length <= 240) &&
+          Array.isArray(produced.routes) &&
+          produced.routes.length <= 8 &&
+          produced.routes.every((s) => typeof s === "string" && s.length <= 240) &&
+          Array.isArray(produced.workflows) &&
+          produced.workflows.length <= 8 &&
+          produced.workflows.every((s) => typeof s === "string" && s.length <= 280) &&
+          Array.isArray(produced.verifiedClaims) &&
+          produced.verifiedClaims.length <= 8 &&
+          produced.verifiedClaims.every((s) => typeof s === "string" && s.length <= 320) &&
+          (produced.failureReason === undefined ||
+            (typeof produced.failureReason === "string" && produced.failureReason.length <= 360)));
       if (
         typeof runKey !== "string" ||
         !runKey.trim() ||
@@ -213,6 +237,10 @@ const server = NodeHttp.createServer(async (req, res) => {
         typeof advisory !== "boolean" ||
         typeof unfinished !== "boolean" ||
         !validTurnKinds.has(turnKind) ||
+        !validProduced ||
+        !Array.isArray(priorProduced) ||
+        priorProduced.length > 16 ||
+        !priorProduced.every((item) => typeof item === "string" && item.length <= 320) ||
         (originalGoal !== undefined && (typeof originalGoal !== "string" || originalGoal.length > 1000)) ||
         (format !== "text" && format !== "set") ||
         !Number.isSafeInteger(time) ||
@@ -265,6 +293,8 @@ const server = NodeHttp.createServer(async (req, res) => {
         advisory,
         turnKind,
         unfinished,
+        ...(produced ? { produced } : {}),
+        priorProduced,
         priorCapabilities,
         priorSuggestions,
       };
@@ -275,10 +305,12 @@ const server = NodeHttp.createServer(async (req, res) => {
         turnKind,
         unfinished,
         advisory,
+        ...(produced ? { produced } : {}),
+        priorProduced,
         priorSuggestions,
         sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
       };
-      const cacheId = mac("cache:v3:" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v4:" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
