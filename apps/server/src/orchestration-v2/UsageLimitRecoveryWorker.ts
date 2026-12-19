@@ -15,6 +15,7 @@ import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { threadTierCeiling } from "../tierAdmission.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
+import { sameModelSelection } from "@t3tools/shared/quotaQueue";
 import {
   type BridgePoolBucketStatus,
   exhaustedUsageWindow,
@@ -177,11 +178,8 @@ export function limitFallbackReturnDecision(input: {
   if (isSameSeatSelection(record.originSelection, record.fallbackSelection)) {
     return { action: "drop" };
   }
-  // If the thread is no longer on the auto-applied fallback selection, respect the manual override.
-  if (
-    thread.modelSelection.instanceId !== record.fallbackSelection.instanceId ||
-    thread.modelSelection.model !== record.fallbackSelection.model
-  ) {
+  // Any change since the switch, effort included, is the user's choice and is kept.
+  if (!sameModelSelection(thread.modelSelection, record.fallbackSelection)) {
     return { action: "drop" };
   }
   if (!settings.autoFallbackLimitedThreads) {
@@ -542,12 +540,16 @@ const makeSweep = Effect.gen(function* () {
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
     const autoFallback = preferences.autoFallbackLimitedThreads === true;
-    const candidates = yield* projections.getLimitRecoveryCandidates({
-      now,
-      autoResume: preferences.autoResumeLimitedThreads,
-      snooze: preferences.snoozeLimitedThreads,
-      ...(autoFallback ? { autoFallback: true } : {}),
-    });
+    // The quota wait queue owns limited turns when it is on; deciding here too would race it.
+    const candidates =
+      preferences.quotaWaitQueue === true
+        ? []
+        : yield* projections.getLimitRecoveryCandidates({
+            now,
+            autoResume: preferences.autoResumeLimitedThreads,
+            snooze: preferences.snoozeLimitedThreads,
+            ...(autoFallback ? { autoFallback: true } : {}),
+          });
     let providersCache: readonly ServerProvider[] | undefined;
     let bridgeBucketsCache: readonly BridgePoolBucketStatus[] | null | undefined;
     const loadProviders = () =>

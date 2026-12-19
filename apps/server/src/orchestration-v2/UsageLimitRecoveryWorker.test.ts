@@ -1064,6 +1064,26 @@ describe("auto-fallback primary model return", () => {
     }
   });
 
+  // 2026-12-19: the user lowered the fallback's effort; the return switched the thread anyway.
+  it("keeps an effort the user chose on the fallback model", () => {
+    const decision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection({
+        modelSelection: {
+          ...fallbackSelection,
+          options: [{ id: "effort", value: "medium" }],
+        } as never,
+      }),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 24),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(decision.action, "drop");
+  });
+
   it("keeps waiting while thread has an active run or primary headroom is below 5%", () => {
     const activeDecision = limitFallbackReturnDecision({
       record,
@@ -1480,7 +1500,9 @@ describe("auto-fallback return holds until the origin's named reset", () => {
       status: "ready",
       auth: { status: "authenticated" },
       checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
-      models: [{ slug: originSelection.model, name: "GPT-6.3 Astra", isCustom: false, capabilities: null }],
+      models: [
+        { slug: originSelection.model, name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+      ],
       slashCommands: [],
       skills: [],
       usageLimits: {

@@ -1655,6 +1655,12 @@ export const ServerSettings = Schema.Struct({
   autoFallbackLimitedThreads: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  /**
+   * Limited turns wait in one shared queue per seat instead of each falling back on its own.
+   * The queue resumes them as their seat accepts work again and only moves a turn to a seat
+   * running the same model and options.
+   */
+  quotaWaitQueue: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
   ),
@@ -2454,6 +2460,7 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),
   autoFallbackLimitedThreads: Schema.optionalKey(Schema.Boolean),
+  quotaWaitQueue: Schema.optionalKey(Schema.Boolean),
   snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
   snoozePresets: Schema.optionalKey(SnoozePresetSettings),
   hiddenThreadTags: Schema.optionalKey(Schema.Array(Schema.String)),

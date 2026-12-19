@@ -2888,3 +2888,61 @@ export function intervalCapacity(input: {
   const reset = Date.parse(bucket.resetAt ?? "");
   return reset > input.now ? { resumeAt: new Date(reset).toISOString() } : null;
 }
+
+/**
+ * Seats that can run exactly the chosen model and options inside the chosen budget: the same
+ * driver on another account. Used by the quota wait queue; anything else would spend a different
+ * subscription.
+ */
+export function compatibleQuotaRoutes(input: {
+  readonly chosen: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly now: number;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+}): ReadonlyArray<{
+  readonly selection: ModelSelection;
+  readonly bucketId: string | undefined;
+  readonly headroomPercent: number | null;
+}> {
+  const origin = input.providers.find((entry) => entry.instanceId === input.chosen.instanceId);
+  if (origin === undefined) return [];
+  return input.providers.flatMap((provider) => {
+    if (provider.instanceId === origin.instanceId || provider.driver !== origin.driver) return [];
+    if (
+      !isUsableFallbackCandidate({
+        provider,
+        model: input.chosen.model,
+        now: input.now,
+        settings: input.settings,
+        projectId: input.projectId,
+        bridgeBuckets: input.bridgeBuckets,
+        lane: "batch",
+      })
+    ) {
+      return [];
+    }
+    const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, input.chosen.model);
+    const usage = usageHeadroom(provider, input.chosen.model, input.now, bucket);
+    return [
+      {
+        selection: { ...input.chosen, instanceId: provider.instanceId },
+        bucketId: bucket?.id,
+        headroomPercent: usage.known ? usage.percent : null,
+      },
+    ];
+  });
+}
+
+/** The pool bucket a selection draws on, when the bridge knows it. */
+export function quotaBucketIdFor(input: {
+  readonly selection: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+}): string | undefined {
+  const provider = input.providers.find((entry) => entry.instanceId === input.selection.instanceId);
+  return provider === undefined
+    ? undefined
+    : findMatchingBridgeBucket(input.bridgeBuckets, provider, input.selection.model)?.id;
+}
