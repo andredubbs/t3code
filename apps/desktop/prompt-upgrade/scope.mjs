@@ -116,7 +116,19 @@ function inventedPause(text, source) {
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
 // Returns `{ rule, matched }` so diagnostics and t3-upgrade-doctor can name the
 // exact rule and matched text in one step.
+// Credits can be included or promotional. Preserve the user's units and
+// allow questions about utilization without inventing a recurring charge.
+export function creditAllowance(draft) {
+  return /\bcredits?\b/i.test(draft) && /[$€£]\s*\d/.test(draft) &&
+    !/\b(?:costs?|costing|paid|pay(?:ing)?|bills?|billed|charged|spend(?:ing)?|spent)\b/i.test(draft);
+}
+
 export function withinScopeDetail(draft, text, said = "") {
+  if (creditAllowance(draft)) {
+    const claim = /\b(?:(?:we|I)(?:['’]re| am| are)? (?:pay(?:ing)?|spend(?:ing)?)|cost(?:s|ing) (?:me|us)|(?:we|I) (?:get|am|are) (?:billed|charged))\s+[$€£]\s*\d|\bgenerates? a bill\b/i;
+    const match = text.match(claim);
+    if (match && !claim.test(said)) return { rule: "inventedCharge", matched: match[0] };
+  }
   if (text === "NO_CHANGE") return null;
   const pause = inventedPause(text, draft + "\n" + said);
   if (pause) return { rule: "inventedPause", matched: pause };

@@ -31,6 +31,9 @@ process.stdin.on("end", () => {
 `,
   { mode: 0o755 },
 );
+NodeFS.mkdirSync(NodePath.join(home, ".t3/userdata"), { recursive: true });
+NodeFS.writeFileSync(NodePath.join(home, ".t3/userdata/settings.json"),
+  JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent"}}));
 process.env.HOME = home;
 const { generate, keepWarm, stopWarm } = await import("./generate.mjs");
 test.after(() => {

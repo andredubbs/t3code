@@ -85,7 +85,10 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const offer = text => {
     if (!onReady) return;
     const preview = previewInput(text, projected);
-    if (preview) onReady(preview);
+    if (preview) onReady(preview, () => {
+      const latest = readRun(db, threadId);
+      return latest?.id === runId && latest.status === "completed" && enabled(root);
+    });
   };
   if ((!refresh || stored.fresh) && accept(stored.current)) {
     onStored?.(input, stored.current);
@@ -169,6 +172,7 @@ export function observeCompletions(root, request, report, onReady, canBackfill =
   let previous = new Map();
   const queue = new Map();
   const recovery = new Map();
+  let recentOpen = new Set();
   const older = new Map();
   let olderBusy = false;
   const running = new Set();
@@ -189,7 +193,7 @@ export function observeCompletions(root, request, report, onReady, canBackfill =
       running.add(runId);
       if (backfill) olderBusy = true;
       const fetch = backfill ? payload => request(payload, false, true) : request;
-      void prepare(db, root, threadId, runId, fetch, live ? onReady : undefined, undefined, learn, true)
+      void prepare(db, root, threadId, runId, fetch, live || recentOpen.has(runId) ? onReady : undefined, undefined, learn, true)
         .catch(() => "deferred")
         .then(outcome => {
           if (backfill && outcome === "deferred") resumeOlder = Date.now() + 60_000;
@@ -218,6 +222,9 @@ export function observeCompletions(root, request, report, onReady, canBackfill =
       if (!enabled(root)) { queue.clear(); recovery.clear(); older.clear(); attempted.clear(); return; }
       const now = Date.now();
       const rows = recentCompletions(db);
+      // Earlier desktops may never signal suggestion_visible. Cover the
+      // newest open offers during active use without warming the archive.
+      recentOpen = new Set(rows.filter(row => !row.settled).slice(0, 4).map(row => row.run_id));
       const since = new Date(now - 86400_000).toISOString();
       const current = new Set(rows.map(row => row.run_id));
       for (const key of attempted.keys()) if (!current.has(key)) attempted.delete(key);
@@ -262,7 +269,7 @@ export function observeCompletions(root, request, report, onReady, canBackfill =
   sweep.unref();
   return {
     lookup: payload => lookupOffer(db, root, payload),
-    remember: (payload, entry) => rememberOffer(db, root, payload, entry, onReady),
+    remember: (payload, entry) => rememberOffer(db, root, payload, entry, (input, current) => onReady?.(input, current, true)),
     stop() {
       stopped = true;
       watcher.close();

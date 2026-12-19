@@ -79,14 +79,26 @@ let activeUntil = 0;
 // Before the long-form UI, the renderer discarded an entire proposal over
 // 1800 characters. Learn its capability from authenticated foreground calls.
 let fullBriefClient = false;
-function prepareUpgrade(input) {
-  if (upgradeInFlight || Date.now() >= activeUntil || !editorConfigured()) return;
-  const [seat] = previewSeats();
-  if (!(seat?.remainingPercent >= 20)) return;
-  const started = Date.now();
-  const work = previews.offer(input, seat);
-  if (work) void work.then(edit => recordEvent({ endpoint: "preview", method: "rewrite",
-    outcome: edit ? "prepared" : "skipped", ms: Date.now() - started }));
+function prepareUpgrade(input, current, visible) {
+  previews.enqueue(input, current, visible);
+  setImmediate(drainPreviews);
+}
+
+function drainPreviews() {
+  try {
+    if (upgradeInFlight || Date.now() >= activeUntil || !editorConfigured()) return;
+    const seat = previewSeats({ forRewrite: true }).find(s => s.remainingPercent >= 20);
+    const task = previews.next(seat);
+    if (!task) return;
+    const started = Date.now();
+    void task.work.then(edit => {
+      recordEvent({ endpoint: "preview", method: "rewrite", draftChars: task.draftChars,
+        outcome: edit ? "prepared" : "skipped", ms: Date.now() - started });
+      setImmediate(drainPreviews);
+    });
+  } catch {
+    recordEvent({ endpoint: "preview", method: "rewrite", outcome: "deferred" });
+  }
 }
 
 async function readSuggestCache(cacheId) {
@@ -587,7 +599,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
     activeUntil = Date.now() + 15 * 60_000;
     const input = { draft, history };
-    const prepared = repair ? null : await previews.take(input, controller.signal, previewSeats());
+    const prepared = repair ? null : await previews.take(input, controller.signal, previewSeats({ forRewrite: true }));
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange } =
       prepared ?? await generateDetailed(input, method, controller.signal);
     if (backend === "none") {
@@ -668,6 +680,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (owns) {
       lastClick = Date.now();
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
+      setImmediate(drainPreviews);
     }
   }
 });

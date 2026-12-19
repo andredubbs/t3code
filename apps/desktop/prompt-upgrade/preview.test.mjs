@@ -185,3 +185,44 @@ test("a quota notice preserves only the work interrupted on its own run", () => 
   assert.deepEqual(completedAnswers([proof, {...notice, runId:"new"}]).at(-1).text, notice.text);
   assert.deepEqual(completedAnswers([proof, {...notice, text:"Finished."}])[0].text, "Finished.");
 });
+
+test("slow or unusable work cannot win over a valid rewrite or stall the backup", async () => {
+  const {firstUsableRewrite} = await import("./generate.mjs");
+  const valid = {result:{result:edit}};
+  let cancelled = false;
+  const slow = signal => new Promise(resolve =>
+    signal.addEventListener("abort", () => { cancelled = true; resolve(null); }));
+  assert.equal(await firstUsableRewrite(input,slow,async()=>valid,undefined,1),valid);
+  assert.ok(cancelled);
+  assert.equal(await firstUsableRewrite(input,async()=>valid,async()=>assert.fail()),valid);
+  assert.equal(await firstUsableRewrite(input,async()=>null,async()=>valid),valid);
+  const late = async () => {
+    await new Promise(resolve=>setTimeout(resolve,15));
+    return valid;
+  };
+  assert.equal(await firstUsableRewrite(input,late,async()=>({result:{result:"NO_CHANGE"}}),undefined,1),valid);
+  assert.equal(await firstUsableRewrite(input,late,async()=>{throw Error("quota");},undefined,1),valid);
+});
+
+test("busy preloading keeps recent offers, promotes visible and drops stale or already clicked work", async () => {
+  const seen = [];
+  const cache = previewRewrites(async data => {
+    seen.push(data.draft);
+    return {text:edit,consume(){}};
+  });
+  const item = draft => ({...input,draft});
+  cache.enqueue(item("first"),()=>true);
+  const started = cache.next(seat);
+  cache.enqueue(item("stale"),()=>false);
+  cache.enqueue(item("clicked"),()=>true);
+  cache.enqueue(item("second"),()=>true);
+  cache.enqueue(item("visible"),()=>true);
+  cache.enqueue(item("visible"),()=>true,true);
+  assert.equal(cache.next(seat),undefined);
+  await started.work;
+  assert.equal(await cache.take(item("clicked"), undefined,[seat]),null);
+  await cache.next(seat).work;
+  await cache.next(seat).work;
+  assert.equal(cache.next(seat), undefined);
+  assert.deepEqual(seen,["first","visible","second"]);
+});

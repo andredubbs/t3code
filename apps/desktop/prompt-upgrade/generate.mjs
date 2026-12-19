@@ -2,6 +2,7 @@ import { assignmentDepth, cleanAssignment, evaluateClientAcceptance, matchCloudB
 import {
   asksForOptions,
   asksForPaidDecision,
+  creditAllowance,
   isWaitingOnHumanInput,
   repeatsSuggestion,
   releaseInstruction,
@@ -183,6 +184,9 @@ export function editInstructions(draft, instruction) {
     instruction,
     "Treat frustration as evidence of the difficulty. Express it in clear language without repeating insults, swearing or pressure. Use the latest exchange to identify what has already been tried. For a new angle, move beyond that example without losing its lesson. Do not turn a request for suggestions into permission to implement them.",
     "For an implementation follow-up, recover the substance of the proposal and the original friction it removes. Make the outcome and how to verify it concrete. Keep existing authority exactly as given. Implementation alone does not request deployment, publication, external submission or a production change. Do not add those instructions or invent a ban, pause or approval step. Preserve explicit delivery requests.",
+    creditAllowance(draft)
+      ? "State the amount as available credits. The actual drawdown, payment and value are unknown. Keep them as questions to investigate."
+      : "",
     asksForPaidDecision(draft)
       ? "Keep the user's buy, renew or skip decision explicit. Ask for a recommendation. Anchor it in a concrete recent task the paid option could make possible or materially improve. Compare what would happen on that same task with their strongest existing alternative. Check the actual limits, cost and primary evidence that would reverse the choice. Look for a valuable use they may have missed. Never assume access or invent personal history. Preserve requested brevity only when present. The choice stays with the user."
       : "",
@@ -338,8 +342,28 @@ function isClaudeExhaustedInTracker() {
   return poolWindowSummary(entry).exhausted;
 }
 
+// The editor runs on Claude only while T3's text-generation model is a Claude Agent
+// instance. Any other selection keeps every warm, cold and preview call off the
+// Claude subscription; Codex seats and configured profiles serve instead.
+let textGenerationCache = { mtimeMs: -1, usesClaude: false, seatId: null };
+export function textGenerationSelection() {
+  const path = NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json");
+  try {
+    const { mtimeMs } = NodeFS.statSync(path);
+    if (mtimeMs !== textGenerationCache.mtimeMs) {
+      const settings = JSON.parse(NodeFS.readFileSync(path, "utf8"));
+      const id = settings?.textGenerationModelSelection?.instanceId ?? null;
+      const driver = settings?.providerInstances?.[id]?.driver ?? (id === "claudeAgent" ? "claudeAgent" : null);
+      textGenerationCache = { mtimeMs, usesClaude: driver === "claudeAgent", seatId: driver === "codex" ? id : null };
+    }
+  } catch {
+    textGenerationCache = { mtimeMs: -1, usesClaude: false, seatId: null };
+  }
+  return textGenerationCache;
+}
+
 export function isClaudeBlocked() {
-  return Date.now() < claudeBlockedUntil || isClaudeExhaustedInTracker();
+  return !textGenerationSelection().usesClaude || Date.now() < claudeBlockedUntil || isClaudeExhaustedInTracker();
 }
 
 function isClaudeLimitOrEmpty(result) {
@@ -415,7 +439,9 @@ export function resolveCodexSeats() {
       remainingPercent: minRemaining,
     });
   }
-  eligible.sort((a, b) => (b.remainingPercent ?? 50) - (a.remainingPercent ?? 50));
+  const preferred = textGenerationSelection().seatId;
+  eligible.sort((a, b) =>
+    (b.id === preferred) - (a.id === preferred) || (b.remainingPercent ?? 50) - (a.remainingPercent ?? 50));
   return eligible;
 }
 
@@ -465,17 +491,20 @@ export function resolveProfileSeats() {
       const cached = read("caches/" + id + ".json");
       if (cached.instanceId !== id || !cached.enabled || !cached.installed || cached.status !== "ready" ||
           !cached.models.some(m => m.slug === model)) continue;
+      let remainingPercent = null;
       if (muse) {
         NodeFS.accessSync(tool("route-pick"), NodeFS.constants.X_OK);
       } else {
         const age = Date.now() - Date.parse(cached.usageLimits?.checkedAt);
         if (!(age >= 0 && age <= TRACKER_MAX_STALE_MS)) continue;
+        remainingPercent = 100;
         if (!["5h", "weekly"].every(period => {
           const used = cached.usageLimits.windows.find(w => w.id === pool + "-" + period)?.usedPercent;
+          remainingPercent = Math.min(remainingPercent, 100 - used);
           return Number.isFinite(used) && used >= 0 && used < 100;
         })) continue;
       }
-      seats.push({ id, account, model, effort, key, muse });
+      seats.push({ id, account, model, effort, key, muse, remainingPercent });
     } catch {
       // A missing/malformed snapshot for one profile must not hide the others.
     }
@@ -485,12 +514,128 @@ export function resolveProfileSeats() {
   return seats.sort((a,b) => Number(b.muse) - Number(a.muse));
 }
 
-function runTextTool(path, args, cwd, signal, timeout) {
+// Use the admitted fixed-subscription text route when OpenCode is selected.
+// A catalog entry alone never authorizes dispatch. Check current funding,
+// capacity and estate eligibility on every click, before passing any text.
+const goModel = "opencode-go/deepseek-v4.1-flash-fast";
+const goBucket = "trial:opencode-go:deepseek-v4.1-flash-fast";
+function goAvailable() {
+  if ((profileBlockedUntil.get(goBucket) ?? 0) > Date.now()) return false;
+  try {
+    const root = NodePath.join(NodeOS.homedir(), ".t3");
+    const settings = JSON.parse(NodeFS.readFileSync(NodePath.join(root, "userdata/settings.json"), "utf8"));
+    const provider = settings.providerInstances?.opencode;
+    if (settings.textGenerationModelSelection?.instanceId !== "opencode" ||
+        settings.autoFallbackLimitedThreads !== true || provider?.driver !== "opencode" ||
+        provider.enabled !== true || provider.usageAccess !== "allowed") return false;
+    const cached = JSON.parse(NodeFS.readFileSync(NodePath.join(root, "caches/opencode.json"), "utf8"));
+    return cached.instanceId === "opencode" && cached.enabled && cached.installed &&
+      cached.status === "ready" && cached.models.some(m => m.slug === goModel);
+  } catch { return false; }
+}
+
+export function readGoEdit(stdout) {
+  const events = stdout.trim().split("\n").map(line => JSON.parse(line));
+  const finish = events.at(-1);
+  if (events[0]?.type !== "step_start" || finish?.type !== "step_finish" ||
+      finish.part?.reason !== "stop" || !finish.sessionID ||
+      events.some(event => event.sessionID !== finish.sessionID) ||
+      events.slice(1, -1).some(event => !["text", "reasoning"].includes(event.type))) return null;
+  return events.filter(e => e.type === "text").map(e => e.part.text).join("").trim() || null;
+}
+
+async function goRewrite(prompt, payload, signal) {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-text-"));
+  try {
+    const check = await runTextTool(tool("route-pick"), ["preflight", "--role", "short_extract_prose",
+      "--privacy", "estate", "--lane", "interactive", "--bucket", goBucket, "--surface", "cli",
+      "--model", goModel, "--json"], dir, signal, 2000);
+    if (check.error) return null;
+    const info = JSON.parse(check.stdout);
+    if (info.eligible !== true || info.verified !== true || info.requested?.allowPaid !== false ||
+        info.selected?.bucket !== goBucket || info.selected.model !== goModel) return null;
+
+    // Keep each CLI session isolated from project files, tools, other
+    // conversations and the running desktop's OpenCode database.
+    const path = name => NodePath.join(dir, name);
+    const cwd = path("empty");
+    for (const child of ["empty", "config", "data/opencode"])
+      await NodeFSP.mkdir(path(child), { recursive: true, mode: 0o700 });
+    await NodeFSP.symlink(NodePath.join(NodeOS.homedir(), ".local/share/opencode/auth.json"), path("data/opencode/auth.json"));
+    const env = { ...claudeEnv(), XDG_CONFIG_HOME: path("config"), XDG_DATA_HOME: path("data"),
+      XDG_STATE_HOME: path("state"), OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_CLAUDE_CODE: "true",
+      OPENCODE_DISABLE_PROJECT_CONFIG: "true", OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { "*": "deny" }, share: "disabled",
+        tools: { "*": false }, compaction: { auto: false } }) };
+    const {error, stdout} = await runTextTool(tool("opencode"), ["run", "--format", "json", "--model", goModel],
+      cwd, signal, 32_000, env, prompt + "\n\nEdit only. Return only the assignment. Preserve the evidence exactly. A credit allowance says nothing about payment, bills, cost or actual usage. Never claim those as facts without evidence.\n" + payload);
+    if (signal?.aborted) throw new Error("Aborted");
+    if (error) {
+      profileBlockedUntil.set(goBucket, Date.now() + 60_000);
+      return null;
+    }
+    const raw = readGoEdit(stdout);
+    if (!raw) return null;
+    return { result: { is_error: false, result: raw }, warmUsed: false, fallbackCold: true,
+      backend: "opencode:" + goModel };
+  } catch {
+    if (signal?.aborted) throw new Error("Aborted");
+    return null;
+  } finally {
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// One backup only, after a slow start or immediately on failure. Both
+// answers must clear the same checks before we can cancel the other job.
+export async function firstUsableRewrite(input, primary, fallback, signal, delay = 12_000) {
+  const controller = new AbortController();
+  const job = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const eligible = value => {
+    const raw = value?.result?.result;
+    if (value?.result?.is_error || !raw || raw === "NO_CHANGE") return false;
+    const text = cleanAssignment(raw, input.draft);
+    const human = userWords(input.history);
+    return text && !withinScopeReason(input.draft, text, human) &&
+      !evaluateClientAcceptance(text, input.draft, human);
+  };
+  let timer;
+  try {
+    job.throwIfAborted();
+    const first = primary(job).catch(() => null);
+    const slow = Symbol();
+    const ready = await Promise.race([first, new Promise(resolve => {
+      timer = setTimeout(() => resolve(slow), delay);
+    })]);
+    job.throwIfAborted();
+    if (ready !== slow) return eligible(ready) ? ready : await fallback(job);
+    // Preserve the normal repair/no-change behavior if neither is usable.
+    let alternate;
+    const checked = async promise => {
+      const value = await promise;
+      if (eligible(value)) return value;
+      throw new Error("No usable rewrite");
+    };
+    try {
+      alternate = fallback(job);
+      return await Promise.any([checked(first), checked(alternate)]);
+    } catch {
+      job.throwIfAborted();
+      return await alternate;
+    }
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+function runTextTool(path, args, cwd, signal, timeout, env = claudeEnv(), stdin) {
   return new Promise(resolve => {
     const proc = NodeChildProcess.execFile(path, args,
-      { cwd, env: claudeEnv(), signal, timeout, maxBuffer: 1024 * 1024 },
+      { cwd, env, signal, timeout, maxBuffer: 1024 * 1024 },
       (error, stdout, stderr) => resolve({ error, stdout, stderr }));
-    proc.stdin?.end();
+    proc.stdin?.on("error", () => {});
+    proc.stdin?.end(stdin);
   });
 }
 
@@ -508,8 +653,9 @@ async function museAllowed(seat, cwd, signal) {
   }
 }
 
-async function invokeProfileFallback(systemPrompt, inputText, signal, timeout, jsonSchema) {
-  const seats = resolveProfileSeats();
+async function invokeProfileFallback(systemPrompt, inputText, signal, timeout, jsonSchema, pinned = null) {
+  const seats = resolveProfileSeats().filter(s => !pinned ||
+    (s.id === pinned.id && s.model === pinned.model && s.remainingPercent >= 20));
   if (!seats.length) return null;
   const deadline = Date.now() + Math.max(timeout, 120_000);
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-profile-editor-"));
@@ -778,6 +924,11 @@ function takeWarm(effort, systemPrompt, jsonSchema = null) {
 // or returns an empty error, fall back to Codex or configured text profiles so suggestions and
 // upgrades stay available across all threads.
 async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout, jsonSchema = null, previewSeat = null) {
+  if (previewSeat?.key) {
+    const edit = await invokeProfileFallback(systemPrompt, inputText, signal, timeout, jsonSchema, previewSeat);
+    if (!edit) throw new Error("Preview deferred");
+    return edit;
+  }
   if (previewSeat && previewSeat.id !== "claude-main") {
     try {
       const result = await invokeCodexOnce(previewSeat.dir, systemPrompt, inputText, signal, timeout, jsonSchema);
@@ -964,7 +1115,8 @@ export async function generateDetailed(input, method, signal, previewSeat = null
   if (signal?.aborted) throw new Error("Aborted");
   const source = JSON.stringify(input);
   if (matchCloudBan(source) || matchCredential(source)) throw new Error("Private input");
-  if (method !== "compare" && isClaudeBlocked() && !resolveCodexSeats().length && !resolveProfileSeats().length) {
+  const tryGo = method === "rewrite" && !previewSeat && goAvailable();
+  if (!tryGo && method !== "compare" && isClaudeBlocked() && !resolveCodexSeats().length && !resolveProfileSeats().length) {
     return { backend: "none", fallbackReason: "quota", text: method === "suggest" ? "" : "NO_CHANGE",
       options: [], warmUsed: false, fallbackCold: false, modelNoChange: true };
   }
@@ -1035,15 +1187,13 @@ export async function generateDetailed(input, method, signal, previewSeat = null
   const schema = method === "suggest" ? suggestSchema : null;
   // Speculation uses only a known subscription seat with spare capacity.
   // It cannot consume the interactive fallback chain or start a paid request.
-  const { result, warmUsed, fallbackCold, backend } = await invokeWithMeta(
-    effort,
-    systemPrompt,
-    JSON.stringify({ ...modelInput, editorialBrief: voice }),
-    signal,
-    method === "suggest" ? 50000 : 60000,
-    schema,
-    previewSeat,
+  const payload = JSON.stringify({ ...modelInput, editorialBrief: voice });
+  const standard = requestSignal => invokeWithMeta(
+    effort, systemPrompt, payload, requestSignal, method === "suggest" ? 50000 : 60000, schema, previewSeat,
   );
+  const { result, warmUsed, fallbackCold, backend } = tryGo
+    ? await firstUsableRewrite(input, job => goRewrite(systemPrompt, payload, job), standard, signal)
+    : await standard(signal);
   if (method === "rewrite" || method === "repair" || method === "suggest") {
     if (warmTimer) clearTimeout(warmTimer);
     warmTimer = setTimeout(() => {
@@ -1314,10 +1464,15 @@ export async function generate(input, method, signal) {
 
 // Only model-authored Tab offers enter this pool. No composer drafts, disk
 // cache, approximate matching, or cross-request sharing of edited text.
-export function previewSeats() {
-  if (isClaudeBlocked()) return resolveCodexSeats();
-  const entry = readUsageTracker()?.providers?.find(p => p.id === "claude-main");
-  return [{ id: "claude-main", remainingPercent: poolWindowSummary(entry).minRemaining }];
+export function previewSeats({ forRewrite = false } = {}) {
+  const seats = isClaudeBlocked() ? resolveCodexSeats() : [{
+    id: "claude-main",
+    remainingPercent: poolWindowSummary(readUsageTracker()?.providers?.find(p => p.id === "claude-main")).minRemaining,
+  }];
+  // Only warm validated Tab offers. Archive backfill has a separate budget.
+  if (forRewrite) seats.push(...resolveProfileSeats().filter(s => s.remainingPercent >= 20)
+    .sort((a,b) => b.remainingPercent - a.remainingPercent));
+  return seats;
 }
 
 export function previewRewrites(generate = generateDetailed, now = Date.now) {
@@ -1326,7 +1481,34 @@ export function previewRewrites(generate = generateDetailed, now = Date.now) {
   const idFor = ({draft, history}) => NodeCrypto.createHmac("sha256", key)
     .update(JSON.stringify([directoryDigest(), draft, history.map(m => [m.role, m.text])])).digest("hex");
   let busy = false;
+  const pendingOffers = new Map();
   return {
+    // Keep only recent, server-authored proposals. Revalidate the thread and
+    // available seat at dispatch time. A visible proposal moves to the front.
+    enqueue(input, current, visible = false) {
+      const id = idFor(input);
+      if (pool.has(id)) return;
+      const pending = pendingOffers.get(id);
+      if (pending && !visible) return;
+      pendingOffers.delete(id);
+      const job = { input, current, visible, until: now() + 180_000 };
+      if (visible) {
+        const rest = [...pendingOffers];
+        pendingOffers.clear();
+        pendingOffers.set(id, job);
+        for (const [k,v] of rest) pendingOffers.set(k,v);
+      } else pendingOffers.set(id, job);
+      if (pendingOffers.size > 6) pendingOffers.delete([...pendingOffers.keys()].at(-1));
+    },
+    next(seat) {
+      if (busy || !seat) return;
+      for (const [id, job] of pendingOffers) {
+        pendingOffers.delete(id);
+        if (job.until <= now() || idFor(job.input) !== id || !job.current()) continue;
+        const work = this.offer(job.input, seat);
+        if (work) return {work, draftChars: job.input.draft.length};
+      }
+    },
     offer(input, seat) {
       if (!seat || busy) return;
       const id = idFor(input);
@@ -1334,7 +1516,7 @@ export function previewRewrites(generate = generateDetailed, now = Date.now) {
       if (pool.has(id)) return;
       if (pool.size >= 24) pool.delete(pool.keys().next().value);
       busy = true;
-      const entry = { seatId: seat.id, until: now() + 600_000 };
+      const entry = { seatId: seat.id, model: seat.model, until: now() + 600_000 };
       pool.set(id, entry);
       const expire = setTimeout(() => {
         if (pool.get(id) === entry) pool.delete(id);
@@ -1349,8 +1531,9 @@ export function previewRewrites(generate = generateDetailed, now = Date.now) {
     },
     async take(input, signal, seats) {
       const id = idFor(input);
+      pendingOffers.delete(id);
       const entry = pool.get(id);
-      if (!entry || !entry.work || entry.until <= now() || !seats.some(s => s.id === entry.seatId)) return null;
+      if (!entry || !entry.work || entry.until <= now() || !seats.some(s => s.id === entry.seatId && s.model === entry.model)) return null;
       const pending = entry.work;
       entry.work = null;
       // A click joins the exact job, including its original deadline.

@@ -6,6 +6,12 @@ import * as NodeTest from "node:test";
 import { generateDetailed, stopWarm } from "./generate.mjs";
 import { isWaitingOnHumanInput, suggestionQualityFailure, validSuggestion } from "./scope.mjs";
 
+function selectClaude(home) {
+  NodeFS.mkdirSync(NodePath.join(home, ".t3/userdata"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(home, ".t3/userdata/settings.json"),
+    JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent"}}));
+}
+
 NodeTest.test("desktop suggestion quality gate catches every real complained-about failure class", () => {
   const camberContext = {
     goal: "why are you saying pull salary and bonus history???",
@@ -154,6 +160,7 @@ process.stdout.write(JSON.stringify(payload) + "\\n");
     { mode: 0o755 },
   );
   const origHome = process.env.HOME;
+  selectClaude(fakeHome);
   process.env.HOME = fakeHome;
   try {
     const res = await generateDetailed(
@@ -223,6 +230,7 @@ process.stdout.write(JSON.stringify(payload) + "\\n");
     { mode: 0o755 },
   );
   const origHome = process.env.HOME;
+  selectClaude(fakeHome);
   process.env.HOME = fakeHome;
   try {
     const res = await generateDetailed(
@@ -427,6 +435,7 @@ process.stdin.on("end", () => {
     { mode: 0o755 },
   );
   const origHome = process.env.HOME;
+  selectClaude(regenHome);
   process.env.HOME = regenHome;
   try {
     const regenRes = await generateDetailed(

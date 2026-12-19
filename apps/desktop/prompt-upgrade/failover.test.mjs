@@ -118,7 +118,7 @@ process.stdin.on("end", () => {
 );
 
 process.env.HOME = home;
-const { backendStatus, generateDetailed, keepWarm, resolveCodexSeats, stopWarm } = await import(
+const { backendStatus, generateDetailed, keepWarm, previewSeats, readGoEdit, resolveCodexSeats, stopWarm } = await import(
   "./generate.mjs"
 );
 
@@ -408,6 +408,18 @@ if (bin === "route-pick") {
     assert.ok(calls[2].args.includes("--lean") && !calls[2].args.includes("--write"));
     assert.equal(NodeFS.existsSync(calls[2].args[calls[2].args.indexOf("--brief")+1]),false);
     assert.deepEqual(backendStatus().profileSeats.map(s => s.model), ["gemini-4-neon"]);
+    // Low weekly headroom excludes this otherwise usable model from speculation.
+    assert.deepEqual(previewSeats({forRewrite:true}), []);
+    const file = NodePath.join(cache, "antigravity.json");
+    const healthy = JSON.parse(NodeFS.readFileSync(file));
+    healthy.usageLimits.windows[1].usedPercent = 60;
+    NodeFS.writeFileSync(file, JSON.stringify(healthy));
+    const [seat] = previewSeats({forRewrite:true});
+    assert.equal(seat.remainingPercent, 40);
+    assert.equal(seat.model, "gemini-4-neon");
+    assert.deepEqual(previewSeats(), []);
+    const preview = await generateDetailed(input, "rewrite", undefined, seat);
+    assert.equal(preview.backend, "antigravity:gemini-4-neon");
     settings.autoFallbackLimitedThreads = false;
     NodeFS.writeFileSync(settingsPath, JSON.stringify(settings));
     assert.equal((await generateDetailed(input, "rewrite")).backend, "none");
@@ -428,4 +440,71 @@ test("continuations never acquire blanket restrictions or an approval step from 
   }
   const pause = "Wait for my approval before proceeding.";
   assert.equal(withinScopeReason(draft, pause, pause), null);
+});
+
+test("never use a partial, tool-using, or mixed OpenCode response", () => {
+  const start = {type:"step_start",sessionID:"one"};
+  const text = {type:"text",sessionID:"one",part:{text:"My brief"}};
+  const end = {type:"step_finish",sessionID:"one",part:{reason:"stop"}};
+  const parse = (...events) => readGoEdit(events.map(e => JSON.stringify(e)).join("\n"));
+  assert.equal(parse(start,text,end), "My brief");
+  assert.equal(parse(start,text), null);
+  assert.equal(parse(start,{...text,sessionID:"two"},end), null);
+  assert.equal(parse(start,{...text,type:"tool_use"},text,end), null);
+  assert.equal(parse(start,text,{...end,part:{reason:"length"}}), null);
+});
+
+test("an interactive OpenCode edit requires an eligible subscription and isolated stdin", async () => {
+  clearCalls();
+  const file = NodePath.join(home, ".t3/userdata/settings.json");
+  const original = NodeFS.readFileSync(file);
+  const settings = JSON.parse(original);
+  const model = "opencode-go/deepseek-v4.1-flash-fast";
+  settings.textGenerationModelSelection = {instanceId:"opencode",model:"opencode/big-pickle"};
+  settings.autoFallbackLimitedThreads = true;
+  settings.providerInstances.opencode = {driver:"opencode", enabled:true, usageAccess:"allowed"};
+  NodeFS.mkdirSync(NodePath.join(home,".t3/caches"),{recursive:true});
+  NodeFS.writeFileSync(NodePath.join(home,".t3/caches/opencode.json"),JSON.stringify({
+    instanceId:"opencode",enabled:true,installed:true,status:"ready",models:[{slug:model}],
+  }));
+  const input = {draft:"Fix storage growth across the fleet",history:[]};
+  for (const bin of ["route-pick","opencode"]) {
+    NodeFS.writeFileSync(NodePath.join(home,".local/bin",bin),`#!${process.execPath}
+const fs = require("node:fs"), bin = ${JSON.stringify(bin)}, args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({bin,args})+"\\n");
+if (bin === "route-pick") {
+  console.log(JSON.stringify({eligible:true,verified:true,requested:{allowPaid:fs.existsSync(process.env.HOME+"/paid")},
+    selected:{bucket:args[args.indexOf("--bucket")+1],model:args[args.indexOf("--model")+1]}}));
+} else {
+  const env = process.env;
+  if (JSON.parse(env.OPENCODE_CONFIG_CONTENT).permission["*"] !== "deny" ||
+      !fs.readFileSync(0,"utf8").includes("storage growth")) process.exit(2);
+  for (const [type,part] of [["step_start",{}],["text",{text:"Fix storage growth across the fleet and verify that the next maintenance cycle keeps disk usage stable."}],["step_finish",{reason:"stop"}]])
+    console.log(JSON.stringify({type,part,sessionID:"one"}));
+}`,{mode:0o755});
+  }
+  try {
+    NodeFS.writeFileSync(file,JSON.stringify(settings));
+    assert.equal(backendStatus().claudeBlocked, true);
+    const result = await generateDetailed(input,"rewrite");
+    assert.equal(result.backend, "opencode:"+model);
+    assert.deepEqual(readCalls().map(c=>c.bin),["route-pick","opencode"]);
+    assert.ok(!JSON.stringify(readCalls()).includes(input.draft));
+    clearCalls();
+    NodeFS.writeFileSync(NodePath.join(home,"paid"),"");
+    await generateDetailed(input,"rewrite").catch(()=>{});
+    assert.deepEqual(readCalls().map(c=>c.bin),["route-pick"]);
+  } finally {
+    NodeFS.writeFileSync(file,original);
+    stopWarm();
+  }
+});
+
+test("an allowance in a draft is not evidence of a recurring payment", async () => {
+  const {withinScopeReason} = await import("./scope.mjs");
+  const draft = "Make the $500 in weekly credits useful across the estate.";
+  for (const text of ["We pay $500 a week.", "It's costing us $500.", "It generates a bill."])
+    assert.equal(withinScopeReason(draft,text),"inventedCharge");
+  assert.equal(withinScopeReason(draft,"Find out how much of the $500 in credits is being used."),null);
+  assert.equal(withinScopeReason("We pay $500 for credits.","We pay $500 for credits."),null);
 });
