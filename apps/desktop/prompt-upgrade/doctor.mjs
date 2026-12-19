@@ -91,7 +91,9 @@ function checkServiceAndWarm() {
     const m = line.trim().match(/^(\d+)\s+(\d+)\s+/);
     if (m && Number(m[2]) === editorPid && line.includes("claude")) warmCount += 1;
   }
-  return { ok: true, pid: editorPid, warmChildren: warmCount };
+  const preloadPath = NodePath.join(MOD_DIR, "preload.mjs");
+  const preloadOk = NodeFS.existsSync(preloadPath) && NodeFS.statSync(preloadPath).size > 1000;
+  return { ok: preloadOk, pid: editorPid, warmChildren: warmCount, preloadOk, ...(preloadOk ? {} : { layer: "preload_bundle", error: "preload.mjs missing or empty" }) };
 }
 
 function checkSettingsAndFrontend() {
@@ -457,6 +459,70 @@ async function runLiveCanary(port, key) {
       preservesBoundary,
       rejectedRule: errPayload?.code ?? scopeHit?.rule ?? acceptHit?.rule ?? null,
       rejectedMatched: errPayload?.detail ?? scopeHit?.matched ?? acceptHit?.matched ?? null,
+    };
+  } catch (err) {
+    return { ok: false, layer: "editor_service", ms: Date.now() - t0, error: err?.message || String(err) };
+  }
+}
+
+async function runLiveSuggestCanary(port, key) {
+  const url = `http://127.0.0.1:${port}/suggest`;
+  const body = JSON.stringify({
+    runKey: `doctor-canary:${Date.now()}:1`,
+    threadArc: [
+      { role: "user", text: "Fix the recurring draft creation workflow for our form submissions." },
+      { role: "assistant", text: "Created the signed form draft in Gmail with the attachment ready." },
+    ],
+    goal: "Okay, I signed the form. Set up the email draft ready to go with the attachment.",
+    originalGoal: "Fix the recurring draft creation workflow for our form submissions.",
+    result: "Draft created in Gmail Drafts with the signed form attached (mail.google.com/mail/u/0).",
+    advisory: false,
+    turnKind: "post_success",
+    unfinished: false,
+    produced: {
+      outcomeKind: "shipped_feature",
+      artifacts: [],
+      routes: ["mail.google.com/mail/u/0"],
+      workflows: [],
+      verifiedClaims: [],
+    },
+    priorProduced: ["address-form.pdf"],
+    priorCapabilities: [],
+    priorSuggestions: [],
+    format: "set",
+    background: true,
+    time: Date.now(),
+  });
+  const sig = NodeCrypto.createHmac("sha256", key).update("suggest:" + body).digest("hex");
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "t3code://app",
+        "X-T3-Edit": sig,
+      },
+      body,
+    });
+    const raw = await res.text();
+    const ms = Date.now() - t0;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    const text = typeof parsed?.text === "string" ? parsed.text.trim() : "";
+    const optionCount = Array.isArray(parsed?.options) ? parsed.options.length : 0;
+    const ok = res.status === 200 && text.length >= 70 && optionCount >= 1;
+    return {
+      ok,
+      layer: ok ? null : res.status !== 200 ? "editor_service" : "suggest_quality_or_scope",
+      status: res.status,
+      ms,
+      outputChars: text.length,
+      optionCount,
     };
   } catch (err) {
     return { ok: false, layer: "editor_service", ms: Date.now() - t0, error: err?.message || String(err) };
@@ -908,6 +974,8 @@ async function main() {
   const corpus = runRegressionCorpus(args.corpusPath);
   const canary =
     args.live && handshake.ok ? await runLiveCanary(config.port, config.key) : null;
+  const suggestCanary =
+    args.live && handshake.ok ? await runLiveSuggestCanary(config.port, config.key) : null;
   const uiClick = args.ui ? await runUiClickVerification() : null;
   const telemetry = summarizeTelemetry();
 
@@ -923,6 +991,7 @@ async function main() {
     failed.push("backends(no_available_backend)");
   }
   if (canary && !canary.ok) failed.push(`live_canary(${canary.layer || "unknown"})`);
+  if (suggestCanary && !suggestCanary.ok) failed.push(`suggest_canary(${suggestCanary.layer || "unknown"})`);
   if (uiClick && !uiClick.ok) failed.push(`ui_click(${uiClick.layer || "unknown"})`);
 
   const report = {
@@ -942,6 +1011,7 @@ async function main() {
     handshake,
     corpus,
     canary,
+    suggestCanary,
     uiClick,
     telemetry,
   };
@@ -962,6 +1032,7 @@ async function main() {
       extras.push("directory=missing");
     }
     if (canary) extras.push(`live canary ${canary.ms}ms (${canary.outputChars} chars, boundary kept)`);
+    if (suggestCanary) extras.push(`suggest canary ${suggestCanary.ms}ms (${suggestCanary.outputChars} chars, ${suggestCanary.optionCount} options)`);
     if (uiClick) extras.push(`UI click ok (${uiClick.allowCase.ms}ms rewrite, genuine stop held)`);
     const extraStr = extras.length ? " | " + extras.join(" | ") : "";
     console.log(
@@ -998,6 +1069,11 @@ async function main() {
     if (canary && !canary.ok) {
       console.error(
         `  - [${canary.layer}] live_canary: rule=${canary.rejectedRule ?? "none"} matched=${JSON.stringify(canary.rejectedMatched ?? null)} error=${canary.error ?? "failed"}`,
+      );
+    }
+    if (suggestCanary && !suggestCanary.ok) {
+      console.error(
+        `  - [${suggestCanary.layer}] suggest_canary: status=${suggestCanary.status ?? "err"} chars=${suggestCanary.outputChars ?? 0} options=${suggestCanary.optionCount ?? 0} error=${suggestCanary.error ?? "failed"}`,
       );
     }
     if (uiClick && !uiClick.ok) {

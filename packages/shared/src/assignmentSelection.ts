@@ -1737,9 +1737,19 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
       /\b(?:fix it for real|keep working on|carry (?:it|this) through|implement|automate|repair|build (?:it|this|the))\b/i.test(m.text) &&
       assignmentIntent(m.text) === "execute" &&
       [...extractDomainTerms(m.text)].filter(w => w.length > 4 && topic.has(w)).length >= 3);
+  const frustrated =
+    pressure.test(cleanRequest) ||
+    frustrationSignal.test(cleanRequest) ||
+    /^[A-Z0-9\s!?.,'’"-]{10,}$/.test(cleanRequest);
+  const brokenToolComplaint =
+    /^\s*why (?:doesn['’]t|isn['’]t|aren['’]t|won['’]t|can['’]t)\b|^\s*why\s+(?:the\s+\w+\s+)?(?:does|is|are|did)\s+[^.!?\n]{1,90}\b(?:still|keep(?:s|ing)?|not\s+(?:working|landing|showing|updating|running|integrated|loading|saving|firing)|broken|fail(?:s|ed|ing)?|crash(?:es|ed|ing)?|dead|stuck|wrong|missing|unassigned|transparent|break|stop(?:ped|ping)?)\b|^\s*what(?:'s| is)\s+(?:wrong\s+with|going\s*on)\b|^\s*where\s+a+re\s+(?:the\s+)?(?:\w+\s+){0,2}(?:buttons?|tabs?|menus?|prompts?|controls?|views?|panels?)\b/i.test(
+      cleanRequest,
+    );
   const advisory = !returnToProject && (
     explicitAdviceOnly ||
-    (!researchAnswer &&
+    (!failedRun &&
+      !brokenToolComplaint &&
+      !researchAnswer &&
       !shippedResolved &&
       (intent === "advisory" ||
         (intent !== "execute" &&
@@ -1753,10 +1763,6 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
         /\b(?:still|not yet|unproven|unverified|blocked|failed|fails|failing|can['’]t|cannot|unable to|remains?|running now|in progress|queued|waiting)\b/i.test(
           ctx.reply,
         )));
-  const frustrated =
-    pressure.test(cleanRequest) ||
-    frustrationSignal.test(cleanRequest) ||
-    /^[A-Z0-9\s!?.,'’"-]{10,}$/.test(cleanRequest);
   const continuation =
     isContinuation(cleanRequest) || /^(?:go|continue|resume|keep going|do it)[!.\s]*$/i.test(cleanRequest);
   const turnKind: TurnKind = failedRun

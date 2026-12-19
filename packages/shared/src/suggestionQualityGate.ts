@@ -72,7 +72,8 @@ const GENERIC_WORDS = new Set(
   reconstruct rework densest vanish diverge diverges delivered simulated exercised
   the and for are but not you all can had her was one our out day get has him his how
   man new now old see two way who did its let put say she too use any may off own per
-  try why yet yes few big end run set top bad far got via non`.split(
+  try why yet yes few big end run set top bad far got via non
+  com org net www http https`.split(
     /\s+/,
   ),
 );
@@ -321,9 +322,12 @@ export function evaluateSuggestionQuality(
     Array.isArray(context.priorProduced) &&
     context.priorProduced.length > 0
   ) {
+    const cleanRoutes = (context.produced.routes ?? []).map((r) =>
+      String(r).replace(/^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?=\/|$)/i, ""),
+    );
     const producedText = [
       ...(context.produced.artifacts ?? []),
-      ...(context.produced.routes ?? []),
+      ...cleanRoutes,
       ...(context.produced.workflows ?? []),
       ...(context.produced.verifiedClaims ?? []),
     ].join(" ");

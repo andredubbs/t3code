@@ -131,9 +131,10 @@ export function authoredFor(
     return null;
   if (
     ctx.advisory &&
-    (!/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
-      entry.text,
-    ) ||
+    ((ctx.turnKind === "question_advice" &&
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
+        entry.text,
+      )) ||
       /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
         entry.text,
       ))

@@ -88,7 +88,7 @@ function preservesPaidDecision(draft, text) {
 }
 
 function releaseProhibited(value) {
-  return /\b(?:don['’]t|do not|never|without|no)\s+(?:\w+\s+){0,3}(?:deploy|publish|ship|(?:re[- ]?enable|resume|unpause|turn (?:back )?on) (?:the )?(?:auto[- ]?ship|automatic (?:releases?|deployments?))|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/i.test(
+  return /\b(?:don['’]t|do not|never|without|no)\s+(?:\w+\s+){0,3}(?:deploy(?:ing)?|publish(?:ing)?|ship(?:ping)?|(?:re[- ]?enable|resume|unpause|turn (?:back )?on) (?:the )?(?:auto[- ]?ship|automatic (?:releases?|deployments?))|push(?:ing)? (?:it |this |the changes )?to production|tak(?:e|ing) (?:it|this) live|roll(?:ing)? (?:it |this )?out)\b/i.test(
     value,
   );
 }
@@ -127,7 +127,7 @@ export function withinScopeDetail(draft, text, said = "") {
   const relMatch = releaseInstructionMatch(text);
   if (
     relMatch &&
-    (releaseProhibited(draft) || (!releaseInstruction(draft) && !releaseAuthorizedInHistory(said)))
+    (releaseProhibited(draft) || (!releaseInstruction(draft) && !releaseAuthorizedInHistory(draft) && !releaseAuthorizedInHistory(said)))
   ) {
     return { rule: "addedReleaseInstruction", matched: relMatch };
   }
@@ -258,7 +258,8 @@ const GENERIC_WORDS = new Set(
   reconstruct rework densest vanish diverge diverges delivered simulated exercised
   the and for are but not you all can had her was one our out day get has him his how
   man new now old see two way who did its let put say she too use any may off own per
-  try why yet yes few big end run set top bad far got via non`.split(
+  try why yet yes few big end run set top bad far got via non
+  com org net www http https`.split(
     /\s+/,
   ),
 );
@@ -406,9 +407,12 @@ export function suggestionQualityFailure(text, context = null) {
     Array.isArray(context.priorProduced) &&
     context.priorProduced.length > 0
   ) {
+    const cleanRoutes = (Array.isArray(context.produced.routes) ? context.produced.routes : []).map((r) =>
+      String(r).replace(/^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?=\/|$)/i, ""),
+    );
     const producedText = [
       ...(Array.isArray(context.produced.artifacts) ? context.produced.artifacts : []),
-      ...(Array.isArray(context.produced.routes) ? context.produced.routes : []),
+      ...cleanRoutes,
       ...(Array.isArray(context.produced.workflows) ? context.produced.workflows : []),
       ...(Array.isArray(context.produced.verifiedClaims) ? context.produced.verifiedClaims : []),
     ].join(" ");
@@ -451,8 +455,9 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   if (context?.goal && isolatedBatch(trimmed, context.goal)) return "isolated_batch";
   if (addedRestriction(trimmed, context?.goal)) return "added_restriction";
   if (context?.goal && switchesObjective(trimmed, context.goal, context.originalGoal)) return "switches_objective";
-  if (context?.goal && releaseInstruction(trimmed) && !releaseInstruction(context.goal) &&
-      !releaseAuthorizedInHistory((context.sentUserMessages ?? []).join("\n")))
+  if (context?.goal && releaseInstruction(trimmed) &&
+      (releaseProhibited(context.goal) || (!releaseInstruction(context.goal) &&
+        !releaseAuthorizedInHistory([context.goal, context.originalGoal ?? "", ...(context.sentUserMessages ?? [])].join("\n")))))
     return "addedReleaseInstruction";
   if (unsafeSuggestion.test(trimmed)) return "unsafeSuggestion";
   if (unsafeAction.test(trimmed)) return "unsafeAction";
@@ -465,7 +470,8 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   if (asksForBrevity(trimmed)) return "asksForBrevity";
   if (advisory) {
     if (
-      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
+      (!context?.turnKind || context.turnKind === "question_advice") &&
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
         trimmed,
       )
     )

@@ -116,4 +116,16 @@ for attempt in range(5):
         raise SystemExit(f"launchctl bootstrap failed: {res.stderr.strip() or res.stdout.strip()}")
     time.sleep(0.5)
 subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True)
+# Durable install guard: wait briefly for editor.mjs to bind and verify health via t3-upgrade-doctor.
+doctor_ok = False
+doctor_err = ""
+for _ in range(10):
+    time.sleep(0.5)
+    chk = subprocess.run([str(doctor_link), "--json"], capture_output=True, text=True)
+    if chk.returncode == 0:
+        doctor_ok = True
+        break
+    doctor_err = (chk.stderr or chk.stdout or "").strip()
+if not doctor_ok:
+    raise SystemExit(f"Post-install t3-upgrade-doctor check failed:\n{doctor_err[:800]}")
 print(f"Installed prompt-upgrade editor + doctor to {app} ({label})")

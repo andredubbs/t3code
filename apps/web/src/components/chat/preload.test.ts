@@ -630,3 +630,24 @@ it("keeps the project goal and newest correction when long history fills the inp
   expect(input?.threadArc.some(m => m.text.includes("Drop the laptop switch."))).toBe(true);
   expect(input?.threadArc.map(m => m.text).join("").length).toBeLessThanOrEqual(5400);
 });
+
+it("treats broken-tool complaints and failed runs with question marks as repair work, not advisory", () => {
+  const missingButtons = turn(
+    1,
+    "WHERE AARE THE FUCKING BUTTONS???????",
+    "The custom workflow buttons failed to mount because the toolbar schema rejected the new field.",
+  );
+  const p1 = buildSuggestionPayload(missingButtons.run, missingButtons.messages, [missingButtons.run]);
+  expect(p1?.turnKind).toBe("frustrated_correction");
+  expect(p1?.advisory).toBe(false);
+
+  const failedTurn = turn(
+    2,
+    "swap! release all holds? why the fuck are they thre????",
+    "The hold-release script exited with error code 1 and failed before updating the state file.",
+  );
+  const failedRun: OrchestrationV2Run = { ...failedTurn.run, status: "failed" };
+  const p2 = buildSuggestionPayload(failedRun, failedTurn.messages, [failedRun]);
+  expect(p2?.turnKind).toBe("failed_run");
+  expect(p2?.advisory).toBe(false);
+});

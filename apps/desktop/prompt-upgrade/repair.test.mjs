@@ -286,3 +286,44 @@ NodeTest.test("the outcome is sufficient without an invented device handoff", ()
   const handoff = ", and anything that still needs me to do something on the device.";
   NodeAssert.equal(cleanAssignment(outcome + handoff, "Resume the session."), outcome + ".");
 });
+
+NodeTest.test("ignores_new_result strips bare route hostnames like mail.google.com/mail/u/0", () => {
+  const context = {
+    goal: "Set up the email draft ready to go with the signed form attached.",
+    originalGoal: "Sort out the Holly Street plan and address correction form.",
+    reply: "Draft created in Gmail Drafts with the signed form attached.",
+    turnKind: "post_success",
+    unfinished: false,
+    advisory: false,
+    produced: {
+      outcomeKind: "shipped_feature",
+      artifacts: [],
+      routes: ["mail.google.com/mail/u/0"],
+      workflows: [],
+      verifiedClaims: [],
+    },
+    priorProduced: ["address-form.pdf"],
+    priorSuggestions: [],
+    sentUserMessages: [],
+  };
+  const suggestion =
+    "Turn the Holly Street address-correction workflow into a reusable submission checklist so once I send the Gmail draft, every follow-up confirmation and remaining form is tracked without me chasing deadlines by hand.";
+  NodeAssert.equal(validSuggestion(suggestion, false, context), true);
+});
+
+NodeTest.test("release phrasing in the draft authorizes shipping verbs without false addedReleaseInstruction", () => {
+  NodeAssert.equal(
+    withinScopeReason(
+      "Fix the icon shipping pipeline across all 23 apps.",
+      "Build the shared icon pipeline across all 23 apps and ship candidate builds from main.",
+    ),
+    null,
+  );
+  NodeAssert.equal(
+    withinScopeReason(
+      "Fix the icon shipping pipeline without shipping anything yet.",
+      "Build the shared icon pipeline and ship candidate builds.",
+    ),
+    "addedReleaseInstruction",
+  );
+});

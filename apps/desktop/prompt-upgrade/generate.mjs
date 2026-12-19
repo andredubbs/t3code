@@ -726,6 +726,16 @@ function takeWarm(effort, systemPrompt, jsonSchema = null) {
     handle.proc.kill();
     return null;
   }
+  // Start warming the replacement immediately while this request runs so
+  // back-to-back clicks, retries, and concurrent preloads avoid cold starts.
+  if (!isClaudeBlocked()) {
+    if (warmTimer) clearTimeout(warmTimer);
+    warmTimer = setTimeout(() => {
+      warmTimer = null;
+      keepWarm();
+    }, 0);
+    warmTimer.unref?.();
+  }
   return handle;
 }
 
