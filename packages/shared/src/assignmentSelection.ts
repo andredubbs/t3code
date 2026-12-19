@@ -34,6 +34,8 @@ export type Assignment = {
   readonly reason: string;
   readonly score: number;
   readonly move?: SuggestionMove;
+  readonly lensId?: string;
+  readonly future?: string;
   /** A plausible alternative can be useful in Compare without taking over Tab. */
   readonly compareOnly?: boolean;
 };

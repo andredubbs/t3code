@@ -1,4 +1,7 @@
-export const desktopEditor = location.protocol === "t3code:" && location.hostname === "app";
+export const desktopEditor =
+  typeof location !== "undefined" &&
+  location.protocol === "t3code:" &&
+  location.hostname === "app";
 export function isDesktopEditor(): boolean {
   return desktopEditor;
 }
@@ -89,6 +92,11 @@ export async function requestSuggestion(
 export function reportUpgradeEvent(event: {
   outcome: string;
   rule?: string | null;
+  lensId?: string;
+  editRatio?: number;
+  heavilyEdited?: boolean;
+  paired?: boolean;
+  deJargoned?: boolean;
   draftChars?: number;
   historyCount?: number;
 }): void {

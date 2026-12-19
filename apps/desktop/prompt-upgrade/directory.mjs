@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -11,6 +12,20 @@ const DEFAULT_USAGE_PATH = NodePath.join(
   NodeOS.homedir(),
   ".local/share/ambition-directory/usage-stats.json",
 );
+const DEFAULT_TELEMETRY_PATH = NodePath.join(
+  NodeOS.homedir(),
+  ".local/share/ambition-directory/telemetry.json",
+);
+const DEFAULT_EVENTS_PATH = NodePath.join(
+  NodeOS.homedir(),
+  ".local/state/t3-prompt-upgrade/events.jsonl",
+);
+
+const DONOR_JARGON_RE =
+  /\b(triz|map-?elites|cynefin|sbar|poka-?yoke|boyd|ooda|alexander|pattern language|voyager|poet|chaos engineering|premortem|prospective hindsight|double-entry|suspense-account|interleaving|preregist(?:er|ration)|living systematic review|lsr|kittur|altshuller|shingo|wardley|muse|functional concept|destructive deduction|creative induction|subtractive change)\b/gi;
+
+const OPERATIONAL_OPERATOR_RE =
+  /\b(test\w*|verif\w*|measur\w*|compar\w*|strip\w*|separat\w*|group\w*|retain\w*|flag\w*|record\w*|bound\w*|cap\w*|inject\w*|replay\w*|check\w*|remov\w*|delet\w*|classif\w*|split\w*|diff\w*|probe\w*|abort\w*|timeout\w*|requir\w*|validat\w*|track\w*|rank\w*|match\w*|audit\w*|filter\w*|limit\w*|replac\w*|restor\w*|reconcil\w*|falsif\w*|invariant\w*|threshold\w*|baseline\w*|control\w*|ceiling\w*|rollback\w*|defin\w*|maintain\w*|shatter\w*|recombin\w*|enforc\w*|stor\w*|retriev\w*|generat\w*|co-evolv\w*|retir\w*|supersed\w*|encod\w*|compress\w*|redesign\w*|assum\w*|convert\w*|climb\w*|branch\w*|freez\w*|discard\w*|bind\w*|distill\w*|mov\w*|fix\w*|plac\w*|present\w*|evaluat\w*|exercis\w*)\b/gi;
 
 const PROBLEM_FAMILIES = [
   "discovery_and_divergence",
@@ -392,4 +407,320 @@ export function selectDirectoryLenses(context = {}, options = {}) {
     recordUsage(picked.map((l) => l.id));
   }
   return { digest, lenses: picked };
+}
+
+function telemetryPath() {
+  return process.env.AMBITION_DIRECTORY_TELEMETRY_PATH || DEFAULT_TELEMETRY_PATH;
+}
+
+function eventsLogPath() {
+  return process.env.AMBITION_EVENTS_PATH || DEFAULT_EVENTS_PATH;
+}
+
+function assessLexicalMasking(entry) {
+  const mech = String(entry?.mechanism || "");
+  const stripped = mech
+    .replace(DONOR_JARGON_RE, "")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const opMatches = [...new Set((stripped.match(OPERATIONAL_OPERATOR_RE) || []).map((m) => m.toLowerCase()))];
+  const hasConcreteStep = stripped.length >= 60 && opMatches.length >= 2;
+  const hasFalsifier = String(entry?.breaks_when || "").trim().length >= 30;
+  const jargonHits = (mech.match(DONOR_JARGON_RE) || []).length;
+  const survivesMasking = hasConcreteStep && hasFalsifier;
+  return {
+    survives_masking: survivesMasking,
+    operator_count: opMatches.length,
+    operators: opMatches.slice(0, 6),
+    jargon_terms_stripped: jargonHits,
+    stripped_preview: stripped.slice(0, 220),
+    flag: survivesMasking ? null : "jargon_dependent",
+    summary: survivesMasking
+      ? `Holds up without jargon (${opMatches.length} concrete operational steps survive)`
+      : "Needs sharper concrete steps after stripping donor terms",
+  };
+}
+
+export function materializeTelemetrySnapshot(now = new Date()) {
+  const { entries } = loadDirectory();
+  const usageStats = readUsageStats();
+  const perLens = {};
+  const ensure = (id) => {
+    if (!perLens[id]) {
+      perLens[id] = {
+        retrieved: 0,
+        attributed: 0,
+        tab_accepted: 0,
+        ignored: 0,
+        heavily_edited: 0,
+        edit_ratio_sum: 0,
+        edit_ratio_count: 0,
+        followup_clean: 0,
+        followup_corrected: 0,
+        dejargoned_accepted: 0,
+        dejargoned_trials: 0,
+        last_used_at: null,
+      };
+    }
+    return perLens[id];
+  };
+
+  for (const [id, stat] of Object.entries(usageStats || {})) {
+    const row = ensure(id);
+    row.retrieved = Math.max(row.retrieved, Number(stat?.retrieved_count || 0));
+    if (stat?.last_used_at) row.last_used_at = stat.last_used_at;
+  }
+
+  const baseline = {
+    suggestions: 0,
+    tab_accepted: 0,
+    ignored: 0,
+    heavily_edited: 0,
+    edit_ratio_sum: 0,
+    edit_ratio_count: 0,
+    followup_clean: 0,
+    followup_corrected: 0,
+  };
+
+  const evFile = eventsLogPath();
+  if (NodeFS.existsSync(evFile)) {
+    const raw = NodeFS.readFileSync(evFile, "utf8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const ts = ev.at || ev.ts || null;
+      const retrievedIds = Array.isArray(ev.directoryLensIds) ? ev.directoryLensIds : [];
+      const attributedIds = Array.isArray(ev.attributedLensIds) ? ev.attributedLensIds : [];
+      if (ev.endpoint === "/suggest" || ev.endpoint === "/upgrade") {
+        if (!retrievedIds.length && ev.outcome === "rewritten") baseline.suggestions += 1;
+        for (const id of retrievedIds) {
+          const row = ensure(id);
+          row.retrieved += 1;
+          if (ts && (!row.last_used_at || ts > row.last_used_at)) row.last_used_at = ts;
+        }
+        for (const id of attributedIds) {
+          const row = ensure(id);
+          row.attributed += 1;
+          if (ts && (!row.last_used_at || ts > row.last_used_at)) row.last_used_at = ts;
+        }
+      }
+      if (ev.endpoint === "/client-event") {
+        const lid = typeof ev.lensId === "string" && ev.lensId.trim() ? ev.lensId.trim() : null;
+        const target = lid ? ensure(lid) : baseline;
+        if (ev.outcome === "suggestion_accepted") {
+          target.tab_accepted += 1;
+          if (ev.heavilyEdited === true) target.heavily_edited += 1;
+          if (typeof ev.editRatio === "number" && Number.isFinite(ev.editRatio)) {
+            target.edit_ratio_sum += Math.max(0, Math.min(1, ev.editRatio));
+            target.edit_ratio_count += 1;
+          }
+          if (lid && ev.deJargoned === true) {
+            target.dejargoned_trials += 1;
+            target.dejargoned_accepted += 1;
+          }
+          if (lid && ts && (!target.last_used_at || ts > target.last_used_at)) {
+            target.last_used_at = ts;
+          }
+        } else if (ev.outcome === "suggestion_ignored") {
+          target.ignored += 1;
+          if (lid && ev.deJargoned === true) {
+            target.dejargoned_trials += 1;
+          }
+        } else if (ev.outcome === "suggestion_followup_clean") {
+          target.followup_clean += 1;
+        } else if (ev.outcome === "suggestion_followup_corrected") {
+          target.followup_corrected += 1;
+        }
+      }
+    }
+  }
+
+  const baseTrials = baseline.tab_accepted + baseline.ignored;
+  const baseAcceptRate = baseTrials > 0 ? Number((baseline.tab_accepted / baseTrials).toFixed(3)) : null;
+  const baseFollowups = baseline.followup_clean + baseline.followup_corrected;
+  const baseCorrectionRate =
+    baseFollowups > 0 ? Number((baseline.followup_corrected / baseFollowups).toFixed(3)) : null;
+
+  const entryMetrics = {};
+  for (const entry of entries) {
+    const id = entry.id;
+    const raw = ensure(id);
+    const trials = raw.tab_accepted + raw.ignored;
+    const acceptRate = trials > 0 ? Number((raw.tab_accepted / trials).toFixed(3)) : null;
+    const followups = raw.followup_clean + raw.followup_corrected;
+    const correctionRate = followups > 0 ? Number((raw.followup_corrected / followups).toFixed(3)) : null;
+    const meanEditRatio =
+      raw.edit_ratio_count > 0 ? Number((raw.edit_ratio_sum / raw.edit_ratio_count).toFixed(3)) : null;
+    const masking = assessLexicalMasking(entry);
+    const verifiedMs = Date.parse(entry.verified_at || "");
+    const ageDays = Number.isFinite(verifiedMs)
+      ? Math.max(0, Math.round((now.getTime() - verifiedMs) / (86400 * 1000)))
+      : null;
+
+    const flags = [];
+    if (!masking.survives_masking) {
+      flags.push({ code: "jargon_dependent", label: "Check without jargon", detail: masking.summary });
+    } else if (
+      raw.dejargoned_trials >= 5 &&
+      acceptRate !== null &&
+      raw.dejargoned_accepted / raw.dejargoned_trials < acceptRate * 0.75
+    ) {
+      flags.push({
+        code: "jargon_lift_collapse",
+        label: "Lift drops without jargon",
+        detail: "Paired de-jargoned trials retained less than 75% of raw Tab acceptance lift.",
+      });
+    }
+
+    let liftDelta = null;
+    if (acceptRate !== null && baseAcceptRate !== null) {
+      liftDelta = Number((acceptRate - baseAcceptRate).toFixed(3));
+      if (trials >= 10 && Math.abs(liftDelta) <= 0.03) {
+        flags.push({
+          code: "advantage_flattened",
+          label: "Advantage flattened",
+          detail: `Tab acceptance is within 3% of the no-lens baseline across ${trials} paired trials.`,
+        });
+      }
+    }
+    let correctionDelta = null;
+    if (correctionRate !== null && baseCorrectionRate !== null) {
+      correctionDelta = Number((correctionRate - baseCorrectionRate).toFixed(3));
+    }
+    if (followups >= 5 && baseCorrectionRate !== null && correctionRate !== null && correctionRate > baseCorrectionRate + 0.05) {
+      flags.push({
+        code: "high_correction_rate",
+        label: "Higher correction rate",
+        detail: `Follow-up corrections (${Math.round(correctionRate * 100)}%) exceed baseline (${Math.round(baseCorrectionRate * 100)}%).`,
+      });
+    }
+    if (ageDays !== null && ageDays > 180) {
+      flags.push({
+        code: "aging",
+        label: "Due for review",
+        detail: `Last verified ${ageDays} days ago (exceeds 180-day review cadence).`,
+      });
+    }
+
+    entryMetrics[id] = {
+      retrieved_count: raw.retrieved,
+      attributed_count: raw.attributed,
+      tab_accepted: raw.tab_accepted,
+      ignored: raw.ignored,
+      heavily_edited: raw.heavily_edited,
+      mean_edit_ratio: meanEditRatio,
+      paired_trials: trials,
+      tab_acceptance_rate: acceptRate,
+      followup_clean: raw.followup_clean,
+      followup_corrected: raw.followup_corrected,
+      followup_correction_rate: correctionRate,
+      interleaving_lift_delta: liftDelta,
+      correction_delta: correctionDelta,
+      last_used_at: raw.last_used_at,
+      age_days: ageDays,
+      lexical_masking: masking,
+      flags,
+    };
+  }
+
+  const snapshot = {
+    version: 1,
+    generated_at: now.toISOString(),
+    baseline: {
+      suggestions: baseline.suggestions,
+      tab_accepted: baseline.tab_accepted,
+      ignored: baseline.ignored,
+      paired_trials: baseTrials,
+      tab_acceptance_rate: baseAcceptRate,
+      followup_clean: baseline.followup_clean,
+      followup_corrected: baseline.followup_corrected,
+      followup_correction_rate: baseCorrectionRate,
+    },
+    entries: entryMetrics,
+  };
+
+  try {
+    const dest = telemetryPath();
+    NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });
+    const tmp = `${dest}.tmp.${process.pid}`;
+    NodeFS.writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + "\n", { mode: 0o600 });
+    NodeFS.renameSync(tmp, dest);
+  } catch {
+    /* Non-fatal: never interrupt suggestion generation. */
+  }
+  return snapshot;
+}
+
+let syncTimer = null;
+let syncInFlight = false;
+let syncQueued = false;
+
+function pushTelemetryToAirAsync(snapshot) {
+  const mode = String(process.env.AMBITION_DIRECTORY_SYNC_HOSTS || "auto").toLowerCase();
+  if (mode === "none") return;
+  const host = NodeOS.hostname().toLowerCase();
+  if (!host.includes("pro")) return;
+  if (syncInFlight) {
+    syncQueued = true;
+    return;
+  }
+  syncInFlight = true;
+  const usageStats = readUsageStats();
+  const payload = JSON.stringify({ telemetry: snapshot, usageStats });
+  const remotePy = [
+    "import json, os, sys",
+    "from pathlib import Path",
+    "data = json.loads(sys.stdin.read())",
+    "rt = Path.home() / '.local/share/ambition-directory'",
+    "rt.mkdir(parents=True, exist_ok=True, mode=0o700)",
+    "def save(p, obj):",
+    "    tmp = p.with_name('.' + p.name + f'.{os.getpid()}.tmp')",
+    "    tmp.write_text(json.dumps(obj, indent=2) + '\\n', encoding='utf-8')",
+    "    os.chmod(tmp, 0o600)",
+    "    tmp.replace(p)",
+    "save(rt / 'telemetry.json', data['telemetry'])",
+    "if isinstance(data.get('usageStats'), dict):",
+    "    save(rt / 'usage-stats.json', data['usageStats'])",
+  ].join("\n");
+  const b64 = Buffer.from(remotePy, "utf8").toString("base64");
+  const remoteCmd = `python3 -c 'import base64;exec(base64.b64decode("${b64}"))'`;
+  try {
+    const child = NodeChildProcess.spawn(
+      "ssh",
+      ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "air", remoteCmd],
+      { stdio: ["pipe", "ignore", "ignore"] },
+    );
+    child.stdin.on("error", () => {});
+    child.stdin.end(payload);
+    child.on("close", () => {
+      syncInFlight = false;
+      if (syncQueued) {
+        syncQueued = false;
+        const fresh = materializeTelemetrySnapshot();
+        pushTelemetryToAirAsync(fresh);
+      }
+    });
+    child.on("error", () => {
+      syncInFlight = false;
+    });
+    child.unref?.();
+  } catch {
+    syncInFlight = false;
+  }
+}
+
+export function scheduleTelemetrySync(delayMs = 600) {
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    const snap = materializeTelemetrySnapshot();
+    pushTelemetryToAirAsync(snap);
+  }, delayMs);
+  syncTimer.unref?.();
 }

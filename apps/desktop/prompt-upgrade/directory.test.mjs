@@ -7,6 +7,7 @@ import {
   directoryDigest,
   directoryHealth,
   isBoundedExactDraft,
+  materializeTelemetrySnapshot,
   selectDirectoryLenses,
 } from "./directory.mjs";
 
@@ -94,4 +95,53 @@ test("isBoundedExactDraft skips tiny exact edits and allows open-ended drafts", 
     ),
     false,
   );
+});
+
+test("materializeTelemetrySnapshot aggregates paired Tab accepts, edit ratios, follow-ups, and baseline delta", () => {
+  const prevDir = process.env.AMBITION_DIRECTORY_PATH;
+  const prevEv = process.env.AMBITION_EVENTS_PATH;
+  const prevTel = process.env.AMBITION_DIRECTORY_TELEMETRY_PATH;
+  const prevUsage = process.env.AMBITION_DIRECTORY_USAGE_PATH;
+  const tmpEv = NodePath.join(NodeOS.tmpdir(), `ambition-events-${process.pid}.jsonl`);
+  const tmpTel = NodePath.join(NodeOS.tmpdir(), `ambition-tel-${process.pid}.json`);
+  const tmpUsage = NodePath.join(NodeOS.tmpdir(), `ambition-use-${process.pid}.json`);
+  try {
+    process.env.AMBITION_DIRECTORY_PATH = LIVE_DIR;
+    process.env.AMBITION_EVENTS_PATH = tmpEv;
+    process.env.AMBITION_DIRECTORY_TELEMETRY_PATH = tmpTel;
+    process.env.AMBITION_DIRECTORY_USAGE_PATH = tmpUsage;
+    NodeFS.writeFileSync(tmpUsage, "{}");
+    const lines = [
+      JSON.stringify({ endpoint: "/suggest", outcome: "rewritten", directoryLensIds: ["outside:mouret-map-elites"], attributedLensIds: ["outside:mouret-map-elites"] }),
+      JSON.stringify({ endpoint: "/client-event", outcome: "suggestion_accepted", lensId: "outside:mouret-map-elites", editRatio: 0.1, heavilyEdited: false, paired: true, deJargoned: true }),
+      JSON.stringify({ endpoint: "/client-event", outcome: "suggestion_ignored", paired: true }),
+      JSON.stringify({ endpoint: "/client-event", outcome: "suggestion_followup_clean", lensId: "outside:mouret-map-elites", paired: true }),
+      JSON.stringify({ endpoint: "/client-event", outcome: "suggestion_accepted", editRatio: 0.6, heavilyEdited: true, paired: true }),
+      JSON.stringify({ endpoint: "/client-event", outcome: "suggestion_followup_corrected", paired: true }),
+    ];
+    NodeFS.writeFileSync(tmpEv, lines.join("\n") + "\n");
+    const snap = materializeTelemetrySnapshot();
+    const row = snap.entries["outside:mouret-map-elites"];
+    assert.equal(row.tab_accepted, 1);
+    assert.equal(row.paired_trials, 1);
+    assert.equal(row.tab_acceptance_rate, 1);
+    assert.equal(row.followup_correction_rate, 0);
+    assert.equal(snap.baseline.tab_acceptance_rate, 0.5);
+    assert.equal(snap.baseline.followup_correction_rate, 1);
+    assert.equal(row.interleaving_lift_delta, 0.5);
+    assert.equal(row.correction_delta, -1);
+    assert.equal(NodeFS.existsSync(tmpTel), true);
+  } finally {
+    if (prevDir === undefined) delete process.env.AMBITION_DIRECTORY_PATH;
+    else process.env.AMBITION_DIRECTORY_PATH = prevDir;
+    if (prevEv === undefined) delete process.env.AMBITION_EVENTS_PATH;
+    else process.env.AMBITION_EVENTS_PATH = prevEv;
+    if (prevTel === undefined) delete process.env.AMBITION_DIRECTORY_TELEMETRY_PATH;
+    else process.env.AMBITION_DIRECTORY_TELEMETRY_PATH = prevTel;
+    if (prevUsage === undefined) delete process.env.AMBITION_DIRECTORY_USAGE_PATH;
+    else process.env.AMBITION_DIRECTORY_USAGE_PATH = prevUsage;
+    NodeFS.rmSync(tmpEv, { force: true });
+    NodeFS.rmSync(tmpTel, { force: true });
+    NodeFS.rmSync(tmpUsage, { force: true });
+  }
 });

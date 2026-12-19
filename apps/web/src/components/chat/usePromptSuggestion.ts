@@ -26,6 +26,7 @@ import {
   reportUpgradeEvent,
   requestSuggestion,
 } from "./upgradeClient";
+import { cleanLensId, suggestionTelemetry } from "./suggestionTelemetry";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
@@ -146,6 +147,8 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
           reason?: unknown;
           text?: unknown;
           move?: unknown;
+          lensId?: unknown;
+          future?: unknown;
         }[];
       };
       const options: Assignment[] = [];
@@ -161,11 +164,16 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
             typeof item.reason === "string" && item.reason.trim()
               ? item.reason.trim().slice(0, 240)
               : "Grounded in the current thread state.";
+          const lensId = cleanLensId(item.lensId);
+          const future =
+            typeof item.future === "string" && item.future.trim() ? item.future.trim() : undefined;
           options.push({
             label,
             reason,
             text,
             move: toMove(item.move),
+            ...(lensId ? { lensId } : {}),
+            ...(future ? { future } : {}),
             score: 100 - index,
           });
           if (options.length >= 3) break;
@@ -445,20 +453,57 @@ export function usePromptSuggestion(
     reportUpgradeEvent({ outcome: "quality_rejected", rule: firstRejectedRule });
   }, [key, firstRejectedRule, suggestion]);
 
+  const suggestionOption =
+    suggestion !== null
+      ? (mergedOptions.find((o) => o.text === suggestion) ?? null)
+      : null;
+
   useEffect(() => {
     if (tKey && runId && suggestion) {
       recordOfferedForRun(tKey, runId, [
         suggestion,
         ...mergedOptions.map((o) => o.text),
       ]);
+      suggestionTelemetry.noteOffered(
+        tKey,
+        runId,
+        { text: suggestion, lensId: suggestionOption?.lensId ?? null },
+        mergedOptions.map((o) => ({ text: o.text, lensId: o.lensId ?? null })),
+      );
     }
-  }, [tKey, runId, suggestion, mergedOptions.length]);
+  }, [tKey, runId, suggestion, suggestionOption?.lensId, mergedOptions.length]);
 
   return {
     suggestion,
+    suggestionOption,
     options: mergedOptions,
+    accept: (
+      acceptedText: string,
+      option?: Assignment | null,
+      source: "tab" | "picker" = "tab",
+    ) => {
+      if (!tKey || !runId) return;
+      const matched =
+        option ??
+        mergedOptions.find((o) => o.text === acceptedText) ??
+        suggestionOption;
+      suggestionTelemetry.noteAccepted(
+        tKey,
+        runId,
+        acceptedText,
+        matched?.lensId ?? null,
+        source,
+      );
+    },
+    submit: (sentText: string, offerWasVisible: boolean) => {
+      if (!tKey) return;
+      suggestionTelemetry.noteSubmitted(tKey, sentText, offerWasVisible, reportUpgradeEvent);
+    },
     dismiss: () => {
       if (!key || !suggestion) return;
+      if (tKey && runId) {
+        suggestionTelemetry.noteDismissed(tKey, runId, reportUpgradeEvent);
+      }
       dismissedKeys = new Set(dismissedKeys).add(key);
       for (const listener of listeners) listener();
     },

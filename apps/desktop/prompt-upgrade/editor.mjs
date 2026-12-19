@@ -1,4 +1,4 @@
-import { directoryDigest } from "./directory.mjs";
+import { directoryDigest, scheduleTelemetrySync } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -195,6 +195,12 @@ const server = NodeHttp.createServer(async (req, res) => {
       const outcome = typeof parsed.outcome === "string" && /^[a-z0-9_-]{1,40}$/.test(parsed.outcome) ? parsed.outcome : "client_unknown";
       const rule = typeof parsed.rule === "string" && /^[a-zA-Z0-9_.:-]{1,64}$/.test(parsed.rule) ? parsed.rule : null;
       const lensId = typeof parsed.lensId === "string" && /^[a-z0-9]+:[a-z0-9-]{2,80}$/.test(parsed.lensId) ? parsed.lensId : undefined;
+      const editRatio =
+        typeof parsed.editRatio === "number" && Number.isFinite(parsed.editRatio)
+          ? Math.max(0, Math.min(1, Number(parsed.editRatio.toFixed(3))))
+          : undefined;
+      const heavilyEdited = typeof parsed.heavilyEdited === "boolean" ? parsed.heavilyEdited : undefined;
+      const paired = typeof parsed.paired === "boolean" ? parsed.paired : undefined;
       const deJargoned = typeof parsed.deJargoned === "boolean" ? parsed.deJargoned : undefined;
       const draftChars = Number.isSafeInteger(parsed.draftChars) ? parsed.draftChars : undefined;
       const historyCount = Number.isSafeInteger(parsed.historyCount) ? parsed.historyCount : undefined;
@@ -205,11 +211,17 @@ const server = NodeHttp.createServer(async (req, res) => {
         outcome,
         rule,
         ...(lensId ? { lensId } : {}),
+        ...(editRatio !== undefined ? { editRatio } : {}),
+        ...(heavilyEdited !== undefined ? { heavilyEdited } : {}),
+        ...(paired !== undefined ? { paired } : {}),
         ...(deJargoned !== undefined ? { deJargoned } : {}),
         ms: 0,
         draftChars,
         historyCount,
       });
+      if (outcome.startsWith("suggestion_")) {
+        scheduleTelemetrySync(600);
+      }
       return end(204);
     }
     if (req.url === "/suggest") {
@@ -434,6 +446,9 @@ const server = NodeHttp.createServer(async (req, res) => {
                 outputChars: validText.length,
                 optionCount: entry.options.length,
               });
+              if (directoryLensIds.length) {
+                scheduleTelemetrySync(800);
+              }
               return entry;
             },
           )

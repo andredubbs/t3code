@@ -3141,9 +3141,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onResume();
       return true;
     }
+    const submittedPromptText = promptRef.current;
+    const offerWasActiveForRun =
+      promptSuggestion !== null && phase !== "running" && !freshSessionArmed;
     const submission = submitComposerDraft({
       resolve: m,
-      prompt: promptRef.current,
+      prompt: submittedPromptText,
       submissionTarget,
       event,
       onSend: (sendEvent) => {
@@ -3164,6 +3167,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
+    submitPromptSuggestion(submittedPromptText, offerWasActiveForRun);
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
@@ -3303,7 +3307,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Escape dismisses the suggestion so Tab moves focus again.
   const {
     suggestion: promptSuggestion,
+    suggestionOption: promptSuggestionOption,
     options: assignmentOptions,
+    accept: acceptPromptSuggestion,
+    submit: submitPromptSuggestion,
     dismiss: dismissPromptSuggestion,
   } = usePromptSuggestion(environmentId, activeThread, activeThreadRuns, activeThreadMessages);
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
@@ -3388,6 +3395,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }),
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
+      onAcceptPromptSuggestion: (acceptedText) =>
+        acceptPromptSuggestion(acceptedText, promptSuggestionOption, "tab"),
     })(key, event, isTaskItem);
   };
 
@@ -5424,7 +5433,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               offeredPromptSuggestion,
                               promptRef.current,
                             );
-                            if (accepted !== null) applyPromptReplacementStable(0, 0, accepted);
+                            if (accepted !== null && applyPromptReplacementStable(0, 0, accepted)) {
+                              acceptPromptSuggestion(accepted, promptSuggestionOption, "tab");
+                            }
                           }}
                         >
                           <span className="pointer-coarse:hidden">
@@ -5535,6 +5546,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runKey={activeThread?.latestRun?.runId ?? null}
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
                     suggestedPrompt={freshSessionArmed ? null : promptSuggestion}
+                    onSelectOption={(option) =>
+                      acceptPromptSuggestion(option.text, option, "picker")
+                    }
                     key={JSON.stringify([environmentId, composerDraftTargetKey, freshSessionArmed])}
                     prompt={prompt}
                     options={
