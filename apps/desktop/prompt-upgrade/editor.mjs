@@ -142,6 +142,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     res.writeHead(status);
     res.end(text);
   };
+  const endError = (status, code, detail = null) => {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    end(status, JSON.stringify({ code, ...(detail ? { detail } : {}) }));
+  };
   if (
     req.headers.host !== host + ":" + port ||
     (req.url !== "/upgrade" && req.url !== "/suggest" && req.url !== "/client-event") ||
@@ -323,7 +327,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           rule: "textGenerationModelSelection",
           ms: 0,
         });
-        return end(409);
+        return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
       }
       const payload = {
         runKey,
@@ -389,7 +393,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (!pending) {
         if (suggestInFlight.size >= 4) {
           recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 429, outcome: "busy", rule: null, ms: 0 });
-          return end(429);
+          return endError(429, "busy", "Suggestion queue is busy.");
         }
         const t0 = Date.now();
         pending = generateDetailed(payload, "suggest", undefined)
@@ -485,31 +489,54 @@ const server = NodeHttp.createServer(async (req, res) => {
       historyChars > 3500 ||
       (!draft.trim() && !history.length)
     ) {
+      const invalidRule = Math.abs(time - Date.now()) > 15000 ? "clockSkew" : historyChars > 3500 ? "historyBudgetExceeded" : "schema";
       recordEvent({
         endpoint: "/upgrade",
         method,
         httpStatus: 400,
         outcome: "invalid_payload",
-        rule: Math.abs(time - Date.now()) > 15000 ? "clockSkew" : historyChars > 3500 ? "historyBudgetExceeded" : "schema",
+        rule: invalidRule,
         ms: Date.now() - t0,
         draftChars,
         historyCount,
         historyChars,
       });
-      return end(400);
+      return endError(400, "invalid_payload", invalidRule);
     }
     if (upgradeInFlight >= MAX_UPGRADE_IN_FLIGHT) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
-      return end(429);
+      return endError(429, "busy", `All ${MAX_UPGRADE_IN_FLIGHT} local upgrade slots are busy.`);
     }
     if (!editorConfigured()) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
-      return end(409);
+      return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
     }
     upgradeInFlight += 1;
     owns = true;
     const { text, warmUsed, fallbackCold, backend, directoryLensIds = [], scopeRejection, modelNoChange } =
       await generateDetailed({ draft, history }, method, controller.signal);
+    if (backend === "none") {
+      recordEvent({
+        endpoint: "/upgrade",
+        method,
+        httpStatus: 503,
+        outcome: "error",
+        rule: "quota_exhausted",
+        ms: Date.now() - t0,
+        warmUsed,
+        fallbackCold,
+        backend,
+        draftChars,
+        historyCount,
+        historyChars,
+        outputChars: 0,
+      });
+      return endError(
+        503,
+        "quota_exhausted",
+        "All enabled Claude and Codex upgrade seats are currently rate-limited.",
+      );
+    }
     const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
     if (extraReason) {
       recordEvent({
@@ -547,6 +574,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     });
     end(200, text);
   } catch (err) {
+    const errDetail = err?.message ? String(err.message).slice(0, 120) : "Upgrade backend failed.";
     recordEvent({
       endpoint: req.url,
       method: "unknown",
@@ -555,7 +583,9 @@ const server = NodeHttp.createServer(async (req, res) => {
       rule: err?.message ? String(err.message).slice(0, 80) : "exception",
       ms: 0,
     });
-    if (!res.headersSent) end(503);
+    if (!res.headersSent) {
+      endError(503, controller.signal.aborted ? "aborted" : "backend_error", errDetail);
+    }
   } finally {
     if (owns) upgradeInFlight = Math.max(0, upgradeInFlight - 1);
   }

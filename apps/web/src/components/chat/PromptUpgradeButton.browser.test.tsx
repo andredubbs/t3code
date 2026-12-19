@@ -379,3 +379,87 @@ it("allows 9231-char drafts with 'nothing else changed', 'local-only' prose, and
   expect(requestUpgrade).toHaveBeenCalledTimes(1);
   expect(replace).toHaveBeenCalledExactlyOnceWith(longDraft, rewrite);
 });
+
+it.each([
+  {
+    name: "quota exhausted (503)",
+    error: Object.assign(new Error("Upgrade quota exhausted"), { code: "quota_exhausted", status: 503 }),
+    expectedStatus: "Upgrade models are currently rate-limited (quota reached). Wait for quota to reset or check Limits, then click Retry upgrade.",
+  },
+  {
+    name: "busy (429)",
+    error: Object.assign(new Error("Editor busy"), { code: "busy", status: 429 }),
+    expectedStatus: "All local upgrade slots are busy right now. Wait a moment, then click Retry upgrade.",
+  },
+  {
+    name: "timeout",
+    error: Object.assign(new Error("Upgrade timed out"), { code: "timeout" }),
+    expectedStatus: "Upgrade timed out before the editor finished. Click Retry upgrade, or edit your draft locally.",
+  },
+  {
+    name: "service unreachable",
+    error: Object.assign(new Error("Local upgrade service is not reachable"), { code: "service_unreachable" }),
+    expectedStatus: "Local upgrade service isn't reachable. Run t3-upgrade-doctor to restart it, then click Retry upgrade.",
+  },
+  {
+    name: "unconfigured (409)",
+    error: Object.assign(new Error("Editor unconfigured"), { code: "unconfigured", status: 409 }),
+    expectedStatus: "No text-generation model is configured for upgrades. Select a text-generation model in Settings, then click Retry upgrade.",
+  },
+  {
+    name: "backend error (503)",
+    error: Object.assign(new Error("Editor unavailable"), { code: "backend_error", status: 503 }),
+    expectedStatus: "Upgrade model couldn't respond right now. Click Retry upgrade to try again, or edit your draft locally.",
+  },
+])(
+  "shows what is holding up a failed upgrade ($name) and recovers on Retry upgrade",
+  async ({ error, expectedStatus }) => {
+    vi.clearAllMocks();
+    const replace = vi.fn(() => true);
+    vi.mocked(requestUpgrade).mockRejectedValueOnce(error).mockResolvedValueOnce(sortingRewrite);
+    await using _screen = await render(
+      <PromptUpgradeButton prompt={sortingDraft} messages={undefined} onReplace={replace}>
+        <span>Compare</span>
+      </PromptUpgradeButton>,
+    );
+
+    await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+
+    const retry = page.getByRole("button", { name: "Retry prompt upgrade" });
+    await expect.element(retry).toBeVisible();
+    await expect.element(page.getByText("Retry upgrade")).toBeVisible();
+    await expect.element(page.getByRole("status")).toHaveTextContent(expectedStatus);
+    expect(replace).not.toHaveBeenCalled();
+
+    await retry.click();
+
+    await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+    expect(requestUpgrade).toHaveBeenCalledTimes(2);
+    expect(replace).toHaveBeenCalledExactlyOnceWith(sortingDraft, sortingRewrite);
+  },
+);
+
+it("surfaces specific local-editing hold-up reasons and clears them when the draft changes", async () => {
+  vi.clearAllMocks();
+  const replace = vi.fn(() => true);
+  const button = (prompt: string) => (
+    <PromptUpgradeButton prompt={prompt} messages={undefined} onReplace={replace}>
+      <span>Compare</span>
+    </PromptUpgradeButton>
+  );
+  await using screen = await render(button("Stop."));
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Edit draft locally" })).toBeVisible();
+  await expect.element(page.getByText("Edit locally")).toBeVisible();
+  await expect
+    .element(page.getByRole("status"))
+    .toHaveTextContent(
+      "Short stop or literal-reply drafts need local editing. Nothing was sent. Edit locally or add what you want done next.",
+    );
+  expect(requestUpgrade).not.toHaveBeenCalled();
+
+  await screen.rerender(button(sortingDraft));
+  await expect
+    .element(page.getByRole("button", { name: "Upgrade prompt", exact: true }))
+    .toBeVisible();
+});

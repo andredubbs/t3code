@@ -1,7 +1,15 @@
 import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import { CheckIcon, LoaderCircleIcon, PencilLineIcon, Redo2Icon, Undo2Icon } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  LoaderCircleIcon,
+  PencilLineIcon,
+  Redo2Icon,
+  RotateCcwIcon,
+  Undo2Icon,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -11,10 +19,41 @@ import {
   evaluateClientGuard,
 } from "@t3tools/shared/promptUpgradeGuard";
 import { recoverUpgrade, selectUpgradeHistory } from "./upgradeAssignment";
-import { reportUpgradeEvent, requestUpgrade } from "./upgradeClient";
+import {
+  reportUpgradeEvent,
+  requestUpgrade,
+  type UpgradeClientErrorCode,
+} from "./upgradeClient";
 
 type Revision = { original: string; upgraded: string; restored?: string };
+type HoldUp = {
+  source: string;
+  code: string;
+  title: string;
+  recovery: string;
+  retryable: boolean;
+};
+
 const reference = /!?\[[^\n]*?\]\(t3-context:\/\/v1\/[^\s)]+\)/g;
+const SLOW_UPGRADE_NOTICE_MS = 10_000;
+
+function readErrorCode(error: unknown): UpgradeClientErrorCode | null {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") return code as UpgradeClientErrorCode;
+  }
+  if (error instanceof DOMException || error instanceof Error) {
+    if (error.name === "TimeoutError" || /timed?\s*out/i.test(error.message)) return "timeout";
+    if (/unreachable|failed to fetch|network|econnrefused/i.test(error.message)) {
+      return "service_unreachable";
+    }
+    if (/unrecognized editor/i.test(error.message)) return "unrecognized_editor";
+    if (/desktop required/i.test(error.message)) return "desktop_required";
+    if (/busy/i.test(error.message)) return "busy";
+    if (/unconfigured/i.test(error.message)) return "unconfigured";
+  }
+  return null;
+}
 
 export function PromptUpgradeButton({
   prompt,
@@ -32,8 +71,11 @@ export function PromptUpgradeButton({
   const gt = useGT();
   const [revision, setRevision] = useState<Revision | null>(null);
   const [pending, setPending] = useState(false);
+  const [slowPending, setSlowPending] = useState(false);
   // The draft the editor last left unchanged. Shown until the draft changes.
   const [kept, setKept] = useState<string | null>(null);
+  // Explicit hold-up reason + recovery action when a click cannot proceed.
+  const [holdUp, setHoldUp] = useState<HoldUp | null>(null);
   const active = useRef<{ source: string; controller: AbortController } | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel the in-flight editor when its source draft changes or leaves the composer
   useLayoutEffect(
@@ -42,6 +84,14 @@ export function PromptUpgradeButton({
     },
     [prompt],
   );
+  useEffect(() => {
+    if (!pending) {
+      setSlowPending(false);
+      return;
+    }
+    const timer = setTimeout(() => setSlowPending(true), SLOW_UPGRADE_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [pending]);
   if (
     revision &&
     ((!prompt && revision.restored !== "") ||
@@ -49,6 +99,126 @@ export function PromptUpgradeButton({
   )
     setRevision(null);
   if (kept !== null && (kept !== prompt || revision)) setKept(null);
+  if (holdUp !== null && (holdUp.source !== prompt || revision)) setHoldUp(null);
+
+  function describeLocalHoldUp(rule: string): Omit<HoldUp, "source"> {
+    switch (rule) {
+      case "draft_too_long":
+        return {
+          code: rule,
+          title: gt`This draft is too long for inline upgrade (48,000-character limit).`,
+          recovery: gt`Trim the draft or send it directly.`,
+          retryable: false,
+        };
+      case "credential_draft":
+      case "credential_selected_history":
+        return {
+          code: rule,
+          title: gt`Draft or recent history contains a credential or secret. Nothing was sent.`,
+          recovery: gt`Remove the secret before upgrading, or edit locally.`,
+          retryable: false,
+        };
+      case "cloud_ban_draft":
+      case "cloud_ban_history":
+        return {
+          code: rule,
+          title: gt`This thread bans sending drafts to a cloud model. Nothing was sent.`,
+          recovery: gt`Edit locally or start a new thread without a cloud ban.`,
+          retryable: false,
+        };
+      case "explicit_no_rewrite":
+        return {
+          code: rule,
+          title: gt`This draft asks not to be rewritten. Nothing was sent.`,
+          recovery: gt`Edit locally or remove the no-rewrite instruction.`,
+          retryable: false,
+        };
+      case "local_stop":
+        return {
+          code: rule,
+          title: gt`Short stop or literal-reply drafts need local editing. Nothing was sent.`,
+          recovery: gt`Edit locally or add what you want done next.`,
+          retryable: false,
+        };
+      default:
+        return {
+          code: rule,
+          title: gt`This draft needs local editing. Nothing was sent.`,
+          recovery: gt`Edit locally and send when ready.`,
+          retryable: false,
+        };
+    }
+  }
+
+  function describeFailureHoldUp(error: unknown): Omit<HoldUp, "source"> {
+    const code = readErrorCode(error) ?? "backend_error";
+    switch (code) {
+      case "timeout":
+        return {
+          code,
+          title: gt`Upgrade timed out before the editor finished.`,
+          recovery: gt`Click Retry upgrade, or edit your draft locally.`,
+          retryable: true,
+        };
+      case "quota_exhausted":
+        return {
+          code,
+          title: gt`Upgrade models are currently rate-limited (quota reached).`,
+          recovery: gt`Wait for quota to reset or check Limits, then click Retry upgrade.`,
+          retryable: true,
+        };
+      case "busy":
+        return {
+          code,
+          title: gt`All local upgrade slots are busy right now.`,
+          recovery: gt`Wait a moment, then click Retry upgrade.`,
+          retryable: true,
+        };
+      case "service_unreachable":
+      case "invalid_config":
+        return {
+          code,
+          title: gt`Local upgrade service isn't reachable.`,
+          recovery: gt`Run t3-upgrade-doctor to restart it, then click Retry upgrade.`,
+          retryable: true,
+        };
+      case "unconfigured":
+        return {
+          code,
+          title: gt`No text-generation model is configured for upgrades.`,
+          recovery: gt`Select a text-generation model in Settings, then click Retry upgrade.`,
+          retryable: true,
+        };
+      case "unrecognized_editor":
+        return {
+          code,
+          title: gt`Local upgrade editor handshake didn't match this window.`,
+          recovery: gt`Reload T3 or run t3-upgrade-doctor, then click Retry upgrade.`,
+          retryable: true,
+        };
+      case "invalid_payload":
+        return {
+          code,
+          title: gt`Upgrade request was rejected by the local editor.`,
+          recovery: gt`Shorten the draft slightly or click Retry upgrade.`,
+          retryable: true,
+        };
+      case "desktop_required":
+        return {
+          code,
+          title: gt`Prompt Upgrade only runs in the T3 desktop app.`,
+          recovery: gt`Open this thread in T3 Desktop or edit locally.`,
+          retryable: false,
+        };
+      default:
+        return {
+          code,
+          title: gt`Upgrade model couldn't respond right now.`,
+          recovery: gt`Click Retry upgrade to try again, or edit your draft locally.`,
+          retryable: true,
+        };
+    }
+  }
 
   const redo = revision?.restored !== undefined;
   const disabled = !pending && !revision && !prompt.trim() && !messages?.length;
@@ -58,20 +228,28 @@ export function PromptUpgradeButton({
       ? gt`Restore edited upgrade`
       : revision
         ? gt`Undo prompt upgrade`
-        : kept !== null
-          ? gt`Upgrade prompt again`
-          : gt`Upgrade prompt`;
+        : holdUp !== null
+          ? holdUp.retryable
+            ? gt`Retry prompt upgrade`
+            : gt`Edit draft locally`
+          : kept !== null
+            ? gt`Upgrade prompt again`
+            : gt`Upgrade prompt`;
   const hint = disabled
     ? gt`Write an idea first`
     : pending
-      ? gt`Cancel and keep my draft`
+      ? slowPending
+        ? gt`Still waiting on the upgrade editor. Click Cancel to keep your draft, or wait for the 65s timeout.`
+        : gt`Cancel and keep my draft`
       : redo
         ? gt`Restore the upgraded draft with my edits`
         : revision
           ? gt`Return to my original draft`
-          : kept !== null
-            ? gt`Nothing useful to add, so your draft is unchanged. Click to try a different approach.`
-            : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
+          : holdUp !== null
+            ? `${holdUp.title} ${holdUp.recovery}`
+            : kept !== null
+              ? gt`Nothing useful to add, so your draft is unchanged. Click to try a different approach.`
+              : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
   async function upgrade() {
     if (active.current) {
       active.current.controller.abort();
@@ -126,18 +304,19 @@ export function PromptUpgradeButton({
     const latestUserText = human.findLast((m) => m.role === "user")?.text ?? "";
     const localBlock = evaluateClientGuard({ draft, history, latestUserText });
     if (localBlock) {
+      const nextHoldUp = describeLocalHoldUp(localBlock.rule);
       reportUpgradeEvent({
         outcome: "client_local_blocked",
         rule: localBlock.rule,
         draftChars: draft.length,
         historyCount: history.length,
       });
+      setKept(null);
+      setHoldUp({ source: prompt, ...nextHoldUp });
       toastManager.add({
         type: "info",
-        title:
-          localBlock.rule === "draft_too_long"
-            ? gt`This draft is too long for inline upgrade. Nothing was sent.`
-            : gt`This draft needs local editing. Nothing was sent.`,
+        title: nextHoldUp.title,
+        description: nextHoldUp.recovery,
       });
       return;
     }
@@ -147,6 +326,7 @@ export function PromptUpgradeButton({
       .join("\n");
     const fits = (candidate: string) => evaluateClientAcceptance(candidate, draft, said) === null;
     setKept(null);
+    setHoldUp(null);
     const controller = new AbortController();
     active.current = { source: prompt, controller };
     setPending(true);
@@ -213,15 +393,18 @@ export function PromptUpgradeButton({
       }
     } catch (error) {
       if (!controller.signal.aborted) {
+        const nextHoldUp = describeFailureHoldUp(error);
         reportUpgradeEvent({
           outcome: "client_unavailable",
-          rule: error instanceof Error ? error.message.slice(0, 48).replace(/[^a-zA-Z0-9_.:-]/g, "_") : "error",
+          rule: nextHoldUp.code,
           draftChars: draft.length,
           historyCount: history.length,
         });
+        setHoldUp({ source: prompt, ...nextHoldUp });
         toastManager.add({
           type: "error",
-          title: gt`Upgrade unavailable. Your draft is unchanged.`,
+          title: nextHoldUp.title,
+          description: nextHoldUp.recovery,
         });
       }
     } finally {
@@ -254,6 +437,12 @@ export function PromptUpgradeButton({
           <Redo2Icon aria-hidden="true" />
         ) : revision ? (
           <Undo2Icon aria-hidden="true" />
+        ) : holdUp !== null ? (
+          holdUp.retryable ? (
+            <RotateCcwIcon aria-hidden="true" />
+          ) : (
+            <AlertCircleIcon aria-hidden="true" />
+          )
         ) : kept !== null ? (
           <CheckIcon aria-hidden="true" />
         ) : (
@@ -266,6 +455,12 @@ export function PromptUpgradeButton({
             <T>Restore edit</T>
           ) : revision ? (
             <T>Undo upgrade</T>
+          ) : holdUp !== null ? (
+            holdUp.retryable ? (
+              <T>Retry upgrade</T>
+            ) : (
+              <T>Edit locally</T>
+            )
           ) : kept !== null ? (
             <T>Draft kept</T>
           ) : (
@@ -274,7 +469,13 @@ export function PromptUpgradeButton({
         </span>
       </SharedTooltipTrigger>
       <span role="status" className="sr-only">
-        {kept !== null ? <T>Nothing useful to add. Your draft is unchanged.</T> : null}
+        {pending && slowPending ? (
+          <T>Still waiting on the upgrade editor. Click Cancel to keep your draft.</T>
+        ) : holdUp !== null ? (
+          `${holdUp.title} ${holdUp.recovery}`
+        ) : kept !== null ? (
+          <T>Nothing useful to add. Your draft is unchanged.</T>
+        ) : null}
       </span>
       {!pending && !revision ? children : null}
     </>

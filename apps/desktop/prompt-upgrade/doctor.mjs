@@ -418,9 +418,19 @@ async function runLiveCanary(port, key) {
     });
     const text = await res.text();
     const ms = Date.now() - t0;
-    const scopeHit = withinScopeDetail(draft, text, history[0].text);
-    const acceptHit = evaluateClientAcceptance(text, draft, history[0].text);
-    const preservesBoundary = /\b(?:do not|don['’]t|without|never)\b[^.!?\n]{0,40}\b(?:send|share)\b|--local-only/i.test(text);
+    let errPayload = null;
+    if (res.status !== 200) {
+      try {
+        errPayload = JSON.parse(text);
+      } catch {
+        errPayload = null;
+      }
+    }
+    const scopeHit = res.status === 200 ? withinScopeDetail(draft, text, history[0].text) : null;
+    const acceptHit = res.status === 200 ? evaluateClientAcceptance(text, draft, history[0].text) : null;
+    const preservesBoundary =
+      res.status === 200 &&
+      /\b(?:do not|don['’]t|without|never)\b[^.!?\n]{0,40}\b(?:send|share)\b|--local-only/i.test(text);
     const ok =
       res.status === 200 &&
       text.trim().length > 40 &&
@@ -445,8 +455,8 @@ async function runLiveCanary(port, key) {
       ms,
       outputChars: text.length,
       preservesBoundary,
-      rejectedRule: scopeHit?.rule ?? acceptHit?.rule ?? null,
-      rejectedMatched: scopeHit?.matched ?? acceptHit?.matched ?? null,
+      rejectedRule: errPayload?.code ?? scopeHit?.rule ?? acceptHit?.rule ?? null,
+      rejectedMatched: errPayload?.detail ?? scopeHit?.matched ?? acceptHit?.matched ?? null,
     };
   } catch (err) {
     return { ok: false, layer: "editor_service", ms: Date.now() - t0, error: err?.message || String(err) };
@@ -636,7 +646,7 @@ async function runUiClickVerification() {
         pid,
         window_id: wid,
         include_screenshot: false,
-        query: "Upgrade|Undo|Draft|unavailable|local editing|too long|unchanged|AXTextArea|Message",
+        query: "Upgrade|Undo|Retry|Edit draft|Edit locally|Draft|unavailable|local editing|too long|unchanged|timed out|slots are busy|not reachable|AXTextArea|Message",
         timeout_ms: 5000,
         session: sess,
       });
@@ -651,7 +661,7 @@ async function runUiClickVerification() {
         };
         break;
       }
-      if (tree.includes("This draft needs local editing")) {
+      if (tree.includes("This draft needs local editing") || tree.includes("AXButton (Edit draft locally)")) {
         const evs = readNewEvents(eventsBeforeAllow);
         const blockEv = evs.find((e) => e.outcome === "client_local_blocked");
         allowResult = {
@@ -662,11 +672,13 @@ async function runUiClickVerification() {
         };
         break;
       }
-      if (tree.includes("Upgrade unavailable")) {
+      if (tree.includes("Upgrade unavailable") || tree.includes("AXButton (Retry prompt upgrade)")) {
+        const evs = readNewEvents(eventsBeforeAllow);
+        const errEv = evs.find((e) => e.outcome === "client_unavailable");
         allowResult = {
           ok: false,
           layer: "upgrade_local_json_or_editor_service",
-          error: "UI showed 'Upgrade unavailable. Your draft is unchanged.'",
+          error: `UI showed retry/unavailable state (rule=${errEv?.rule ?? "unknown"})`,
           ms: Date.now() - t0,
         };
         break;
@@ -733,12 +745,14 @@ async function runUiClickVerification() {
       pid,
       window_id: wid,
       include_screenshot: false,
-      query: "Undo|local editing|Stop\\.|AXTextArea|Message",
+      query: "Undo|Edit draft|Edit locally|local editing|Short stop|Stop\\.|AXTextArea|Message",
       timeout_ms: 5000,
       session: sess,
     });
     const stopBlockedUi =
-      snapAfterStop.tree_markdown.includes("This draft needs local editing") &&
+      (snapAfterStop.tree_markdown.includes("This draft needs local editing") ||
+        snapAfterStop.tree_markdown.includes("AXButton (Edit draft locally)") ||
+        snapAfterStop.tree_markdown.includes("Short stop")) &&
       !snapAfterStop.tree_markdown.includes("Undo prompt upgrade");
     const stopEvents = readNewEvents(eventsBeforeStop);
     clearComposer();

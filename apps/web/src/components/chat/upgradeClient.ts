@@ -29,6 +29,84 @@ export type SuggestInput = {
   format?: "text" | "set";
 };
 
+export type UpgradeClientErrorCode =
+  | "busy"
+  | "quota_exhausted"
+  | "unconfigured"
+  | "timeout"
+  | "service_unreachable"
+  | "backend_error"
+  | "invalid_payload"
+  | "desktop_required"
+  | "invalid_config"
+  | "unrecognized_editor";
+
+export class UpgradeClientError extends Error {
+  readonly code: UpgradeClientErrorCode;
+  readonly status?: number;
+  readonly detail?: string;
+
+  constructor(
+    code: UpgradeClientErrorCode,
+    message: string,
+    options?: { status?: number | undefined; detail?: string | undefined },
+  ) {
+    super(message);
+    this.name = "UpgradeClientError";
+    this.code = code;
+    if (options?.status !== undefined) this.status = options.status;
+    if (options?.detail) this.detail = options.detail;
+  }
+}
+
+async function parseErrorBody(
+  response: Response,
+): Promise<{ code?: string; detail?: string } | null> {
+  try {
+    const raw = await response.text();
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const obj = parsed as { code?: unknown; detail?: unknown };
+    return {
+      ...(typeof obj.code === "string" ? { code: obj.code } : {}),
+      ...(typeof obj.detail === "string" ? { detail: obj.detail } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function classifyHttpError(
+  status: number,
+  body: { code?: string; detail?: string } | null,
+): UpgradeClientError {
+  const detail = body?.detail;
+  if (body?.code === "quota_exhausted") {
+    return new UpgradeClientError("quota_exhausted", "Upgrade quota exhausted", { status, detail });
+  }
+  if (status === 429 || body?.code === "busy") {
+    return new UpgradeClientError("busy", "Editor busy", { status, detail });
+  }
+  if (status === 409 || body?.code === "unconfigured") {
+    return new UpgradeClientError("unconfigured", "Editor unconfigured", { status, detail });
+  }
+  if (status === 400 || status === 413 || body?.code === "invalid_payload") {
+    return new UpgradeClientError("invalid_payload", "Invalid upgrade payload", { status, detail });
+  }
+  if (status === 403) {
+    return new UpgradeClientError("unrecognized_editor", "Unrecognized editor", { status, detail });
+  }
+  return new UpgradeClientError("backend_error", "Editor unavailable", { status, detail });
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException || error instanceof Error) &&
+    error.name === "TimeoutError"
+  );
+}
+
 async function callLocalEditor(
   endpoint: "/upgrade" | "/suggest" | "/client-event",
   proofPrefix: "draft:" | "suggest:" | "event:",
@@ -36,11 +114,29 @@ async function callLocalEditor(
   signal: AbortSignal,
 ): Promise<string> {
   if (location.protocol !== "t3code:" || location.hostname !== "app")
-    throw new Error("Desktop required");
-  const config = await fetch("/upgrade-local.json", { cache: "no-store", signal });
-  const { port, key } = (await config.json()) as { port: number; key: string };
+    throw new UpgradeClientError("desktop_required", "Desktop required");
+  let config: Response;
+  try {
+    config = await fetch("/upgrade-local.json", { cache: "no-store", signal });
+  } catch (error) {
+    if (isTimeoutError(error)) throw new UpgradeClientError("timeout", "Upgrade timed out");
+    if (signal.aborted) throw error;
+    throw new UpgradeClientError("invalid_config", "Local upgrade config is missing");
+  }
+  if (!config.ok) {
+    throw new UpgradeClientError("invalid_config", "Local upgrade config is missing", {
+      status: config.status,
+    });
+  }
+  let port: number;
+  let key: string;
+  try {
+    ({ port, key } = (await config.json()) as { port: number; key: string });
+  } catch {
+    throw new UpgradeClientError("invalid_config", "Unavailable");
+  }
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(key))
-    throw new Error("Unavailable");
+    throw new UpgradeClientError("invalid_config", "Unavailable");
   const bytes = new TextEncoder();
   const signing = await crypto.subtle.importKey(
     "raw",
@@ -54,22 +150,34 @@ async function callLocalEditor(
     return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
   }
   const post = async (body: string, proof?: string) => {
-    const response = await fetch("http://127.0.0.1:" + port + endpoint, {
-      method: "POST",
-      redirect: "error",
-      credentials: "omit",
-      signal,
-      headers: { "Content-Type": "application/json", ...(proof ? { "X-T3-Edit": proof } : {}) },
-      body,
-    });
-    if (!response.ok) throw new Error("Editor unavailable");
+    let response: Response;
+    try {
+      response = await fetch("http://127.0.0.1:" + port + endpoint, {
+        method: "POST",
+        redirect: "error",
+        credentials: "omit",
+        signal,
+        headers: { "Content-Type": "application/json", ...(proof ? { "X-T3-Edit": proof } : {}) },
+        body,
+      });
+    } catch (error) {
+      if (isTimeoutError(error)) throw new UpgradeClientError("timeout", "Upgrade timed out");
+      if (signal.aborted) throw error;
+      throw new UpgradeClientError(
+        "service_unreachable",
+        "Local upgrade service is not reachable",
+      );
+    }
+    if (!response.ok) {
+      throw classifyHttpError(response.status, await parseErrorBody(response));
+    }
     return response.text();
   };
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
   if ((await post(nonce)) !== (await sign("server:" + nonce)))
-    throw new Error("Unrecognized editor");
+    throw new UpgradeClientError("unrecognized_editor", "Unrecognized editor");
   const body = JSON.stringify({ ...payload, time: Date.now() });
   return post(body, await sign(proofPrefix + body));
 }
