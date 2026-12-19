@@ -1922,7 +1922,7 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
   it("keeps codex-gmail eligible at 100% weekly when bridge reports active creditOverflow", () => {
     const codexGmail: ServerProvider = {
       instanceId: ProviderInstanceId.make("codex-gmail"),
-      driver: "codex",
+      driver: ProviderDriverKind.make("codex"),
       displayName: "Codex — gmail",
       enabled: true,
       installed: true,
@@ -1930,7 +1930,7 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
       status: "ready",
       auth: { status: "authenticated" },
       checkedAt: new Date(now).toISOString(),
-      models: [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null }],
+      models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
       slashCommands: [],
       skills: [],
       usageLimits: {
@@ -1949,7 +1949,7 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
     const neon: ServerProvider = {
       ...codexGmail,
       instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
-      driver: "antigravity",
+      driver: ProviderDriverKind.make("antigravity"),
       displayName: "stunkcandy",
       models: [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
       usageLimits: {
@@ -1959,7 +1959,7 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
     };
     const defaultSelection = {
       instanceId: ProviderInstanceId.make("codex-gmail"),
-      model: "gpt-6.3-astra",
+      model: "gpt-6.2-sol",
     };
     const fallbackSelection = {
       instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
@@ -1981,7 +1981,7 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
         },
       ],
     });
-    expect(withCredits.selection.instanceId).toBe("codex-gmail");
+    expect(withCredits.selection?.instanceId).toBe("codex-gmail");
     expect(withCredits.fallback).toBeNull();
 
     const withoutCredits = resolveNewThreadModelSelection({
@@ -2000,6 +2000,6 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
         },
       ],
     });
-    expect(withoutCredits.selection.instanceId).toBe("antigravity-stunkcandy");
+    expect(withoutCredits.selection?.instanceId).toBe("antigravity-stunkcandy");
   });
 });
