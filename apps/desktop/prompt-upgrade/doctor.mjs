@@ -19,6 +19,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mjs";
+import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
 const HERE = NodePath.dirname(fileURLToPath(import.meta.url));
@@ -96,11 +97,16 @@ function checkSettingsAndFrontend() {
   const issues = [];
   const settings = readJson(NodePath.join(HOME, ".t3/userdata/settings.json"));
   const sel = settings.ok ? settings.value?.textGenerationModelSelection : null;
-  const modelOk = sel?.instanceId === "claudeAgent" && sel?.model === "claude-sonnet-5-5";
+  const modelOk = Boolean(
+    typeof sel?.instanceId === "string" &&
+      sel.instanceId.trim() &&
+      typeof sel?.model === "string" &&
+      sel.model.trim(),
+  );
   if (!modelOk) {
     issues.push({
       layer: "settings",
-      message: `settings.json textGenerationModelSelection is ${JSON.stringify(sel)} (expected claudeAgent/claude-sonnet-5-5)`,
+      message: `settings.json textGenerationModelSelection is missing or invalid: ${JSON.stringify(sel)}`,
     });
   }
   const editorCfgPath = NodePath.join(MOD_DIR, "upgrade-local.json");
@@ -766,7 +772,15 @@ async function runUiClickVerification() {
 
 function summarizeTelemetry() {
   if (!NodeFS.existsSync(EVENTS_FILE)) {
-    return { present: false, total: 0, recent: [], scopeRejectionsByRule: {}, clientBlocksByRule: {} };
+    return {
+      present: false,
+      total: 0,
+      recent: [],
+      byBackend: {},
+      scopeRejectionsByRule: {},
+      clientBlocksByRule: {},
+      outage: { detected: false, consecutiveErrors: 0, latestRule: null },
+    };
   }
   const lines = NodeFS.readFileSync(EVENTS_FILE, "utf8").trim().split("\n").filter(Boolean);
   const events = [];
@@ -778,10 +792,14 @@ function summarizeTelemetry() {
     }
   }
   const byOutcome = {};
+  const byBackend = {};
   const scopeRejectionsByRule = {};
   const clientBlocksByRule = {};
   for (const ev of events) {
     byOutcome[ev.outcome] = (byOutcome[ev.outcome] || 0) + 1;
+    if (ev.backend) {
+      byBackend[ev.backend] = (byBackend[ev.backend] || 0) + 1;
+    }
     if (ev.outcome === "scope_rejected" && ev.rule) {
       scopeRejectionsByRule[ev.rule] = (scopeRejectionsByRule[ev.rule] || 0) + 1;
     }
@@ -791,13 +809,37 @@ function summarizeTelemetry() {
     }
   }
   const status = NodeFS.existsSync(STATUS_FILE) ? readJson(STATUS_FILE).value : null;
+  const cutoff = Date.now() - 30 * 60_000;
+  const recentOps = events.filter(
+    (ev) =>
+      (ev.endpoint === "/upgrade" || ev.endpoint === "/suggest") &&
+      ev.outcome !== "aborted" &&
+      Date.parse(ev.at || "") >= cutoff,
+  );
+  let consecutiveErrors = 0;
+  let latestRule = null;
+  for (let i = recentOps.length - 1; i >= 0; i -= 1) {
+    const ev = recentOps[i];
+    if (ev.outcome === "error" || (ev.httpStatus && ev.httpStatus >= 500)) {
+      consecutiveErrors += 1;
+      if (!latestRule) latestRule = ev.rule || `http_${ev.httpStatus}`;
+    } else {
+      break;
+    }
+  }
   return {
     present: true,
     totalLogged: lines.length,
     windowSize: events.length,
     byOutcome,
+    byBackend,
     scopeRejectionsByRule,
     clientBlocksByRule,
+    outage: {
+      detected: consecutiveErrors >= 3,
+      consecutiveErrors,
+      latestRule,
+    },
     recent: events.slice(-5),
     editorPidFromStatus: status?.pid ?? null,
   };
@@ -841,6 +883,7 @@ async function main() {
   }
 
   const service = checkServiceAndWarm();
+  const backends = backendStatus();
   const config = checkSettingsAndFrontend();
   const handshake =
     config.port && config.key
@@ -857,6 +900,12 @@ async function main() {
   if (!config.ok) failed.push(`config(${[...new Set(config.issues.map((i) => i.layer))].join("+")})`);
   if (!handshake.ok) failed.push("handshake(editor_service)");
   if (!corpus.ok) failed.push("corpus(filter_regression)");
+  if (telemetry.outage?.detected && (!canary || !canary.ok)) {
+    failed.push(`telemetry(backend_outage:${telemetry.outage.consecutiveErrors}_errors)`);
+  }
+  if (backends.claudeBlocked && backends.codexSeats.length === 0) {
+    failed.push("backends(no_available_backend)");
+  }
   if (canary && !canary.ok) failed.push(`live_canary(${canary.layer || "unknown"})`);
   if (uiClick && !uiClick.ok) failed.push(`ui_click(${uiClick.layer || "unknown"})`);
 
@@ -865,6 +914,7 @@ async function main() {
     checkedAt: new Date().toISOString(),
     failed,
     service,
+    backends,
     config: {
       ok: config.ok,
       deliveryMode: config.deliveryMode,
@@ -883,6 +933,10 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
   } else if (report.ok) {
     const extras = [];
+    const activeBackend = backends.claudeBlocked
+      ? `codex:${backends.codexSeats[0]?.id ?? "none"} (claude limited)`
+      : "claude";
+    extras.push(`backend=${activeBackend}`);
     if (canary) extras.push(`live canary ${canary.ms}ms (${canary.outputChars} chars, boundary kept)`);
     if (uiClick) extras.push(`UI click ok (${uiClick.allowCase.ms}ms rewrite, genuine stop held)`);
     const extraStr = extras.length ? " | " + extras.join(" | ") : "";
@@ -898,6 +952,14 @@ async function main() {
   } else {
     console.error(`T3 UPGRADE DOCTOR FAILED (${failed.join(", ")}):`);
     if (!service.ok) console.error(`  - [${service.layer}] ${service.error}`);
+    if (telemetry.outage?.detected && (!canary || !canary.ok)) {
+      console.error(
+        `  - [backend_outage] ${telemetry.outage.consecutiveErrors} consecutive recent 5xx errors (latest rule: ${telemetry.outage.latestRule})`,
+      );
+    }
+    if (backends.claudeBlocked && backends.codexSeats.length === 0) {
+      console.error("  - [backends] Claude is rate-limited/exhausted and no eligible Codex fallback seat is available");
+    }
     for (const issue of [...config.issues, ...handshake.issues]) {
       console.error(`  - [${issue.layer}] ${issue.message}`);
     }

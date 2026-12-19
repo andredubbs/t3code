@@ -6,7 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { generateDetailed, keepWarm, stopWarm } from "./generate.mjs";
+import { backendStatus, generateDetailed, keepWarm, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -47,7 +47,11 @@ function recordEvent(event) {
     const tmp = NodePath.join(stateDir, ".status." + NodeCrypto.randomUUID() + ".tmp");
     NodeFS.writeFileSync(
       tmp,
-      JSON.stringify({ pid: process.pid, port, startedAt, lastEvent: entry, counters }, null, 2) + "\n",
+      JSON.stringify(
+        { pid: process.pid, port, startedAt, backends: backendStatus(), lastEvent: entry, counters },
+        null,
+        2,
+      ) + "\n",
       { mode: 0o600, flag: "wx" },
     );
     NodeFS.renameSync(tmp, statusFile);
@@ -114,12 +118,21 @@ async function writeSuggestCache(cacheId, entry) {
   }
 }
 
-function claudeEditorConfigured() {
-  const settings = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json"), "utf8"),
-  );
-  const selection = settings.textGenerationModelSelection;
-  return selection?.instanceId === "claudeAgent" && selection.model === "claude-sonnet-5-5";
+function editorConfigured() {
+  try {
+    const settings = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".t3/userdata/settings.json"), "utf8"),
+    );
+    const selection = settings.textGenerationModelSelection;
+    return Boolean(
+      typeof selection?.instanceId === "string" &&
+        selection.instanceId.trim() &&
+        typeof selection?.model === "string" &&
+        selection.model.trim(),
+    );
+  } catch {
+    return false;
+  }
 }
 
 const server = NodeHttp.createServer(async (req, res) => {
@@ -274,7 +287,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         });
         return end(400);
       }
-      if (!claudeEditorConfigured()) {
+      if (!editorConfigured()) {
         recordEvent({
           endpoint: "/suggest",
           method: "suggest",
@@ -453,16 +466,13 @@ const server = NodeHttp.createServer(async (req, res) => {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return end(429);
     }
-    if (!claudeEditorConfigured()) {
+    if (!editorConfigured()) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return end(409);
     }
     busy = owns = true;
-    const { text, warmUsed, fallbackCold, scopeRejection, modelNoChange } = await generateDetailed(
-      { draft, history },
-      method,
-      controller.signal,
-    );
+    const { text, warmUsed, fallbackCold, backend, scopeRejection, modelNoChange } =
+      await generateDetailed({ draft, history }, method, controller.signal);
     const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
     if (extraReason) {
       recordEvent({
@@ -474,6 +484,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         ms: Date.now() - t0,
         warmUsed,
         fallbackCold,
+        backend,
         draftChars,
         historyCount,
         historyChars,
@@ -490,6 +501,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       ms: Date.now() - t0,
       warmUsed,
       fallbackCold,
+      backend,
       draftChars,
       historyCount,
       historyChars,

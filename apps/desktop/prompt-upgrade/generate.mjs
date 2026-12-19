@@ -200,7 +200,70 @@ const claudePath = () => NodePath.join(NodeOS.homedir(), ".local/bin/claude");
 const codexPath = () => NodePath.join(NodeOS.homedir(), ".local/bin/codex");
 
 const CLAUDE_LIMIT_COOLDOWN_MS = 10 * 60_000;
+const CODEX_LIMIT_COOLDOWN_MS = 10 * 60_000;
+const TRACKER_CACHE_MS = 30_000;
+const TRACKER_MAX_STALE_MS = 30 * 60_000;
 let claudeBlockedUntil = 0;
+const codexBlockedUntil = new Map();
+let trackerCache = { home: "", at: 0, data: null };
+
+function readUsageTracker() {
+  const home = NodeOS.homedir();
+  const now = Date.now();
+  if (trackerCache.home === home && now - trackerCache.at < TRACKER_CACHE_MS) {
+    return trackerCache.data;
+  }
+  const file = NodePath.join(home, ".local/state/ai-usage-tracker/rate-limits/latest.json");
+  let data = null;
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(file, "utf8"));
+    const generatedAt = Date.parse(parsed?.generatedAt || "");
+    if (!Number.isNaN(generatedAt) && now - generatedAt <= TRACKER_MAX_STALE_MS) {
+      data = parsed;
+    }
+  } catch {
+    data = null;
+  }
+  trackerCache = { home, at: now, data };
+  return data;
+}
+
+function poolWindowSummary(providerEntry) {
+  const windows = Array.isArray(providerEntry?.windows)
+    ? providerEntry.windows.filter((w) => !w?.kind || w.kind === "pool")
+    : [];
+  const now = Date.now();
+  let exhausted = false;
+  let minRemaining = null;
+  for (const w of windows) {
+    const resetAt = w?.resetAt ? Date.parse(w.resetAt) : NaN;
+    if (!Number.isNaN(resetAt) && resetAt <= now) continue;
+    const rem =
+      typeof w?.remainingPercent === "number"
+        ? w.remainingPercent
+        : typeof w?.usedPercent === "number"
+          ? 100 - w.usedPercent
+          : null;
+    if (w?.state === "exhausted" || (rem !== null && rem <= 0)) {
+      exhausted = true;
+    }
+    if (rem !== null) {
+      minRemaining = minRemaining === null ? rem : Math.min(minRemaining, rem);
+    }
+  }
+  return { exhausted, minRemaining };
+}
+
+function isClaudeExhaustedInTracker() {
+  const tracker = readUsageTracker();
+  const entry = tracker?.providers?.find((p) => p?.id === "claude-main");
+  if (!entry) return false;
+  return poolWindowSummary(entry).exhausted;
+}
+
+export function isClaudeBlocked() {
+  return Date.now() < claudeBlockedUntil || isClaudeExhaustedInTracker();
+}
 
 function isClaudeLimitOrEmpty(result) {
   if (!result || typeof result !== "object") return { failed: true, limited: false };
@@ -209,18 +272,83 @@ function isClaudeLimitOrEmpty(result) {
     result.api_error_status === 429 ||
     result.api_error === "usage_limit_reached" ||
     result.api_error_type === "rate_limit_error" ||
-    /\b(?:weekly limit|usage limit|rate limit|out of usage credits)\b/i.test(text);
+    /\b(?:weekly limit|usage limit|rate limit|out of usage credits|overloaded)\b/i.test(text);
   const failed = Boolean(result.is_error || (!result.structured_output && !text.trim()));
   return { failed, limited };
 }
 
-function codexHomes() {
+function expandHomeDir(p, home) {
+  if (typeof p !== "string" || !p.trim()) return "";
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return NodePath.join(home, p.slice(2));
+  return p;
+}
+
+export function resolveCodexSeats() {
   const home = NodeOS.homedir();
-  const candidates = [
-    NodePath.join(home, ".codex"),
-    NodePath.join(home, ".codex-cornell"),
-  ];
-  return candidates.filter((dir) => NodeFS.existsSync(NodePath.join(dir, "auth.json")));
+  const now = Date.now();
+  const seats = [];
+  const seenHomes = new Set();
+  try {
+    const settingsPath = NodePath.join(home, ".t3/userdata/settings.json");
+    const settings = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"));
+    const instances = settings?.providerInstances || {};
+    for (const [id, cfg] of Object.entries(instances)) {
+      if (cfg?.driver !== "codex" || cfg?.enabled === false) continue;
+      const dir = expandHomeDir(cfg?.config?.homePath || "", home);
+      if (!dir || seenHomes.has(dir)) continue;
+      seenHomes.add(dir);
+      seats.push({ id, dir });
+    }
+  } catch {
+    /* Fall back to well-known local Codex homes when settings.json is absent. */
+  }
+  if (!seats.length) {
+    for (const [id, rel] of [
+      ["codex-cornell", ".codex-cornell"],
+      ["codex-gmail", ".codex"],
+    ]) {
+      const dir = NodePath.join(home, rel);
+      if (!seenHomes.has(dir)) {
+        seenHomes.add(dir);
+        seats.push({ id, dir });
+      }
+    }
+  }
+
+  const tracker = readUsageTracker();
+  const providers = Array.isArray(tracker?.providers) ? tracker.providers : [];
+  const eligible = [];
+  for (const seat of seats) {
+    if (!NodeFS.existsSync(NodePath.join(seat.dir, "auth.json"))) continue;
+    if ((codexBlockedUntil.get(seat.id) ?? 0) > now) continue;
+    const entry = providers.find((p) => p?.id === seat.id);
+    const { exhausted, minRemaining } = poolWindowSummary(entry);
+    const hasPaidCredits =
+      entry?.balance?.unit === "credits" &&
+      entry?.balance?.available === true &&
+      typeof entry?.balance?.remaining === "number" &&
+      entry.balance.remaining > 0;
+    // Never silently burn paid credits on an exhausted subscription seat.
+    if (exhausted && hasPaidCredits) continue;
+    if (exhausted) continue;
+    eligible.push({
+      id: seat.id,
+      dir: seat.dir,
+      remainingPercent: minRemaining,
+    });
+  }
+  eligible.sort((a, b) => (b.remainingPercent ?? 50) - (a.remainingPercent ?? 50));
+  return eligible;
+}
+
+export function backendStatus() {
+  return {
+    claudeBlocked: isClaudeBlocked(),
+    claudeExhaustedInTracker: isClaudeExhaustedInTracker(),
+    claudeBlockedUntil: claudeBlockedUntil > Date.now() ? new Date(claudeBlockedUntil).toISOString() : null,
+    codexSeats: resolveCodexSeats().map(({ id, remainingPercent }) => ({ id, remainingPercent })),
+  };
 }
 
 async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeout, jsonSchema) {
@@ -237,8 +365,28 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
       "--skip-git-repo-check",
       "--sandbox",
       "read-only",
+      "--thread-source",
+      "prompt_suggestion",
       "-C",
       cwd,
+      "-c",
+      "features.shell_tool=false",
+      "-c",
+      'web_search="disabled"',
+      "-c",
+      "features.connectors=false",
+      "-c",
+      "features.plugins=false",
+      "-c",
+      "features.apps=false",
+      "-c",
+      "features.codex_hooks=false",
+      "-c",
+      "features.hooks=false",
+      "-c",
+      "skills.include_instructions=false",
+      "-c",
+      "daybreak=false",
       "-c",
       "model_reasoning_effort=low",
       ...(schemaPath ? ["--output-schema", schemaPath] : []),
@@ -256,11 +404,23 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
         codexPath(),
         args,
         { cwd, env, signal, timeout, maxBuffer: 1024 * 1024 },
-        (error) => {
+        (error, stdout, stderr) => {
           if (error) {
-            return reject(
-              new Error(signal?.aborted ? "Aborted" : error.killed ? "Timeout" : "Codex failed"),
+            const detail = String(stderr || stdout || "");
+            const limited = /\b(?:rate[_ ]?limit|usage[_ ]?limit|429|quota|too many requests)\b/i.test(
+              detail,
             );
+            const err = new Error(
+              signal?.aborted
+                ? "Aborted"
+                : error.killed
+                  ? "Timeout"
+                  : limited
+                    ? "Codex rate limited"
+                    : "Codex failed",
+            );
+            err.limited = limited;
+            return reject(err);
           }
           resolve(null);
         },
@@ -282,17 +442,27 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
 
 async function invokeCodexFallback(systemPrompt, inputText, signal, timeout, jsonSchema) {
   if (!NodeFS.existsSync(codexPath())) return null;
-  const homes = codexHomes();
-  if (!homes.length) return null;
-  for (const dir of homes) {
+  const seats = resolveCodexSeats();
+  if (!seats.length) return null;
+  for (const seat of seats) {
     if (signal?.aborted) throw new Error("Aborted");
     try {
-      const result = await invokeCodexOnce(dir, systemPrompt, inputText, signal, timeout, jsonSchema);
+      const result = await invokeCodexOnce(
+        seat.dir,
+        systemPrompt,
+        inputText,
+        signal,
+        timeout,
+        jsonSchema,
+      );
       if (result && !result.is_error && (result.structured_output || result.result?.trim())) {
-        return result;
+        return { result, seatId: seat.id };
       }
     } catch (error) {
       if (error.message === "Aborted") throw error;
+      if (error.limited) {
+        codexBlockedUntil.set(seat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
+      }
     }
   }
   return null;
@@ -348,6 +518,7 @@ function spawnWarm(effort, systemPrompt, jsonSchema = null) {
 }
 
 export function prewarm(effort, systemPrompt, jsonSchema = null) {
+  if (isClaudeBlocked()) return;
   const key = keyOf(effort, systemPrompt, jsonSchema);
   const existing = warm.get(key);
   if (existing && !existing.dead && Date.now() - existing.born < WARM_MAX_AGE) return;
@@ -373,30 +544,40 @@ function takeWarm(effort, systemPrompt, jsonSchema = null) {
 // upgrades stay available across all threads.
 async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout, jsonSchema = null) {
   const tryCodex = async (fallbackResult, fallbackError) => {
-    const codexResult = await invokeCodexFallback(
+    const codexOut = await invokeCodexFallback(
       systemPrompt,
       inputText,
       signal,
       timeout,
       jsonSchema,
     );
-    if (codexResult) {
-      return { result: codexResult, warmUsed: false, fallbackCold: true, backend: "codex" };
+    if (codexOut) {
+      return {
+        result: codexOut.result,
+        warmUsed: false,
+        fallbackCold: true,
+        backend: `codex:${codexOut.seatId}`,
+      };
     }
     if (fallbackError) throw fallbackError;
     return { result: fallbackResult, warmUsed: false, fallbackCold: false, backend: "claude" };
   };
 
-  if (Date.now() < claudeBlockedUntil) {
-    const codexResult = await invokeCodexFallback(
+  if (isClaudeBlocked()) {
+    const codexOut = await invokeCodexFallback(
       systemPrompt,
       inputText,
       signal,
       timeout,
       jsonSchema,
     );
-    if (codexResult) {
-      return { result: codexResult, warmUsed: false, fallbackCold: true, backend: "codex" };
+    if (codexOut) {
+      return {
+        result: codexOut.result,
+        warmUsed: false,
+        fallbackCold: true,
+        backend: `codex:${codexOut.seatId}`,
+      };
     }
   }
 
@@ -466,10 +647,19 @@ function invokeCold(effort, systemPrompt, inputText, signal, timeout, jsonSchema
           claudeArgs(effort, systemPrompt, false, jsonSchema),
           { cwd, env: claudeEnv(), signal, timeout, maxBuffer: 1024 * 1024 },
           (error, stdout) => {
-            if (error)
-              return reject(
-                new Error(signal?.aborted ? "Aborted" : error.killed ? "Timeout" : "Editor failed"),
-              );
+            if (error) {
+              if (signal?.aborted) return reject(new Error("Aborted"));
+              if (error.killed) return reject(new Error("Timeout"));
+              // Claude CLI exits 1 on rate_limit_error / usage_limit_reached while still writing
+              // its JSON result envelope to stdout; parse it so cooldown and failover fire cleanly.
+              try {
+                const parsed = JSON.parse(stdout);
+                if (parsed && typeof parsed === "object") return resolve(parsed);
+              } catch {
+                /* fall through to generic error */
+              }
+              return reject(new Error("Editor failed"));
+            }
             try {
               resolve(JSON.parse(stdout));
             } catch (e) {
@@ -493,7 +683,11 @@ const defaultRewrite = () => editInstructions("", methods.rewrite);
 const defaultRepair = () => editInstructions("", methods.repair);
 export function keepWarm() {
   const now = Date.now();
-  if (now < claudeBlockedUntil) return;
+  if (isClaudeBlocked()) {
+    for (const handle of warm.values()) handle.proc.kill();
+    warm.clear();
+    return;
+  }
   const defaults = new Set([
     keyOf("medium", defaultRewrite()),
     keyOf("medium", defaultRepair()),
@@ -515,6 +709,8 @@ export function stopWarm() {
     warmTimer = null;
   }
   claudeBlockedUntil = 0;
+  codexBlockedUntil.clear();
+  trackerCache = { home: "", at: 0, data: null };
   for (const handle of warm.values()) handle.proc.kill();
   warm.clear();
 }
@@ -557,8 +753,15 @@ export async function generateDetailed(input, method, signal) {
     }, 0);
     warmTimer.unref?.();
   }
-  if (result.is_error || (!result.structured_output && !result.result?.trim()))
+  if (result.is_error || (!result.structured_output && !result.result?.trim())) {
+    const check = isClaudeLimitOrEmpty(result);
+    if (check.limited) {
+      throw new Error(
+        `Rate limited (${result.api_error || "usage_limit_reached"}; no fallback available)`,
+      );
+    }
     throw new Error("Empty editor result");
+  }
   let text = (result.result || "").trim();
   if (method === "suggest") {
     const validMoves = new Set([
