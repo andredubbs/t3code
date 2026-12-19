@@ -616,6 +616,41 @@ describe("deriveThreadPendingBackgroundTasks", () => {
     ).toEqual([{ taskId: "child-session-1", kind: "subagent", providerInstanceId }]);
   });
 
+  it("drops a completed awaited command while a follow-up is still running", () => {
+    const providerThreadId = ProviderThreadId.make("provider-thread-1");
+    const ended = { taskId: "finished", kind: "command", awaited: true } as const;
+    const live = { taskId: "still-live", kind: "command", awaited: true } as const;
+    const rosterOnly = { taskId: "roster-only", kind: "command", awaited: true } as const;
+    const unrelated = {
+      ...itemOf(1, "command_execution", rosterOnly.taskId, ""),
+      providerThreadId: ProviderThreadId.make("other-provider-thread"),
+      status: "completed",
+    };
+    const detail = projection({
+      runs: [runOf(1, "completed"), runOf(2, "running")],
+      providerThreads: [
+        { id: providerThreadId, pendingBackgroundTasks: [ended, live, rosterOnly] },
+      ],
+      turnItems: [
+        {
+          ...itemOf(1, "command_execution", ended.taskId, ""),
+          providerThreadId,
+          status: "completed",
+        },
+        { ...itemOf(1, "command_execution", live.taskId, ""), providerThreadId },
+        { ...itemOf(2, "command_execution", "foreground", ""), providerThreadId },
+        unrelated,
+      ],
+    });
+    expect(deriveThreadPendingBackgroundTasks(detail)).toEqual([live, rosterOnly]);
+    expect(
+      deriveThreadPendingBackgroundTasks(detail, {
+        pendingBackgroundTasks: [ended, live, rosterOnly],
+        runtime: null,
+      }),
+    ).toEqual([live, rosterOnly]);
+  });
+
   it("keeps an earlier run's roster-only monitor while a follow-up run executes", () => {
     // Claude completes the Monitor launch row on success; only the roster tracks the task.
     expect(

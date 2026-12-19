@@ -931,6 +931,47 @@ export function isBackgroundWorkStopPending(
 // Excludes `waiting`: that is post-terminal checkpoint drain, so its agent turn is over.
 const LIVE_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running"]);
 
+function finishedAwaitedCommandIds(projection: ThreadStructure | null): ReadonlySet<string> {
+  const finished = new Set<string>();
+  if (
+    projection === null ||
+    !projection.providerThreads.some((thread) =>
+      thread.pendingBackgroundTasks?.some((task) => task.kind === "command" && task.awaited === true),
+    )
+  ) {
+    return finished;
+  }
+  const completedByOwner = new Map<string, Set<string>>();
+  for (const item of projection.turnItems) {
+    const owner = item.providerThreadId;
+    const id = item.nativeItemRef?.nativeId;
+    if (
+      item.type !== "command_execution" ||
+      isOrchestrationV2WorkActive(item.status) ||
+      owner == null ||
+      id == null
+    ) {
+      continue;
+    }
+    const completed = completedByOwner.get(owner) ?? new Set<string>();
+    completed.add(id);
+    completedByOwner.set(owner, completed);
+  }
+  // The provider can keep an awaited tool on its roster until a follow-up replies. The
+  // command row already has its outcome, including while that follow-up runs another tool.
+  const stillListedWithoutAnOutcome = new Set<string>();
+  for (const thread of projection.providerThreads) {
+    const completed = completedByOwner.get(thread.id);
+    for (const task of thread.pendingBackgroundTasks ?? []) {
+      if (task.kind !== "command" || task.awaited !== true) continue;
+      if (completed?.has(task.taskId)) finished.add(task.taskId);
+      else stillListedWithoutAnOutcome.add(task.taskId);
+    }
+  }
+  for (const id of stillListedWithoutAnOutcome) finished.delete(id);
+  return finished;
+}
+
 /**
  * The shell's background work, or null while only the loaded detail can tell: the shell tracks
  * work outside the history window but suppresses the roster during a live run.
@@ -953,11 +994,14 @@ export function deriveThreadPendingBackgroundTasks(
   projection: ThreadStructure | null,
   shell: Pick<EnvironmentThreadShell, "pendingBackgroundTasks" | "runtime"> | null = null,
 ) {
+  const finishedCommands = finishedAwaitedCommandIds(projection);
+  const isFinishedCommand = (task: OrchestrationV2PendingBackgroundTask) =>
+    task.kind === "command" && task.awaited === true && finishedCommands.has(task.taskId);
   const tracked = shellPendingBackgroundTasks(shell);
   if (tracked !== null) {
-    return tracked.some(isPullRequestWatchTask)
-      ? tracked.filter((task) => !isPullRequestWatchTask(task))
-      : tracked;
+    const hidden = (task: OrchestrationV2PendingBackgroundTask) =>
+      isPullRequestWatchTask(task) || isFinishedCommand(task);
+    return tracked.some(hidden) ? tracked.filter((task) => !hidden(task)) : tracked;
   }
   if (projection === null) return [];
   const sessionError =
@@ -980,7 +1024,7 @@ export function deriveThreadPendingBackgroundTasks(
     providerThreads: projection.providerThreads.map((thread) => ({
       ...thread,
       pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
-        (task) => !foregroundTaskIds.has(task.taskId),
+        (task) => !foregroundTaskIds.has(task.taskId) && !isFinishedCommand(task),
       ),
     })),
     turnItems: projection.turnItems.filter(
