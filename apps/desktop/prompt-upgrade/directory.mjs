@@ -247,11 +247,17 @@ function deterministicJitter(entryId, seed) {
 
 function scoreEntry(entry, profile, { seed, usageStats, preferFarDomain, excludeDomains, excludeFamilies }) {
   let score = 0;
-  for (const fam of entry.problem_families || []) {
-    const famWeight = profile.familyScores[fam] || 0;
-    if (famWeight > 0) score += Math.min(famWeight, 6) * 1.6;
-    if (profile.topFamilies[0] === fam) score += 2.5;
-    if (excludeFamilies.has(fam)) score -= 1.2;
+  const famScores = (entry.problem_families || [])
+    .map((fam) => {
+      const w = profile.familyScores[fam] || 0;
+      let pts = w > 0 ? Math.min(w, 6) * 1.6 : 0;
+      if (profile.topFamilies[0] === fam) pts += 2.5;
+      if (excludeFamilies.has(fam)) pts -= 1.2;
+      return pts;
+    })
+    .sort((a, b) => b - a);
+  if (famScores.length) {
+    score += famScores[0] + (famScores[1] || 0) * 0.35;
   }
 
   const tagText = [
@@ -275,20 +281,20 @@ function scoreEntry(entry, profile, { seed, usageStats, preferFarDomain, exclude
   if (preferFarDomain) {
     if (!sameSurfaceDomain) score += 3.2;
     else score -= 2.5;
-  } else if (!sameSurfaceDomain && entry.source_origin === "outside_primary") {
+  } else if (!sameSurfaceDomain && entry.source_origin !== "estate_skill") {
     score += 1.5;
   }
 
   if (excludeDomains.has(entry.domain)) score -= 4.0;
   if (entry.source_origin === "outside_primary") score += 1.6;
-  else if (entry.source_origin === "research_loop") score += 1.2;
+  else if (entry.source_origin === "research_loop") score += 1.5;
 
-  // Cold-start exploration (UCB-style): give newly promoted outside entries
+  // Cold-start exploration (UCB-style): give newly promoted outside/research entries
   // priority to earn their first live trial instead of starving behind older entries.
   const retrievedCount = Number(usageStats?.[entry.id]?.retrieved_count || 0);
   if (entry.source_origin !== "estate_skill") {
-    if (retrievedCount === 0) score += 2.6;
-    else if (retrievedCount === 1) score += 1.0;
+    if (retrievedCount === 0) score += 4.2;
+    else if (retrievedCount === 1) score += 1.5;
   }
   score -= Math.min(retrievedCount, 20) * 0.14;
   score += deterministicJitter(entry.id, seed);
