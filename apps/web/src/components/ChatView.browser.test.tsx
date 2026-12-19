@@ -665,14 +665,15 @@ it("rewrites inline for a follow-up or an existing draft without sending or losi
   expect(editor.element().textContent).toBe("Detect when an old skill stops working. Test.");
   promptEditor.mockResolvedValueOnce(
     "Predict the next message the user will send. Return only the prompt.",
-  );
+  ).mockResolvedValueOnce("NO_CHANGE");
   await upgrade.click();
   await vi.waitFor(() =>
     expect(editor.element().textContent).toBe("Detect when an old skill stops working. Test."),
   );
-  await expect.element(upgrade).toBeVisible();
+  const again = page.getByRole("button", { name: "Upgrade prompt again", exact: true });
+  await expect.element(again).toBeVisible();
   promptEditor.mockResolvedValueOnce("Replay the old skill on a case it used to handle.");
-  await upgrade.click();
+  await again.click();
   await vi.waitFor(() =>
     expect(editor.element().textContent).toBe("Replay the old skill on a case it used to handle."),
   );
@@ -1820,6 +1821,64 @@ it("F2 right after clicking the open thread's sidebar row still starts its renam
   );
   // The focused surface (a terminal, when one has focus) must not also receive the F2.
   expect(focusedKeys).toEqual([]);
+});
+
+it("recovers a temporarily unavailable preload in the same open composer without sending", async () => {
+  await page.viewport(1400, 900);
+  const base = threadWithHistory("retry-running-composer", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Make our shared modules roll out cleanly across every consumer app.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("multi-move-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "Two apps run 1.4.0 locally, while 21 consumers remain on 1.3.0 until the check lands.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  const text = "Land the shared 1.4.0 source commit cleanly so all 21 remaining consumers can upgrade in waves, then verify Loupe and Candy Tunes keep their local overrides intact.";
+  promptSuggester.mockRejectedValueOnce(Object.assign(new Error("No capacity"), { code: "quota_exhausted" })).mockResolvedValueOnce(JSON.stringify({text, options: []}));
+  using _environment = installFakeEnvironment([{ ...base, messages }], {
+    settings: { promptSuggestionsEnabled: true },
+  });
+  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const hint = page.getByRole("button", { name: "Use suggested prompt" });
+  await expect.element(hint, { timeout: 8000 }).toBeVisible();
+  await hint.click();
+  await vi.waitFor(() => expect(page.getByTestId("composer-editor").element().textContent).toContain("21 remaining consumers"));
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
 });
 
 it("loads a multi-move /suggest set into Tab and Compare without aborting on composer re-renders", async () => {

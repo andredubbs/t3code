@@ -331,7 +331,7 @@ export function PromptUpgradeButton({
     active.current = { source: prompt, controller };
     setPending(true);
     try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
       const input = { draft, history };
       // An echoed complaint about a control can be cleaned locally. Never
       // excuse newly generated insults or authorization on that basis.

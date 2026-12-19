@@ -51,7 +51,7 @@ type DesktopSuggestionEntry = {
 // Desktop-generated multi-move suggestions keyed by environment and run.
 // Kept in memory across thread switches and backed by the editor's disk cache on reopen.
 let desktopSuggestions: ReadonlyMap<string, DesktopSuggestionEntry> = new Map();
-const desktopInFlight = new Set<string>();
+const desktopInFlight = new Map<string, AbortController>();
 const desktopFailures = new Map<string, { attempts: number; retryAfter: number }>();
 const reportedRejections = new Set<string>();
 // Track what earlier runs offered per thread so later turns never repeat an earlier offer.
@@ -356,20 +356,23 @@ export function usePromptSuggestion(
     const activePayload = latestPayloadRef.current;
     if (!key || !requestKey || !activePayload || hasCached || desktopInFlight.has(key)) return;
     const priorFailure = desktopFailures.get(key);
-    if (priorFailure && priorFailure.attempts >= 2 && Date.now() < priorFailure.retryAfter) return;
+
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
 
     const runRequest = () => {
       if (cancelled || desktopInFlight.has(key)) return;
-      desktopInFlight.add(key);
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(48000)]);
+      desktopInFlight.set(key, controller);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(245_000)]);
       void requestSuggestion(activePayload, signal)
         .then((raw) => {
           if (controller.signal.aborted) return;
-          desktopFailures.delete(key);
           const parsed = parseDesktopResponse(raw);
+          desktopFailures.delete(key);
+          // An empty reply can be an abstention or an older helper at quota.
+          // Do not pin either one to this run across subsequent visits.
+          if (!parsed.text && !parsed.options.length) return;
           recordDesktopSuggestion(key, parsed);
           if (tKey && runId) {
             const texts = parsed.options.length
@@ -380,17 +383,19 @@ export function usePromptSuggestion(
             recordOfferedForRun(tKey, runId, texts);
           }
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (controller.signal.aborted) return;
+          const code = error instanceof Error && "code" in error ? error.code : undefined;
+          if (code === "invalid_payload" || code === "invalid_config" ||
+              code === "unrecognized_editor" || code === "desktop_required") return;
           // Do not permanently poison desktopSuggestions on transient 429/restart errors.
           const nextAttempts = (desktopFailures.get(key)?.attempts ?? 0) + 1;
-          desktopFailures.set(key, { attempts: nextAttempts, retryAfter: Date.now() + 15_000 });
-          if (nextAttempts < 2 && !cancelled) {
-            retryTimer = setTimeout(runRequest, 2_500);
-          }
+          const retryIn = Math.min(120_000, 2500 * 2 ** Math.min(nextAttempts - 1, 6));
+          desktopFailures.set(key, { attempts: nextAttempts, retryAfter: Date.now() + retryIn });
+          if (!cancelled) retryTimer = setTimeout(runRequest, retryIn);
         })
         .finally(() => {
-          desktopInFlight.delete(key);
+          if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
         });
     };
 
@@ -406,6 +411,7 @@ export function usePromptSuggestion(
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
       controller.abort();
     };
   }, [key, requestKey, hasCached, tKey, runId]);

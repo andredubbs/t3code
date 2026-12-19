@@ -83,7 +83,7 @@ export function rememberAssignment(run: OrchestrationV2Run, value: string) {
   return true;
 }
 
-function authoredFor(
+export function authoredFor(
   run: OrchestrationV2Run,
   messages: Records["messages"],
   runs: Records["runs"],
@@ -278,7 +278,7 @@ export async function persistOpportunity(root: string, run: OrchestrationV2Run, 
   }
 }
 
-const loadOpportunity = async (root: string, run: OrchestrationV2Run) => {
+export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => {
   const record = await readOpportunityRecord(root, run);
   const runDigest = digest(keyFor(run));
   if (!record) return { current: "", priorSuggestions: [] as string[] };

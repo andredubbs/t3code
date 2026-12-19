@@ -138,6 +138,7 @@ function editorConfigured() {
 }
 
 const server = NodeHttp.createServer(async (req, res) => {
+  const receivedAt = Date.now();
   const end = (status, text = "") => {
     res.writeHead(status);
     res.end(text);
@@ -243,6 +244,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorCapabilities = [],
         priorSuggestions = [],
         format = "text",
+        reconnectToTurn = false,
         time,
       } = JSON.parse(body);
       const validTurnKinds = new Set([
@@ -275,6 +277,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           (produced.failureReason === undefined ||
             (typeof produced.failureReason === "string" && produced.failureReason.length <= 360)));
       if (
+        typeof reconnectToTurn !== "boolean" ||
         typeof runKey !== "string" ||
         !runKey.trim() ||
         runKey.length > 256 ||
@@ -342,6 +345,9 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorProduced,
         priorCapabilities,
         priorSuggestions,
+        ...(reconnectToTurn ? { repairFeedback: {
+          instruction: "The proposed options could not be tied to this turn. Write new options. Use the user's actual subject noun from goal naturally in each assignment and link it to specific work in result. For a terse continuation recover the subject from the prior user request. Do not echo complaints, assume permission, or invent a stop.",
+        } } : {}),
       };
       const qualityContext = {
         goal,
@@ -384,10 +390,7 @@ const server = NodeHttp.createServer(async (req, res) => {
             cached: true,
           });
         }
-        return respondSuggest({
-          text: validText,
-          options: validText ? validOptions : [],
-        });
+        if (validText) return respondSuggest({ text: validText, options: validOptions });
       }
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
@@ -404,6 +407,7 @@ const server = NodeHttp.createServer(async (req, res) => {
               warmUsed,
               fallbackCold,
               backend = "claude",
+              fallbackReason,
               regenerated = false,
               firstAttemptRule = null,
               directoryLensIds = [],
@@ -411,6 +415,13 @@ const server = NodeHttp.createServer(async (req, res) => {
               qualityRejection,
               modelNoChange,
             }) => {
+              if (backend === "none") {
+                // A temporary outage is not a model abstention. A successful empty response
+                // would suppress future preloads for this run in older desktop clients.
+                recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 503,
+                  outcome: "error", rule: "quota_exhausted", backend, fallbackReason, ms: Date.now() - t0 });
+                return null;
+              }
               const validOptions = options.filter((item) =>
                 validSuggestion(item.text, advisory, qualityContext),
               );
@@ -442,6 +453,7 @@ const server = NodeHttp.createServer(async (req, res) => {
                 warmUsed,
                 fallbackCold,
                 backend,
+                fallbackReason,
                 ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
                 ...(directoryLensIds.length ? { directoryLensIds } : {}),
                 ...(entry.options.some((o) => o.lensId)
@@ -467,6 +479,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           });
         }),
       ]);
+      if (!entry) return endError(503, "quota_exhausted");
       return respondSuggest(entry);
     }
     const t0 = Date.now();
@@ -513,7 +526,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     upgradeInFlight += 1;
     owns = true;
-    const { text, warmUsed, fallbackCold, backend, directoryLensIds = [], scopeRejection, modelNoChange } =
+    const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange } =
       await generateDetailed({ draft, history }, method, controller.signal);
     if (backend === "none") {
       recordEvent({
@@ -526,6 +539,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         warmUsed,
         fallbackCold,
         backend,
+        fallbackReason,
         draftChars,
         historyCount,
         historyChars,
@@ -534,7 +548,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       return endError(
         503,
         "quota_exhausted",
-        "All enabled Claude and Codex upgrade seats are currently rate-limited.",
+        "No configured editor is available with current capacity.",
       );
     }
     const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
@@ -566,6 +580,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       warmUsed,
       fallbackCold,
       backend,
+      fallbackReason,
       ...(directoryLensIds.length ? { directoryLensIds } : {}),
       draftChars,
       historyCount,
@@ -577,11 +592,11 @@ const server = NodeHttp.createServer(async (req, res) => {
     const errDetail = err?.message ? String(err.message).slice(0, 120) : "Upgrade backend failed.";
     recordEvent({
       endpoint: req.url,
-      method: "unknown",
+      method: req.url === "/suggest" ? "suggest" : "upgrade",
       httpStatus: res.headersSent ? 0 : 503,
       outcome: controller.signal.aborted ? "aborted" : "error",
       rule: err?.message ? String(err.message).slice(0, 80) : "exception",
-      ms: 0,
+      ms: Date.now() - receivedAt,
     });
     if (!res.headersSent) {
       endError(503, controller.signal.aborted ? "aborted" : "backend_error", errDetail);
@@ -593,6 +608,20 @@ const server = NodeHttp.createServer(async (req, res) => {
 server.requestTimeout = 10000;
 server.listen(port, host, () => {
   followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
+  // Completion uses the same authenticated, coalesced request as opening a
+  // thread. A background miss must never disable the interactive editor.
+  import("./preload.mjs").then(({ observeCompletions }) => {
+    const note = outcome => recordEvent({ endpoint: "preload", method: "prepare", outcome });
+    observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async payload => {
+      const body = JSON.stringify({ ...payload, format: "set", time: Date.now() });
+      const response = await fetch("http://" + host + ":" + port + "/suggest", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(245_000), body,
+        headers: { "Content-Type": "application/json", Origin: "t3code://app", "X-T3-Edit": mac("suggest:" + body) },
+      });
+      if (!response.ok) throw new Error("Preload deferred");
+      return response.json();
+    }, note);
+  }).catch(() => recordEvent({ endpoint: "preload", method: "prepare", outcome: "unavailable" }));
   // Keep the editor's model process started ahead of the next click.
   keepWarm();
   setInterval(keepWarm, 60_000).unref();

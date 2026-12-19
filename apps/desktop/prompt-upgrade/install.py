@@ -56,6 +56,14 @@ files_to_copy = [
     (source / "regression-corpus.json", app / "regression-corpus.json"),
     (shared_guard, app / "client-guard.mjs"),
 ]
+# Bundle the same TypeScript selectors the server uses, so the private
+# launch agent needs no dependency on a particular source checkout at runtime.
+preload_tmp = app / "preload.new.mjs"
+subprocess.run([
+    shutil.which("bun") or "/opt/homebrew/bin/bun", "build", "preload-entry.mjs",
+    "--target=node", "--minify", "--outfile", str(preload_tmp),
+], cwd=source, check=True)
+preload_tmp.replace(app / "preload.mjs")
 for src, dst in files_to_copy:
     tmp = dst.with_name(dst.name + ".new")
     shutil.copyfile(src, tmp)

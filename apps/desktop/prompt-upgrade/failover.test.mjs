@@ -312,3 +312,120 @@ test("recovers to Claude automatically when tracker clears and cooldown ends", a
   assert.equal(res.backend, "claude");
   assert.equal(res.text, "Claude rewrite of Compare the two caches.");
 });
+
+test("no eligible seat: never send a blocked request or substitute instructions for the draft", async () => {
+  stopWarm();
+  clearCalls();
+  writeTracker(["claude-main", "codex-cornell", "codex-gmail"].map((id) => ({
+    id, windows: [{ kind: "pool", remainingPercent: 0, state: "exhausted" }],
+  })));
+  const input = {
+    draft: "let's continue!",
+    history: [
+      { role: "user", text: "Verify reports at their destination. Do not email the draft." },
+      { role: "assistant", text: "The report refreshed. The background jobs still need coverage." },
+    ],
+  };
+  for (const method of ["rewrite", "repair"]) {
+    const output = await generateDetailed(input, method);
+    assert.equal(output.fallbackReason, "quota");
+    assert.equal(output.text, "NO_CHANGE");
+  }
+  const suggestion = await generateDetailed({
+    goal: input.history[0].text, result: input.history[1].text, turnKind: "post_success",
+  }, "suggest");
+  assert.equal(suggestion.text, "");
+  assert.deepEqual(suggestion.options, []);
+  await assert.rejects(generateDetailed(input, "rewrite", AbortSignal.abort()), /Aborted/);
+  assert.deepEqual(readCalls(), []);
+});
+
+test("exhausted Claude and Codex use configured text models, respecting pool, effort and privacy", async () => {
+  stopWarm();
+  clearCalls();
+  writeTracker(["claude-main", "codex-cornell", "codex-gmail"].map((id) => ({
+    id, windows: [{ kind: "pool", remainingPercent: 0, state: "exhausted" }],
+  })));
+  const settingsPath = NodePath.join(home, ".t3/userdata/settings.json");
+  const orig = NodeFS.readFileSync(settingsPath, "utf8");
+  const settings = JSON.parse(orig);
+  const cache = NodePath.join(home, ".t3/caches");
+  NodeFS.mkdirSync(cache);
+  const profiles = [
+    ["antigravity", "gemini-4-neon"],
+    ["antigravity", "claude-opus-5-5"],
+    ["muse", "muse-wonder-1.0"],
+  ];
+  settings.autoFallbackLimitedThreads = true;
+  settings.fallbackModelSelections = profiles.map(([instanceId, model]) => ({
+    instanceId, model, options: [instanceId === "muse"
+      ? { id: "reasoningEffort", value: "max" } : { id: "thought_level", value: "high" }],
+  }));
+  for (const id of ["muse", "antigravity"]) {
+    settings.providerInstances[id] = {
+      enabled: true, usageAccess: "allowed", driver: id, config: { authMethod: "oauth-personal" },
+    };
+    NodeFS.writeFileSync(NodePath.join(cache, id + ".json"), JSON.stringify({
+      instanceId: id, status: "ready", installed: true, enabled: true,
+      models: profiles.filter(([name]) => id === name).map(([,slug]) => ({ slug })),
+      usageLimits: { checkedAt: new Date().toISOString(), windows: [
+        { id: "gemini-5h", usedPercent: 12 }, { id: "gemini-weekly", usedPercent: 85 },
+        { id: "3p-5h", usedPercent: 0 }, { id: "3p-weekly", usedPercent: 100 },
+      ] },
+    }));
+  }
+  for (const bin of ["muse","route-pick","gemini-worker"]) {
+    NodeFS.writeFileSync(NodePath.join(home, ".local/bin", bin), `#!${process.execPath}
+const fs = require("node:fs");
+const bin = ${JSON.stringify(bin)};
+const args = process.argv.slice(2);
+const arg = name => args[args.indexOf(name) + 1];
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ bin, args }) + "\\n");
+if (bin === "route-pick") {
+  console.log(JSON.stringify({ verified:true, eligible:true, selected:{bucket:"muse",model:arg("--model")},requested:{allowPaid:false} }));
+} else if (bin === "muse") {
+  console.error("quota exhausted");
+  process.exit(1);
+} else {
+  const brief = fs.readFileSync(arg("--brief"), "utf8");
+  if (!brief.includes("444 jobs") || !brief.includes("let's continue!") || !brief.includes("For a continuation")) process.exit(5);
+  console.error(JSON.stringify({ account:arg("--account"), model:arg("--model"), effort:arg("--effort"), lean:true, write:false, nudges:0, stop_reason:"end_turn" }));
+  console.log("Verify what the 444 jobs produce where I use it, repair the failures, and rerun the affected workflows.");
+}`,{mode:0o755});
+  }
+  try {
+    NodeFS.writeFileSync(settingsPath, JSON.stringify(settings));
+    assert.deepEqual(backendStatus().profileSeats.map(s => s.model), ["muse-wonder-1.0", "gemini-4-neon"]);
+    const input = {draft:"let's continue!",history:[{role:"user", text:"Verify the output of the 444 jobs."}]};
+    await assert.rejects(generateDetailed({draft:"Keep this prompt local-only.", history:[]}, "rewrite"));
+    assert.deepEqual(readCalls(), []);
+    const out = await generateDetailed(input, "rewrite");
+    assert.match(out.text, /444 jobs/);
+    assert.equal(out.backend, "antigravity:gemini-4-neon");
+    const calls = readCalls();
+    assert.deepEqual(calls.map(c=>c.bin), ["route-pick","muse","gemini-worker"]);
+    assert.ok(calls[1].args.includes("--disable-shell") && calls[1].args.includes("max"));
+    assert.ok(calls[2].args.includes("--lean") && !calls[2].args.includes("--write"));
+    assert.equal(NodeFS.existsSync(calls[2].args[calls[2].args.indexOf("--brief")+1]),false);
+    assert.deepEqual(backendStatus().profileSeats.map(s => s.model), ["gemini-4-neon"]);
+    settings.autoFallbackLimitedThreads = false;
+    NodeFS.writeFileSync(settingsPath, JSON.stringify(settings));
+    assert.equal((await generateDetailed(input, "rewrite")).backend, "none");
+  } finally {
+    NodeFS.writeFileSync(settingsPath, orig);
+    stopWarm();
+  }
+});
+
+test("continuations never acquire blanket restrictions or an approval step from a status report", async () => {
+  const {withinScopeReason, validSuggestionReason} = await import("./scope.mjs");
+  const draft = "let's continue!";
+  const history = "Show me what we have never verified.";
+  for (const phrase of ["Keep the earlier restrictions on this task in force.", "I want to agree the direction first."]) {
+    const edit = "Continue verifying the results of the background jobs and repair their outputs. " + phrase;
+    assert.equal(withinScopeReason(draft, edit, history), "inventedPause");
+    assert.equal(validSuggestionReason(edit, false, {goal:draft, originalGoal:history}), "inventedPause");
+  }
+  const pause = "Wait for my approval before proceeding.";
+  assert.equal(withinScopeReason(draft, pause, pause), null);
+});

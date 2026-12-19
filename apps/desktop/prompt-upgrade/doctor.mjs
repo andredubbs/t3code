@@ -919,7 +919,7 @@ async function main() {
   if (telemetry.outage?.detected && (!canary || !canary.ok)) {
     failed.push(`telemetry(backend_outage:${telemetry.outage.consecutiveErrors}_errors)`);
   }
-  if (backends.claudeBlocked && backends.codexSeats.length === 0) {
+  if (backends.claudeBlocked && backends.codexSeats.length === 0 && !backends.profileSeats?.length) {
     failed.push("backends(no_available_backend)");
   }
   if (canary && !canary.ok) failed.push(`live_canary(${canary.layer || "unknown"})`);
@@ -951,7 +951,7 @@ async function main() {
   } else if (report.ok) {
     const extras = [];
     const activeBackend = backends.claudeBlocked
-      ? `codex:${backends.codexSeats[0]?.id ?? "none"} (claude limited)`
+      ? `${backends.codexSeats[0] ? "codex:" + backends.codexSeats[0].id : backends.profileSeats?.[0]?.model ?? "none"} (claude limited)`
       : "claude";
     extras.push(`backend=${activeBackend}`);
     if (directory.entryCount > 0) {
@@ -981,8 +981,8 @@ async function main() {
         `  - [backend_outage] ${telemetry.outage.consecutiveErrors} consecutive recent 5xx errors (latest rule: ${telemetry.outage.latestRule})`,
       );
     }
-    if (backends.claudeBlocked && backends.codexSeats.length === 0) {
-      console.error("  - [backends] Claude is rate-limited/exhausted and no eligible Codex fallback seat is available");
+    if (backends.claudeBlocked && backends.codexSeats.length === 0 && !backends.profileSeats?.length) {
+      console.error("  - [backends] Claude is rate-limited/exhausted and no configured fallback is available");
     }
     for (const issue of [...config.issues, ...handshake.issues]) {
       console.error(`  - [${issue.layer}] ${issue.message}`);

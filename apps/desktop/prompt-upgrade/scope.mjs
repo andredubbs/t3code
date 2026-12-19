@@ -102,11 +102,22 @@ function releaseAuthorizedInHistory(said) {
   return false;
 }
 
+// Reject unrequested blanket pauses, not warnings about individual actions.
+// A report that something was "never verified" conveys no such instruction.
+function inventedPause(text, source) {
+  const pause = /(?:^|[.!?]\s+|\n)(?:please )?(?:keep the earlier restrictions on this task in force|i want to (?:agree|approve|sign off on) (?:the |this )?(?:direction|approach|plan) first|(?:stop and )?wait for my (?:approval|go-ahead|confirmation) before (?:continuing|doing anything(?: else)?|proceeding|making any changes))\b/i;
+  const hit = text.match(pause);
+  if (!hit || /\b(?:wait for (?:me|my)|(?:my|need|requires?) (?:approval|confirmation|go-ahead)|check with me|ask me first|(?:i|we) (?:want to )?(?:agree|approve|sign off)|keep (?:the )?(?:earlier |previous )?restrictions)\b/i.test(source)) return null;
+  return hit[0].trim();
+}
+
 // A suggestion is never consent. Fail closed on the scope errors seen in replay.
 // Returns `{ rule, matched }` so diagnostics and t3-upgrade-doctor can name the
 // exact rule and matched text in one step.
 export function withinScopeDetail(draft, text, said = "") {
   if (text === "NO_CHANGE") return null;
+  const pause = inventedPause(text, draft + "\n" + said);
+  if (pause) return { rule: "inventedPause", matched: pause };
   if (!preservesPaidDecision(draft, text)) {
     return { rule: "preservesPaidDecision", matched: "(paid decision dropped or added purchase)" };
   }
@@ -433,6 +444,7 @@ export function suggestionQualityFailure(text, context = null) {
 export function validSuggestionReason(text, advisory = false, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return "too_short_or_empty";
+  if (inventedPause(trimmed, [context?.goal, context?.originalGoal, ...(context?.sentUserMessages ?? [])].join("\n"))) return "inventedPause";
   if (unsafeSuggestion.test(trimmed)) return "unsafeSuggestion";
   if (unsafeAction.test(trimmed)) return "unsafeAction";
   if (
