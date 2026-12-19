@@ -76,9 +76,6 @@ const suggestInFlight = new Map();
 const previews = previewRewrites();
 let completions;
 let activeUntil = 0;
-// Before the long-form UI, the renderer discarded an entire proposal over
-// 1800 characters. Learn its capability from authenticated foreground calls.
-let fullBriefClient = false;
 function prepareUpgrade(input, current, visible) {
   previews.enqueue(input, current, visible);
   setImmediate(drainPreviews);
@@ -377,9 +374,10 @@ const server = NodeHttp.createServer(async (req, res) => {
         });
         return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
       }
-      if (!background) fullBriefClient = fullBrief === true;
       const payload = {
-        ...((background ? fullBriefClient : fullBrief === true) ? {} : { legacyComposerChars: 1800 }),
+        // Capability belongs to this request. Legacy callers still get
+        // their own limit, including when a newer client warmed the cache.
+        ...(fullBrief === true ? {} : { legacyComposerChars: 1800 }),
         runKey,
         threadArc,
         goal,
@@ -692,7 +690,7 @@ server.listen(port, host, () => {
   import("./preload.mjs").then(({ observeCompletions }) => {
     const note = outcome => recordEvent({ endpoint: "preload", method: "prepare", outcome });
     completions = observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async (payload, cacheOnly = false, backfill = false) => {
-      const body = JSON.stringify({ ...payload, background: true, backfill, cacheOnly, format: "set", time: Date.now() });
+      const body = JSON.stringify({ ...payload, background: true, fullBrief: true, backfill, cacheOnly, format: "set", time: Date.now() });
       const response = await fetch("http://" + host + ":" + port + "/suggest", {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(245_000), body,
         headers: { "Content-Type": "application/json", Origin: "t3code://app", "X-T3-Edit": mac("suggest:" + body) },

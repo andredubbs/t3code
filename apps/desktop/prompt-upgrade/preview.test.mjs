@@ -226,3 +226,26 @@ test("busy preloading keeps recent offers, promotes visible and drops stale or a
   assert.equal(cache.next(seat), undefined);
   assert.deepEqual(seen,["first","visible","second"]);
 });
+
+test("a failed preview can recover when the same offer becomes visible", async () => {
+  let attempts = 0;
+  const cache = previewRewrites(async () => {
+    if (++attempts === 1) throw Error("Timeout");
+    return { text: edit, consume() {} };
+  });
+  await cache.offer(input, seat);
+  cache.enqueue(input, () => true, true);
+  const retry = cache.next(seat);
+  assert.ok(retry, "a timeout should not reserve the offer for ten minutes");
+  await retry.work;
+  assert.equal((await cache.take(input, undefined, [seat])).text, edit);
+});
+
+test("an expired preview can be prepared again through the normal queue", async () => {
+  let now = 0;
+  const cache = previewRewrites(async () => ({text: edit, consume() {}}), () => now);
+  await cache.offer(input, seat);
+  now += 610_000;
+  cache.enqueue(input, () => true);
+  assert.ok(cache.next(seat));
+});

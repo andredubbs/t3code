@@ -1188,8 +1188,14 @@ export async function generateDetailed(input, method, signal, previewSeat = null
   // Speculation uses only a known subscription seat with spare capacity.
   // It cannot consume the interactive fallback chain or start a paid request.
   const payload = JSON.stringify({ ...modelInput, editorialBrief: voice });
+  // Three full briefs regularly approach 50s. Leave room for a slow
+  // completion without letting successive providers outlive the 245s client.
+  if (method === "suggest") {
+    const deadline = AbortSignal.timeout(225_000);
+    signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  }
   const standard = requestSignal => invokeWithMeta(
-    effort, systemPrompt, payload, requestSignal, method === "suggest" ? 50000 : 60000, schema, previewSeat,
+    effort, systemPrompt, payload, requestSignal, method === "suggest" ? 75_000 : 60_000, schema, previewSeat,
   );
   const { result, warmUsed, fallbackCold, backend } = tryGo
     ? await firstUsableRewrite(input, job => goRewrite(systemPrompt, payload, job), standard, signal)
@@ -1487,7 +1493,11 @@ export function previewRewrites(generate = generateDetailed, now = Date.now) {
     // available seat at dispatch time. A visible proposal moves to the front.
     enqueue(input, current, visible = false) {
       const id = idFor(input);
-      if (pool.has(id)) return;
+      // An expired entry can still be present when the timer is delayed.
+      // Do not require an unrelated offer to sweep it before we requeue.
+      const cached = pool.get(id);
+      if (cached && cached.until > now()) return;
+      if (cached) pool.delete(id);
       const pending = pendingOffers.get(id);
       if (pending && !visible) return;
       pendingOffers.delete(id);
@@ -1526,6 +1536,11 @@ export function previewRewrites(generate = generateDetailed, now = Date.now) {
         .then(edit => edit.consume && !edit.scopeRejection && !edit.modelNoChange &&
           !evaluateClientAcceptance(edit.text, input.draft, userWords(input.history)) ? edit : null)
         .catch(() => null)
+        .then(edit => {
+          // Retry only when the offer is queued again, never in a tight loop.
+          if (!edit && pool.get(id) === entry) pool.delete(id);
+          return edit;
+        })
         .finally(() => { busy = false; });
       return entry.work;
     },
