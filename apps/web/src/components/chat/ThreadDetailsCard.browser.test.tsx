@@ -102,6 +102,16 @@ function Card({
   );
 }
 
+it("stays closed inline by default until opened for the thread", async () => {
+  using fixture = setup();
+  await using _screen = await render(<Card threadRef={threadB} inline fixture={fixture} />);
+  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+  act(() => useRightPanelStore.getState().toggleThreadPanel(threadB, "inline"));
+  await expect.element(page.getByText("Details for thread-b")).toBeVisible();
+  act(() => useRightPanelStore.getState().toggleThreadPanel(threadB, "inline"));
+  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+});
+
 it("reopens after a normal close", async () => {
   using fixture = setup();
   await using _screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);

@@ -1,5 +1,5 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, RunId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { useClosedViewStore } from "./closedViewStore";
@@ -1103,5 +1103,57 @@ describe("rightPanelStore", () => {
       "diff",
       "file:src/next.ts",
     ]);
+  });
+
+  it("keeps the thread details panel closed by default and persists explicit inline opens", () => {
+    const store = useRightPanelStore.getState();
+    const inlineOpen = (ref: ScopedThreadRef) =>
+      selectThreadPanelOpen(
+        useRightPanelStore.getState().threadPanelVisibilityByThreadKey,
+        ref,
+        "inline",
+      );
+    const popoverOpen = (ref: ScopedThreadRef) =>
+      selectThreadPanelOpen(
+        useRightPanelStore.getState().threadPanelVisibilityByThreadKey,
+        ref,
+        "popover",
+      );
+
+    expect(inlineOpen(refA)).toBe(false);
+    expect(popoverOpen(refA)).toBe(false);
+    expect(inlineOpen(refB)).toBe(false);
+
+    store.toggleThreadPanel(refA, "inline");
+    expect(inlineOpen(refA)).toBe(true);
+    expect(inlineOpen(refB)).toBe(false);
+    expect(useRightPanelStore.getState().threadPanelVisibilityByThreadKey).toEqual({
+      "env-1:thread-A": { inlineOpen: true, popoverOpen: false },
+    });
+
+    const migrated = migratePersistedRightPanelState({
+      byThreadKey: {},
+      threadPanelVisibilityByThreadKey: {
+        "env-1:thread-A": { inlineOpen: true, popoverOpen: true },
+        "env-1:thread-B": { inlineOpen: false, popoverOpen: false },
+      },
+    });
+    expect(migrated.threadPanelVisibilityByThreadKey).toEqual({
+      "env-1:thread-A": { inlineOpen: true, popoverOpen: false },
+    });
+
+    store.toggleThreadPanel(refA, "inline");
+    expect(inlineOpen(refA)).toBe(false);
+    expect(useRightPanelStore.getState().threadPanelVisibilityByThreadKey).toEqual({});
+
+    // Closing the right panel does not open inline details unless the popover was already open.
+    store.open(refB, "diff");
+    store.close(refB);
+    expect(inlineOpen(refB)).toBe(false);
+
+    store.open(refB, "diff");
+    store.setThreadPanelOpen(refB, "popover", true);
+    store.close(refB);
+    expect(inlineOpen(refB)).toBe(true);
   });
 });
