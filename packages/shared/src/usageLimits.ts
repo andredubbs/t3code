@@ -546,6 +546,20 @@ function usageHeadroom(
     ) {
       continue;
     }
+    if (provider.driver === "antigravity") {
+      const family = model.match(/^(gemini|claude|gpt)-/i)?.[1]?.toLowerCase();
+      const pool = window.id.match(/^(gemini|3p)-/i)?.[1]?.toLowerCase();
+      if (
+        pool !== undefined &&
+        family !== undefined &&
+        (pool === "gemini") !== (family === "gemini")
+      ) {
+        continue;
+      }
+    }
+    if (provider.driver === "opencode" && window.id.startsWith("go_") && !usesGoPlan(model)) {
+      continue;
+    }
     const remaining =
       window.remainingPercent ??
       (window.usedPercent === null || window.usedPercent === undefined
@@ -717,16 +731,24 @@ function concreteModelForBucket(
 }
 
 function fundingRank(funding: string | null | undefined): number {
+  // Prefer already-paid flat-rate subscription tiers (F2 frontier, then F1 workhorse)
+  // over F0 rotating free contributor trials (e.g. Iceman) during automatic failover.
   switch (funding) {
-    case "F0":
+    case "F2":
       return 0;
     case "F1":
       return 1;
-    case "F2":
+    case "F0":
       return 2;
     default:
       return 9;
   }
+}
+
+function antigravityPool(model: string): "gemini" | "3p" | null {
+  if (/^gemini-/i.test(model)) return "gemini";
+  if (/^(claude|gpt)-/i.test(model)) return "3p";
+  return null;
 }
 
 // Zen's `opencode/` free models share one account cap; Go contributor models are funded apart.
@@ -877,6 +899,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       }
       if (excluded.has(candidate.instanceId)) {
         // A Zen cap is model-scoped: the Go models on the capped instance stay eligible, each once.
+        // Antigravity meters Gemini and 3P (Claude/GPT) in separate pools, so a 3P limit on an
+        // account still leaves its Gemini pool (and vice versa) eligible once.
         // Any other refusal took the whole instance out for this incident.
         const goModelStillUntried =
           zenCapped &&
@@ -884,7 +908,22 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           !candidate.model.startsWith("opencode/") &&
           candidate.model !== input.current.model &&
           input.excludedModels?.has(candidate.model) !== true;
-        if (!goModelStillUntried) {
+        const candidateAgPool =
+          provider.driver === "antigravity" ? antigravityPool(candidate.model) : null;
+        const currentAgPool =
+          provider.driver === "antigravity" && candidate.instanceId === input.current.instanceId
+            ? antigravityPool(input.current.model)
+            : null;
+        const antigravityOtherPoolUntried =
+          candidateAgPool !== null &&
+          currentAgPool !== null &&
+          candidateAgPool !== currentAgPool &&
+          candidate.model !== input.current.model &&
+          input.excludedModels?.has(candidate.model) !== true &&
+          ![...(input.excludedModels ?? [])].some(
+            (tried) => antigravityPool(tried) === candidateAgPool,
+          );
+        if (!goModelStillUntried && !antigravityOtherPoolUntried) {
           skipped.push({
             instanceId: candidate.instanceId,
             model: candidate.model,
@@ -934,7 +973,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     }
   }
 
-  // Tier 1: Healthy sibling seats for the exact same driver & model (highest headroom first).
+  // Tier 1: Healthy sibling seats for the exact same driver & model (highest headroom first,
+  // breaking ties by the user's explicit fallbackModelSelections order before instanceId).
   // Staying on the same model across a healthy sibling seat beats cross-provider or free-model downgrades
   // while strictly respecting excludedInstanceIds so no seat is retried within the same incident.
   if (input.allowSiblingSeats !== false && currentProvider !== undefined) {
@@ -1091,6 +1131,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
             provider,
             selection: { instanceId: provider.instanceId, model } satisfies ModelSelection,
             fundingOrder: fundingRank(bucket.funding),
+            trialRank: bucket.id.startsWith("trial:") ? 1 : 0,
             remaining: remainingHeadroomPercent(provider, model, input.now, bucket),
           },
         ];
@@ -1098,6 +1139,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       .sort(
         (left, right) =>
           left.fundingOrder - right.fundingOrder ||
+          left.trialRank - right.trialRank ||
           right.remaining - left.remaining ||
           left.provider.instanceId.localeCompare(right.provider.instanceId),
       );

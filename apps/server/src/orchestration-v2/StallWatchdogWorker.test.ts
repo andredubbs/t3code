@@ -318,7 +318,7 @@ describe("evaluateStallWatchdogCandidate", () => {
 });
 
 describe("buildDelegatedStallFallbackCommand & notices", () => {
-  it("re-routes stalled delegated tasks to free OpenCode first and formats a one-line parent notice", () => {
+  it("re-routes stalled delegated tasks via the configured subscription ladder before free OpenCode, and formats a one-line parent notice", () => {
     const codexGmail = makeProvider({
       instanceId: "codex-gmail",
       driver: "codex",
@@ -351,7 +351,12 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
       stallState,
       nowMs,
       providers: [codexGmail, opencode, claude],
-      settings: testSettings,
+      settings: {
+        ...testSettings,
+        fallbackModelSelections: [
+          { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-sonnet-5-5" },
+        ],
+      },
       bridgeBuckets: [
         {
           id: "opencode-go:free",
@@ -363,11 +368,21 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
           models: ["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"],
           blockers: [],
         },
+        {
+          id: "claude-main",
+          seat: "claude-main",
+          providerInstanceId: "claudeAgent",
+          funding: "F2",
+          status: "available",
+          remainingPercent: 80,
+          models: ["claude-sonnet-5-5"],
+          blockers: [],
+        },
       ],
     });
     assert.isNotNull(reroute);
-    assert.equal(reroute!.command.modelSelection?.instanceId, ProviderInstanceId.make("opencode"));
-    assert.equal(reroute!.command.modelSelection?.model, "opencode/deepseek-v4.1-flash-free");
+    assert.equal(reroute!.command.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
+    assert.equal(reroute!.command.modelSelection?.model, "claude-sonnet-5-5");
     assert.equal(reroute!.command.manualContinuationOfRunId, candidate.runId);
     assert.deepEqual(reroute!.command.dispatchMode, { type: "start_immediately" });
 
@@ -380,7 +395,7 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
     });
     assert.isFalse(notice.includes("\n"));
     assert.include(notice, "Check Chrome autofill");
-    assert.include(notice, "OpenCode (opencode/deepseek-v4.1-flash-free)");
+    assert.include(notice, "Claude (claude-sonnet-5-5)");
   });
 
   it("builds a restart_active nudge turn for an idle run", () => {

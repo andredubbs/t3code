@@ -299,7 +299,7 @@ export function buildDelegatedStallFallbackCommand(input: {
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
-    preferFreeOpenCode: true,
+    preferFreeOpenCode: false,
   });
   if (fallback === null) {
     return null;

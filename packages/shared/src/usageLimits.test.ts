@@ -1940,6 +1940,351 @@ describe("automatic usage-limit fallback selection", () => {
     expect(trace.skipped.some((s) => s.instanceId === codexCornell.instanceId && s.tier === "configured" && (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")))).toBe(true);
   });
 
+  it("allows Antigravity same-seat switch from exhausted 3P pool to healthy Gemini pool once, without looping", () => {
+    const agStunkcandy3pExhausted = provider({
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      ],
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [
+          { ...window, id: "3p-5h", usedPercent: 100 },
+          { ...window, id: "gemini-5h", usedPercent: 10 },
+          { ...window, id: "gemini-weekly", usedPercent: 72 },
+        ],
+      },
+    });
+    const opencodeIceman = provider({
+      instanceId: ProviderInstanceId.make("opencode"),
+      driver: ProviderDriverKind.make("opencode"),
+      models: [
+        {
+          slug: "opencode-go/iceman-contributor-free",
+          name: "Iceman",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity-stunkcandy:3p",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 0,
+        models: ["claude-opus-5-5"],
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 28,
+        models: ["gemini-4-neon"],
+        blockers: [],
+      },
+      {
+        id: "trial:opencode-go:iceman-contributor-free",
+        seat: "opencode-go",
+        providerInstanceId: "opencode",
+        funding: "F0",
+        chargeType: "free",
+        status: "available",
+        remainingPercent: 100,
+        models: ["opencode-go/iceman-contributor-free"],
+        privacy: ["estate"],
+        surfaces: ["t3"],
+        blockers: [],
+      },
+    ];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [agStunkcandy3pExhausted.instanceId]: {
+          driver: agStunkcandy3pExhausted.driver,
+          enabled: true,
+          config: {},
+        },
+        [opencodeIceman.instanceId]: {
+          driver: opencodeIceman.driver,
+          enabled: true,
+          config: {},
+        },
+      },
+      autoFallbackLimitedThreads: true,
+      fallbackModelSelections: [
+        { instanceId: agStunkcandy3pExhausted.instanceId, model: "gemini-4-neon" },
+        {
+          instanceId: opencodeIceman.instanceId,
+          model: "opencode-go/iceman-contributor-free",
+        },
+      ],
+    };
+
+    const first = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agStunkcandy3pExhausted.instanceId, model: "claude-opus-5-5" },
+      providers: [agStunkcandy3pExhausted, opencodeIceman],
+      settings,
+      bridgeBuckets,
+      lane: "batch",
+      now,
+    });
+    expect(first?.selection).toEqual({
+      instanceId: agStunkcandy3pExhausted.instanceId,
+      model: "gemini-4-neon",
+    });
+
+    // Once gemini-4-neon has also been tried in this chain, stunkcandy is exhausted for both pools.
+    const second = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agStunkcandy3pExhausted.instanceId, model: "gemini-4-neon" },
+      providers: [agStunkcandy3pExhausted, opencodeIceman],
+      settings,
+      bridgeBuckets,
+      excludedInstanceIds: new Set([agStunkcandy3pExhausted.instanceId]),
+      excludedModels: new Set(["claude-opus-5-5", "gemini-4-neon"]),
+      lane: "batch",
+      now,
+    });
+    expect(second?.selection).toEqual({
+      instanceId: opencodeIceman.instanceId,
+      model: "opencode-go/iceman-contributor-free",
+    });
+  });
+
+  it("ranks F2 and F1 subscription buckets ahead of F0 free trials in Tier 3 bridge discovery", () => {
+    const claudeExhausted = provider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, usedPercent: 100 }],
+      },
+    });
+    const agHealthy = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [{ slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null }],
+    });
+    const museHealthy = provider({
+      instanceId: ProviderInstanceId.make("muse"),
+      driver: ProviderDriverKind.make("muse"),
+      models: [{ slug: "muse-wonder-1.0", name: "Wonder", isCustom: false, capabilities: null }],
+    });
+    const opencodeIceman = provider({
+      instanceId: ProviderInstanceId.make("opencode"),
+      driver: ProviderDriverKind.make("opencode"),
+      models: [
+        {
+          slug: "opencode-go/iceman-contributor-free",
+          name: "Iceman",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [claudeExhausted.instanceId]: { driver: claudeExhausted.driver, enabled: true, config: {} },
+        [agHealthy.instanceId]: { driver: agHealthy.driver, enabled: true, config: {} },
+        [museHealthy.instanceId]: { driver: museHealthy.driver, enabled: true, config: {} },
+        [opencodeIceman.instanceId]: { driver: opencodeIceman.driver, enabled: true, config: {} },
+      },
+      autoFallbackLimitedThreads: true,
+      fallbackModelSelections: [],
+    };
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "trial:opencode-go:iceman-contributor-free",
+        seat: "opencode-go",
+        providerInstanceId: "opencode",
+        funding: "F0",
+        chargeType: "free",
+        status: "available",
+        remainingPercent: 100,
+        models: ["opencode-go/iceman-contributor-free"],
+        privacy: ["estate"],
+        surfaces: ["t3"],
+        blockers: [],
+      },
+      {
+        id: "muse",
+        seat: "muse",
+        providerInstanceId: "muse",
+        funding: "F1",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 100,
+        models: ["muse-wonder-1.0"],
+        blockers: [],
+      },
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 84,
+        models: ["gemini-4-neon"],
+        blockers: [],
+      },
+    ];
+    const pickedF2 = resolveUsageLimitFallbackSelection({
+      current: { instanceId: claudeExhausted.instanceId, model: "claude-opus-5-5" },
+      providers: [claudeExhausted, opencodeIceman, museHealthy, agHealthy],
+      settings,
+      bridgeBuckets,
+      lane: "batch",
+      now,
+    });
+    expect(pickedF2?.tier).toBe("bridge");
+    expect(pickedF2?.selection).toEqual({
+      instanceId: agHealthy.instanceId,
+      model: "gemini-4-neon",
+    });
+
+    const pickedF1 = resolveUsageLimitFallbackSelection({
+      current: { instanceId: claudeExhausted.instanceId, model: "claude-opus-5-5" },
+      providers: [claudeExhausted, opencodeIceman, museHealthy, agHealthy],
+      settings,
+      excludedInstanceIds: new Set([agHealthy.instanceId]),
+      bridgeBuckets,
+      lane: "batch",
+      now,
+    });
+    expect(pickedF1?.tier).toBe("bridge");
+    expect(pickedF1?.selection).toEqual({
+      instanceId: museHealthy.instanceId,
+      model: "muse-wonder-1.0",
+    });
+  });
+
+  it("ignores cross-pool Antigravity windows (3p vs gemini) inside bridge bucket.windows", () => {
+    const agIcloud = provider({
+      instanceId: ProviderInstanceId.make("antigravity-icloud"),
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      ],
+    });
+    const agStunkcandy = provider({
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      ],
+    });
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity-stunkcandy:3p",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 0,
+        models: ["claude-opus-5-5"],
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+        windows: [
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 72 },
+          { id: "3p-5h", kind: "session", usedPercent: 100 },
+        ],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 28,
+        models: ["gemini-4-neon"],
+        blockers: [],
+        windows: [
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 72 },
+          { id: "3p-5h", kind: "session", usedPercent: 100 },
+        ],
+      },
+      {
+        id: "antigravity-icloud:3p",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        chargeType: "fixed_subscription",
+        status: "available",
+        remainingPercent: 94,
+        models: ["claude-opus-5-5"],
+        blockers: [],
+        windows: [
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 99.5 },
+          { id: "3p-weekly", kind: "weekly", usedPercent: 6 },
+        ],
+      },
+    ];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [agStunkcandy.instanceId]: { driver: agStunkcandy.driver, enabled: true, config: {} },
+        [agIcloud.instanceId]: { driver: agIcloud.driver, enabled: true, config: {} },
+      },
+      autoFallbackLimitedThreads: true,
+      fallbackModelSelections: [
+        { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+      ],
+    };
+
+    // 3P exhausted on stunkcandy -> icloud 3P has 94% left despite icloud gemini-weekly at 99.5%
+    const sibling = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agStunkcandy.instanceId, model: "claude-opus-5-5" },
+      providers: [agStunkcandy, agIcloud],
+      settings,
+      bridgeBuckets,
+      lane: "batch",
+      now,
+    });
+    expect(sibling?.tier).toBe("sibling");
+    expect(sibling?.selection).toEqual({
+      instanceId: agIcloud.instanceId,
+      model: "claude-opus-5-5",
+    });
+
+    // External provider failing -> stunkcandy gemini-4-neon has 28% left despite stunkcandy 3p-5h at 100%
+    const claude = provider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+    });
+    const crossProvider = resolveUsageLimitFallbackSelection({
+      current: { instanceId: claude.instanceId, model: "claude-opus-5-5" },
+      providers: [claude, agStunkcandy],
+      settings,
+      bridgeBuckets,
+      lane: "batch",
+      now,
+    });
+    expect(crossProvider?.tier).toBe("configured");
+    expect(crossProvider?.selection).toEqual({
+      instanceId: agStunkcandy.instanceId,
+      model: "gemini-4-neon",
+    });
+  });
+
   it("falls through to the configured cross-provider chain when all sibling seats are exhausted or excluded", () => {
     const bridgeBuckets: BridgePoolBucketStatus[] = [
       {
