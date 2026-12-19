@@ -420,33 +420,39 @@ export function suggestionQualityFailure(text, context = null) {
   return null;
 }
 
-export function validSuggestion(text, advisory = false, context = null) {
+export function validSuggestionReason(text, advisory = false, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
-  if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return false;
-  if (unsafeSuggestion.test(trimmed) || unsafeAction.test(trimmed)) return false;
+  if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return "too_short_or_empty";
+  if (unsafeSuggestion.test(trimmed)) return "unsafeSuggestion";
+  if (unsafeAction.test(trimmed)) return "unsafeAction";
   if (
-    /^(?:run (?:the )?(?:next )?tests?|check (?:the )?logs?|verify (?:the )?last (?:answer|change)|audit (?:everything|the codebase)|for [“"])\b|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
+    /^(?:run (?:the )?(?:next )?tests?|check (?:the )?(?:logs?|status)|verify (?:the )?last (?:answer|change)|audit (?:everything|the codebase)|for [“"])\b|\b(?:my original request was|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
       trimmed,
     )
   )
-    return false;
-  if (asksForBrevity(trimmed)) return false;
+    return "stockBan";
+  if (asksForBrevity(trimmed)) return "asksForBrevity";
   if (advisory) {
     if (
       !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that)\b/i.test(
         trimmed,
       )
     )
-      return false;
+      return "advisoryOpener";
     if (
       /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
         trimmed,
       )
     )
-      return false;
+      return "advisoryDirective";
   }
-  if (suggestionQualityFailure(trimmed, context)) return false;
-  return true;
+  const qFail = suggestionQualityFailure(trimmed, context);
+  if (qFail) return qFail;
+  return null;
+}
+
+export function validSuggestion(text, advisory = false, context = null) {
+  return validSuggestionReason(text, advisory, context) === null;
 }
 
 function suggestionTerms(text) {

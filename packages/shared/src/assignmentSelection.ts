@@ -10,8 +10,10 @@ import {
   generatorInstructions as meta,
   gap,
   hasPrivateText,
+  hasSecretText,
   pressure,
   privateText,
+  redactPrivateTokens,
   stop,
   stripTransportRefs,
   humanText,
@@ -257,7 +259,7 @@ const routes: Route[] = [
 
 export { assignmentIntent };
 export const exact =
-  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|exactly|typo|spelling|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|\d+ (?:words?|characters?|sentences?|lines?)|just (?:say|reply|change|rename))\b/i;
+  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|typo|spelling|just (?:say|reply|change|rename))\b|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)(?<!\bthat\s)(?<!\bso\s)\bnothing else(?:\s*[.!?,]|$)|^[^\n]{0,140}\b(?:in|under) \d{1,3} (?:words?|characters?|sentences?|lines?)\b|^\s*(?:please\s+)?(?:do|say|output|return) (?:this |that )?exactly\b/i;
 
 // Only controlled tests can cross from an agent's account of a gap into the draft.
 // A quoted response may itself contain instructions, private paths or credentials.
@@ -1671,7 +1673,7 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
     !cleanRequest ||
     exact.test(cleanRequest.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
     meta.test(cleanRequest) ||
-    hasPrivateText(cleanRequest) ||
+    hasSecretText(cleanRequest) ||
     isWaitingOnHumanInput(ctx.reply) ||
     /\b(?:approval needed|need permission|permission required|awaiting consent|access denied|request your approval)\b/i.test(
       ctx.reply,
@@ -1790,13 +1792,13 @@ export function buildSuggestionPayload(
   )
     return null;
   const clean = (value: string) =>
-    stripTransportRefs(value)
+    redactPrivateTokens(stripTransportRefs(value))
       .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
       .replace(/\[([^\]]+)\]\(\/[^)]*\)/g, "$1")
       .split("\n")
       .filter(
         (line) =>
-          !hasPrivateText(line) &&
+          !hasSecretText(line) &&
           !meta.test(line) &&
           !/\b(?:password|passcode|credentials?|api[ _-]?key|access[ _-]?token|auth[ _-]?token|system prompt)\b/i.test(
             line,

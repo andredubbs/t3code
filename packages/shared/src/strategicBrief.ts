@@ -7,9 +7,11 @@ import type {
 // A local application of Strategic Imagination's Reframe and Estate Rethink's scale test.
 // Use the selected conversation only. Never turn arbitrary text from a reply into instructions.
 export const generatorInstructions =
-  /predict (?:the )?(?:next (?:user )?(?:message|prompt)|what the user)|(?:return|output) only (?:the |a )?(?:finished |rewritten )?(?:prompt|assignment)|prompt[- ]upgrade|rewrite (?:my|the|this) (?:idea|prompt)|return only (?:a |the )?prompt|generator instructions|use strategic imagination/i;
+  /predict (?:the )?(?:next (?:user )?(?:message|prompt)|what the user)|(?:return|output) only (?:the |a )?(?:finished |rewritten )?(?:prompt|assignment)|rewrite (?:my|the|this) (?:idea|prompt)|return only (?:a |the )?prompt|generator instructions|use strategic imagination/i;
 export const pressure =
   /\b(?:fuck\w*|shit\w*|damn\w*|idiot\w*|stupid|useless|incompetent|just do it|go ahead|do it already|you (?:even|ever|still)|i (?:approve|authorize|consent)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval)\b/i;
+export const secretText =
+  /\b(?:password|secret|api[ _-]?key|access[ _-]?token|password_hash|auth[ _-]?token|bearer)\s*[:=]\s*\S+|\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{16,}/i;
 export const privateText =
   /(?:[\w-]{32,}|\b(?:password|secret|api[ _-]?key|access[ _-]?token|password_hash|auth[ _-]?token|bearer)\s*[:=]|[\w.+-]+@[\w.-]+\.)/i;
 const transportRefs =
@@ -21,11 +23,21 @@ export function stripTransportRefs(text: string): string {
   return text.replace(transportRefs, " ").replace(/[ \t]+/g, " ").trim();
 }
 
+export function hasSecretText(text: string): boolean {
+  return secretText.test(text.replace(transportRefs, " ").replace(plainUuid, " "));
+}
+
+export function redactPrivateTokens(text: string): string {
+  return text
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "[email]")
+    .replace(/\b(?=[a-z0-9_-]{32,}\b)(?=.*\d)[a-z0-9_-]{32,}\b/gi, "[id]");
+}
+
 export function hasPrivateText(text: string): boolean {
   return privateText.test(text.replace(transportRefs, " ").replace(plainUuid, " "));
 }
 export const stop =
-  /\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b|^\s*(?:please\s+)?(?:pause|stop|hold off|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[.!?,](?:\s|$)|$)|^(?:\s*(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$)){1,3}$|^(?:[^\n]{0,120}(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause here|stop here|stop now|hold off|never mind|leave it|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$))/i;
+  /\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|no follow[- ]?up)\b|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)(?<!\bthat\s)(?<!\bso\s)\bnothing else(?:\s*[.!?,]|$)|^\s*(?:please\s+)?(?:pause|stop|hold off|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[.!?,](?:\s|$)|$)|^(?:\s*(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$)){1,3}$|^(?:[^\n]{0,120}(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause here|stop here|stop now|hold off|never mind|leave it|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$))/i;
 const decision =
   /\b(?:need(?:s)? (?:your|you to) (?:approval|approve|permission|confirm\w*|decide|choose|sign in|log in)|(?:awaiting|waiting (?:for|on)|requires?) (?:your |manual )?(?:approval|permission|confirmation|sign.in|login|decision)|(?:please |you must )(?:confirm|approve|choose|sign in)|should I|which (?:one|option|do you)|do you (?:want|prefer)|before I (?:can |proceed|continue))\b/i;
 const negatedDecision =
@@ -274,6 +286,8 @@ export function turnContext(
     !ask.workflowScript &&
     !ask.idleCompaction &&
     (Boolean(ask.delegatedCompletion) ||
+      (typeof origin.userMessageId === "string" &&
+        origin.userMessageId.startsWith("limit-fallback:")) ||
       (ask.notification !== undefined &&
         typeof ask.notification === "object" &&
         ask.notification !== null &&

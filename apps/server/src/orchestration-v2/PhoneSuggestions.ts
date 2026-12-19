@@ -26,7 +26,9 @@ import {
   echoes,
   generatorInstructions,
   hasPrivateText,
+  hasSecretText,
   pressure,
+  redactPrivateTokens,
   stop,
   stripTransportRefs,
 } from "@t3tools/shared/strategicBrief";
@@ -63,7 +65,7 @@ function validText(text: string) {
     !generatorInstructions.test(text) &&
     !pressure.test(text) &&
     !hasPrivateText(text) &&
-    !/^(?:run (?:the )?(?:next )?tests?|check (?:the )?logs?|verify (?:the )?last (?:answer|change)|audit (?:everything|the codebase)|for [“"])\b|\b(?:interrupted (?:migration|update)|disposable copy|my original request was|clean install|rollout gate)\b/i.test(
+    !/^(?:run (?:the )?(?:next )?tests?|check (?:the )?(?:logs?|status)|verify (?:the )?last (?:answer|change)|audit (?:everything|the codebase)|for [“"])\b|\b(?:my original request was|predict (?:the )?next (?:user )?(?:message|prompt)|return only (?:the |a )?prompt)\b/i.test(
       text,
     )
   );
@@ -173,6 +175,33 @@ function authoredFor(
   return { runId: run.id, text: entry.text, authored: true as const };
 }
 
+function latestSuggestableRun(
+  runs: Records["runs"],
+  messages: Records["messages"],
+  threadId: ThreadId,
+): OrchestrationV2Run | null {
+  const run = runs.findLast((r) => r.status !== "cancelled" || r.startedAt !== null);
+  if (!run || run.threadId !== threadId) return null;
+  if (run.status === "completed") return run;
+  if (run.status === "failed") {
+    // Prefer failed-run root-cause recovery when the failed run itself produced a diagnosable context.
+    if (opportunityContext(run, messages, runs)) return run;
+    // Otherwise (e.g., failed before producing a reply), fall back to the prior completed run
+    // in the same context instead of leaving the composer permanently empty.
+    if (!run.freshContext) {
+      const prior = runs.findLast(
+        (r) =>
+          r.threadId === threadId &&
+          r.status === "completed" &&
+          !r.delegatedTaskId &&
+          r.ordinal < run.ordinal,
+      );
+      return prior ?? null;
+    }
+  }
+  return null;
+}
+
 // The native client accepts one editable string tied to the completed run.
 // It owns visibility, acceptance and draft state. Its draft never enters this RPC.
 export function phoneSuggestion({
@@ -180,14 +209,9 @@ export function phoneSuggestion({
   runs,
   messages,
 }: Records): OrchestrationV2PromptSuggestion {
-  const run = runs.findLast((r) => r.status !== "cancelled" || r.startedAt !== null);
-  if (
-    thread.deletedAt !== null ||
-    !run ||
-    run.threadId !== thread.id ||
-    (run.status !== "completed" && run.status !== "failed")
-  )
-    return null;
+  if (thread.deletedAt !== null) return null;
+  const run = latestSuggestableRun(runs, messages, thread.id);
+  if (!run) return null;
   const proposal = authoredFor(run, messages, runs);
   if (proposal) return proposal;
   const choice = threadOpportunity(run, messages, runs);
@@ -196,7 +220,8 @@ export function phoneSuggestion({
 
 type Runtime = {
   stateDir: string;
-  providerInstances: Pick<ProviderInstanceRegistry["Service"], "getInstance">;
+  providerInstances: Pick<ProviderInstanceRegistry["Service"], "getInstance"> &
+    Partial<Pick<ProviderInstanceRegistry["Service"], "listInstances">>;
 };
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const cachePath = (root: string, run: OrchestrationV2Run) =>
@@ -321,22 +346,60 @@ function generation(
           },
         };
       });
+    const resolvePoolFallback = () =>
+      Effect.gen(function* () {
+        if (!runtime.providerInstances.listInstances) return null;
+        const instances = yield* runtime.providerInstances.listInstances;
+        for (const candidate of instances) {
+          if (!candidate.enabled || !candidate.textGeneration?.generateOpportunity) continue;
+          const snapshot = yield* candidate.snapshot.getSnapshot;
+          const modelObj =
+            snapshot.models?.find((m) => m.isDefault && !m.isLegacy) ??
+            snapshot.models?.find((m) => !m.isLegacy) ??
+            snapshot.models?.[0];
+          const modelSlug = modelObj?.slug;
+          if (!modelSlug) continue;
+          if (
+            snapshot.auth.status !== "authenticated" ||
+            snapshot.auth.endpoint ||
+            !(
+              (snapshot.driver === "codex" && /^chatgpt$/i.test(snapshot.auth.type ?? "")) ||
+              (snapshot.driver === "claudeAgent" &&
+                /^(?:pro|max|team|enterprise|oauth|claude[ _-]?(?:pro|max|team|enterprise))$/i.test(
+                  snapshot.auth.type ?? "",
+                ))
+            ) ||
+            snapshot.status === "disabled" ||
+            exhaustedUsageWindow(snapshot, Date.now(), modelSlug)
+          )
+            continue;
+          return {
+            generate: candidate.textGeneration.generateOpportunity,
+            modelSelection: {
+              model: modelSlug,
+              instanceId: snapshot.instanceId as OrchestrationV2Run["providerInstanceId"],
+            },
+          };
+        }
+        return null;
+      });
     const resolved =
       (run.modelSelection.instanceId === run.providerInstanceId
         ? yield* resolveGenerator(run.providerInstanceId, run.modelSelection.model)
         : null) ??
       (fallbackSelection && fallbackSelection.model
         ? yield* resolveGenerator(fallbackSelection.instanceId, fallbackSelection.model)
-        : null);
+        : null) ??
+      (yield* resolvePoolFallback());
     if (!resolved) return null;
     const clean = (s: string) =>
-      stripTransportRefs(s)
+      redactPrivateTokens(stripTransportRefs(s))
         .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
         .replace(/\[([^\]]+)\]\(\/[^)]*\)/g, "$1")
         .split("\n")
         .filter(
           (t) =>
-            !hasPrivateText(t) &&
+            !hasSecretText(t) &&
             !generatorInstructions.test(t) &&
             !/\b(?:password|passcode|credentials?|api[ _-]?key|access[ _-]?token|auth[ _-]?token|system prompt)\b/i.test(
               t,
@@ -403,43 +466,72 @@ function generation(
       result = clean(ctx.reply);
     if (!goal || !result) return null;
     const earliestUser = history.find(([role, text]) => role === "user" && text.length >= 24)?.[1];
-    const prompt =
-      brief +
-      "\n" +
-      JSON.stringify({
-        history: history.filter(
-          (_, i) => i < 3 || i >= history.length - 14 || i % Math.ceil(history.length / 6) === 0,
-        ),
-        produced: ctx.produced,
-        priorProduced: [...priorProducedSet],
-        priorCapabilities,
-        priorSuggestions: priorSuggestions.slice(-6).map((s) => clean(s).slice(0, 420)).filter(Boolean),
-        ...(earliestUser && earliestUser !== goal ? { originalGoal: earliestUser.slice(0, 600) } : {}),
-        goal,
-        result: result.slice(-3000),
-        advisory: ctx.advisory,
+    const payloadObj = {
+      history: history.filter(
+        (_, i) => i < 3 || i >= history.length - 14 || i % Math.ceil(history.length / 6) === 0,
+      ),
+      produced: ctx.produced,
+      priorProduced: [...priorProducedSet],
+      priorCapabilities,
+      priorSuggestions: priorSuggestions.slice(-6).map((s) => clean(s).slice(0, 420)).filter(Boolean),
+      ...(earliestUser && earliestUser !== goal ? { originalGoal: earliestUser.slice(0, 600) } : {}),
+      goal,
+      result: result.slice(-3000),
+      advisory: ctx.advisory,
+      turnKind: ctx.turnKind,
+      unfinished: ctx.unfinished,
+    };
+    const prompt = brief + "\n" + JSON.stringify(payloadObj);
+    const runModel = (promptText: string) =>
+      Effect.acquireUseRelease(
+        Effect.tryPromise(() => mkdtemp(join(tmpdir(), "t3-idea-"))),
+        (cwd) =>
+          resolved
+            .generate({
+              cwd,
+              prompt: promptText,
+              modelSelection: resolved.modelSelection,
+            })
+            .pipe(Effect.timeout("55 seconds")),
+        (cwd) => Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
+      );
+    const response = yield* runModel(prompt);
+    const rawFirst = response.text.trim();
+    let idea = authoredFor(run, records.messages, records.runs, rawFirst, priorSuggestions);
+    // When the quality/scope gate rejects a non-empty draft, regenerate ONCE with the exact
+    // rejection reasons so the thread gets an ambitious, compliant suggestion instead of nothing.
+    if (!idea && rawFirst && !isWaitingOnHumanInput(ctx.reply)) {
+      const verdict = evaluateSuggestionQuality(rawFirst, {
+        goal: ctx.request,
+        originalGoal: ctx.history.find((t) => t.length >= 24),
+        reply: ctx.reply,
         turnKind: ctx.turnKind,
         unfinished: ctx.unfinished,
+        advisory: ctx.advisory,
+        produced: ctx.produced,
+        priorProduced: [...priorProducedSet],
+        priorSuggestions,
+        sentUserMessages: ctx.history,
       });
-    const response = yield* Effect.acquireUseRelease(
-      Effect.tryPromise(() => mkdtemp(join(tmpdir(), "t3-idea-"))),
-      (cwd) =>
-        resolved
-          .generate({
-            cwd,
-            prompt,
-            modelSelection: resolved.modelSelection,
-          })
-          .pipe(Effect.timeout("55 seconds")),
-      (cwd) => Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
-    );
-    const idea = authoredFor(
-      run,
-      records.messages,
-      records.runs,
-      response.text.trim(),
-      priorSuggestions,
-    );
+      const retryPrompt =
+        brief +
+        "\n" +
+        JSON.stringify({
+          ...payloadObj,
+          repairFeedback: {
+            rejectedFor: verdict.reasons.length ? verdict.reasons : ["scope_or_grounding_gate"],
+            instruction:
+              "Your previous draft was rejected for the listed reasons. Regenerate one genuinely ambitious, thread-specific assignment anchored in at least two concrete specifics from this thread with a clear mechanism and falsifier. Avoid filesystem paths, URLs, stock templates, lifted quotes, repetition, and unauthorized deploy/publish/merge/send directives.",
+          },
+        });
+      const retryResponse = yield* runModel(retryPrompt).pipe(
+        Effect.orElseSucceed(() => ({ text: "" })),
+      );
+      const rawRetry = retryResponse.text.trim();
+      if (rawRetry) {
+        idea = authoredFor(run, records.messages, records.runs, rawRetry, priorSuggestions);
+      }
+    }
     if (idea)
       yield* Effect.promise(() =>
         persistOpportunity(runtime.stateDir, run, idea.text).catch(() => {}),
@@ -459,13 +551,8 @@ const suggestions = (
 ) => {
   const immediate = records && phoneSuggestion(records);
   if (!records || !runtime || records.thread.deletedAt !== null) return Stream.succeed(immediate);
-  const run = records.runs.findLast((r) => r.status !== "cancelled" || r.startedAt !== null);
-  if (
-    !run ||
-    (run.status !== "completed" && run.status !== "failed") ||
-    run.threadId !== records.thread.id ||
-    !opportunityContext(run, records.messages, records.runs)
-  )
+  const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
+  if (!run || !opportunityContext(run, records.messages, records.runs))
     return Stream.succeed(immediate);
   return Stream.unwrap(
     Effect.gen(function* () {

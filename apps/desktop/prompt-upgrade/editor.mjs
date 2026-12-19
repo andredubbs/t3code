@@ -358,6 +358,9 @@ const server = NodeHttp.createServer(async (req, res) => {
               options = [],
               warmUsed,
               fallbackCold,
+              backend = "claude",
+              regenerated = false,
+              firstAttemptRule = null,
               scopeRejection,
               qualityRejection,
               modelNoChange,
@@ -392,6 +395,8 @@ const server = NodeHttp.createServer(async (req, res) => {
                 ms: Date.now() - t0,
                 warmUsed,
                 fallbackCold,
+                backend,
+                ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
                 outputChars: validText.length,
                 optionCount: entry.options.length,
               });

@@ -330,5 +330,46 @@ describe("suggestion quality gate (release checks against real failure classes)"
         "Outside paging (9 of 10 Datadog monitors reporting no data) is in Supporting evidence alongside routine branch cleanup in Today.",
     });
     expect(triageVerdict.ok).toBe(true);
+
+    // 6. Bare "exactly", mid-paragraph "nothing else", prompt-upgrade feature threads, and
+    // email-containing prompts all produce sanitized payloads without false suppression.
+    const bareExactly = makeTurn(
+      7,
+      "Find out exactly what this announcement ships and apply it across our estate wherever it fits best.",
+      "The release adds structured context handoff and is already available on main.",
+    );
+    expect(buildSuggestionPayload(bareExactly.run, bareExactly.messages, [bareExactly.run])).not.toBeNull();
+
+    const longNothingElse = makeTurn(
+      8,
+      "China is missing from the pathways we have been building for this trip, and I need you to find out why and fix it across the planner so that nothing else gets dropped when routes are rebuilt from the canonical itinerary.",
+      "Rebuilt Route B with Beijing rail and Hong Kong stops; WWF Mai Po availability still needs confirmation.",
+    );
+    expect(
+      buildSuggestionPayload(longNothingElse.run, longNothingElse.messages, [longNothingElse.run]),
+    ).not.toBeNull();
+
+    const promptUpgradeFeature = makeTurn(
+      9,
+      "The Upgrade prompt button and prompt-upgrade helper are still dropping valid requests on Air. Fix the root cause across both Macs.",
+      "Updated the prompt-upgrade scope guard on Pro, while Air is waiting on the next build.",
+    );
+    expect(
+      buildSuggestionPayload(promptUpgradeFeature.run, promptUpgradeFeature.messages, [
+        promptUpgradeFeature.run,
+      ]),
+    ).not.toBeNull();
+
+    const emailPrompt = makeTurn(
+      10,
+      "Fix the Antigravity discrepancy for user.name@example.com across Pro and Air so both devices pick the same model.",
+      "Pro uses the updated model catalog while Air still had a stale alias cache.",
+    );
+    const emailPayload = buildSuggestionPayload(emailPrompt.run, emailPrompt.messages, [
+      emailPrompt.run,
+    ]);
+    expect(emailPayload).not.toBeNull();
+    expect(emailPayload?.goal).not.toContain("user.name@example.com");
+    expect(emailPayload?.goal).toContain("[email]");
   });
 });

@@ -194,6 +194,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
 function completedRunId(
   latestRun: Thread["latestRun"] | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
 ): RunId | null {
   const run = announcedRun(latestRun ?? null, runs);
   const skippedUnseenRun =
@@ -205,9 +206,26 @@ function completedRunId(
         candidate.status === "cancelled" &&
         candidate.startedAt === null,
     );
-  return !skippedUnseenRun && (run?.status === "completed" || run?.status === "failed")
-    ? run.runId
-    : null;
+  if (skippedUnseenRun) return null;
+  if (run?.status === "completed") return run.runId;
+  // When a thread's latest run failed, prefer failed-run recovery on that run if it produced
+  // a diagnosable context; otherwise (e.g., transient quota/network crash before answering)
+  // fall back to the last completed run in the same context instead of leaving the composer empty.
+  if (run?.status === "failed") {
+    const failedRun = runs.findLast((candidate) => candidate.id === run.runId);
+    if (failedRun && messages && opportunityContext(failedRun, messages, runs)) {
+      return failedRun.id;
+    }
+    if (failedRun?.freshContext) return null;
+    const priorCompleted = runs.findLast(
+      (candidate) =>
+        candidate.status === "completed" &&
+        !candidate.delegatedTaskId &&
+        (!failedRun || candidate.ordinal < failedRun.ordinal),
+    );
+    return priorCompleted?.id ?? null;
+  }
+  return null;
 }
 
 /**
@@ -231,7 +249,7 @@ export function usePromptSuggestion(
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
   const cachedDesktop = useSyncExternalStore(subscribeDesktopSuggestions, readDesktopSuggestions);
-  const runId = thread ? completedRunId(thread.latestRun, runs) : null;
+  const runId = thread ? completedRunId(thread.latestRun, runs, messages) : null;
   const key = runId ? dismissKey(environmentId, runId) : null;
   const tKey = thread ? threadCacheKey(environmentId, thread.id) : null;
   // The curated Compare list never selects the automatic hint. Provider suggestions are untrusted

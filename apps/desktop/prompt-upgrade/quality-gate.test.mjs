@@ -370,3 +370,151 @@ NodeTest.test("failed_run rejects celebratory suggestions, Cycle 2 rejects ignor
     "ignores_new_result",
   );
 });
+
+NodeTest.test("regenerates once with repairFeedback when Attempt 1 trips the quality gate", async () => {
+  const regenHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-regen-home-"));
+  const regenBin = NodePath.join(regenHome, ".local/bin");
+  NodeFS.mkdirSync(regenBin, { recursive: true });
+  const regenClaude = NodePath.join(regenBin, "claude");
+  NodeFS.writeFileSync(
+    regenClaude,
+    `#!/usr/bin/env node
+let raw = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { raw += c; });
+process.stdin.on("end", () => {
+  const hasRepair = raw.includes("repairFeedback");
+  const payload = hasRepair
+    ? {
+        type: "result",
+        is_error: false,
+        structured_output: {
+          winner: 0,
+          suggestions: [
+            {
+              move: "remove_recurrence",
+              label: "Eliminate fseventsd watcher leak",
+              reason: "Fixes the recurring throwaway directory leak permanently.",
+              text: "Eliminate the 28 GB fseventsd watcher leak permanently by routing opencode build directories into one fixed workspace path instead of throwaway builds.XXXXXX folders. Compare watcher counts before and after a 20-build stress loop and treat any monotonic climb as a failure."
+            }
+          ]
+        }
+      }
+    : {
+        type: "result",
+        is_error: false,
+        structured_output: {
+          winner: 0,
+          suggestions: [
+            {
+              move: "carry_goal",
+              label: "Extend finish capability",
+              reason: "Mad-Lib fallback",
+              text: "Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand."
+            }
+          ]
+        }
+      };
+  process.stdout.write(JSON.stringify(payload) + "\\n");
+});
+`,
+    { mode: 0o755 },
+  );
+  const origHome = process.env.HOME;
+  process.env.HOME = regenHome;
+  try {
+    const regenRes = await generateDetailed(
+      {
+        goal: "Why is fseventsd eating 28 GB of RAM on my Mac?",
+        result:
+          "fseventsd leaked 28 GB because opencode background server opened 39,000 watchers on throwaway builds.XXXXXX folders.",
+        turnKind: "unfinished_implementation",
+        unfinished: true,
+        advisory: false,
+        threadArc: [],
+        priorCapabilities: [],
+        priorSuggestions: [],
+      },
+      "suggest",
+    );
+    NodeAssert.equal(regenRes.regenerated, true);
+    NodeAssert.equal(regenRes.firstAttemptRule, "mad_lib_template");
+    NodeAssert.equal(regenRes.options.length, 1);
+    NodeAssert.match(regenRes.text, /28 GB fseventsd watcher leak/);
+    NodeAssert.equal(regenRes.qualityRejection, null);
+  } finally {
+    stopWarm();
+    process.env.HOME = origHome;
+    NodeFS.rmSync(regenHome, { recursive: true, force: true });
+  }
+});
+
+NodeTest.test("falls back automatically to codex CLI when claude hits a weekly/usage rate limit", async () => {
+  const fbHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-codex-fb-"));
+  const fbBin = NodePath.join(fbHome, ".local/bin");
+  NodeFS.mkdirSync(fbBin, { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(fbHome, ".codex"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(fbHome, ".codex/auth.json"), "{}", "utf8");
+  NodeFS.writeFileSync(
+    NodePath.join(fbBin, "claude"),
+    `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  type: "result",
+  is_error: true,
+  api_error_status: 429,
+  api_error: "usage_limit_reached",
+  result: "You've hit your weekly limit · resets 3pm"
+}) + "\\n");
+`,
+    { mode: 0o755 },
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(fbBin, "codex"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const idx = process.argv.indexOf("-o");
+const outFile = idx >= 0 ? process.argv[idx + 1] : null;
+const payload = {
+  winner: 0,
+  suggestions: [
+    {
+      move: "remove_recurrence",
+      future: "reusable_capability",
+      builtFrom: "fseventsd watcher leak diagnosis",
+      label: "Pin opencode build directory",
+      reason: "Prevents throwaway directories from leaking watchers.",
+      text: "Stop fseventsd from leaking 28 GB of RAM by pinning opencode build directories to one reusable workspace path instead of throwaway builds.XXXXXX folders. Compare watcher counts across a 20-build stress loop and treat any monotonic climb as a failure."
+    }
+  ]
+};
+if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload), "utf8");
+`,
+    { mode: 0o755 },
+  );
+  const origHome = process.env.HOME;
+  process.env.HOME = fbHome;
+  try {
+    const res = await generateDetailed(
+      {
+        goal: "Why is fseventsd eating 28 GB of RAM on my Mac?",
+        result:
+          "fseventsd leaked 28 GB because opencode background server opened 39,000 watchers on throwaway builds.XXXXXX folders.",
+        turnKind: "unfinished_implementation",
+        unfinished: true,
+        advisory: false,
+        threadArc: [],
+        priorCapabilities: [],
+        priorSuggestions: [],
+      },
+      "suggest",
+    );
+    NodeAssert.equal(res.backend, "codex");
+    NodeAssert.equal(res.options.length, 1);
+    NodeAssert.match(res.text, /28 GB of RAM/);
+    NodeAssert.equal(res.qualityRejection, null);
+  } finally {
+    stopWarm();
+    process.env.HOME = origHome;
+    NodeFS.rmSync(fbHome, { recursive: true, force: true });
+  }
+});

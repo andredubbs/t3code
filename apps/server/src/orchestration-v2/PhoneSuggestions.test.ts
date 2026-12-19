@@ -764,3 +764,82 @@ it.effect(
       }
     }),
 );
+
+it.effect(
+  "regenerates once with repairFeedback when the first draft trips the quality gate, and recovers prior completed work after a failed latest run",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "t3-phone-regen-"));
+      try {
+        const completed = turn(701);
+        const failed = turn(702);
+        const records = {
+          thread,
+          runs: [completed.run, { ...failed.run, status: "failed" as const }],
+          messages: [
+            { ...completed.ask, text: "Fix fseventsd eating 28 GB of RAM on my Mac." },
+            {
+              ...completed.answer,
+              text: "fseventsd leaked 28 GB due to opencode throwaway builds.XXXXXX watchers. Restarting fseventsd is only temporary.",
+            },
+            { ...failed.ask, text: "Keep going on that fix." },
+          ],
+        };
+        const promptsSeen: string[] = [];
+        const regeneratedIdea =
+          "Eliminate the recurring 28 GB fseventsd watcher leak permanently by routing opencode builds into one fixed workspace path instead of throwaway builds.XXXXXX folders, then run a 20-build stress loop and treat any monotonic watcher climb as a failure.";
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        const runtime = {
+          stateDir,
+          providerInstances: {
+            getInstance: () =>
+              Effect.succeed({
+                enabled: true,
+                snapshot: {
+                  getSnapshot: Effect.succeed({
+                    driver: "codex",
+                    auth: { type: "chatgpt", status: "authenticated" },
+                  }),
+                },
+                textGeneration: {
+                  generateOpportunity: ({ prompt }: { prompt: string }) => {
+                    promptsSeen.push(prompt);
+                    return Effect.succeed({
+                      text: prompt.includes("repairFeedback")
+                        ? regeneratedIdea
+                        : 'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.',
+                    });
+                  },
+                },
+              }),
+          },
+        } as unknown as Params[4];
+        const emitted = Array.from(
+          yield* Stream.runCollect(
+            subscribePhoneSuggestions(
+              thread.id,
+              { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+              {
+                latestApplicationSequence: Effect.succeed(1),
+                streamProjectedApplicationEvents: () => Stream.empty,
+              },
+              {
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  promptSuggestionsEnabled: true,
+                }),
+                subscribeChanges: Effect.succeed(Stream.empty),
+              },
+              runtime,
+            ),
+          ),
+        );
+        expect(promptsSeen).toHaveLength(2);
+        expect(promptsSeen[1]).toContain("repairFeedback");
+        expect(emitted.at(-1)?.text).toBe(regeneratedIdea);
+        expect(emitted.at(-1)?.runId).toBe(completed.run.id);
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);
