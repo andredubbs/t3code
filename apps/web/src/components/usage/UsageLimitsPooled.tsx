@@ -901,6 +901,191 @@ function PoolSection({
   );
 }
 
+const HTTP_BOILERPLATE_WINDOWS = new Set([
+  "account status",
+  "api key health",
+  "api key",
+  "quota windows",
+  "provider limits",
+  "registered subscription",
+  "limit",
+  "limit window",
+  "collector feed",
+]);
+
+type HttpQuotaWindow = NonNullable<
+  NonNullable<ReturnType<typeof collectHttpQuotaSources>[number]["quotaAccounts"]>[number]["windows"]
+>[number];
+
+function cleanHttpQuotaTitle(window: HttpQuotaWindow): string {
+  let title = window.label.trim();
+  const hasStructured =
+    window.status !== undefined || window.valueText !== undefined || window.reason !== undefined;
+  if (hasStructured) {
+    title = title.replace(/^\[[A-Z_]+\]\s+/, "");
+    title = title.replace(/^(?:API|Key|Code|Media|Image|Video|Audio|Cloud|Email|Tools|Sub|Harness):\s+/, "");
+    if (title.includes(" — ")) {
+      const head = title.split(" — ")[0]?.trim();
+      if (head) title = head;
+    }
+    title = title.replace(/\s+\((?:Account status|API key health|API key|Quota windows|Provider limits|Registered subscription)\)$/i, "");
+  }
+  return title.replace(/\b([A-Za-z][A-Za-z0-9-]*)\s+\1\b/gi, "$1").trim() || window.id;
+}
+
+function httpQuotaMetaLine(window: HttpQuotaWindow, title: string): string {
+  const windowName = window.window?.trim();
+  const reason = window.reason?.trim();
+  const showWindow =
+    windowName &&
+    !HTTP_BOILERPLATE_WINDOWS.has(windowName.toLowerCase()) &&
+    !title.toLowerCase().includes(windowName.toLowerCase()) &&
+    windowName.toLowerCase() !== title.toLowerCase();
+  const metaParts = [
+    showWindow ? windowName : null,
+    window.unit && window.unit !== "status" && window.unit !== "%" ? window.unit : null,
+    window.basis && window.basis !== "status" ? window.basis : null,
+  ].filter(Boolean);
+  const parts: string[] = [];
+  if (metaParts.length > 0) parts.push(metaParts.join(", "));
+  if (reason && reason.toLowerCase() !== (window.valueText ?? "").trim().toLowerCase()) {
+    parts.push(reason);
+  }
+  return parts.join(": ");
+}
+
+function HttpQuotaRow({
+  window,
+  sourceCheckedAt,
+  now,
+  showUsed,
+}: {
+  readonly window: HttpQuotaWindow;
+  readonly sourceCheckedAt: string;
+  readonly now: number;
+  readonly showUsed: boolean;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const remaining = remainingPercent(window);
+  const reset = formatResetsIn(window, now, m);
+  const value = usageLimitDisplayPercent(remaining, showUsed);
+  const hasPercent =
+    window.hasPercent !== false &&
+    window.status !== "unknown" &&
+    window.status !== "unreachable" &&
+    window.status !== "estimated";
+  const basisText =
+    window.valueText ??
+    (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
+  const rawRefreshed =
+    window.lastRefreshedAt ??
+    (window.status === "live" || window.status == null ? sourceCheckedAt : undefined);
+  const refreshedMs = rawRefreshed ? Date.parse(rawRefreshed) : Number.NaN;
+  const refreshedAge = Number.isFinite(refreshedMs)
+    ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
+    : gt`Never refreshed`;
+  const title = cleanHttpQuotaTitle(window);
+  const metaLine = httpQuotaMetaLine(window, title);
+  const statusBadge = window.status && window.status !== "live" ? window.status : null;
+  const middleNote = hasPercent
+    ? null
+    : window.status === "estimated"
+      ? gt`Estimated (no live meter)`
+      : window.status === "observed" && window.basis !== "status"
+        ? gt`Observed`
+        : window.status === "live" && window.basis === "balance"
+          ? gt`Balance only`
+          : null;
+  const showAccountHint =
+    window.accountLabel &&
+    !title.includes(window.accountLabel) &&
+    !metaLine.includes(window.accountLabel);
+  return (
+    <div className="grid items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(10.5rem,auto)]">
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="min-w-0 break-words font-medium text-foreground">{title}</span>
+          {statusBadge ? (
+            <span
+              className={cn(
+                "rounded-sm px-1.5 py-0.5 text-3xs font-medium uppercase tracking-wide",
+                statusBadge === "unreachable"
+                  ? "bg-destructive/12 text-destructive"
+                  : statusBadge === "stale"
+                    ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                    : "bg-muted text-muted-foreground",
+              )}
+            >
+              {statusBadge}
+            </span>
+          ) : null}
+        </div>
+        {metaLine || showAccountHint ? (
+          <span className="text-xs break-words text-muted-foreground">
+            {[showAccountHint ? window.accountLabel : null, metaLine || null]
+              .filter(Boolean)
+              .join(", ")}
+          </span>
+        ) : null}
+      </div>
+      {hasPercent ? (
+        <div
+          role="meter"
+          aria-label={title}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={value}
+          aria-valuetext={basisText}
+          className="h-2 min-w-0 overflow-hidden rounded-full bg-muted-foreground/12"
+        >
+          <div
+            aria-hidden
+            className={cn(
+              "h-full rounded-full",
+              window.status === "stale" ? "bg-amber-500/65" : "bg-primary/65",
+            )}
+            style={{ width: `${value}%` }}
+          />
+        </div>
+      ) : (
+        <span className="text-xs text-muted-foreground">{middleNote}</span>
+      )}
+      <span className="flex flex-col text-xs text-muted-foreground tabular-nums sm:text-end">
+        <span className="font-medium text-foreground">{basisText}</span>
+        <span>{[reset, refreshedAge].filter(Boolean).join(", ")}</span>
+      </span>
+    </div>
+  );
+}
+
+function summarizeHttpSource(
+  source: ReturnType<typeof collectHttpQuotaSources>[number],
+): string {
+  const counts: Record<"live" | "observed" | "estimated" | "stale" | "unreachable" | "unknown", number> = {
+    live: 0,
+    observed: 0,
+    estimated: 0,
+    stale: 0,
+    unreachable: 0,
+    unknown: 0,
+  };
+  for (const account of source.quotaAccounts ?? []) {
+    for (const window of account.windows) {
+      const status = window.status ?? "live";
+      if (status in counts) counts[status] += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (counts.live) parts.push(`${counts.live} live`);
+  if (counts.observed) parts.push(`${counts.observed} observed`);
+  if (counts.estimated) parts.push(`${counts.estimated} estimated`);
+  if (counts.stale) parts.push(`${counts.stale} stale`);
+  if (counts.unreachable) parts.push(`${counts.unreachable} unreachable`);
+  if (counts.unknown) parts.push(`${counts.unknown} unknown`);
+  return parts.join(", ");
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -930,129 +1115,119 @@ export function UsageLimitsPooled({
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
-      {quotaSources.map((source) => (
-        <section key={source.key} className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {Number.isFinite(Date.parse(source.checkedAt))
-                ? gt`Checked ${{
-                    age: formatDuration(Math.max(0, now - Date.parse(source.checkedAt)), m),
-                  }} ago`
-                : gt`Never checked`}
-            </span>
-          </div>
-          {source.error ? (
-            <Alert variant="warning" controlAlignment="first-line">
-              <AlertTriangleIcon />
-              <AlertTitle className="break-words">
-                {gt`${{ label: source.label }}: unreachable (${{ error: source.error }})`}
-              </AlertTitle>
-            </Alert>
-          ) : null}
-          {source.quotaAccounts?.map((account) => (
-            <div key={account.id} className="grid gap-2">
-              <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
-              {account.windows.map((window) => {
-                const remaining = remainingPercent(window);
-                const reset = formatResetsIn(window, now, m);
-                const value = usageLimitDisplayPercent(remaining, showUsed);
-                const hasPercent =
-                  window.hasPercent !== false &&
-                  window.status !== "unknown" &&
-                  window.status !== "unreachable" &&
-                  window.status !== "estimated";
-                const basisText =
-                  window.valueText ??
-                  (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
-                const rawRefreshed =
-                  window.lastRefreshedAt ??
-                  (window.status === "live" || window.status == null ? source.checkedAt : undefined);
-                const refreshedMs = rawRefreshed ? Date.parse(rawRefreshed) : Number.NaN;
-                const refreshedAge = Number.isFinite(refreshedMs)
-                  ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
-                  : gt`Never refreshed`;
-                const metaParts = [
-                  window.window && window.window !== window.label ? window.window : null,
-                  window.unit && window.unit !== "status" && window.unit !== "%"
-                    ? window.unit
-                    : null,
-                  window.basis && window.basis !== "status" ? window.basis : null,
-                ].filter(Boolean);
-                const statusBadge =
-                  window.status && window.status !== "live" ? window.status : null;
+      {quotaSources.map((source) => {
+        const summary = summarizeHttpSource(source);
+        return (
+          <section key={source.key} className="flex flex-col gap-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {[
+                  summary || null,
+                  Number.isFinite(Date.parse(source.checkedAt))
+                    ? gt`Checked ${{
+                        age: formatDuration(Math.max(0, now - Date.parse(source.checkedAt)), m),
+                      }} ago`
+                    : gt`Never checked`,
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+              </span>
+            </div>
+            {source.error ? (
+              <Alert variant="warning" controlAlignment="first-line">
+                <AlertTriangleIcon />
+                <AlertTitle className="break-words">
+                  {gt`${{ label: source.label }}: unreachable (${{ error: source.error }})`}
+                </AlertTitle>
+              </Alert>
+            ) : null}
+            {source.quotaAccounts?.map((account) => {
+              if (account.id === "estate-attention") {
+                const unreachable = account.windows.filter((w) => w.status === "unreachable");
+                const stale = account.windows.filter((w) => w.status === "stale");
+                const other = account.windows.filter(
+                  (w) => w.status !== "unreachable" && w.status !== "stale",
+                );
                 return (
-                  <div
-                    key={window.id}
-                    className="grid items-center gap-x-4 gap-y-1.5 rounded-lg border border-border/60 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)_minmax(11rem,auto)]"
-                  >
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="min-w-0 break-words text-foreground">{window.label}</span>
-                        {statusBadge ? (
-                          <span
-                            className={cn(
-                              "rounded-sm px-1.5 py-0.5 text-3xs font-medium uppercase tracking-wide",
-                              statusBadge === "unreachable"
-                                ? "bg-destructive/15 text-destructive"
-                                : statusBadge === "stale"
-                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                  : "bg-muted text-muted-foreground",
-                            )}
-                          >
-                            {statusBadge}
-                          </span>
-                        ) : null}
+                  <div key={account.id} className="flex flex-col gap-3">
+                    {unreachable.length > 0 ? (
+                      <div className="flex flex-col gap-1.5">
+                        <h3 className="text-xs font-medium uppercase tracking-wide text-destructive">
+                          {gt`Unreachable (${{ count: unreachable.length }})`}
+                        </h3>
+                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                          {unreachable.map((window) => (
+                            <HttpQuotaRow
+                              key={window.id}
+                              window={window}
+                              sourceCheckedAt={source.checkedAt}
+                              now={now}
+                              showUsed={showUsed}
+                            />
+                          ))}
+                        </div>
                       </div>
-                      {metaParts.length > 0 || window.reason ? (
-                        <span className="text-xs break-words text-muted-foreground">
-                          {[metaParts.join(", "), window.reason].filter(Boolean).join(" — ")}
-                        </span>
-                      ) : null}
-                    </div>
-                    {hasPercent ? (
-                      <div
-                        role="meter"
-                        aria-label={window.label}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={value}
-                        aria-valuetext={basisText}
-                        className="h-3 min-w-0 overflow-hidden rounded-full bg-muted-foreground/10"
-                      >
-                        <div
-                          aria-hidden
-                          className={cn(
-                            "h-full rounded-full",
-                            window.status === "stale" ? "bg-amber-500/60" : "bg-primary/60",
-                          )}
-                          style={{ width: `${value}%` }}
-                        />
+                    ) : null}
+                    {stale.length > 0 ? (
+                      <div className="flex flex-col gap-1.5">
+                        <h3 className="text-xs font-medium uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                          {gt`Stale (${{ count: stale.length }})`}
+                        </h3>
+                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                          {stale.map((window) => (
+                            <HttpQuotaRow
+                              key={window.id}
+                              window={window}
+                              sourceCheckedAt={source.checkedAt}
+                              now={now}
+                              showUsed={showUsed}
+                            />
+                          ))}
+                        </div>
                       </div>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">
-                        {window.status === "unreachable"
-                          ? gt`No live reading (unreachable)`
-                          : window.status === "estimated"
-                            ? gt`Estimated (no live meter)`
-                            : window.status === "unknown"
-                              ? gt`No percentage available`
-                              : gt`Balance only (no fixed cap)`}
-                      </span>
-                    )}
-                    <span className="flex flex-col text-xs text-muted-foreground tabular-nums sm:text-end">
-                      <span className="font-medium text-foreground">{basisText}</span>
-                      <span>
-                        {[reset, refreshedAge].filter(Boolean).join(", ")}
-                      </span>
-                    </span>
+                    ) : null}
+                    {other.length > 0 ? (
+                      <details open className="group flex flex-col gap-1.5">
+                        <summary className="cursor-pointer text-xs font-medium uppercase tracking-wide text-muted-foreground hover:text-foreground">
+                          {gt`Unmeasured & no limit API (${{ count: other.length }})`}
+                        </summary>
+                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                          {other.map((window) => (
+                            <HttpQuotaRow
+                              key={window.id}
+                              window={window}
+                              sourceCheckedAt={source.checkedAt}
+                              now={now}
+                              showUsed={showUsed}
+                            />
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
                   </div>
                 );
-              })}
-            </div>
-          ))}
-        </section>
-      ))}
+              }
+              return (
+                <div key={account.id} className="flex flex-col gap-1.5">
+                  <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
+                  <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                    {account.windows.map((window) => (
+                      <HttpQuotaRow
+                        key={window.id}
+                        window={window}
+                        sourceCheckedAt={source.checkedAt}
+                        now={now}
+                        showUsed={showUsed}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        );
+      })}
       <SegmentPopoverContext value={segmentPopover}>
         {pools.map((pool) => (
           <Fragment key={pool.driver}>
