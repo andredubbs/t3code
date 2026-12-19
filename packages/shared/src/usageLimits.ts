@@ -816,6 +816,137 @@ function requiresSameModel(model: string): boolean {
   return /(?:^|[/:_-])astra(?:$|[/:_-])/i.test(model);
 }
 
+const REASONING_OPTION_IDS = new Set(["effort", "reasoningEffort", "thought_level"]);
+const REASONING_RANK: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultrathink: 6,
+};
+const HIGH_RANK = 4;
+
+function reasoningRank(value: unknown): number | undefined {
+  return typeof value === "string" ? REASONING_RANK[value] : undefined;
+}
+
+function isReasoningOption(id: string): boolean {
+  return REASONING_OPTION_IDS.has(id);
+}
+
+/** The thread's own reasoning level, or undefined when it never chose one. */
+function chosenReasoningRank(selection: ModelSelection): number | undefined {
+  let rank: number | undefined;
+  for (const option of selection.options ?? []) {
+    if (!isReasoningOption(option.id)) continue;
+    const next = reasoningRank(option.value);
+    if (next !== undefined) rank = Math.max(rank ?? 0, next);
+  }
+  return rank;
+}
+
+function reasoningDescriptors(provider: ServerProvider | undefined, model: string) {
+  const entry = provider?.models.find((candidate) => candidate.slug === model);
+  return (entry?.capabilities?.optionDescriptors ?? []).flatMap((descriptor) =>
+    descriptor.type === "select" &&
+    (isReasoningOption(descriptor.id) || descriptor.role === "reasoning")
+      ? [descriptor]
+      : [],
+  );
+}
+
+function highestSupportedAtOrBelow(
+  supported: readonly string[] | undefined,
+  ceiling: number,
+): string | undefined {
+  if (supported === undefined || supported.length === 0) {
+    return Object.entries(REASONING_RANK).find(([, rank]) => rank === ceiling)?.[0];
+  }
+  let best: { id: string; rank: number } | undefined;
+  for (const id of supported) {
+    const rank = reasoningRank(id);
+    if (rank === undefined || rank > ceiling) continue;
+    if (best === undefined || rank > best.rank) best = { id, rank };
+  }
+  return best?.id;
+}
+
+/**
+ * A fallback keeps the thread's reasoning level and never raises it: the chain entry's own level
+ * (or the target's default) is only a cap. Extra High and Max stay reachable only when the thread
+ * itself was already on them; with no recorded level the ceiling is High.
+ */
+export function boundFallbackReasoning(input: {
+  readonly current: ModelSelection;
+  readonly selection: ModelSelection;
+  readonly provider: ServerProvider | undefined;
+}): ModelSelection {
+  const chosen = chosenReasoningRank(input.current);
+  const descriptors = reasoningDescriptors(input.provider, input.selection.model);
+  const supportedFor = (id: string) =>
+    descriptors.find((descriptor) => descriptor.id === id)?.options.map((option) => option.id);
+  const ceilingFor = (configured: number | undefined) =>
+    Math.min(chosen ?? HIGH_RANK, configured ?? Number.MAX_SAFE_INTEGER);
+
+  const reasoningIds = new Set([...REASONING_OPTION_IDS, ...descriptors.map(({ id }) => id)]);
+  const options: { id: string; value: string | boolean }[] = [];
+  const present = new Set<string>();
+  for (const option of input.selection.options ?? []) {
+    if (!reasoningIds.has(option.id)) {
+      options.push(option);
+      continue;
+    }
+    present.add(option.id);
+    const configured = reasoningRank(option.value);
+    const ceiling = ceilingFor(configured);
+    if (configured !== undefined && configured <= ceiling && chosen === undefined) {
+      options.push(option);
+      continue;
+    }
+    // Carry the thread's own level onto the target, capped by the chain entry's level.
+    const value = highestSupportedAtOrBelow(supportedFor(option.id), ceiling);
+    if (value !== undefined) options.push({ id: option.id, value });
+    else if (configured !== undefined && configured <= ceiling) options.push(option);
+  }
+  // A target with a reasoning control the chain entry left unset would otherwise run at its own
+  // default, which can be Extra High.
+  for (const descriptor of descriptors) {
+    if (present.has(descriptor.id)) continue;
+    const defaultId =
+      descriptor.currentValue ?? descriptor.options.find((option) => option.isDefault)?.id;
+    const defaultRank = reasoningRank(defaultId);
+    const ceiling = ceilingFor(undefined);
+    if (chosen === undefined && (defaultRank === undefined || defaultRank <= ceiling)) continue;
+    const value = highestSupportedAtOrBelow(
+      descriptor.options.map((option) => option.id),
+      ceiling,
+    );
+    if (value !== undefined && value !== defaultId) options.push({ id: descriptor.id, value });
+  }
+
+  return options.length === 0 && input.selection.options === undefined
+    ? input.selection
+    : { ...input.selection, options };
+}
+
+function boundResolution(
+  current: ModelSelection,
+  resolution: UsageLimitFallbackResolution | null,
+): UsageLimitFallbackResolution | null {
+  if (resolution === null) return null;
+  return {
+    ...resolution,
+    selection: boundFallbackReasoning({
+      current,
+      selection: resolution.selection,
+      provider: resolution.provider,
+    }),
+  };
+}
 
 export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly current: ModelSelection;
@@ -846,15 +977,16 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     readonly resolution: UsageLimitFallbackResolution | null;
     readonly trace: UsageLimitFallbackTrace;
   } => {
+    const bounded = boundResolution(input.current, resolution);
     const trace: UsageLimitFallbackTrace = {
       origin: input.current,
       lane,
-      selectedTier: resolution?.tier ?? null,
-      selected: resolution?.selection ?? null,
+      selectedTier: bounded?.tier ?? null,
+      selected: bounded?.selection ?? null,
       skipped,
     };
     return {
-      resolution: resolution === null ? null : { ...resolution, trace },
+      resolution: bounded === null ? null : { ...bounded, trace },
       trace,
     };
   };
@@ -1285,7 +1417,11 @@ export function resolveNewThreadModelSelection(input: {
   )
     return unchanged;
   return {
-    selection: input.fallbackSelection,
+    selection: boundFallbackReasoning({
+      current: selection,
+      selection: input.fallbackSelection,
+      provider: fallback,
+    }),
     fallback: { provider, resetsAt: window?.resetsAt ?? bridgeBucket?.resetAt ?? null },
   };
 }

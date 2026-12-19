@@ -3038,3 +3038,113 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
     expect(resolved?.selection.model).toBe("gemini-4-neon");
   });
 });
+
+describe("fallback reasoning ceiling", () => {
+  const claudeEffort = {
+    id: "effort",
+    label: "Effort",
+    type: "select" as const,
+    options: ["low", "medium", "high", "xhigh", "max"].map((id) => ({
+      id,
+      label: id,
+      ...(id === "medium" ? { isDefault: true } : {}),
+    })),
+  };
+  const claude = (defaultEffort?: string) =>
+    provider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              defaultEffort === undefined
+                ? claudeEffort
+                : {
+                    ...claudeEffort,
+                    options: claudeEffort.options.map(({ isDefault: _d, ...option }) =>
+                      option.id === defaultEffort ? { ...option, isDefault: true } : option,
+                    ),
+                  },
+            ],
+          },
+        },
+      ],
+    });
+  const gemini = provider({
+    instanceId: ProviderInstanceId.make("gemini-seat"),
+    usageLimits: {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, usedPercent: 100 }],
+    },
+  });
+  const opusAt = (effort?: string) => ({
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-opus-5-5",
+    ...(effort === undefined ? {} : { options: [{ id: "effort", value: effort }] }),
+  });
+  const geminiAt = (level?: string) => ({
+    instanceId: gemini.instanceId,
+    model: "gemini-4-neon",
+    ...(level === undefined ? {} : { options: [{ id: "thought_level", value: level }] }),
+  });
+  const resolve = (
+    current: ReturnType<typeof geminiAt>,
+    chainEntry: ReturnType<typeof opusAt>,
+    target = claude(),
+  ) =>
+    resolveUsageLimitFallbackSelection({
+      current,
+      providers: [gemini, target],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [chainEntry],
+      },
+      now,
+      allowSiblingSeats: false,
+    })?.selection;
+
+  // 2026-12-19: a Gemini Neon High thread ran out and the chain's Opus Extra High entry took it.
+  it("keeps a High thread at High when the chain entry says Extra High", () => {
+    expect(resolve(geminiAt("high"), opusAt("xhigh"))).toEqual(opusAt("high"));
+  });
+
+  it("keeps Extra High only for a thread that already chose it", () => {
+    expect(resolve(geminiAt("xhigh"), opusAt("xhigh"))).toEqual(opusAt("xhigh"));
+  });
+
+  it("caps a thread with no recorded level at High", () => {
+    expect(resolve(geminiAt(), opusAt("xhigh"))).toEqual(opusAt("high"));
+    expect(resolve(geminiAt(), opusAt("max"))).toEqual(opusAt("high"));
+    expect(resolve(geminiAt(), opusAt("medium"))).toEqual(opusAt("medium"));
+  });
+
+  it("treats the chain entry's level as a budget cap", () => {
+    expect(resolve(geminiAt("high"), opusAt("medium"))).toEqual(opusAt("medium"));
+    expect(resolve(geminiAt("xhigh"), opusAt("medium"))).toEqual(opusAt("medium"));
+  });
+
+  it("carries the thread's level when the chain entry leaves it unset", () => {
+    expect(resolve(geminiAt("high"), opusAt())).toEqual(opusAt("high"));
+    expect(resolve(geminiAt("low"), opusAt())).toEqual(opusAt("low"));
+  });
+
+  it("does not inherit an Extra High default from the target", () => {
+    expect(resolve(geminiAt(), opusAt(), claude("xhigh"))).toEqual(opusAt("high"));
+    expect(resolve(geminiAt(), opusAt(), claude("medium"))).toEqual(opusAt());
+  });
+
+  it("bounds the single configured fallback for new threads too", () => {
+    const resolution = resolveNewThreadModelSelection({
+      defaultSelection: geminiAt("high"),
+      fallbackSelection: opusAt("xhigh"),
+      providers: [gemini, claude()],
+      now,
+    });
+    expect(resolution.selection).toEqual(opusAt("high"));
+  });
+});
