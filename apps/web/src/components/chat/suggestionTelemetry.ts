@@ -127,7 +127,10 @@ export class SuggestionTelemetryTracker {
   private readonly accepted = new Map<string, PendingAccepted>();
   private readonly awaitingFollowup = new Map<string, AwaitingFollowup>();
 
-  constructor(private readonly persistStorage = true) {
+  private readonly persistStorage: boolean;
+
+  constructor(persistStorage = true) {
+    this.persistStorage = persistStorage;
     if (persistStorage) this.restoreAwaiting();
   }
 

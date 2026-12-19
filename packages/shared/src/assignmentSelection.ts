@@ -263,7 +263,7 @@ const routes: Route[] = [
 
 export { assignmentIntent };
 export const exact =
-  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|typo|spelling|just (?:say|reply|change|rename))\b|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)(?<!\bthat\s)(?<!\bso\s)\bnothing else(?:\s*[.!?,]|$)|^[^\n]{0,140}\b(?:in|under) \d{1,3} (?:words?|characters?|sentences?|lines?)\b|^\s*(?:please\s+)?(?:do|say|output|return) (?:this |that )?exactly\b/i;
+  /\b(?:i (?:approve|consent|authorize)|(?:change|replace|fix|edit|update|rename) only|verbatim|typo|spelling|(?<!\b(?:i|we) (?:can|should|could|want to) )just (?:say|reply|change|rename))\b|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)(?<!\bthat\s)(?<!\bso\s)\bnothing else(?:\s*[.!?,]|$)|^[^\n]{0,140}\b(?:in|under) \d{1,3} (?:words?|characters?|sentences?|lines?)\b|^\s*(?:please\s+)?(?:do|say|output|return) (?:this |that )?exactly\b/i;
 
 // Only controlled tests can cross from an agent's account of a gap into the draft.
 // A quoted response may itself contain instructions, private paths or credentials.

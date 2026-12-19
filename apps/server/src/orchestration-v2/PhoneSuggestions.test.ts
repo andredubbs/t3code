@@ -19,6 +19,9 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import {
   phoneSuggestion,
+  briefRevision,
+  loadOpportunity,
+  persistOpportunity,
   rememberAssignment,
   subscribePhoneSuggestions,
 } from "./PhoneSuggestions.ts";
@@ -444,6 +447,16 @@ it.effect(
         expect(input).toContain("tidal pools");
         expect(input).not.toContain(thread.title);
         expect(Array.from(yield* open())).toEqual([first.at(-1)]);
+        const old = yield* Effect.promise(() => loadOpportunity(stateDir, run));
+        expect(old.fresh).toBe(false);
+        const developed =
+          "Use the calendar to flag winter evenings when low tide coincides with sunset. Compare tide heights across all dates, then show which evenings give the longest window for photography.";
+        yield* Effect.promise(() => persistOpportunity(stateDir, run, developed, briefRevision, proposal));
+        const refreshed = yield* Effect.promise(() => loadOpportunity(stateDir, run));
+        expect(refreshed).toMatchObject({ current: developed, fresh: true, priorSuggestions: [proposal] });
+        expect(Array.from(yield* open()).at(-1)?.text).toBe(developed);
+        const next = yield* Effect.promise(() => loadOpportunity(stateDir, turn(603).run));
+        expect(next).toMatchObject({ current: "", fresh: false, priorSuggestions: [proposal, developed] });
         expect(calls).toBe(1);
       } finally {
         rmSync(stateDir, { recursive: true, force: true });

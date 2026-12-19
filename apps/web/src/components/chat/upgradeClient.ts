@@ -187,7 +187,19 @@ export async function requestUpgrade(
   signal: AbortSignal,
   repair = false,
 ): Promise<string> {
-  return callLocalEditor("/upgrade", "draft:", { ...input, repair }, signal);
+  // An editor update may close the loopback socket between challenge and
+  // rewrite. Authenticate the new listener before retrying the same draft.
+  for (const delay of [150, 450, 1000, 0]) {
+    signal.throwIfAborted();
+    try {
+      return await callLocalEditor("/upgrade", "draft:", { ...input, repair }, signal);
+    } catch (error) {
+      if (!delay || !(error instanceof UpgradeClientError) || error.code !== "service_unreachable")
+        throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw new UpgradeClientError("service_unreachable", "Editor unavailable");
 }
 
 export async function requestSuggestion(

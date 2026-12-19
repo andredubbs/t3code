@@ -80,6 +80,7 @@ test("restart recovery chooses the latest completed human turn even with an orph
     assert.equal(recentCompletions(db, "2026-12-20").length, 1);
     db.exec(`UPDATE orchestration_v2_projection_threads SET payload_json='{"createdBy":"user","settledAt":"2026-12-19"}' WHERE thread_id='a'`);
     assert.deepEqual(recentCompletions(db, "2026-12-20"), []);
+    assert.deepEqual(recentCompletions(db).map(r => r.run_id), ["recover"]);
   } finally { db.close(); }
 });
 
@@ -125,4 +126,50 @@ test("a pre-build checklist for a batch cannot replace delivery of a recurring w
   assert.ok(evaluateSuggestionQuality(handoff, ctx).reasons.includes("isolated_batch"));
   assert.equal(validSuggestionReason(better, false, ctx), null);
   assert.deepEqual(evaluateSuggestionQuality(better, ctx).reasons, []);
+});
+
+import { feedbackFor } from "./preload-entry.mjs";
+import { preference, learnFromFollowups, prioritizeRecurringWork } from "./generate.mjs";
+
+test("preloaded offers learn only from a matching human submission and a clear follow-up", () => {
+  const sent = "Eliminate the manual review step from the pipeline.";
+  const turn = (text, createdAt) => ({ role:"user", createdBy:"user", creationSource:"web", text, createdAt });
+  const first = turn(sent, "2026-12-10");
+  assert.deepEqual(feedbackFor([first], [sent]), []);
+  assert.deepEqual(feedbackFor([first, turn("What time is it?", "2")], [sent]), []);
+  assert.deepEqual(feedbackFor([first, turn("Nice!", "2")], ["another thread"]), []);
+  assert.deepEqual(feedbackFor([first, {...turn("Nice!", "2"),scheduledTaskId:"job"}], [sent]), []);
+  assert.equal(feedbackFor([first, turn("No, you missed the point", "2")], [sent])[0].corrected, true);
+  assert.equal(feedbackFor([first, turn("That worked", "2")], [sent])[0].corrected, false);
+});
+
+test("prefer a validated strategy only on ties and back off on contrary recent outcomes", () => {
+  const rows = Array.from({ length: 18 }, (_, i) => ({
+    at: String(100+i), kind: i%2 ? "eliminate" : "reuse", corrected: i%2 === 0,
+    prompt: i%2 ? "Eliminate handoffs" : "Build a pipeline",
+  }));
+  assert.equal(preference(rows.slice(0,-1), "eliminate"), 0);
+  assert.equal(preference(rows, "eliminate"), 1);
+  assert.equal(preference(rows.map((r,i) => i<12 ? r : {...r, corrected:!r.corrected}), "eliminate"), 0);
+  const a = {text:"Build the shared pipeline."}, b = {text:"Eliminate handoffs in the shared pipeline."};
+  const input = {goal:"Let's continue!", originalGoal:"Fix the recurring faults across every site",turnKind:"continuation"};
+  for(let i=0;i<15;i++) learnFromFollowups(rows.slice(0,2));
+  assert.equal(prioritizeRecurringWork([a,b],input)[0],a);
+  learnFromFollowups(rows);
+  assert.equal(prioritizeRecurringWork([a,b],input)[0],b);
+  const c = {text:"Build the shared pipeline across every project and demonstrate the next batch."};
+  assert.equal(prioritizeRecurringWork([b,c],input)[0],c);
+});
+
+test("the shape of a probe is not a limit on the agent's response", () => {
+  const probe = "Trace the cost of the one-line checks in the Claude probes. Strip the tool context and compare fresh requests.";
+  assert.equal(validSuggestionReason(probe, false), null);
+  assert.equal(validSuggestionReason(probe + " Give me a one-line reply.", false), "asksForBrevity");
+});
+
+import { exact } from "../../../packages/shared/src/assignmentSelection.ts";
+test("voice interaction descriptions are not literal-output orders", () => {
+  assert.equal(exact.test("I should just say what I want done and have the glasses route it."), false);
+  assert.equal(exact.test("Just say yes."), true);
+  assert.equal(exact.test("Please just reply with two words."), true);
 });

@@ -229,7 +229,11 @@ type Runtime = {
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const cachePath = (root: string, run: OrchestrationV2Run) =>
   join(root, "composer-opportunities", digest(String(run.threadId)));
+// A previously valid assignment stays available during a background
+// refresh. Only a proposal authored under the current brief is a cache hit.
+export const briefRevision = digest(assignmentDepth);
 type StoredOpportunity = {
+  readonly revision?: string;
   readonly key: string;
   readonly text: string;
   readonly history?: readonly { readonly key: string; readonly text: string }[];
@@ -248,7 +252,13 @@ const readOpportunityRecord = async (
   return null;
 };
 
-export async function persistOpportunity(root: string, run: OrchestrationV2Run, text: string) {
+export async function persistOpportunity(
+  root: string,
+  run: OrchestrationV2Run,
+  text: string,
+  revision?: string,
+  superseded?: string,
+) {
   const file = cachePath(root, run);
   const runDigest = digest(keyFor(run));
   const existing = await readOpportunityRecord(root, run);
@@ -260,8 +270,15 @@ export async function persistOpportunity(root: string, run: OrchestrationV2Run, 
     : existing?.text
       ? [{ key: existing.key, text: existing.text }]
       : [];
+  // Previously displayed suggestions belong in the repeat filter. Older
+  // app versions can otherwise re-save their in-memory answer on each visit.
+  const replaced = superseded && superseded !== text && existing?.key === runDigest &&
+    existing.text === superseded
+    ? [{ key: digest(JSON.stringify([runDigest, superseded])), text: superseded }]
+    : [];
   const nextHistory = [
     ...priorHistory.filter((item) => item.key !== runDigest && item.text !== text),
+    ...replaced,
     { key: runDigest, text },
   ].slice(-8);
   const tmp = file + "." + randomUUID();
@@ -269,7 +286,7 @@ export async function persistOpportunity(root: string, run: OrchestrationV2Run, 
   try {
     await writeFile(
       tmp,
-      JSON.stringify({ key: runDigest, text, history: nextHistory }),
+      JSON.stringify({ key: runDigest, text, history: nextHistory, revision }),
       {
         mode: 0o600,
         flag: "wx",
@@ -284,7 +301,7 @@ export async function persistOpportunity(root: string, run: OrchestrationV2Run, 
 export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => {
   const record = await readOpportunityRecord(root, run);
   const runDigest = digest(keyFor(run));
-  if (!record) return { current: "", priorSuggestions: [] as string[] };
+  if (!record) return { current: "", fresh: false, priorSuggestions: [] as string[] };
   const history = Array.isArray(record.history)
     ? record.history
     : record.text
@@ -296,6 +313,7 @@ export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => 
     .slice(-8);
   return {
     current: record.key === runDigest ? record.text : "",
+    fresh: record.key === runDigest && record.revision === briefRevision,
     priorSuggestions,
   };
 };
@@ -672,9 +690,12 @@ const suggestions = (
     return Stream.succeed(immediate);
   return Stream.unwrap(
     Effect.gen(function* () {
-      const { current: stored, priorSuggestions } = yield* Effect.promise(() =>
+      const { current: stored, priorSuggestions, fresh } = yield* Effect.promise(() =>
         loadOpportunity(runtime.stateDir, run),
       );
+      const saved =
+        stored && authoredFor(run, records.messages, records.runs, stored, priorSuggestions);
+      if (fresh && saved) return Stream.succeed(saved);
       if (immediate?.authored) {
         const checked = authoredFor(
           run,
@@ -690,8 +711,6 @@ const suggestions = (
           return Stream.succeed(checked);
         }
       }
-      const saved =
-        stored && authoredFor(run, records.messages, records.runs, stored, priorSuggestions);
       if (saved) return Stream.succeed(saved);
       const id = runtime.stateDir + keyFor(run);
       const now = Date.now();

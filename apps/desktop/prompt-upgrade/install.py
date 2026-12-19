@@ -63,8 +63,19 @@ subprocess.run([
     shutil.which("bun") or "/opt/homebrew/bin/bun", "build", "preload-entry.mjs",
     "--target=node", "--minify", "--outfile", str(preload_tmp),
 ], cwd=source, check=True)
-preload_tmp.replace(app / "preload.mjs")
+def different(src, dst):
+    return not dst.is_file() or src.read_bytes() != dst.read_bytes()
+
+changed = different(preload_tmp, app / "preload.mjs")
+if changed:
+    preload_tmp.replace(app / "preload.mjs")
+else:
+    preload_tmp.unlink()
 for src, dst in files_to_copy:
+    if not different(src, dst):
+        continue
+    if dst.suffix == ".mjs" and dst.name != "doctor.mjs":
+        changed = True
     tmp = dst.with_name(dst.name + ".new")
     shutil.copyfile(src, tmp)
     tmp.replace(dst)
@@ -78,6 +89,7 @@ doctor_link.symlink_to(app / "doctor.mjs")
 
 config = app / "upgrade-local.json"
 if not config.exists():
+    changed = True
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         config.write_text(json.dumps(dict(port=sock.getsockname()[1], key=secrets.token_hex(32))))
@@ -88,6 +100,7 @@ label = "com.andrewfuller.t3-prompt-upgrade"
 domain = f"gui/{os.getuid()}"
 agent = home / "Library/LaunchAgents" / (label + ".plist")
 agent.parent.mkdir(parents=True, exist_ok=True)
+previous = agent.read_bytes() if agent.exists() else None
 agent.write_bytes(
     plistlib.dumps(
         dict(
@@ -101,25 +114,44 @@ agent.write_bytes(
     )
 )
 target = domain + "/" + label
-if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
-    subprocess.run(["launchctl", "bootout", target], capture_output=True)
-    for _ in range(20):
-        if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+def loaded():
+    return subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0
+
+
+def editor_pid():
+    result = subprocess.run(["launchctl", "list", label], capture_output=True, text=True)
+    return next((line.split("=")[-1].strip() for line in result.stdout.splitlines()
+                 if '"PID"' in line), None)
+
+
+# RunAtLoad starts the editor. Killing that process again here puts the
+# replacement under launchd's throttle and drops clicks for up to 15s.
+old_pid = editor_pid()
+reload_job = previous != agent.read_bytes()
+if loaded() and reload_job:
+    subprocess.run(["launchctl", "bootout", target], check=True)
+    for _ in range(40):
+        if not loaded():
             break
         time.sleep(0.25)
-    time.sleep(0.5)
-for attempt in range(5):
-    res = subprocess.run(["launchctl", "bootstrap", domain, str(agent)], capture_output=True, text=True)
-    if res.returncode == 0:
-        break
-    if attempt == 4:
-        raise SystemExit(f"launchctl bootstrap failed: {res.stderr.strip() or res.stdout.strip()}")
-    time.sleep(0.5)
-subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True)
+    else:
+        raise SystemExit("The previous editor job did not unload")
+if not loaded():
+    subprocess.run(["launchctl", "bootstrap", domain, str(agent)], check=True)
+elif changed and old_pid:
+    # KeepAlive starts the replacement once the editor drains active clicks.
+    subprocess.run(["launchctl", "kill", "SIGTERM", target], check=True)
+if old_pid and (changed or reload_job):
+    for _ in range(420):
+        if editor_pid() != old_pid:
+            break
+        time.sleep(0.5)
+    else:
+        raise SystemExit("The previous editor is still finishing active work")
 # Durable install guard: wait briefly for editor.mjs to bind and verify health via t3-upgrade-doctor.
 doctor_ok = False
 doctor_err = ""
-for _ in range(10):
+for _ in range(40):
     time.sleep(0.5)
     chk = subprocess.run([str(doctor_link), "--json"], capture_output=True, text=True)
     if chk.returncode == 0:

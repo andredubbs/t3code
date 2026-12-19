@@ -48,6 +48,24 @@ describe("upgradeClient error classification", () => {
     vi.unstubAllGlobals();
   });
 
+  it("renews the proof after a dropped connection and never sends an unverified draft", async () => {
+    mockDesktopLocation();
+    let attempts = 0;
+    const nonces: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/upgrade-local.json") return Response.json(validConfig);
+      const body = String(init?.body);
+      if (!body.startsWith("{")) {
+        nonces.push(body);
+        return new Response(await signValue(validKey, "server:" + body));
+      }
+      if (++attempts === 1) throw new TypeError("Connection lost");
+      return new Response("Restored");
+    });
+    expect(await requestUpgrade({ draft: "Test", history: [] }, new AbortController().signal)).toBe("Restored");
+    expect(new Set(nonces).size).toBe(2);
+  });
+
   it("classifies 429 busy responses with structured detail", async () => {
     mockDesktopLocation();
     mockFetchWithUpgradeStatus(429, {
@@ -119,7 +137,7 @@ describe("upgradeClient error classification", () => {
     call = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       call += 1;
-      if (call === 1) return new Response(JSON.stringify(validConfig), { status: 200 });
+      if (call % 2 === 1) return new Response(JSON.stringify(validConfig), { status: 200 });
       throw new TypeError("Failed to fetch");
     });
     await expect(

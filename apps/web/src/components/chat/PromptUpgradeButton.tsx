@@ -239,7 +239,7 @@ export function PromptUpgradeButton({
     ? gt`Write an idea first`
     : pending
       ? slowPending
-        ? gt`Still waiting on the upgrade editor. Click Cancel to keep your draft, or wait for the 65s timeout.`
+        ? gt`Still upgrading. You can cancel and keep your draft.`
         : gt`Cancel and keep my draft`
       : redo
         ? gt`Restore the upgraded draft with my edits`

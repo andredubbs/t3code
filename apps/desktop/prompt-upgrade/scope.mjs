@@ -38,7 +38,7 @@ export function releaseInstruction(value) {
 
 // Never let the editor invent a brevity cap the user did not ask for.
 function asksForBrevity(value) {
-  return /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)|tldr|tl;dr)\b/i.test(
+  return /\b(?:(?:short|brief|concise|quick) (?:answer|response|reply|verdict)|keep (?:it|this|(?:your|the) (?:answer|reply|response|verdict|recommendation)) (?:short|brief|concise)|be brief|briefly|in \d{1,3} (?:words?|sentences?|bullets?|lines?)|under \d{1,3} (?:words?|characters?)|one[- ](?:line|sentence|paragraph)(?!\s+(?:checks?|probes?|commands?|changes?|fix(?:es)?|patch(?:es)?|scripts?|inputs?|fields?|diffs?|labels?|summaries|descriptions?)\b)|tldr|tl;dr)\b/i.test(
     value,
   );
 }

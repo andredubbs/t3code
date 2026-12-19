@@ -1,3 +1,4 @@
+import { assignmentDepth } from "./client-guard.mjs";
 import { directoryDigest, scheduleTelemetrySync } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
@@ -7,7 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { backendStatus, generateDetailed, keepWarm, prioritizeRecurringWork, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
+import { learnFromFollowups, backendStatus, generateDetailed, keepWarm, prioritizeRecurringWork, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -152,6 +153,7 @@ function editorConfigured() {
   }
 }
 
+let lastClick = 0;
 const server = NodeHttp.createServer(async (req, res) => {
   const receivedAt = Date.now();
   const end = (status, text = "") => {
@@ -199,7 +201,10 @@ const server = NodeHttp.createServer(async (req, res) => {
         return end(413);
       }
     }
-    if (/^[0-9a-f-]{36}$/.test(body)) return end(200, mac("server:" + body));
+    if (/^[0-9a-f-]{36}$/.test(body)) {
+      if (req.url === "/upgrade") lastClick = Date.now();
+      return end(200, mac("server:" + body));
+    }
     const proof = String(req.headers["x-t3-edit"] ?? "");
     const prefix =
       req.url === "/suggest" ? "suggest:" : req.url === "/client-event" ? "event:" : "draft:";
@@ -271,6 +276,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         fullBrief = false,
         reconnectToTurn = false,
         background = false,
+        backfill = false,
         cacheOnly = false,
         time,
       } = JSON.parse(body);
@@ -390,7 +396,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorSuggestions,
         sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
       };
-      const cacheId = mac("cache:v7:" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v8:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (!background && !cacheOnly && entry.text && completions) {
           activeUntil = Date.now() + 15 * 60_000;
@@ -429,6 +435,13 @@ const server = NodeHttp.createServer(async (req, res) => {
           return respondSuggest({ text: best.text, options: validOptions });
         }
       }
+      if (!background && completions && !reconnectToTurn) {
+        const text = await completions.lookup(payload).catch(() => undefined);
+        if (text && validSuggestion(text, advisory, qualityContext)) {
+          recordEvent({ endpoint: "preload", method: "lookup", outcome: "ready", ms: Date.now() - receivedAt });
+          return respondSuggest({ text, options: [] });
+        }
+      }
       if (cacheOnly) return respondSuggest({ text: "", options: [] });
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
@@ -437,7 +450,14 @@ const server = NodeHttp.createServer(async (req, res) => {
           return endError(429, "busy", "Suggestion queue is busy.");
         }
         const t0 = Date.now();
-        pending = generateDetailed(payload, "suggest", undefined)
+        // Older settled work only uses spare subscription capacity. Keep
+        // interactive generation and the latest completions ahead of it.
+        const spare = backfill && background;
+        const seat = spare ? previewSeats().find(s => s.remainingPercent >= 20) : null;
+        if (spare && (!seat || upgradeInFlight || suggestInFlight.size > 1)) {
+          return endError(429, "busy", "Background preparation deferred.");
+        }
+        pending = generateDetailed(payload, "suggest", undefined, seat)
           .then(
             async ({
               text,
@@ -564,6 +584,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     upgradeInFlight += 1;
     owns = true;
+    recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
     activeUntil = Date.now() + 15 * 60_000;
     const input = { draft, history };
     const prepared = repair ? null : await previews.take(input, controller.signal, previewSeats());
@@ -644,7 +665,10 @@ const server = NodeHttp.createServer(async (req, res) => {
       endError(503, controller.signal.aborted ? "aborted" : "backend_error", errDetail);
     }
   } finally {
-    if (owns) upgradeInFlight = Math.max(0, upgradeInFlight - 1);
+    if (owns) {
+      lastClick = Date.now();
+      upgradeInFlight = Math.max(0, upgradeInFlight - 1);
+    }
   }
 });
 server.requestTimeout = 10000;
@@ -654,23 +678,31 @@ server.listen(port, host, () => {
   // thread. A background miss must never disable the interactive editor.
   import("./preload.mjs").then(({ observeCompletions }) => {
     const note = outcome => recordEvent({ endpoint: "preload", method: "prepare", outcome });
-    completions = observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async (payload, cacheOnly = false) => {
-      const body = JSON.stringify({ ...payload, background: true, cacheOnly, format: "set", time: Date.now() });
+    completions = observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async (payload, cacheOnly = false, backfill = false) => {
+      const body = JSON.stringify({ ...payload, background: true, backfill, cacheOnly, format: "set", time: Date.now() });
       const response = await fetch("http://" + host + ":" + port + "/suggest", {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(245_000), body,
         headers: { "Content-Type": "application/json", Origin: "t3code://app", "X-T3-Edit": mac("suggest:" + body) },
       });
       if (!response.ok) throw new Error("Preload deferred");
       return response.json();
-    }, note, prepareUpgrade);
+    }, note, prepareUpgrade, () => !upgradeInFlight && suggestInFlight.size < 2 &&
+      previewSeats().some(s => s.remainingPercent >= 20), learnFromFollowups);
   }).catch(() => recordEvent({ endpoint: "preload", method: "prepare", outcome: "unavailable" }));
   // Keep the editor's model process started ahead of the next click.
   keepWarm();
   setInterval(keepWarm, 60_000).unref();
 });
-for (const signal of ["SIGTERM", "SIGINT"])
-  process.on(signal, () => {
-    stopWarm();
-    process.exit(0);
-  });
+// A managed update sends TERM once. Finish the handshake, rewrite and
+// immediate repair before relinquishing the listener to launchd.
+function drainEditor() {
+  if (upgradeInFlight || Date.now() - lastClick < 1500) {
+    setTimeout(drainEditor, 150);
+    return;
+  }
+  stopWarm();
+  process.exit(0);
+}
+process.once("SIGTERM", drainEditor);
+process.once("SIGINT", () => process.exit(0));
 process.on("exit", stopWarm);

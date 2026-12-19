@@ -97,17 +97,51 @@ Give the recipient a specific insight I could have missed, grounded in this case
   - An empty composer beats a lazy, paranoid, or generic suggestion: return {"winner":0,"suggestions":[]} if the user stopped, no useful work remains, or a missing decision prevents ALL meaningful progress. When one item is pending but others can move, write the assignment for that work.
 
   Give each option a distinct label. The move describes the dominant strategy, never the scope of the work. Choose distinct moves from: carry_goal, remove_recurrence, verify_cycle, parallel_leverage.
-  Each suggestion is a complete, sendable assignment. Develop the most valuable idea fully, with its mechanism, tradeoffs and result in actual use. Put the hook in the opening sentence. Never compress the assignment to fit the visible preview. If legacyComposerChars is supplied the older renderer rejects any individual text over that character count, so fit each complete assignment inside it. Vary openings and phrasing—never use stock templates like "The insight from this case is", "Turn this one-off result", "Build on the new X capability", "Extend the new X capability", or "Now that X is in place", and never tack on robotic "This fails if...", "The rule fails if...", "I'd consider this a failure if...", or "even if activity looks good" sentences. Never add new authority or an unrequested brevity cap.`,
+  Each suggestion is a complete, sendable assignment. For open-ended implementation, build out the winning assignment in substantive paragraphs. Start by spelling out the outcome I would notice in actual use, including what I still have to do myself today. Then work through how a specific change to the underlying process would deliver it across the full population. Show how that changes the handling of the actual case in front of us and another case that the old approach would miss. Develop the hard design decision, what evidence resolves it, and what will improve on the next cycle. A list of fixes, a recommendation, a proposal for a test or a one-paragraph handoff is insufficient for open work. Use the available space to give the agent real design insight. Develop the most valuable idea fully, with its mechanism, tradeoffs and result in actual use. Put the hook in the opening sentence. Never compress the assignment to fit the visible preview. If legacyComposerChars is supplied the older renderer rejects any individual text over that character count, so fit each complete assignment inside it. Vary openings and phrasing—never use stock templates like "The insight from this case is", "Turn this one-off result", "Build on the new X capability", "Extend the new X capability", or "Now that X is in place", and never tack on robotic "This fails if...", "The rule fails if...", "I'd consider this a failure if...", or "even if activity looks good" sentences. Never add new authority or an unrequested brevity cap.`,
   compare: `For this mode only, instead of plain text output one JSON object {"options":["capability and test","capability and test","capability and test"],"winner":0,"assignment":"..."} with three distinct short candidate outcomes, the zero-based index chosen, and the ready-to-send text developing just that winner. No reasoning. Explore three distinct interpretations: improve the proposed solution, remove what forces the user to need it, or recover a different goal revealed by a failed attempt or correction. For each ask: if this worked perfectly, what could the user STILL have to correct or do by hand? Imagine a superficially successful handoff that would still frustrate this user. Identify where they had to repeat themselves or bridge the gap between a prior result and real use. Seek the missing capability that eliminates that specific extra step. Use the best evidence from their own words, not assumptions from prior assistant claims. Reject interpretations that change scope or contradict a human constraint. Choose the one that removes the most important remaining obstacle and unlocks a specific useful capability. Challenge the premise only when the draft leaves room and a concrete clue supports it. Otherwise preserve it. Show the winning mechanism and the observation that would disprove it, not the options or reasoning.`,
 };
+// Store only the kind of mechanism and the verdict. Replaying the same
+// completed turn during recovery cannot turn it into multiple observations.
+const feedback = new Map();
+function mechanism(text) {
+  if (/\b(?:eliminate|remove the need|no longer need|without (?:me|manual|another)|never have to)\b/i.test(text)) return "eliminate";
+  if (/\b(?:learn\w* from|feedback|adapts?|improves? with|corrections?)\b/i.test(text)) return "learn";
+  return "reuse";
+}
+export function learnFromFollowups(rows) {
+  for (const { at, prompt, corrected } of rows) {
+    feedback.set(at, { at, kind: mechanism(prompt), corrected });
+  }
+  if (feedback.size > 256) {
+    for (const k of [...feedback.keys()].sort().slice(0, -256)) feedback.delete(k);
+  }
+}
+
+// Require both earlier evidence and the most recent third to beat the
+// alternative. A reversal, a tie, or too few outcomes restores model order.
+export function preference(rows, kind) {
+  const ordered = [...rows].sort((a,b) => a.at.localeCompare(b.at));
+  const self = ordered.filter(r => r.kind === kind).slice(-24);
+  const other = ordered.filter(r => r.kind !== kind).slice(-24);
+  if (Math.min(self.length, other.length) < 9) return 0;
+  const rate = group => group.filter(r => r.corrected).length / group.length;
+  const split = group => Math.floor(group.length * 2 / 3);
+  const early = group => rate(group.slice(0, split(group)));
+  const late = group => rate(group.slice(split(group)));
+  return early(other) - early(self) >= 0.2 && late(other) - late(self) >= 0.2 ? 1 : 0;
+}
+
 export function prioritizeRecurringWork(options, input) {
-  if (input.advisory || !/\b(?:across|every|recurring|systematic|through to completion|automate|carry on|keep happening)\b/i.test(input.goal)) return options;
+  const recurring = /\b(?:across|every|recurring|systematic|through to completion|automat\w*|reus\w*|next (?:batch|cycle|release)|carry on|keep happening|keeps? (?:breaking|failing)|each time|again and again|at scale|nx|10x)\b/i;
+  if (input.advisory || !(recurring.test(input.goal) ||
+      (input.turnKind === "continuation" && recurring.test(input.originalGoal)))) return options;
   const score = ({text}) => {
-    const shared = /\b(?:pipeline|shared|automati\w*|automat[eion]\w*|by default|release flow|every (?:new|future)|root cause|recurr\w*|preven\w*|reusable)\b/i.test(text);
+    const shared = /\b(?:pipeline|shared|next (?:batch|cycle|release)|automat\w*|by default|release flow|every (?:new|future)|root cause|recurr\w*|preven\w*|reusable|at (?:the )?source|upstream)\b/i.test(text);
     if (!shared) return 0;
-    return 1 + Number(/\b(?:next (?:\w+ ){0,2}(?:cycle|time|release|build|batch|swap|run)|second (?:run|cycle|case)|without (?:me|another|manual)|every (?:new|future)|replay)\b/i.test(text));
+    const repeat = /\b(?:next (?:\w+ ){0,2}(?:cycle|time|release|build|batch|swap|run)|second (?:run|cycle|case)|without (?:me|another|manual)|every (?:new|future)|replay)\b/i.test(text);
+    const wider = /\b(?:unseen|outside (?:the|this)|beyond|whole (?:set|fleet|catalog)|all (?:eligible|affected)|every (?:app|project|thread|device))\b/i.test(text);
+    return 1 + Number(repeat) + Number(wider) + preference(feedback.values(), mechanism(text)) * 0.25;
   };
-  // Preserve the model's choice on ties and for ordinary bounded tasks.
   return [...options].sort((a,b) => score(b) - score(a));
 }
 
@@ -746,7 +780,7 @@ function takeWarm(effort, systemPrompt, jsonSchema = null) {
 async function invokeWithMeta(effort, systemPrompt, inputText, signal, timeout, jsonSchema = null, previewSeat = null) {
   if (previewSeat && previewSeat.id !== "claude-main") {
     try {
-      const result = await invokeCodexOnce(previewSeat.dir, systemPrompt, inputText, signal, timeout, null);
+      const result = await invokeCodexOnce(previewSeat.dir, systemPrompt, inputText, signal, timeout, jsonSchema);
       return { result, backend: "codex:" + previewSeat.id, warmUsed: false, fallbackCold: true };
     } catch (error) {
       if (error.limited) codexBlockedUntil.set(previewSeat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
@@ -1183,6 +1217,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
           signal,
           45000,
           schema,
+          previewSeat,
         );
         if (retryCall.result && !retryCall.result.is_error && (retryCall.result.structured_output || retryCall.result.result?.trim())) {
           evaluated = evaluateSuggestPayload(retryCall.result);
