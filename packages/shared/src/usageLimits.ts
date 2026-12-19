@@ -107,7 +107,7 @@ export function exhaustedUsageWindow(
             : 1;
         const pools = new Set<string>();
         return limits.find(({ id }) => {
-          const pool = /^(gemini|3p)-/.exec(id)?.[1];
+          const pool = /(?:^|-)(gemini|3p)-/i.exec(id)?.[1]?.toLowerCase();
           if (!pool) return true;
           pools.add(pool);
           return pools.size === requiredPools;
@@ -136,7 +136,7 @@ export function exhaustedUsageWindow(
       const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
       const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
       return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+        const pool = window.id.match(/(?:^|-)(gemini|3p)-/i)?.[1]?.toLowerCase();
         return (
           pool === undefined ||
           family === undefined ||
@@ -548,7 +548,7 @@ function usageHeadroom(
     }
     if (provider.driver === "antigravity") {
       const family = model.match(/^(gemini|claude|gpt)-/i)?.[1]?.toLowerCase();
-      const pool = window.id.match(/^(gemini|3p)-/i)?.[1]?.toLowerCase();
+      const pool = window.id.match(/(?:^|-)(gemini|3p)-/i)?.[1]?.toLowerCase();
       if (
         pool !== undefined &&
         family !== undefined &&
@@ -583,8 +583,8 @@ function usageHeadroom(
       return false;
     }
     if (provider.driver === "antigravity") {
-      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
-      const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+      const family = model.match(/^(gemini|claude|gpt)-/i)?.[1]?.toLowerCase();
+      const pool = window.id.match(/(?:^|-)(gemini|3p)-/i)?.[1]?.toLowerCase();
       if (
         pool !== undefined &&
         family !== undefined &&

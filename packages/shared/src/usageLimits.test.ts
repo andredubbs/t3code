@@ -2971,4 +2971,70 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
     expect(fellThrough?.tier).toBe("configured");
     expect(fellThrough?.selection.instanceId).toBe(agStunkcandy.instanceId);
   });
+
+  it("scopes prefixed Antigravity bridge window ids like antigravity-quota-summary-3p-5h to their own pool", () => {
+    const agGmail = makeTestProvider({
+      instanceId: "antigravity",
+      driver: "antigravity",
+      models: ["gemini-4-neon", "claude-opus-5-5"],
+      usedPercent: 85,
+    });
+    const agStunkcandy = makeTestProvider({
+      instanceId: "antigravity-stunkcandy",
+      driver: "antigravity",
+      models: ["gemini-4-neon", "claude-opus-5-5"],
+      usedPercent: 100,
+    });
+    const buckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        status: "available",
+        remainingPercent: 14.6,
+        models: ["gemini-4-neon"],
+        blockers: [],
+        windows: [
+          { id: "antigravity-quota-summary-3p-5h", usedPercent: 100, remainingPercent: 0 },
+          { id: "antigravity-quota-summary-3p-weekly", usedPercent: 50.69, remainingPercent: 49.31 },
+          { id: "antigravity-quota-summary-gemini-5h", usedPercent: 58.65, remainingPercent: 41.35 },
+          { id: "antigravity-quota-summary-gemini-weekly", usedPercent: 85.4, remainingPercent: 14.6 },
+        ],
+      },
+      {
+        id: "antigravity:3p",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        status: "available",
+        remainingPercent: 0,
+        models: ["claude-opus-5-5"],
+        blockers: [],
+        windows: [
+          { id: "antigravity-quota-summary-3p-5h", usedPercent: 100, remainingPercent: 0 },
+          { id: "antigravity-quota-summary-gemini-weekly", usedPercent: 85.4, remainingPercent: 14.6 },
+        ],
+      },
+    ];
+    const resolved = resolveUsageLimitFallbackSelection({
+      current: { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+      providers: [agStunkcandy, agGmail],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          ...DEFAULT_SERVER_SETTINGS.providerInstances,
+          [agStunkcandy.instanceId]: { driver: agStunkcandy.driver, enabled: true },
+          [agGmail.instanceId]: { driver: agGmail.driver, enabled: true },
+        },
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [{ instanceId: agGmail.instanceId, model: "gemini-4-neon" }],
+      },
+      bridgeBuckets: buckets,
+      now: Date.parse("2026-12-19T12:00:00Z"),
+    });
+    expect(resolved?.tier).toBe("sibling");
+    expect(resolved?.selection.instanceId).toBe(agGmail.instanceId);
+    expect(resolved?.selection.model).toBe("gemini-4-neon");
+  });
 });
