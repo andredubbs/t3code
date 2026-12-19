@@ -264,6 +264,30 @@ export function turnExcerpt(text: string, budget: number): string {
   return text.slice(0, head) + " … " + text.slice(head + 3 - budget);
 }
 
+// A standalone provider notice can be the final assistant message of a
+// completed run. Keep its failure status and the actual work it interrupted.
+export function completedAnswers(messages: readonly Message[]) {
+  const byRun = new Map<string, Message>();
+  const key = (m: Message) => JSON.stringify([m.threadId, m.runId]);
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    const prior = byRun.get(key(m));
+    const last = prior && m.runId && m.threadId === prior.threadId && !prior.streaming &&
+      !prior.notification && !prior.scheduledTaskId && !prior.senderThreadId &&
+      !prior.linkedSender && !prior.workflowScript && !prior.delegatedCompletion && !prior.idleCompaction &&
+      /^\s*(?:⚠️?\s*)?(?:individual quota reached|usage limit reached|rate limit exceeded)\b/i.test(m.text) &&
+      m.text.trim().length < 400
+      ? { ...m, text: prior.text + "\n\n" + m.text.trim() }
+      : m;
+    byRun.set(key(m), last);
+  }
+  return messages.flatMap((m) => {
+    if (m.role !== "assistant") return [m];
+    const last = byRun.get(key(m));
+    return last && last.id === m.id ? [last] : [];
+  });
+}
+
 export function turnContext(
   run: Turn,
   messages: readonly Message[],
@@ -332,9 +356,9 @@ export function turnContext(
       );
     if (priorHuman) ask = priorHuman;
   }
-  const answer = messages.findLast(
+  const answer = completedAnswers(messages.filter(
     (m) => m.runId === run.id && m.threadId === run.threadId && m.role === "assistant",
-  );
+  )).at(-1);
   if (
     !ask ||
     !answer ||

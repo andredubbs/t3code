@@ -1,7 +1,7 @@
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { buildSuggestionPayload } from "../../../packages/shared/src/assignmentSelection.ts";
-import { hasSecretText } from "../../../packages/shared/src/strategicBrief.ts";
+import { completedAnswers, hasSecretText } from "../../../packages/shared/src/strategicBrief.ts";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
@@ -70,8 +70,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 384`)
     .all(threadId).reverse().map(parse);
   // Match the server's completed-turn view. Progress is not a separate answer.
-  const last = new Map(projected.filter(m => m.role === "assistant").map(m => [m.runId, m]));
-  const messages = projected.filter(m => m.role !== "assistant" || last.get(m.runId) === m);
+  const messages = completedAnswers(projected);
   const human = messages.findLast(m => m.role === "user" && m.createdBy === "user");
   if (!human || !["web", "mobile"].includes(human.creationSource) ||
       !messages.some(m => m.runId === runId && m.role === "assistant" && !m.streaming)) return "skip";

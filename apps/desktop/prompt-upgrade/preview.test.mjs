@@ -173,3 +173,15 @@ test("voice interaction descriptions are not literal-output orders", () => {
   assert.equal(exact.test("Just say yes."), true);
   assert.equal(exact.test("Please just reply with two words."), true);
 });
+
+import { completedAnswers } from "../../../packages/shared/src/strategicBrief.ts";
+test("a quota notice preserves only the work interrupted on its own run", () => {
+  const proof = { role: "assistant", id: "a", threadId: "t", runId: "r", text: "Repaired the timeline." };
+  const notice = { ...proof, id: "b", text: "⚠ Individual quota reached. Resets in 2h." };
+  const combined = completedAnswers([proof, notice]);
+  assert.equal(combined.length, 1);
+  assert.equal(combined[0].id, "b");
+  assert.match(combined[0].text, /Repaired the timeline.*quota reached/s);
+  assert.deepEqual(completedAnswers([proof, {...notice, runId:"new"}]).at(-1).text, notice.text);
+  assert.deepEqual(completedAnswers([proof, {...notice, text:"Finished."}])[0].text, "Finished.");
+});

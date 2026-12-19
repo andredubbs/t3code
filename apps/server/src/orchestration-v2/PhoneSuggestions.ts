@@ -23,6 +23,7 @@ import {
   isWaitingOnHumanInput,
 } from "@t3tools/shared/suggestionQualityGate";
 import {
+  completedAnswers,
   echoes,
   generatorInstructions,
   hasPrivateText,
@@ -751,13 +752,10 @@ export function subscribePhoneSuggestions(
     if (records.thread.id !== threadId) return null;
     // A busy run can contain dozens of progress messages. Keep its final
     // result alongside the human question so older goals are not crowded out.
-    const last = new Map(
-      records.messages.filter((m) => m.role === "assistant").map((m) => [m.runId, m]),
-    );
     return {
       records: {
         ...records,
-        messages: records.messages.filter((m) => m.role !== "assistant" || last.get(m.runId) === m),
+        messages: completedAnswers(records.messages),
       },
       fallbackSelection: currentSettings.textGenerationModelSelection ?? null,
     };
