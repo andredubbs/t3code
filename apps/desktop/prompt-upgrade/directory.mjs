@@ -255,9 +255,11 @@ function scoreEntry(entry, profile, { seed, usageStats, preferFarDomain, exclude
   }
 
   const tagText = [
+    entry.title || "",
     ...(entry.purpose_tags || []),
     entry.resolves_contradiction || "",
     entry.shatters_assumption || "",
+    entry.mechanism || "",
   ]
     .join(" ")
     .toLowerCase();
@@ -265,7 +267,7 @@ function scoreEntry(entry, profile, { seed, usageStats, preferFarDomain, exclude
   for (const tok of profile.tokens) {
     if (tok.length >= 4 && tagText.includes(tok)) tagHits += 1;
   }
-  score += Math.min(tagHits, 5) * 1.1;
+  score += Math.min(tagHits, 6) * 1.1;
 
   const sameSurfaceDomain = profile.surfaceDomains.some(
     (d) => d === entry.domain || d.includes(entry.domain) || entry.domain.includes(d),
@@ -281,8 +283,14 @@ function scoreEntry(entry, profile, { seed, usageStats, preferFarDomain, exclude
   if (entry.source_origin === "outside_primary") score += 1.6;
   else if (entry.source_origin === "research_loop") score += 1.2;
 
+  // Cold-start exploration (UCB-style): give newly promoted outside entries
+  // priority to earn their first live trial instead of starving behind older entries.
   const retrievedCount = Number(usageStats?.[entry.id]?.retrieved_count || 0);
-  score -= Math.min(retrievedCount, 20) * 0.12;
+  if (entry.source_origin !== "estate_skill") {
+    if (retrievedCount === 0) score += 2.6;
+    else if (retrievedCount === 1) score += 1.0;
+  }
+  score -= Math.min(retrievedCount, 20) * 0.14;
   score += deterministicJitter(entry.id, seed);
   return score;
 }
