@@ -146,6 +146,7 @@ import {
 } from "../Sidebar.snooze";
 import { useQuietThreadShell } from "../../state/entities";
 import { assignedProject } from "../../portfolioPicker";
+import { useLiveThreadUpdatedMinuteMs } from "../../state/entities";
 import { filingLabel } from "../../portfolioPicker";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
@@ -238,14 +239,23 @@ export const JUMP_HINT_SLOT_CLASS_NAME =
 
 function WorkingDuration(props: {
   updatedAt?: string | undefined;
+  threadRef?: ScopedThreadRef | undefined;
   environmentId: EnvironmentId;
   startedAt: string | null;
 }) {
+  const liveUpdatedMinuteMs = useLiveThreadUpdatedMinuteMs(
+    props.updatedAt !== undefined ? (props.threadRef ?? null) : null,
+  );
   const startedMs = props.startedAt !== null ? Date.parse(props.startedAt) : Number.NaN;
   if (Number.isNaN(startedMs)) return null;
+  const fallbackUpdatedMs = Date.parse(props.updatedAt ?? "");
+  const updatedMs =
+    liveUpdatedMinuteMs !== null && Number.isFinite(fallbackUpdatedMs)
+      ? Math.max(liveUpdatedMinuteMs, fallbackUpdatedMs)
+      : (liveUpdatedMinuteMs ?? fallbackUpdatedMs);
   return (
     <WorkingDurationLabel
-      updatedMs={Date.parse(props.updatedAt ?? "")}
+      updatedMs={updatedMs}
       environmentId={props.environmentId}
       startedMs={startedMs}
     />
@@ -906,8 +916,9 @@ export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
   status: ThreadListStatus;
   thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime" | "updatedAt">;
+  threadRef?: ScopedThreadRef | undefined;
 }) {
-  const { topStatus, status, thread } = props;
+  const { topStatus, status, thread, threadRef } = props;
   const durationStart =
     status === "preparing" || status === "working"
       ? resolveWorkingStartedAt(thread)
@@ -925,6 +936,7 @@ export function ThreadTopStatusLabel(props: {
         <span aria-hidden>
           <WorkingDuration
             environmentId={thread.environmentId}
+            threadRef={threadRef}
             startedAt={durationStart}
             updatedAt={status === "working" ? thread.updatedAt : undefined}
           />
@@ -1691,7 +1703,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
   ) : topStatus ? (
-    <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
+    <ThreadTopStatusLabel
+      topStatus={topStatus}
+      status={status}
+      thread={thread}
+      threadRef={threadRef}
+    />
   ) : null;
   const itemNode = (token: SidebarRowToken): ReactNode => {
     switch (token.id) {

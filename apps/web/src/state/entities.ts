@@ -228,6 +228,17 @@ export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadSh
   );
 }
 
+/** Live thread `updatedAt` quantized to whole minutes, preventing quiet-shell false alarms without streaming-tick re-renders. */
+export function useLiveThreadUpdatedMinuteMs(ref: ScopedThreadRef | null): number | null {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
+    (shell) => {
+      const ms = shell ? Date.parse(shell.updatedAt) : Number.NaN;
+      return Number.isFinite(ms) ? Math.floor(ms / 60_000) * 60_000 : null;
+    },
+  );
+}
+
 /** The shell without its streaming timestamps; see quietThreadShellAtom. */
 export function useQuietThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
   return useAtomValue(
