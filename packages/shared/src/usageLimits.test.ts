@@ -23,6 +23,7 @@ import {
   unshownFailedHubAccounts,
   intervalCapacity,
   resolveUsageLimitFallbackSelection,
+  resolveUsageLimitFallbackSelectionWithTrace,
   isPrimaryModelSelectionRecovered,
   type BridgePoolBucketStatus,
 } from "./usageLimits.ts";
@@ -1473,26 +1474,85 @@ describe("automatic usage-limit fallback selection", () => {
     });
   });
 
-  it("walks an ordered fallbackModelSelections chain in the order listed, before ranking sibling seats", () => {
+  it("prefers healthy same-driver sibling seats before walking fallbackModelSelections (and never downgrades to free OpenCode while a sibling seat is healthy)", () => {
+    const opencodeProvider: ServerProvider = {
+      ...codexGmail,
+      driver: ProviderDriverKind.make("opencode"),
+      instanceId: ProviderInstanceId.make("opencode"),
+      models: [
+        { slug: "opencode-go/iceman-contributor-free", name: "Iceman Contributor Free" } as ServerProvider["models"][number],
+        { slug: "opencode/iceman-free", name: "Iceman Free" } as ServerProvider["models"][number],
+      ],
+    };
     const resolved = resolveUsageLimitFallbackSelection({
-      current: { instanceId: agGmail.instanceId, model: "gemini-4-neon" },
-      providers,
+      current: { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+      providers: [...providers, opencodeProvider],
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
-        providerInstances: enabledProviderInstances,
+        providerInstances: {
+          ...enabledProviderInstances,
+          [opencodeProvider.instanceId]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+        },
         autoFallbackLimitedThreads: true,
         fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+          { instanceId: opencodeProvider.instanceId, model: "opencode-go/iceman-contributor-free" },
           { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
-          { instanceId: agIcloud.instanceId, model: "gemini-4-neon" },
         ],
       },
       now,
     });
-    expect(resolved?.tier).toBe("configured");
+    expect(resolved?.tier).toBe("sibling");
     expect(resolved?.selection).toEqual({
+      instanceId: agIcloud.instanceId,
+      model: "gemini-4-neon",
+    });
+  });
+
+  it("puts configured subscription fallbacks and singular fallbackModelSelection ahead of auto-injected free OpenCode backstops, and records per-candidate trace", () => {
+    const opencodeProvider: ServerProvider = {
+      ...codexGmail,
+      driver: ProviderDriverKind.make("opencode"),
+      instanceId: ProviderInstanceId.make("opencode"),
+      models: [
+        { slug: "opencode-go/iceman-contributor-free", name: "Iceman Contributor Free" } as ServerProvider["models"][number],
+      ],
+    };
+    const allSiblingsExhausted: BridgePoolBucketStatus[] = [
+      { id: "antigravity:gemini", seat: "antigravity", providerInstanceId: "antigravity", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G8", summary: "exhausted" }] },
+      { id: "antigravity-stunkcandy:gemini", seat: "antigravity-stunkcandy", providerInstanceId: "antigravity-stunkcandy", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G7", summary: "cooldown" }] },
+      { id: "antigravity-icloud:gemini", seat: "antigravity-icloud", providerInstanceId: "antigravity-icloud", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G8", summary: "exhausted" }] },
+      { id: "codex-cornell", seat: "codex-cornell", providerInstanceId: "codex-cornell", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G7", summary: "cooldown" }] },
+      { id: "codex-gmail", seat: "codex-gmail", providerInstanceId: "codex-gmail", funding: "F2", remainingPercent: 80, blockers: [] },
+      { id: "opencode-go:iceman", seat: "opencode", providerInstanceId: "opencode", funding: "F0", remainingPercent: 100, models: ["opencode-go/iceman-contributor-free"], blockers: [] },
+    ];
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
+      providers: [...providers, opencodeProvider],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          ...enabledProviderInstances,
+          [opencodeProvider.instanceId]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+        },
+        autoFallbackLimitedThreads: true,
+        fallbackModelSelections: [
+          { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
+          { instanceId: opencodeProvider.instanceId, model: "opencode-go/iceman-contributor-free" },
+        ],
+        fallbackModelSelection: { instanceId: codexGmail.instanceId, model: "gpt-6.2-sol" },
+      },
+      bridgeBuckets: allSiblingsExhausted,
+      now,
+    });
+    expect(resolution?.tier).toBe("configured");
+    expect(resolution?.selection).toEqual({
       instanceId: codexGmail.instanceId,
       model: "gpt-6.2-sol",
     });
+    expect(trace.selectedTier).toBe("configured");
+    expect(trace.skipped.some((s) => s.instanceId === agIcloud.instanceId && s.tier === "sibling" && (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")))).toBe(true);
+    expect(trace.skipped.some((s) => s.instanceId === codexCornell.instanceId && s.tier === "configured" && (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")))).toBe(true);
   });
 
   it("falls through to the configured cross-provider chain when all sibling seats are exhausted or excluded", () => {

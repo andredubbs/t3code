@@ -16,7 +16,8 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
   type BridgePoolBucketStatus,
   isPrimaryModelSelectionRecovered,
-  resolveUsageLimitFallbackSelection,
+  type UsageLimitFallbackTrace,
+  resolveUsageLimitFallbackSelectionWithTrace,
 } from "@t3tools/shared/usageLimits";
 import { routineSpan } from "@t3tools/shared/observability";
 import * as DateTime from "effect/DateTime";
@@ -287,14 +288,17 @@ function providerLabel(providers: readonly ServerProvider[], instanceId: string)
   return provider?.displayName?.trim() || instanceId;
 }
 
-export function limitFallbackCommand(input: {
+export function limitFallbackDecision(input: {
   readonly thread: ProjectionStore.ProjectionLimitRecoveryCandidate;
   readonly nowMs: number;
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
   readonly runs?: ReadonlyArray<FailoverChainRun>;
-}): OrchestrationV2Command | null {
+}): {
+  readonly command: OrchestrationV2Command | null;
+  readonly trace: UsageLimitFallbackTrace | null;
+} {
   const { thread, nowMs, providers, settings } = input;
   if (
     !settings.autoFallbackLimitedThreads ||
@@ -306,34 +310,34 @@ export function limitFallbackCommand(input: {
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null
   ) {
-    return null;
+    return { command: null, trace: null };
   }
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
-    return null;
+    return { command: null, trace: null };
   }
   // Never override an already-armed or explicitly cancelled limit recovery for this run.
   if (thread.limitRecovery?.runId === thread.latestRunId) {
-    return null;
+    return { command: null, trace: null };
   }
   // Only auto-fallback fresh failures so a server restart cannot ambush old failed threads.
   const failedAtMs = DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
   if (nowMs - failedAtMs > MAX_AUTO_FALLBACK_AGE_MS) {
-    return null;
+    return { command: null, trace: null };
   }
   if (thread.usageLimitResetAt != null) {
     const resetMs = Date.parse(thread.usageLimitResetAt);
     if (Number.isFinite(resetMs) && resetMs <= failedAtMs) {
-      return null;
+      return { command: null, trace: null };
     }
   }
 
   const chain = failoverChainState(thread.latestRunId, input.runs ?? []);
   if (chain.hops >= MAX_AUTO_FALLBACK_HOPS) {
-    return null;
+    return { command: null, trace: null };
   }
   chain.excludedInstanceIds.add(thread.modelSelection.instanceId);
 
-  const fallback = resolveUsageLimitFallbackSelection({
+  const { resolution: fallback, trace } = resolveUsageLimitFallbackSelectionWithTrace({
     current: thread.modelSelection,
     providers,
     settings,
@@ -349,7 +353,7 @@ export function limitFallbackCommand(input: {
     lane: "batch",
   });
   if (fallback === null) {
-    return null;
+    return { command: null, trace };
   }
 
   // One failed run is continued once. The id carries no target, so a second sweep that resolves a
@@ -358,23 +362,37 @@ export function limitFallbackCommand(input: {
   const sourceLabel = providerLabel(providers, thread.modelSelection.instanceId);
   const targetLabel = providerLabel(providers, fallback.selection.instanceId);
   return {
-    type: "message.dispatch",
-    commandId: CommandId.make(`limit-fallback:${identity}`),
-    messageId: MessageId.make(`limit-fallback:${identity}`),
-    threadId: thread.id,
-    manualContinuationOfRunId: thread.latestRunId,
-    modelSelection: fallback.selection,
-    text: "",
-    attachments: [],
-    dispatchMode: { type: "start_immediately" },
-    createdBy: "agent",
-    creationSource: "server",
-    notification: {
-      source: { kind: "system" },
-      outcome: "updated",
-      summary: `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
+    command: {
+      type: "message.dispatch",
+      commandId: CommandId.make(`limit-fallback:${identity}`),
+      messageId: MessageId.make(`limit-fallback:${identity}`),
+      threadId: thread.id,
+      manualContinuationOfRunId: thread.latestRunId,
+      modelSelection: fallback.selection,
+      text: "",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      notification: {
+        source: { kind: "system" },
+        outcome: "updated",
+        summary: `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
+      },
     },
+    trace,
   };
+}
+
+export function limitFallbackCommand(input: {
+  readonly thread: ProjectionStore.ProjectionLimitRecoveryCandidate;
+  readonly nowMs: number;
+  readonly providers: readonly ServerProvider[];
+  readonly settings: ServerSettingsShape;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+  readonly runs?: ReadonlyArray<FailoverChainRun>;
+}): OrchestrationV2Command | null {
+  return limitFallbackDecision(input).command;
 }
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
@@ -402,6 +420,49 @@ const makeSweep = Effect.gen(function* () {
     fs !== undefined && path !== undefined && serverConfig !== undefined
       ? path.join(serverConfig.baseDir, "auto-fallback-origins.json")
       : undefined;
+  const routingTraceFile =
+    fs !== undefined && path !== undefined && serverConfig !== undefined
+      ? path.join(serverConfig.baseDir, "logs", "fallback-routing.jsonl")
+      : undefined;
+  const appendRoutingTrace = (
+    threadId: ThreadId,
+    runId: RunId,
+    trace: UsageLimitFallbackTrace,
+    atMs: number,
+  ) =>
+    Effect.logInfo("orchestration-v2.limit-recovery.fallback-decision", {
+      threadId,
+      runId,
+      origin: trace.origin,
+      lane: trace.lane,
+      selectedTier: trace.selectedTier,
+      selected: trace.selected,
+      skipped: trace.skipped,
+    }).pipe(
+      Effect.andThen(
+        fs === undefined || path === undefined || routingTraceFile === undefined
+          ? Effect.void
+          : fs.makeDirectory(path.dirname(routingTraceFile), { recursive: true }).pipe(
+              Effect.andThen(
+                fs.writeFileString(
+                  routingTraceFile,
+                  `${JSON.stringify({
+                    at: DateTime.formatIso(DateTime.makeUnsafe(atMs)),
+                    threadId,
+                    runId,
+                    origin: trace.origin,
+                    lane: trace.lane,
+                    selectedTier: trace.selectedTier,
+                    selected: trace.selected,
+                    skipped: trace.skipped,
+                  })}\n`,
+                  { flag: "a" },
+                ),
+              ),
+              Effect.catchCause(() => Effect.void),
+            ),
+      ),
+    );
   const pendingFallbackReturns = new Map<ThreadId, AutoFallbackOriginRecord>();
   if (fs !== undefined && originStateFile !== undefined) {
     const loaded = yield* fs.readFileString(originStateFile).pipe(
@@ -518,7 +579,7 @@ const makeSweep = Effect.gen(function* () {
           // would also count the pool's own refusals and keep a healthy seat cooling down.
           const bridgeBuckets = yield* loadBridgeBuckets();
           const runs = yield* loadFailoverChain(thread.id, thread.latestRunId);
-          command = limitFallbackCommand({
+          const decision = limitFallbackDecision({
             thread,
             nowMs,
             providers,
@@ -526,6 +587,10 @@ const makeSweep = Effect.gen(function* () {
             ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
             runs,
           });
+          if (decision.trace !== null) {
+            yield* appendRoutingTrace(thread.id, thread.latestRunId, decision.trace, nowMs);
+          }
+          command = decision.command;
           if (command === null) {
             noFallbackRunIds.add(thread.latestRunId);
           } else {
