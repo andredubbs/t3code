@@ -1555,29 +1555,37 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
-    const firstSend =
-      isLocalDraftThread &&
-      composerAttachmentsSnapshot.length === 0 &&
-      composerFilesSnapshot.length === 0
-        ? draftLaunchIdentity({
-            environmentId,
-            threadId: threadIdForSend,
-            projectId: activeProject.id,
-            text: outgoingMessageText,
-            model: ctxSelectedModelSelection,
-            context: outgoingMessageContext,
-            runtimeMode,
-            workspace: [
-              sendEnvMode,
-              activeThreadBranch,
-              activeThread.worktreePath,
-              baseBranchForWorktree,
-              startFromOrigin,
-              worktreeRepositories,
-              draftThread?.group,
-            ],
-          })
-        : undefined;
+    const firstSend = isLocalDraftThread
+      ? draftLaunchIdentity({
+          environmentId,
+          threadId: threadIdForSend,
+          projectId: activeProject.id,
+          text: outgoingMessageText,
+          model: ctxSelectedModelSelection,
+          context: outgoingMessageContext,
+          runtimeMode,
+          workspace: [
+            sendEnvMode,
+            activeThreadBranch,
+            activeThread.worktreePath,
+            baseBranchForWorktree,
+            startFromOrigin,
+            worktreeRepositories,
+            draftThread?.group,
+          ],
+          ...(composerAttachmentsSnapshot.length > 0
+            ? {
+                attachments: composerAttachmentsSnapshot.map((attachment) => [
+                  attachment.type,
+                  attachment.id,
+                  attachment.name,
+                  attachment.mimeType,
+                  attachment.sizeBytes,
+                ]),
+              }
+            : {}),
+        })
+      : undefined;
     const messageIdForSend = firstSend?.messageId ?? newMessageId();
     const optimisticAttachments = optimisticMessageAttachments(composerAttachmentsSnapshot);
     if (!shouldQueueBehindActiveRun) {

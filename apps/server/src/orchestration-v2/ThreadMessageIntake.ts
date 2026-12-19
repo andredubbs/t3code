@@ -259,6 +259,12 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
       }
     }
   }
+  if (
+    command.type === "message.dispatch" &&
+    (yield* threads.hasReceipt(command.commandId))
+  ) {
+    return yield* threads.dispatch(command);
+  }
   const claim = yield* AttachmentClaims.claimPendingAttachments({
     threadId: command.threadId,
     attachments: command.attachments ?? [],
@@ -364,6 +370,10 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   input: ThreadLaunch.ThreadLaunchInput,
 ) {
   const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  if (yield* threads.hasReceipt(input.commandId)) {
+    return yield* launches.launch(input);
+  }
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
     return yield* launches.launch(input);

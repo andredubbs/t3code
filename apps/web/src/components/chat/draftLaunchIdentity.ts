@@ -14,23 +14,22 @@ export function draftLaunchIdentity(input: {
   readonly context: unknown;
   readonly workspace: unknown;
   readonly runtimeMode: string;
+  readonly attachments?: unknown;
 }) {
-  const digest = Hex.encode(
-    sha256(
-      new TextEncoder().encode(
-        JSON.stringify([
-          input.environmentId,
-          input.threadId,
-          input.projectId,
-          input.text,
-          input.model,
-          input.context,
-          input.workspace,
-          input.runtimeMode,
-        ]),
-      ),
-    ),
-  );
+  const fields: unknown[] = [
+    input.environmentId,
+    input.threadId,
+    input.projectId,
+    input.text,
+    input.model,
+    input.context,
+    input.workspace,
+    input.runtimeMode,
+  ];
+  if (input.attachments !== undefined) {
+    fields.push(input.attachments);
+  }
+  const digest = Hex.encode(sha256(new TextEncoder().encode(JSON.stringify(fields))));
   return {
     commandId: CommandId.make("draft:" + digest),
     messageId: MessageId.make("first:" + digest),

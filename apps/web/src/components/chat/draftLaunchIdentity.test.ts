@@ -26,10 +26,21 @@ describe("first draft submission", () => {
       { context: ["file"] },
       { workspace: ["worktree"] },
       { runtimeMode: "plan" },
+      { attachments: [["image", "att-1", "a.png", "image/png", 68]] },
     ]) {
       expect(draftLaunchIdentity({ ...intent, ...delta }).commandId).not.toEqual(
         draftLaunchIdentity(intent).commandId,
       );
     }
+  });
+  it("recreates deterministic IDs for attachment drafts and distinguishes changed attachments", () => {
+    const withPng = { ...intent, attachments: [["image", "att-1", "a.png", "image/png", 68]] };
+    const withOtherPng = { ...intent, attachments: [["image", "att-2", "b.png", "image/png", 99]] };
+    expect(draftLaunchIdentity(JSON.parse(JSON.stringify(withPng)))).toEqual(
+      draftLaunchIdentity(withPng),
+    );
+    expect(draftLaunchIdentity(withPng).commandId).not.toEqual(
+      draftLaunchIdentity(withOtherPng).commandId,
+    );
   });
 });

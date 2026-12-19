@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CommandId,
   EventId,
   MessageId,
@@ -12,6 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { createPendingAttachmentId } from "../attachmentStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
@@ -162,7 +164,7 @@ function environmentLayer(directory: string) {
     projects,
     runtime,
     settings,
-    Layer.mock(DocumentText.DocumentText)({}),
+    Layer.mock(DocumentText.DocumentText)({ ensure: () => Effect.succeed(undefined) }),
     ServerConfig.layerTest(directory, directory).pipe(Layer.provide(NodeServices.layer)),
   ).pipe(Layer.fresh);
 }
@@ -236,9 +238,37 @@ it.live("a lost draft acknowledgement can be replayed after reopening the Air da
       assert.propertyVal(wrongEnvironment, "operation", "resolve-project");
       assert.isNull(yield* proThreads.getThreadShell(savedDraft.threadId));
 
-      const committed = yield* Effect.gen(function* () {
+      const pendingId = ChatAttachmentId.make(createPendingAttachmentId("png")!);
+      const pendingAttachment = {
+        type: "image" as const,
+        id: pendingId,
+        name: "pixel.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+      };
+      const attachmentDraft = {
+        ...savedDraft,
+        commandId: CommandId.make("draft:attachment-retry-1"),
+        threadId: ThreadId.make("air-attachment-draft"),
+        initialMessage: {
+          messageId: MessageId.make("first:attachment-retry-1"),
+          text: "Attach pixel and survive cross-session retry.",
+          attachments: [pendingAttachment],
+        },
+      } as const satisfies ThreadLaunch.ThreadLaunchInput;
+
+      const { accepted: committed, firstAttachment } = yield* Effect.gen(function* () {
         yield* seedProject(airProject, air);
         yield* seedProject(otherProject, path.join(air, "other"));
+        const config = yield* ServerConfig.ServerConfig;
+        yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+        const pendingPath = path.join(config.attachmentsDir, `${pendingId}.png`);
+        yield* fs.writeFile(pendingPath, new Uint8Array([137, 80, 78, 71]));
+        const firstAttachment = yield* submit(attachmentDraft);
+        assert.isFalse(firstAttachment.resumed);
+        // Simulate pending-upload sweep before a cross-session client retry arrives.
+        yield* fs.remove(pendingPath, { force: true });
+
         const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
         const threads = yield* ThreadManagement.ThreadManagementService;
         const beforeReply = yield* Deferred.make<ThreadLaunch.ThreadLaunchResult>();
@@ -264,10 +294,17 @@ it.live("a lost draft acknowledgement can be replayed after reopening the Air da
           ),
           Stream.runHead,
         );
-        return accepted;
+        return { accepted, firstAttachment };
       }).pipe(Effect.provide(environmentLayer(air)));
 
       yield* Effect.gen(function* () {
+        const replayedAttachment = yield* submit(attachmentDraft);
+        assert.isTrue(replayedAttachment.resumed);
+        assert.equal(replayedAttachment.threadId, firstAttachment.threadId);
+        assert.equal(replayedAttachment.sequence, firstAttachment.sequence);
+        assert.lengthOf(replayedAttachment.projection.runs, 1);
+        assert.lengthOf(replayedAttachment.projection.messages[0]?.attachments ?? [], 1);
+
         const threads = yield* ThreadManagement.ThreadManagementService;
         const reopened = yield* threads.getThreadProjection(savedDraft.threadId);
         const original = conversationContent(reopened);
@@ -348,7 +385,7 @@ it.live("a lost draft acknowledgement can be replayed after reopening the Air da
         assert.notEqual(final.runs[0]?.id, final.runs[1]?.id);
         assert.lengthOf(
           yield* threads.listProjectThreads({ projectId: airProject, includeSubagents: false }),
-          1,
+          2,
         );
       }).pipe(Effect.provide(environmentLayer(air)));
 
@@ -359,4 +396,5 @@ it.live("a lost draft acknowledgement can be replayed after reopening the Air da
       );
     }).pipe(Effect.provide(environmentLayer(pro)));
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  60_000,
 );
