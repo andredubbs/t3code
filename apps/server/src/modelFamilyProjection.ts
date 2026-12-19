@@ -112,6 +112,8 @@ export interface TierReceipt {
 
 /** Append-only; failure to write a receipt never blocks routing. */
 export function writeTierReceipt(receipt: TierReceipt): void {
+  // Tests never write into the live receipt log unless they point it somewhere explicitly.
+  if (process.env.VITEST !== undefined && process.env.T3_TIER_RECEIPTS === undefined) return;
   try {
     const file = receiptPath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
