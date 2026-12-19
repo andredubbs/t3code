@@ -217,6 +217,29 @@ describe("suggestion quality gate (release checks against real failure classes)"
     const passed = evaluateSuggestionQuality(goodPrompt, baseCtx);
     expect(passed.ok).toBe(true);
     expect(passed.reasons).toEqual([]);
+
+    // Paranoid failure boilerplate on a completed task is rejected, while a natural constructive next step passes.
+    const retaCtx = {
+      goal: "Give me just the one clean KwikPen PDF without discard or stability warnings.",
+      reply:
+        "Done. Your KwikPen PDF is procedure-only now: no storage, discard or stability sections. Exports has only that one PDF.",
+      turnKind: "post_success",
+      unfinished: false,
+      advisory: false,
+    };
+    const paranoid = evaluateSuggestionQuality(
+      "What's the cleanest way to make sure I always know which PDF to trust, even if I've already downloaded an older copy to my phone before leaving for Asia? The rule fails if I still have to check timestamps.",
+      retaCtx,
+    );
+    expect(paranoid.ok).toBe(false);
+    expect(paranoid.reasons).toContain("paranoid_failure_boilerplate");
+
+    const constructive = evaluateSuggestionQuality(
+      "Turn the procedure-only KwikPen PDF into a phone-sized quick-reference card I can save to Apple Notes for the Asia trip, with just the dose steps and a compact travel supply checklist.",
+      retaCtx,
+    );
+    expect(constructive.ok).toBe(true);
+    expect(constructive.reasons).toEqual([]);
   });
 
   it("drops to empty composer (null) at runtime for fseventsd, OBLITERATUS, and waiting-on-human threads", () => {

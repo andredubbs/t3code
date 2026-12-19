@@ -524,3 +524,28 @@ if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload), "utf8");
     NodeFS.rmSync(fbHome, { recursive: true, force: true });
   }
 });
+
+NodeTest.test("rejects paranoid failure boilerplate on completed tasks and accepts natural constructive next steps", () => {
+  const retaContext = {
+    goal: "I don't need discard information or stability information. Give me just the one clean KwikPen PDF.",
+    reply:
+      "Done. Your KwikPen PDF is procedure-only now: no storage, discard or stability sections. The exports folder contains only that one PDF.",
+    turnKind: "post_success",
+    unfinished: false,
+    advisory: false,
+  };
+  NodeAssert.equal(
+    suggestionQualityFailure(
+      "What's the cleanest way to make sure I always know which PDF to trust, even if I've already downloaded an older copy to my phone before leaving for Asia? The rule fails if I still have to check timestamps.",
+      retaContext,
+    ),
+    "paranoid_failure_boilerplate",
+  );
+  NodeAssert.equal(
+    suggestionQualityFailure(
+      "Turn the procedure-only KwikPen PDF into a phone-sized quick-reference card I can save to Apple Notes for the Asia trip, with just the dose steps and a compact travel supply checklist.",
+      retaContext,
+    ),
+    null,
+  );
+});

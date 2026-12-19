@@ -324,7 +324,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorSuggestions,
         sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
       };
-      const cacheId = mac("cache:v4:" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v5:" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");

@@ -1722,9 +1722,14 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
     ctx.reply.length >= 160;
   // A research answer without an explicit no-changes ban should be able to lead to
   // a concrete decision or safe next action rather than endless meta-research.
+  // Likewise, when a turn started with a "why ...?" question (e.g. "why did you make 3 pdfs?")
+  // and the assistant already shipped/resolved the requested edit, treat the completed turn as
+  // post_success rather than trapping it in advisory question_advice mode.
+  const shippedResolved = produced.outcomeKind === "shipped_feature" && ctx.resolved;
   const advisory =
     explicitAdviceOnly ||
     (!researchAnswer &&
+      !shippedResolved &&
       (intent === "advisory" ||
         (intent !== "execute" &&
           ((previous && assignmentIntent(previous) === "advisory") ||

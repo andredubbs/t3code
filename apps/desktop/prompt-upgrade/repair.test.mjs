@@ -63,7 +63,8 @@ NodeTest.test("suggest mode defines distinct strategic moves, non-repetition, fa
   NodeAssert.match(methods.suggest, /verify_cycle/);
   NodeAssert.match(methods.suggest, /parallel_leverage/);
   NodeAssert.match(methods.suggest, /priorSuggestions/);
-  NodeAssert.match(methods.suggest, /even if activity looks (?:good|healthy)/);
+  NodeAssert.doesNotMatch(methods.suggest, /state what would make the idea fail even if activity looks good/i);
+  NodeAssert.match(methods.suggest, /Respect what the user just simplified or dismissed/i);
   NodeAssert.equal(
     validSuggestion(
       "Build a travel packing workflow that adjusts automatically when laundry intervals change. Drying time—not garment count—drove every bulky swap, so treat it as a failure if item counts stay low while I still repack by hand. Deliver a saved plan I can reopen for the next trip.",

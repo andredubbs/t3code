@@ -551,7 +551,7 @@ it.effect(
         expect(capturedPrompt).toContain("priorSuggestions");
         expect(capturedPrompt).toContain("produced");
         expect(capturedPrompt).toContain("competing futures");
-        expect(capturedPrompt).toContain("fail even if activity looks good");
+        expect(capturedPrompt).toContain("Respect what the user just simplified or dismissed");
       } finally {
         rmSync(stateDir, { recursive: true, force: true });
       }

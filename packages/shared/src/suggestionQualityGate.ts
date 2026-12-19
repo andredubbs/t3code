@@ -12,6 +12,7 @@ export type SuggestionQualityFailure =
   | "ignores_new_result"
   | "research_stuck_in_advice"
   | "waiting_on_human_input"
+  | "paranoid_failure_boilerplate"
   | "weak_ambition_no_mechanism_or_falsifier";
 
 export type SuggestionQualityContext = {
@@ -102,7 +103,10 @@ const CELEBRATORY_SUCCESS =
   /\b(?:now that [^\n.!?]{0,60}(?:works?|(?:is|are) (?:working|done|fixed|in place|live)|succeeded)|build on this (?:win|success)|turn this (?:win|success) into)\b/i;
 
 const LEVER_SIGNAL =
-  /\b(?:compar\w*|eliminat\w*|remov\w*|reus\w*|automat\w*|second cycle|next cycle|reopen\w*|held[- ]out|backtest\w*|borrow\w*|displac\w*|across (?:all|every|both)|without (?:me|my|another|a|waiting|touching|chasing|contacting|remembering|hand)\b|root cause|default|shared|blind(?:ed)?|instead|versus|vs\.?|tradeoff|breakpoint|disprove|reverse\w*|walk[- ]away|destination|real (?:device|phone|screen|use|data)|end[- ]to[- ]end|scale|bottleneck|population|ingestion|contract|rubric|confusion matrix|fallback|guard|replay\w*|reconstruct\w*|control loop|single source|source of truth|drift|triage|tiered|reservoir|steady[- ]state|runway|canary|heartbeat|dead[- ]man|ablation|pre[- ]save|gate|receipt|audit|permanent\w*|ownership|decoupl\w*|unblock\w*|synthetic|multi[- ]day|burst|floor|threshold|cap|budget|separate\w*|redesign\w*|rethink\w*|one switch|shadow|sbar|clinical|hospital|aviation|newsroom|sre)\b/i;
+  /\b(?:compar\w*|eliminat\w*|remov\w*|reus\w*|automat\w*|second cycle|next cycle|reopen\w*|held[- ]out|backtest\w*|borrow\w*|displac\w*|across (?:all|every|both)|without (?:me|my|another|a|waiting|touching|chasing|contacting|remembering|hand)\b|root cause|default|shared|blind(?:ed)?|instead|versus|vs\.?|tradeoff|breakpoint|disprove|reverse\w*|walk[- ]away|destination|real (?:device|phone|screen|use|data)|end[- ]to[- ]end|scale|bottleneck|population|ingestion|contract|rubric|confusion matrix|fallback|guard|replay\w*|reconstruct\w*|control loop|single source|source of truth|drift|triage|tiered|reservoir|steady[- ]state|runway|canary|heartbeat|dead[- ]man|ablation|pre[- ]save|gate|receipt|audit|permanent\w*|ownership|decoupl\w*|unblock\w*|synthetic|multi[- ]day|burst|floor|threshold|cap|budget|separate\w*|redesign\w*|rethink\w*|one switch|shadow|template|layout|card|interactive|phone[- ]sized|mobile|checklist|packing|companion|customiz\w*|personaliz\w*|preset|shortcut|format\w*|visual\w*|diagram|prototyp\w*|workflow|library|export\w*|shareable|bundle|theme|one[- ]page|side[- ]by[- ]side|step[- ]by[- ]step|dashboard|widget|filter\w*|printable|quick[- ]reference|playbook|viewer|editor|mode|pocket|offline|guide|kit)\b/i;
+
+const PARANOID_BOILERPLATE =
+  /\b(?:(?:the rule|this|it|that|the approach) fails if|i(?:'d| would) (?:consider (?:this|the approach|it) a failure|reject (?:it|this|a [a-z]+ [a-z]+)) if|count the whole [^\n.!?]{0,40} as a failure|even if activity (?:looks|counts look) (?:good|healthy)|still looks authoritative[^\n.!?]{0,40}fail\w*|make sure i always know which [^\n.!?]{0,35} to trust)\b/i;
 
 const FALSIFIER_SIGNAL =
   /\b(?:fail\w* if|treat(?:ing)? [^\n.!?]{1,48} as a failure|reject (?:it|any|either)|disprove|reverse\w*|convince|overturn\w*|prove\w*|confirm\w*|verify|verif\w*|measur\w*|flag\w*|catch\w*|evaluat\w*|determin\w*|distinguish\w*|surfac\w*|detect\w*|spot\w*|isolat\w*|prevent\w*|explain\w*|reconstruct\w*|estimate\w*|replay\w*|diff\w*|survive\w*|break\w*|block\w*|drift\w*|silent|hidden|masking|hiding|mismatch|diverge\w*|contradict\w*|disagree\w*|add up|how many|what share|what evidence|what observation|what would|tell me (?:which|whether|if|what|how|where)|show (?:me )?(?:which|whether|how|where|what)|check (?:that|whether)|reopen\w*|second (?:cycle|visit|run|week|attempt)|held[- ]out|control|even if|until)\b|\b(?:which|would|could|should|what) [^\n.?]{3,110}\?/i;
@@ -324,14 +328,23 @@ export function evaluateSuggestionQuality(
     }
   }
 
-  // Ceiling-floor bridge: require both a strategic lever and a falsifier/proof signal on short
-  // or thinly-anchored suggestions; substantive deeply-anchored assignments (>=55 words, >=3 thread
-  // anchors) must still carry at least one concrete lever or falsifier.
+  // Reject robotic paranoid failure-hunting tack-ons on completed, research, or advisory turns.
+  if (
+    (context.turnKind === "post_success" ||
+      context.turnKind === "question_advice" ||
+      context.turnKind === "research_answer") &&
+    PARANOID_BOILERPLATE.test(trimmed)
+  ) {
+    reasons.push("paranoid_failure_boilerplate");
+  }
+
+  // Require a constructive or analytical lever so suggestions stay concrete without forcing
+  // paranoid failure-mode clauses onto normal forward-looking next steps.
   const hasLever = LEVER_SIGNAL.test(trimmed);
   const hasFalsifier = FALSIFIER_SIGNAL.test(trimmed);
   const wordCount = trimmed.split(/\s+/).length;
-  const substantiveAnchored = wordCount >= 55 && sharedDomain >= 3;
-  if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever || !hasFalsifier) {
+  const substantiveAnchored = wordCount >= 45 && sharedDomain >= 3;
+  if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever) {
     reasons.push("weak_ambition_no_mechanism_or_falsifier");
   }
 
