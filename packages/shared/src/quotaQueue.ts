@@ -156,10 +156,30 @@ export function gateCapacity(gate: QuotaSeatGate | undefined, inFlight: number):
   return Math.max(0, gate.window - inFlight);
 }
 
-/** When a closed seat is expected back: its check time, or its reported reset. */
+/** When a closed seat is expected back: its reported reset if it has one, else its next probe. */
 export function gateRecoveryEstimateMs(gate: QuotaSeatGate | undefined, nowMs: number): number {
   if (gate === undefined || gate.state !== "closed") return nowMs;
-  return Math.max(nowMs, gate.nextCheckAtMs ?? gate.resetHintMs ?? nowMs + refusalBackoffMs(1));
+  if (gate.resetHintMs !== undefined && gate.resetHintMs > nowMs) return gate.resetHintMs;
+  return Math.max(nowMs, gate.nextCheckAtMs ?? nowMs + refusalBackoffMs(1));
+}
+
+/** The seat's own reset report: plans around it, and checks no later than it. */
+export function gateWithResetHint(
+  gate: QuotaSeatGate,
+  hintMs: number,
+  nowMs: number,
+): QuotaSeatGate {
+  if (gate.state !== "closed" || hintMs <= nowMs || gate.resetHintMs === hintMs) return gate;
+  return {
+    ...gate,
+    resetHintMs: hintMs,
+    nextCheckAtMs: Math.min(gate.nextCheckAtMs ?? hintMs, hintMs),
+    history: withHistory(gate, {
+      atMs: nowMs,
+      event: "reset-hint",
+      detail: `reset reported for ${hintMs}`,
+    }),
+  };
 }
 
 export interface WaitOrSwitchCosts {
@@ -246,6 +266,9 @@ export interface ObservedRun {
   /** usage_limit, or a capacity refusal before the turn started. */
   readonly capacityFailure: boolean;
   readonly ordinal: number;
+  /** The run a restart cancelled that this one continues. */
+  readonly continuationOf?: string | null;
+  readonly endedAtMs?: number | null;
 }
 
 export interface ObservedThread {
@@ -278,7 +301,26 @@ export interface ReconcileResult {
  * attempt's deterministic message id, so an attempt the seat accepted is found even when its
  * acknowledgment was lost.
  */
-export function reconcileIntent(intent: QuotaQueueIntent, thread: ObservedThread): ReconcileResult {
+/** A restart cancels a run and T3 continues it in a new run; the work lives in the last one. */
+function followContinuations(run: ObservedRun, runs: ReadonlyArray<ObservedRun>): ObservedRun {
+  let current = run;
+  const seen = new Set<string>([run.id]);
+  for (;;) {
+    const next = runs.find((candidate) => candidate.continuationOf === current.id);
+    if (next === undefined || seen.has(next.id)) return current;
+    seen.add(next.id);
+    current = next;
+  }
+}
+
+/** How long a restart-cancelled run may wait for T3 to continue it before the queue says so. */
+export const RESTART_CONTINUATION_GRACE_MS = 3 * 60_000;
+
+export function reconcileIntent(
+  intent: QuotaQueueIntent,
+  thread: ObservedThread,
+  nowMs: number,
+): ReconcileResult {
   if (intent.state === "done" || intent.state === "cancelled") return { intent, seatEvents: [] };
   if (!thread.exists || thread.archivedOrSettled) {
     return {
@@ -290,7 +332,8 @@ export function reconcileIntent(intent: QuotaQueueIntent, thread: ObservedThread
   let next = intent;
   const last = intent.attempts.at(-1);
   if (last !== undefined && last.outcome === undefined) {
-    const run = thread.runs.find((candidate) => candidate.userMessageId === last.messageId);
+    const sent = thread.runs.find((candidate) => candidate.userMessageId === last.messageId);
+    const run = sent === undefined ? undefined : followContinuations(sent, thread.runs);
     if (run === undefined) {
       // Not accepted (yet). Dispatching again with the same command id cannot start a second run.
       next = { ...next, state: "dispatching" };
@@ -330,16 +373,31 @@ export function reconcileIntent(intent: QuotaQueueIntent, thread: ObservedThread
         doneReason: "failed for a reason other than quota",
         attempts: replaceLast(next.attempts, { ...last, runId: run.id, outcome: "failed" }),
       };
+    } else if (
+      run.status === "cancelled" &&
+      (run.endedAtMs == null || nowMs - run.endedAtMs < RESTART_CONTINUATION_GRACE_MS)
+    ) {
+      // A restart cancels in-flight runs before T3 continues them; give that a moment.
+      next = {
+        ...next,
+        state: "running",
+        attempts: replaceLast(next.attempts, { ...last, runId: run.id }),
+      };
     } else {
+      // An interrupted run was stopped on purpose; that stop stands.
       next = {
         ...next,
         state: "cancelled",
-        doneReason: `run ${run.status}`,
+        doneReason:
+          run.status === "cancelled"
+            ? "cancelled with no continuation after restart"
+            : `run ${run.status}`,
         attempts: replaceLast(next.attempts, { ...last, runId: run.id, outcome: "cancelled" }),
       };
     }
   } else if (last?.outcome === "started") {
-    const run = thread.runs.find((candidate) => candidate.id === last.runId);
+    const tracked = thread.runs.find((candidate) => candidate.id === last.runId);
+    const run = tracked === undefined ? undefined : followContinuations(tracked, thread.runs);
     if (run !== undefined && !ACTIVE.has(run.status)) {
       const reopened: QuotaQueueAttempt = {
         n: last.n,
@@ -352,6 +410,7 @@ export function reconcileIntent(intent: QuotaQueueIntent, thread: ObservedThread
       const settled = reconcileIntent(
         { ...next, attempts: replaceLast(next.attempts, reopened) },
         thread,
+        nowMs,
       );
       // Its start already counted as an acceptance; only a later refusal is news.
       return {

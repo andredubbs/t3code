@@ -17,6 +17,7 @@ import {
   attemptIdentity,
   gateAccepted,
   gateRefused,
+  gateWithResetHint,
   newGate,
   quotaSeatKey,
   reconcileIntent,
@@ -122,7 +123,9 @@ function observedRun(row: RunRow): ObservedRun & {
   const run = parseJson<{
     userMessageId?: string;
     startedAt?: string | null;
+    completedAt?: string | null;
     modelSelection?: ModelSelection;
+    restartContinuationOfRunId?: string;
   }>(row.payload_json);
   const failure = parseJson<{ failure?: FailureRow; text?: string; title?: string }>(
     row.failure_json,
@@ -142,6 +145,8 @@ function observedRun(row: RunRow): ObservedRun & {
     userMessageId: run?.userMessageId ?? null,
     startedAt: startedAtIso !== null,
     capacityFailure: row.status === "failed" && isCapacityFailure(failureInfo, startedAtIso),
+    continuationOf: run?.restartContinuationOfRunId ?? null,
+    endedAtMs: run?.completedAt ? Date.parse(run.completedAt) : null,
     selection: run?.modelSelection,
     startedAtIso,
     failure: failureInfo,
@@ -427,7 +432,7 @@ const makeSweep = Effect.gen(function* () {
         next = { ...next, chosen: thread.selection, seatKey: seatOf(thread.selection) };
         yield* journal(nowMs, { event: "chosen-changed", threadId: intent.threadId });
       }
-      const result = reconcileIntent(next, observed);
+      const result = reconcileIntent(next, observed, nowMs);
       for (const seatEvent of result.seatEvents) {
         const last = result.intent.attempts.at(-1);
         const run = runs.find((candidate) => candidate.id === last?.runId);
@@ -516,6 +521,23 @@ const makeSweep = Effect.gen(function* () {
         ),
       );
       dirty = true;
+    }
+
+    // A closed seat's own usage report says when it expects to reset: plan around that.
+    for (const [key, gate] of Object.entries(state.gates)) {
+      if (gate.state !== "closed") continue;
+      const owner = state.intents.find((intent) => intent.seatKey === key);
+      if (owner === undefined) continue;
+      const provider = providers.find((entry) => entry.instanceId === owner.chosen.instanceId);
+      const window = exhaustedUsageWindow(provider, nowMs, owner.chosen.model);
+      const hint = Date.parse(window?.resetsAt ?? "");
+      if (!Number.isFinite(hint)) continue;
+      const hinted = gateWithResetHint(gate, hint, nowMs);
+      if (hinted !== gate) {
+        setGate(hinted);
+        dirty = true;
+        yield* journal(nowMs, { event: "seat-reset-reported", seatKey: key, resetAt: isoAt(hint) });
+      }
     }
 
     // 4. Decide who runs where, write it down, then send.

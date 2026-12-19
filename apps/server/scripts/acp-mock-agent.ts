@@ -66,7 +66,7 @@ function quotaDecision(promptText: string, session: string): "accept" | "refuse"
   }
   NodeFS.appendFileSync(
     `${quotaControlFile}.log`,
-    `${JSON.stringify({ at: Date.now(), seat: quotaSeat, session, decision, text: promptText.slice(0, 400) })}\n`,
+    `${JSON.stringify({ at: Date.now(), seat: quotaSeat, session, decision, text: promptText.slice(-300) })}\n`,
   );
   return decision;
 }

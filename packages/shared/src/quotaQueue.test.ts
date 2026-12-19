@@ -8,8 +8,10 @@ import {
   decideWaitOrSwitch,
   gateAccepted,
   gateCapacity,
+  gateRecoveryEstimateMs,
   gateRefused,
   gateTick,
+  gateWithResetHint,
   isCompatibleRoute,
   maxWorthwhileWaitMs,
   newGate,
@@ -179,6 +181,7 @@ describe("reconciliation", () => {
           ordinal: 2,
         },
       ]),
+      t0 + 2 * MIN,
     );
     expect(next.state).toBe("running");
     expect(next.attempts.at(-1)).toMatchObject({ runId: "a:run:2", outcome: "started" });
@@ -187,7 +190,7 @@ describe("reconciliation", () => {
 
   it("keeps an unacknowledged attempt in dispatching so it is resent with the same id", () => {
     const pending = intent("a", { state: "dispatching", attempts: [attempt(1)] });
-    expect(reconcileIntent(pending, observed([])).intent.state).toBe("dispatching");
+    expect(reconcileIntent(pending, observed([]), t0 + 2 * MIN).intent.state).toBe("dispatching");
   });
 
   it("returns a refused attempt to the queue and reports the refusal once", () => {
@@ -204,6 +207,7 @@ describe("reconciliation", () => {
           ordinal: 2,
         },
       ]),
+      t0 + 2 * MIN,
     );
     expect(next.state).toBe("waiting");
     expect(next.sourceRunId).toBe("a:run:2");
@@ -223,8 +227,79 @@ describe("reconciliation", () => {
           ordinal: 2,
         },
       ]),
+      t0 + 2 * MIN,
     );
     expect(next).toMatchObject({ state: "done", doneReason: "superseded by run a:run:2" });
+  });
+
+  it("follows a restart's continuation run instead of sending the turn again", () => {
+    const pending = intent("a", { state: "dispatching", attempts: [attempt(1)] });
+    const { intent: next } = reconcileIntent(
+      pending,
+      observed([
+        {
+          id: "a:run:2",
+          userMessageId: attempt(1).messageId,
+          status: "cancelled",
+          startedAt: true,
+          capacityFailure: false,
+          ordinal: 2,
+          endedAtMs: t0 + MIN,
+        },
+        {
+          id: "a:run:3",
+          userMessageId: "restart:a:run:2",
+          status: "running",
+          startedAt: true,
+          capacityFailure: false,
+          ordinal: 3,
+          continuationOf: "a:run:2",
+        },
+      ]),
+      t0 + 2 * MIN,
+    );
+    expect(next).toMatchObject({ state: "running" });
+    expect(next.attempts.at(-1)).toMatchObject({ runId: "a:run:3", outcome: "started" });
+  });
+
+  it("respects a stop, and reports a restart that never continued", () => {
+    const pending = intent("a", { state: "running", attempts: [attempt(1)] });
+    const stopped = reconcileIntent(
+      pending,
+      observed([
+        {
+          id: "a:run:2",
+          userMessageId: attempt(1).messageId,
+          status: "interrupted",
+          startedAt: true,
+          capacityFailure: false,
+          ordinal: 2,
+        },
+      ]),
+      t0 + 2 * MIN,
+    ).intent;
+    expect(stopped.state).toBe("cancelled");
+    const orphaned = (at: number) =>
+      reconcileIntent(
+        pending,
+        observed([
+          {
+            id: "a:run:2",
+            userMessageId: attempt(1).messageId,
+            status: "cancelled",
+            startedAt: true,
+            capacityFailure: false,
+            ordinal: 2,
+            endedAtMs: t0 + MIN,
+          },
+        ]),
+        at,
+      ).intent;
+    expect(orphaned(t0 + 2 * MIN).state).toBe("running");
+    expect(orphaned(t0 + 10 * MIN)).toMatchObject({
+      state: "cancelled",
+      doneReason: "cancelled with no continuation after restart",
+    });
   });
 
   it("finishes when the run completes and follows a started run to its end", () => {
@@ -244,6 +319,7 @@ describe("reconciliation", () => {
           ordinal: 2,
         },
       ]),
+      t0 + 2 * MIN,
     );
     expect(next).toMatchObject({ state: "done", doneReason: "completed" });
   });
@@ -329,5 +405,15 @@ describe("allocation", () => {
         ),
     });
     expect(result.dispatches[0]?.route).toEqual(neon("antigravity-icloud"));
+  });
+});
+
+describe("reset reports", () => {
+  it("plans around a seat's reported reset and checks no later than it", () => {
+    const gate = gateRefused(newGate(STUNK), t0, undefined);
+    expect(gate.nextCheckAtMs).toBe(t0 + 5 * MIN);
+    const hinted = gateWithResetHint(gate, t0 + 133 * MIN, t0 + MIN);
+    expect(gateRecoveryEstimateMs(hinted, t0 + MIN)).toBe(t0 + 133 * MIN);
+    expect(hinted.nextCheckAtMs).toBe(t0 + 5 * MIN);
   });
 });
