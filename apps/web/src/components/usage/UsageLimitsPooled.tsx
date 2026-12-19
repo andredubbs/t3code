@@ -1102,12 +1102,54 @@ function summarizeHttpSource(
   return parts.join(", ");
 }
 
+function usageScoreByDriver(
+  usageTotals:
+    | readonly {
+        readonly provider: string;
+        readonly costUsd: number;
+        readonly totalTokens: number;
+      }[]
+    | undefined,
+): Map<string, { readonly tokens: number; readonly cost: number }> {
+  const map = new Map<string, { readonly tokens: number; readonly cost: number }>();
+  if (!usageTotals) return map;
+  for (const row of usageTotals) {
+    const key = row.provider === "claude" ? "claudeAgent" : row.provider;
+    const prev = map.get(key) ?? { tokens: 0, cost: 0 };
+    map.set(key, {
+      tokens: prev.tokens + (Number.isFinite(row.totalTokens) ? row.totalTokens : 0),
+      cost: prev.cost + (Number.isFinite(row.costUsd) ? row.costUsd : 0),
+    });
+  }
+  return map;
+}
+
+function driverHintForQuotaWindow(window: HttpQuotaWindow): string | null {
+  const hay = `${window.id} ${window.label}`.toLowerCase();
+  if (hay.includes("antigravity")) return "antigravity";
+  if (hay.includes("claude")) return "claudeAgent";
+  if (hay.includes("codex") || hay.includes("chatgpt")) return "codex";
+  if (hay.includes("cursor")) return "cursor";
+  if (hay.includes("opencode")) return "opencode";
+  if (hay.includes("grok")) return "grok";
+  if (hay.includes("gemini")) return "antigravity";
+  return null;
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
+  usageTotals,
 }: {
   readonly presentations: LimitPresentations;
   readonly now: number;
+  readonly usageTotals?:
+    | readonly {
+        readonly provider: string;
+        readonly costUsd: number;
+        readonly totalTokens: number;
+      }[]
+    | undefined;
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const gt = useGT();
@@ -1118,12 +1160,24 @@ export function UsageLimitsPooled({
   const quotaSources = collectHttpQuotaSources(presentations);
   const notices = collectLimitNotices(presentations, m, inline);
   const externalLinks = collectExternalUsageLinks(presentations, m);
-  const unplacedLinks = externalLinks.filter(
-    (link) => !pools.some((pool) => pool.driver === link.driver),
+  const usageScores = usageScoreByDriver(usageTotals);
+  const compareDrivers = (left: string, right: string, leftActive = 0, rightActive = 0) => {
+    const ls = usageScores.get(left) ?? { tokens: 0, cost: 0 };
+    const rs = usageScores.get(right) ?? { tokens: 0, cost: 0 };
+    if (rs.tokens !== ls.tokens) return rs.tokens - ls.tokens;
+    if (rs.cost !== ls.cost) return rs.cost - ls.cost;
+    if (rightActive !== leftActive) return rightActive - leftActive;
+    return left.localeCompare(right);
+  };
+  const rankedPools = [...pools].sort((a, b) =>
+    compareDrivers(String(a.driver), String(b.driver), a.accounts.length, b.accounts.length),
   );
+  const unplacedLinks = externalLinks
+    .filter((link) => !rankedPools.some((pool) => pool.driver === link.driver))
+    .sort((a, b) => compareDrivers(String(a.driver), String(b.driver)));
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 &&
+      {rankedPools.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
       quotaSources.length === 0 ? (
@@ -1131,10 +1185,61 @@ export function UsageLimitsPooled({
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
+      <SegmentPopoverContext value={segmentPopover}>
+        <div data-limits-section="pools" className="flex flex-col gap-8 empty:hidden">
+          {rankedPools.map((pool) => (
+            <Fragment key={pool.driver}>
+              <PoolSection
+                missing={missing.get(pool.driver) ?? []}
+                pool={pool}
+                now={now}
+                links={externalLinks.filter((link) => link.driver === pool.driver)}
+              />
+            </Fragment>
+          ))}
+        </div>
+      </SegmentPopoverContext>
+      <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
+        {({ payload }) =>
+          payload ? (
+            <ActiveSegmentPopover
+              handle={segmentPopover}
+              actions={segmentPopoverActions}
+              payload={payload}
+              pools={rankedPools}
+              presentations={presentations}
+              now={now}
+            />
+          ) : null
+        }
+      </Popover>
+      {unplacedLinks.map((link) => (
+        <section
+          key={`${link.driver}:${link.url}`}
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            {link.url === CHATGPT_USAGE_URL ? (
+              <OpenAI className="size-5 shrink-0" aria-hidden="true" />
+            ) : null}
+            <div className="min-w-0 space-y-1">
+              <h2 className="text-sm font-medium">{link.label}</h2>
+              <p className="text-xs break-words text-muted-foreground">
+                {link.accounts.join(", ")}
+              </p>
+              <p className="max-w-xl text-xs text-muted-foreground empty:hidden">
+                <ExternalUsageMessage link={link} />
+              </p>
+            </div>
+          </div>
+          <ManageUsageButton link={link} />
+        </section>
+      ))}
+      <LimitNotices notices={notices} />
       {quotaSources.map((source) => {
         const summary = summarizeHttpSource(source);
         return (
-          <section key={source.key} className="flex flex-col gap-4">
+          <section key={source.key} data-limits-section="api-sources" className="flex flex-col gap-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
               <span className="text-xs text-muted-foreground tabular-nums">
@@ -1158,7 +1263,18 @@ export function UsageLimitsPooled({
                 </AlertTitle>
               </Alert>
             ) : null}
-            {source.quotaAccounts?.map((account) => {
+            {[...(source.quotaAccounts ?? [])]
+              .sort((a, b) => {
+                const rank: Record<string, number> = {
+                  "estate-tools": 0,
+                  "estate-media": 1,
+                  "estate-cloud": 2,
+                  "estate-api": 3,
+                  "estate-attention": 4,
+                };
+                return (rank[a.id] ?? -1) - (rank[b.id] ?? -1);
+              })
+              .map((account) => {
               if (account.id === "estate-attention") {
                 const unreachable = account.windows.filter((w) => w.status === "unreachable");
                 const stale = account.windows.filter((w) => w.status === "stale");
@@ -1224,11 +1340,23 @@ export function UsageLimitsPooled({
                   </div>
                 );
               }
+              const orderedWindows =
+                account.id === "estate-tools" && usageScores.size > 0
+                  ? [...account.windows].sort((a, b) => {
+                      const da = driverHintForQuotaWindow(a);
+                      const db = driverHintForQuotaWindow(b);
+                      const sa = da ? (usageScores.get(da) ?? { tokens: 0, cost: 0 }) : { tokens: 0, cost: 0 };
+                      const sb = db ? (usageScores.get(db) ?? { tokens: 0, cost: 0 }) : { tokens: 0, cost: 0 };
+                      if (sb.tokens !== sa.tokens) return sb.tokens - sa.tokens;
+                      if (sb.cost !== sa.cost) return sb.cost - sa.cost;
+                      return (b.usedPercent ?? 0) - (a.usedPercent ?? 0);
+                    })
+                  : account.windows;
               return (
                 <div key={account.id} className="flex flex-col gap-1.5">
                   <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
                   <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
-                    {account.windows.map((window) => (
+                    {orderedWindows.map((window) => (
                       <HttpQuotaRow
                         key={window.id}
                         window={window}
@@ -1244,55 +1372,6 @@ export function UsageLimitsPooled({
           </section>
         );
       })}
-      <SegmentPopoverContext value={segmentPopover}>
-        {pools.map((pool) => (
-          <Fragment key={pool.driver}>
-            <PoolSection
-              missing={missing.get(pool.driver) ?? []}
-              pool={pool}
-              now={now}
-              links={externalLinks.filter((link) => link.driver === pool.driver)}
-            />
-          </Fragment>
-        ))}
-      </SegmentPopoverContext>
-      <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
-        {({ payload }) =>
-          payload ? (
-            <ActiveSegmentPopover
-              handle={segmentPopover}
-              actions={segmentPopoverActions}
-              payload={payload}
-              pools={pools}
-              presentations={presentations}
-              now={now}
-            />
-          ) : null
-        }
-      </Popover>
-      {unplacedLinks.map((link) => (
-        <section
-          key={`${link.driver}:${link.url}`}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            {link.url === CHATGPT_USAGE_URL ? (
-              <OpenAI className="size-5 shrink-0" aria-hidden="true" />
-            ) : null}
-            <div className="min-w-0 space-y-1">
-              <h2 className="text-sm font-medium">{link.label}</h2>
-              <p className="text-xs break-words text-muted-foreground">
-                {link.accounts.join(", ")}
-              </p>
-              <p className="max-w-xl text-xs text-muted-foreground empty:hidden">
-                <ExternalUsageMessage link={link} />
-              </p>
-            </div>
-          </div>
-          <ManageUsageButton link={link} />
-        </section>
-      ))}
-      <LimitNotices notices={notices} />
     </div>
   );
 }

@@ -565,6 +565,7 @@ export function UsagePage() {
                 selectedEnvironmentIds={selectedEnvironmentIds}
                 hiddenProviders={hiddenProviders}
                 now={limitsNow}
+                usageTotals={merged.providers}
               />
             ) : shown === null ? (
               <UsageSkeleton />
