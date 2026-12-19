@@ -89,6 +89,8 @@ test("isBoundedExactDraft skips tiny exact edits and allows open-ended drafts", 
   assert.equal(isBoundedExactDraft("fix the typo in the submit button"), true);
   assert.equal(isBoundedExactDraft("run this prompt verbatim please"), true);
   assert.equal(isBoundedExactDraft("short"), true);
+  assert.equal(isBoundedExactDraft("reinvent my commute"), false);
+  assert.equal(isBoundedExactDraft("let’s continue!"), false);
   assert.equal(
     isBoundedExactDraft(
       "Redesign our onboarding and backlog prioritization across every project so overlooked opportunities surface automatically.",

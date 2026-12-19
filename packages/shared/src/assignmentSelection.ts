@@ -1853,19 +1853,23 @@ export function buildSuggestionPayload(
     )
     .map((m) => ({
       role: m.role as "user" | "assistant",
-      text: clean(m.text).slice(0, 360),
+      text: turnExcerpt(clean(m.text), 360),
     }))
     .filter((m) => m.text.length > 0);
-  const boundedArc: { role: "user" | "assistant"; text: string }[] = [];
+  // Reserve the initial goal and newest corrections before sampling
+  // intervening milestones. Chronological truncation lost the last turns.
   let budget = 5_400;
-  const kept = rawArc.filter(
-    (_, i) => i < 2 || i >= rawArc.length - 12 || i % Math.max(1, Math.ceil(rawArc.length / 6)) === 0,
-  );
-  for (const item of kept) {
-    if (item.text.length > budget) break;
-    boundedArc.push(item);
+  const selected = new Set<number>();
+  const retain = (i: number) => {
+    const item = rawArc[i];
+    if (!item || selected.has(i) || item.text.length > budget || selected.size >= 40) return;
+    selected.add(i);
     budget -= item.text.length;
-  }
+  };
+  retain(rawArc.findIndex(item => item.role === "user"));
+  for (let i = rawArc.length - 1; i >= Math.max(0, rawArc.length - 12); i--) retain(i);
+  for (let i = 0; i < rawArc.length; i += Math.max(1, Math.ceil(rawArc.length / 6))) retain(i);
+  const boundedArc = rawArc.filter((_, i) => selected.has(i));
   const priorCapabilities = boundedArc
     .filter((item) => item.role === "assistant")
     .slice(-4)

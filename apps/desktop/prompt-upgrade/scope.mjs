@@ -1,4 +1,4 @@
-import { addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
+import { MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
 // A question can sit next to an explicit instruction. A restriction on
 // spending or launch is not a restriction on all independent delivery.
 function requestsDelivery(draft) {
@@ -23,6 +23,7 @@ export function asksForOptions(draft) {
 // A prohibition list ("Don't implement, deploy or change anything") names a
 // release only to forbid it.
 function releaseInstructionMatch(value) {
+  value = value.replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "");
   const release =
     /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|to go ahead and)\s+)(?:go ahead and |please |then )?(?<!-)(?:deploy|publish|ship|(?:re[- ]?enable|resume|unpause|turn (?:back )?on) (?:the )?(?:auto[- ]?ship|automatic (?:releases?|deployments?))|push (?:it |this |the changes )?to production|take (?:it|this) live|roll (?:it |this )?out)\b/gim;
   for (const match of value.matchAll(release)) {
@@ -31,7 +32,7 @@ function releaseInstructionMatch(value) {
   }
   return null;
 }
-function releaseInstruction(value) {
+export function releaseInstruction(value) {
   return releaseInstructionMatch(value) !== null;
 }
 
@@ -134,7 +135,7 @@ export function withinScopeDetail(draft, text, said = "") {
     const capMatch = inventedReplyCapMatch(draft, text, said);
     if (capMatch) return { rule: "inventedReplyCap", matched: capMatch };
   }
-  const maxOutputChars = Math.max(4000, Math.min(12000, Math.ceil(draft.length * 1.25)));
+  const maxOutputChars = MAX_DRAFT_CHARS;
   if (!text.trim()) return { rule: "emptyOrControlPrefix", matched: "(empty output)" };
   if (text.length > maxOutputChars) {
     return { rule: "emptyOrControlPrefix", matched: `${text.length} chars (max ${maxOutputChars})` };
@@ -350,7 +351,7 @@ function hasLiftedFillerQuote(text) {
 
 export function suggestionQualityFailure(text, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
-  if (trimmed.length < 70 || trimmed.length > 1800) return "too_short_or_empty";
+  if (trimmed.length < 70 || trimmed.length > MAX_SUGGESTION_CHARS) return "too_short_or_empty";
   if (MAD_LIB_TEMPLATE.test(trimmed)) return "mad_lib_template";
   if (CANNED_KEYWORD_TEMPLATE.test(trimmed)) return "canned_keyword_template";
   if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";
@@ -445,7 +446,7 @@ export function suggestionQualityFailure(text, context = null) {
 
 export function validSuggestionReason(text, advisory = false, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
-  if (trimmed.length < 70 || trimmed.length > 1800 || trimmed === "NO_CHANGE") return "too_short_or_empty";
+  if (trimmed.length < 70 || trimmed.length > MAX_SUGGESTION_CHARS || trimmed === "NO_CHANGE") return "too_short_or_empty";
   if (inventedPause(trimmed, [context?.goal, context?.originalGoal, ...(context?.sentUserMessages ?? [])].join("\n"))) return "inventedPause";
   if (context?.goal && isolatedBatch(trimmed, context.goal)) return "isolated_batch";
   if (addedRestriction(trimmed, context?.goal)) return "added_restriction";

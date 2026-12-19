@@ -75,6 +75,9 @@ const suggestInFlight = new Map();
 const previews = previewRewrites();
 let completions;
 let activeUntil = 0;
+// Before the long-form UI, the renderer discarded an entire proposal over
+// 1800 characters. Learn its capability from authenticated foreground calls.
+let fullBriefClient = false;
 function prepareUpgrade(input) {
   if (upgradeInFlight || Date.now() >= activeUntil || !editorConfigured()) return;
   const [seat] = previewSeats();
@@ -265,6 +268,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorCapabilities = [],
         priorSuggestions = [],
         format = "text",
+        fullBrief = false,
         reconnectToTurn = false,
         background = false,
         cacheOnly = false,
@@ -355,7 +359,9 @@ const server = NodeHttp.createServer(async (req, res) => {
         });
         return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
       }
+      if (!background) fullBriefClient = fullBrief === true;
       const payload = {
+        ...((background ? fullBriefClient : fullBrief === true) ? {} : { legacyComposerChars: 1800 }),
         runKey,
         threadArc,
         goal,
@@ -384,7 +390,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorSuggestions,
         sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
       };
-      const cacheId = mac("cache:v6:" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v7:" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (!background && !cacheOnly && entry.text && completions) {
           activeUntil = Date.now() + 15 * 60_000;

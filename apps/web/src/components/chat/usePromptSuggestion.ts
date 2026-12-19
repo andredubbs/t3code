@@ -1,3 +1,4 @@
+import { MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -112,7 +113,7 @@ function validProposal(text: string | null | undefined, minLength = 1) {
   const trimmed = text?.trim() ?? "";
   return (
     trimmed.length >= minLength &&
-    trimmed.length <= 1800 &&
+    trimmed.length <= MAX_SUGGESTION_CHARS &&
     !generatorInstructions.test(trimmed) &&
     !pressure.test(trimmed) &&
     !hasPrivateText(trimmed)

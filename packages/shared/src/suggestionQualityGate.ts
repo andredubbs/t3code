@@ -1,4 +1,4 @@
-import { addedRestriction, isolatedBatch, switchesObjective } from "./promptUpgradeGuard.js";
+import { MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./promptUpgradeGuard.js";
 
 export type SuggestionQualityFailure =
   | "isolated_batch"
@@ -195,7 +195,7 @@ export function evaluateSuggestionQuality(
 ): SuggestionQualityResult {
   const reasons: SuggestionQualityFailure[] = [];
   const trimmed = suggestion.trim();
-  if (trimmed.length < 70 || trimmed.length > 1800) {
+  if (trimmed.length < 70 || trimmed.length > MAX_SUGGESTION_CHARS) {
     reasons.push("too_short_or_empty");
     return { ok: false, reasons };
   }

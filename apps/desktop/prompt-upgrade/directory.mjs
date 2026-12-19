@@ -135,7 +135,8 @@ export function directoryHealth() {
 export function isBoundedExactDraft(draft) {
   const trimmed = String(draft || "").trim();
   if (!trimmed) return true;
-  if (trimmed.length < 24) return true;
+  // A few words can describe an open-ended project or resume one.
+  if (/^(?:ok(?:ay)?|yes|no|thanks?|short|stop|pause|cancel)[.!?]*$/i.test(trimmed)) return true;
   if (
     /^(?:fix|change|rename|replace|update|remove|delete)\s+(?:the\s+)?(?:typo|spelling|label|color|wording|padding|margin|copy|text)\b/i.test(
       trimmed,

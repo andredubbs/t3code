@@ -361,11 +361,11 @@ export function resumeEvaluation(draft: string, history: readonly UpgradeHistory
     /\b(?:scope|boundaries|limits?)\b/i.test(last.text) &&
     /\b(?:narrow|scope|boundaries|limits?)\b/i.test(users.map((m) => m.text).join(" "));
   return [
-    "Resume the unfinished comparison within my original request and constraints. Check which cases actually ran and reuse those results.",
+    "Resume the unfinished comparison. Check which cases actually ran and reuse those results.",
     scope
       ? "Use matched cases to test where each approach stops short of my goal or expands a deliberately narrow request. Which would have saved me a correction?"
       : "Compare the alternatives on the same cases, including one where the current approach might win. Which differences change the result I asked for?",
-    "Show what the evidence supports before changing anything.",
+    "Explain which finding changes the decision and why.",
   ].join(" ");
 }
 
@@ -393,7 +393,7 @@ export function recoverUpgrade(draft: string, history: readonly UpgradeHistoryMe
   )
     return "NO_CHANGE";
   return [
-    "Implement the proposed changes that directly address my last request. Keep my original constraints.",
+    "Implement the proposed changes that directly address my last request. Solve the underlying problem across the affected workflow.",
     "Walk through the same task before and after, including where I had to repeat work or correct the result.",
     "Check that the change actually removes that effort without moving it to another step.",
   ].join(" ");

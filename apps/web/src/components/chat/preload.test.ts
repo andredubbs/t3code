@@ -613,3 +613,20 @@ it("a status report requested after finishing a project is not the deliverable",
   const payload = buildSuggestionPayload(next.run, next.messages, [next.run]);
   expect(payload?.advisory).toBe(false);
 });
+
+it("keeps the project goal and newest correction when long history fills the input budget", () => {
+  const earlier = Array.from({ length: 24 }, (_, index) => turn(
+    index + 1,
+    (index === 0 ? "Keep free space stable on my laptop. " : "Track how local cache storage grows. ") +
+      "Measure the daily growth and the actual impact of cleanup. ".repeat(8) +
+      (index === 23 ? "Stay focused on storage. Drop the laptop switch." : ""),
+    "The cache inventory still shows growth after the daily cleanup. ".repeat(9),
+  ));
+  const last = turn(25, "Fix the storage issue across the machines.",
+    "The retention job now runs, but cache growth still exceeds the space recovered.");
+  const turns = [...earlier, last];
+  const input = buildSuggestionPayload(last.run, turns.flatMap(t => t.messages), turns.map(t => t.run));
+  expect(input?.originalGoal).toContain("Keep free space stable");
+  expect(input?.threadArc.some(m => m.text.includes("Drop the laptop switch."))).toBe(true);
+  expect(input?.threadArc.map(m => m.text).join("").length).toBeLessThanOrEqual(5400);
+});

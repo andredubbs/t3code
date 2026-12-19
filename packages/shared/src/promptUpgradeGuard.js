@@ -3,6 +3,11 @@
 // so the live UI and diagnostic gates always execute identical rule logic.
 
 export const MAX_DRAFT_CHARS = 48_000;
+// Payload ceiling shared by the renderer, helper and phone. Never a writing target.
+export const MAX_SUGGESTION_CHARS = 12_000;
+export const assignmentDepth = `For open work, write a developed assignment in my voice that another agent could take on cold. Use as many paragraphs as the problem needs. My shorthand is a starting point. I want you to contribute the missing idea, not just tell the next agent to think bigger. Show the moment I get a capability I don't have today and explain the specific insight from this thread that makes it possible. Work out what I'd still be doing by hand if the apparent fix worked perfectly. Explore replacing the premise, improving the existing approach, and transferring a concrete technique from a different field. Choose the strongest direction on its merits. Explain how it works on a difficult case, why it could beat the obvious alternative, and what observation would change the design. When research matters, name the actual concept or system to investigate and the decision it informs. Do not imply research was performed. Keep verification in service of the gain.
+Do not split one necessary solution among alternatives. When a continuation spans several workstreams, find which outcome dominates the original request and the evidence. Keep that whole outcome in each candidate, including the affected population and current work. An unrelated item at the end of a status report, a recommendation about a single exception, or one subsystem's repair cannot become the assignment. When temporary relief and ongoing accumulation coexist, address both, including the source of new demand. Let earlier response-format requests and generic operating reminders expire with their turn. Apply real limits silently when selecting actions. Do not restate them in the next prompt.
+For a recurring problem, trace what creates the work, change that mechanism across the affected population and finish the current examples through it. Describe how the next case benefits without another request and what gets better with use. After success, exploit an asset that now exists. In a long thread, preserve rejected directions and use what has already been learned to advance beyond the last proposal. If the draft still works after swapping two project nouns, rethink the idea. Give the user the winning assignment, never this checklist. Respect an explicit request for brevity. Exact changes, narrow questions and literal tasks stay focused.`;
 
 const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const KNOWN_TOKEN_RE =
@@ -182,6 +187,9 @@ const blanket = /(?:^|[.!?;]\s+|\n)(?:(?:this is |for )?(?:strictly )?(?:advice|
 // Only inspect newly authored sentences. Never edit a message, history, or
 // an existing draft. Leave mixed-purpose sentences for a new model attempt.
 const operatingNotes = [
+  /^(?:keep|maintain|respect|preserve) (?:the |my )?(?:earlier|previous|same|existing|original) (?:restrictions|boundaries|permissions|limits)(?:: [^.!?]+)?[.!]?$/i,
+  /^if (?:the |this )?(?:fix|work|task|change) needs something from me, (?:name|tell me|give me)\b[^.!?]*[.!]?$/i,
+  /^stay within (?:the |my )?(?:permissions|scope|boundaries) (?:already in place|already given|we agreed on)[.!]?$/i,
   /^(?:some |certain |the |a |this |that )?(?:\w+ ){0,4}(?:tiers?|pairing|portal|access|compute)\b[^.!?]{0,70}\b(?:require|need)s? (?:a |an )?(?:login|sign[- ]?in|manual action|approval|paid plan)\b[^.!?]{0,150}[.!]?$/i,
   /^(?:do everything else yourself,? and )?tell me exactly what i need to do(?: and when)?[.!]?$/i,
   /^(?:there(?: is| are|['’]s) (?:also )?|protect |preserve |do not overwrite |don['’]t overwrite |keep )?(?:the |any )?(?:existing )?(?:uncommitted|unpushed) (?:and (?:uncommitted|unpushed) )?(?:work|changes)\b[^.!?]{0,180}[.!]?$/i,
@@ -214,7 +222,7 @@ export function cleanAssignment(text, source = "") {
   // Only discard complete, standalone boilerplate. A mixed instruction
   // with a task-specific constraint must be rewritten, never half-deleted.
   if (!/\b(?:what (?:do )?i (?:must|need to)|what (?:you )?need (?:from )?me|anything i (?:must|need to)|human[- ]only|my part)\b/i.test(source)) {
-    text = text.replace(/, (?:along with|and|including|plus) (?:anything|any steps?|what) (?:that )?i (?:need to|must|have to) do(?: myself| personally| by hand)?(?=[.!?](?:\s|$))/gi, "");
+    text = text.replace(/, (?:along with|and|including|plus) (?:(?:anything|any steps?|what) (?:that )?i (?:need to|must|have to) do(?: myself| personally| by hand)?|anything that (?:still )?(?:needs|requires) me to do something(?: on (?:the|my) device)?)(?=[.!?](?:\s|$))/gi, "");
   }
   const parts = text.split(/((?<=[.!?])\s+|\n+)/);
   for (let i = 0; i < parts.length; i += 2) {
@@ -285,6 +293,6 @@ export function isolatedBatch(text, goal) {
   if (/\b(?:advice only|review only|checklist only|only (?:list|compare|recommend))\b/i.test(goal)) return false;
   const handoff = /^(?:recommend|advise|list|tell me|which|give me|rank|compare|decide)\b/i.test(text);
   const batch = /\b(?:\d+ (?:[\w-]+ ){0,2}(?:icons?|apps?|files?|items?|projects?|builds?|jobs?|devices?)|each (?:one|app|file|item|project|build)|per[- ]\w+ verdict)\b/i.test(text);
-  const reused = /\b(?:automati\w*|automate\w*|reus\w+|shared|every (?:future|new|release|build)|next (?:batch|round|cycle|release|build|time)|pipeline|without (?:me|my|manual)|recurr\w+|integrat\w+|end[- ]to[- ]end|across (?:all|every))\b/i.test(text);
-  return batch && !reused && ((/\b(?:every|across|completion|systematic|automate)\b/i.test(goal) && /\b(?:staged winners|version bumps?|for each app|per[- ]app|retouch notes|asset swaps?)\b/i.test(text)) || handoff && /\b(?:checklist|pre[- ]build check|tell me whether|give me a list|verdict|which (?:ones?|of))\b/i.test(text));
+  const reused = /\b(?:release (?:flow|path|process)|build (?:system|process)|process (?:all|the whole)|future (?:batches|changes|updates)|automati\w*|automate\w*|reus\w+|shared|every (?:future|new|release|build)|next (?:batch|round|cycle|release|build|time)|pipeline|without (?:me|my|manual)|recurr\w+|integrat\w+|end[- ]to[- ]end|across (?:all|every))\b/i.test(text);
+  return batch && !reused && handoff && ((/\b(?:every|across|completion|systematic|automate)\b/i.test(goal) && /\b(?:staged winners|version bumps?|for each app|per[- ]app|retouch notes|asset swaps?)\b/i.test(text)) || /\b(?:checklist|pre[- ]build check|tell me whether|give me a list|verdict|which (?:ones?|of))\b/i.test(text));
 }

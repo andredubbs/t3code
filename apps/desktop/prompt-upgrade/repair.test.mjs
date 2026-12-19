@@ -260,3 +260,29 @@ NodeTest.test("retain the real result and omit the generic handoff", () => {
   NodeAssert.equal(cleanAssignment(extra, "Make it dependable."), task + ".");
   NodeAssert.equal(cleanAssignment(extra, "Tell me what I need to do."), extra);
 });
+
+NodeTest.test("open work gets a substantive assignment in generation and recovery", () => {
+  for (const prompt of [methods.suggest, ...[methods.rewrite, methods.repair].map(m =>
+    editInstructions("Make my field recordings useful", m))]) {
+    NodeAssert.doesNotMatch(prompt, /45 to 110 words|fewest words|tight paragraph|3800 characters|concisely/i);
+    NodeAssert.match(prompt, /what observation would change the design/);
+    NodeAssert.match(prompt, /what gets better with use/);
+  }
+  const full = "Make the field archive a searchable sound library indexed by location. " +
+    "Keep the original audio connected to the place, the date, and the overlapping calls. ".repeat(54);
+  NodeAssert.ok(full.length > 4000);
+  NodeAssert.equal(withinScopeReason("Make my field recordings useful", full), null);
+  NodeAssert.ok(validSuggestion(full, false));
+});
+
+NodeTest.test("a generated list cannot create a release instruction", () => {
+  const list = "Prepare a portfolio build and compare the two versions.\n- Ship through the installed tooling.";
+  NodeAssert.equal(withinScopeReason("Build the updated catalog.", list), "addedReleaseInstruction");
+  NodeAssert.equal(withinScopeReason("Build and ship the updated catalog.", list), null);
+});
+
+NodeTest.test("the outcome is sufficient without an invented device handoff", () => {
+  const outcome = "Check the session resumed on the right device";
+  const handoff = ", and anything that still needs me to do something on the device.";
+  NodeAssert.equal(cleanAssignment(outcome + handoff, "Resume the session."), outcome + ".");
+});

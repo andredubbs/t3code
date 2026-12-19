@@ -194,7 +194,7 @@ export async function requestSuggestion(
   input: SuggestInput,
   signal: AbortSignal,
 ): Promise<string> {
-  return callLocalEditor("/suggest", "suggest:", { ...input, format: input.format ?? "set" }, signal);
+  return callLocalEditor("/suggest", "suggest:", { ...input, fullBrief: true, format: input.format ?? "set" }, signal);
 }
 
 export function reportUpgradeEvent(event: {
