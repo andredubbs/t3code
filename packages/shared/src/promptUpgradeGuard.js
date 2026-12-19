@@ -213,6 +213,9 @@ function generatedNote(sentence, source) {
 export function cleanAssignment(text, source = "") {
   // Only discard complete, standalone boilerplate. A mixed instruction
   // with a task-specific constraint must be rewritten, never half-deleted.
+  if (!/\b(?:what (?:do )?i (?:must|need to)|what (?:you )?need (?:from )?me|anything i (?:must|need to)|human[- ]only|my part)\b/i.test(source)) {
+    text = text.replace(/, (?:along with|and|including|plus) (?:anything|any steps?|what) (?:that )?i (?:need to|must|have to) do(?: myself| personally| by hand)?(?=[.!?](?:\s|$))/gi, "");
+  }
   const parts = text.split(/((?<=[.!?])\s+|\n+)/);
   for (let i = 0; i < parts.length; i += 2) {
     const sentence = parts[i].trim();

@@ -253,3 +253,10 @@ NodeTest.test("assistant context cannot turn an unrelated resource caveat into t
   NodeAssert.equal(cleanAssignment(stale, "Which tier needs a login?"), stale);
   NodeAssert.equal(cleanAssignment("There's also uncommitted and unpushed work on Air, so find that first and build on it.", task), "");
 });
+
+NodeTest.test("retain the real result and omit the generic handoff", () => {
+  const task = "Report which parts you verified on real hardware or a real network and which you couldn't";
+  const extra = task + ", along with anything I need to do myself.";
+  NodeAssert.equal(cleanAssignment(extra, "Make it dependable."), task + ".");
+  NodeAssert.equal(cleanAssignment(extra, "Tell me what I need to do."), extra);
+});
