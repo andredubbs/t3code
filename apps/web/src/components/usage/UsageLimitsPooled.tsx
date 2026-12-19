@@ -919,21 +919,25 @@ type HttpQuotaWindow = NonNullable<
 
 function cleanHttpQuotaTitle(window: HttpQuotaWindow): string {
   let title = window.label.trim();
-  const hasStructured =
-    window.status !== undefined || window.valueText !== undefined || window.reason !== undefined;
-  if (hasStructured) {
+  const isLegacyPackedLabel =
+    title.startsWith("[") ||
+    /^(?:API|Key|Code|Media|Image|Video|Audio|Cloud|Email|Tools|Sub|Harness):\s+/.test(title);
+  if (isLegacyPackedLabel) {
     title = title.replace(/^\[[A-Z_]+\]\s+/, "");
     title = title.replace(/^(?:API|Key|Code|Media|Image|Video|Audio|Cloud|Email|Tools|Sub|Harness):\s+/, "");
     if (title.includes(" — ")) {
       const head = title.split(" — ")[0]?.trim();
       if (head) title = head;
     }
-    title = title.replace(/\s+\((?:Account status|API key health|API key|Quota windows|Provider limits|Registered subscription)\)$/i, "");
+    title = title.replace(
+      /\s+\((?:Account status|API key health|API key|Quota windows|Provider limits|Registered subscription)\)$/i,
+      "",
+    );
   }
   return title.replace(/\b([A-Za-z][A-Za-z0-9-]*)\s+\1\b/gi, "$1").trim() || window.id;
 }
 
-function httpQuotaMetaLine(window: HttpQuotaWindow, title: string): string {
+function httpQuotaMetaLine(window: HttpQuotaWindow, title: string, hasRefreshedAge: boolean): string {
   const windowName = window.window?.trim();
   const reason = window.reason?.trim();
   const showWindow =
@@ -941,14 +945,22 @@ function httpQuotaMetaLine(window: HttpQuotaWindow, title: string): string {
     !HTTP_BOILERPLATE_WINDOWS.has(windowName.toLowerCase()) &&
     !title.toLowerCase().includes(windowName.toLowerCase()) &&
     windowName.toLowerCase() !== title.toLowerCase();
+  const unitLow = window.unit?.toLowerCase();
   const metaParts = [
     showWindow ? windowName : null,
-    window.unit && window.unit !== "status" && window.unit !== "%" ? window.unit : null,
+    window.unit && unitLow !== "status" && unitLow !== "%" && unitLow !== "percent"
+      ? window.unit
+      : null,
     window.basis && window.basis !== "status" ? window.basis : null,
   ].filter(Boolean);
   const parts: string[] = [];
   if (metaParts.length > 0) parts.push(metaParts.join(", "));
-  if (reason && reason.toLowerCase() !== (window.valueText ?? "").trim().toLowerCase()) {
+  const suppressRedundantAge = hasRefreshedAge && /^Last refreshed \d+m ago$/i.test(reason ?? "");
+  if (
+    reason &&
+    !suppressRedundantAge &&
+    reason.toLowerCase() !== (window.valueText ?? "").trim().toLowerCase()
+  ) {
     parts.push(reason);
   }
   return parts.join(": ");
@@ -986,7 +998,7 @@ function HttpQuotaRow({
     ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
     : gt`Never refreshed`;
   const title = cleanHttpQuotaTitle(window);
-  const metaLine = httpQuotaMetaLine(window, title);
+  const metaLine = httpQuotaMetaLine(window, title, Number.isFinite(refreshedMs));
   const statusBadge = window.status && window.status !== "live" ? window.status : null;
   const middleNote = hasPercent
     ? null
@@ -1002,7 +1014,7 @@ function HttpQuotaRow({
     !title.includes(window.accountLabel) &&
     !metaLine.includes(window.accountLabel);
   return (
-    <div className="grid items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(10.5rem,auto)]">
+    <div className="grid items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.4fr)_minmax(8rem,1fr)_15rem]">
       <div className="flex min-w-0 flex-col gap-0.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="min-w-0 break-words font-medium text-foreground">{title}</span>
@@ -1043,7 +1055,11 @@ function HttpQuotaRow({
             aria-hidden
             className={cn(
               "h-full rounded-full",
-              window.status === "stale" ? "bg-amber-500/65" : "bg-primary/65",
+              window.status === "stale"
+                ? "bg-amber-500/65"
+                : window.status === "observed"
+                  ? "bg-primary/40"
+                  : "bg-primary/65",
             )}
             style={{ width: `${value}%` }}
           />
