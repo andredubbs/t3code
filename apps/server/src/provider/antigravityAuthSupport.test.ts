@@ -440,6 +440,27 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
+  it.effect("uses installed Node across macOS desktop swaps when available", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      if (!(yield* fs.exists("/opt/homebrew/bin/node")) && !(yield* fs.exists("/usr/local/bin/node")))
+        return;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const profile = yield* prepareAntigravityProfile({
+        profileDirectory: path.join(directory, "profile"),
+        baseEnv: { PATH: directory },
+      });
+      expect(profile.browserCommand).not.toContain("Replaced.app");
+      expect(profile.browserCommand).toContain("/bin/node");
+      expect(yield* fs.exists(profile.acpDirectory)).toBe(true);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.IsExecutable, false),
+      Effect.provideService(HostProcess.ExecutablePath, "/Replaced.app/Contents/MacOS/T3"),
+    ),
+  );
+
   it.effect("preflights the no-browser helper and creates private directories only", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

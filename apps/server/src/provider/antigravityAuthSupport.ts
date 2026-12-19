@@ -662,9 +662,23 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       input.baseEnv ?? process.env,
       yield* HostProcess.HomeDirectory,
     );
+  // A detached macOS server may outlive the Electron bundle that launched it.
+  // A freshly installed Electron can emit a native signing diagnostic on stderr
+  // when its parent bundle is gone. Use installed Node for this helper only.
+  const bundledMac =
+    platform === "darwin" && (yield* HostProcess.ExecutablePath).includes(".app/Contents/MacOS/");
+  const defaultNode = resolveNodeExecutable("Antigravity sign-in", input.baseEnv);
+  const helperNode = bundledMac
+    ? resolveNodeExecutable("Antigravity sign-in", {
+        PATH: "/opt/homebrew/bin:/usr/local/bin",
+      }).pipe(
+        Effect.provideService(HostProcess.IsExecutable, true),
+        Effect.catch(() => defaultNode),
+      )
+    : defaultNode;
   const runtimeExecutablePath =
     input.runtimeExecutablePath ??
-    (yield* resolveNodeExecutable("Antigravity sign-in", input.baseEnv).pipe(
+    (yield* helperNode.pipe(
       Effect.mapError(
         (cause) =>
           new AcpErrors.AcpTransportError({
