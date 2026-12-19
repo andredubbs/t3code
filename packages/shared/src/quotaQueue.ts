@@ -95,6 +95,7 @@ export function gateRefused(
   nowMs: number,
   resetHintMs: number | undefined,
   detail?: string,
+  backoffScale = 1,
 ): QuotaSeatGate {
   // While closed nothing new is sent, so a refusal then came from a turn already in flight.
   const repeatOfSameClosure = gate.state === "closed";
@@ -102,7 +103,7 @@ export function gateRefused(
     ? gate.consecutiveRefusals
     : gate.consecutiveRefusals + 1;
   const hint = resetHintMs !== undefined && resetHintMs > nowMs ? resetHintMs : undefined;
-  const nextCheckAtMs = hint ?? nowMs + refusalBackoffMs(consecutiveRefusals);
+  const nextCheckAtMs = hint ?? nowMs + refusalBackoffMs(consecutiveRefusals) * backoffScale;
   return {
     ...gate,
     state: "closed",

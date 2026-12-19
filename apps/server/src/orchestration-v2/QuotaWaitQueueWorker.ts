@@ -11,6 +11,7 @@ import {
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
+  DEFAULT_WAIT_OR_SWITCH_COSTS,
   EMPTY_QUOTA_QUEUE,
   allocateQuotaQueue,
   attemptIdentity,
@@ -58,6 +59,16 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 /** Failures older than this are left alone when the queue starts, so it never ambushes old work. */
 export const QUOTA_QUEUE_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const FINISHED_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+/** Compresses backoff and wait thresholds together, for replaying an incident in minutes. */
+const TIME_SCALE = (() => {
+  const value = Number(process.env.T3CODE_QUOTA_QUEUE_TIME_SCALE ?? "1");
+  return Number.isFinite(value) && value > 0 ? value : 1;
+})();
+const COSTS = {
+  ...DEFAULT_WAIT_OR_SWITCH_COSTS,
+  baseWaitMs: DEFAULT_WAIT_OR_SWITCH_COSTS.baseWaitMs * TIME_SCALE,
+  waitMsPerReplayToken: DEFAULT_WAIT_OR_SWITCH_COSTS.waitMsPerReplayToken * TIME_SCALE,
+};
 const CAPACITY_MESSAGE =
   /no eligible capacity|cooldown|quota|rate.?limit|resource_exhausted|usage limit|failed to open .* provider session/i;
 
@@ -176,16 +187,14 @@ const makeSweep = Effect.gen(function* () {
     );
   });
   const journal = (atMs: number, entry: Record<string, unknown>) =>
-    fs
-      .makeDirectory(path.dirname(journalFile), { recursive: true })
-      .pipe(
-        Effect.andThen(
-          fs.writeFileString(journalFile, `${toJson({ at: isoAt(atMs), ...entry })}\n`, {
-            flag: "a",
-          }),
-        ),
-        Effect.ignoreCause({ log: false }),
-      );
+    fs.makeDirectory(path.dirname(journalFile), { recursive: true }).pipe(
+      Effect.andThen(
+        fs.writeFileString(journalFile, `${toJson({ at: isoAt(atMs), ...entry })}\n`, {
+          flag: "a",
+        }),
+      ),
+      Effect.ignoreCause({ log: false }),
+    );
 
   const readThreadRuns = (threadId: string, fromOrdinal: number) =>
     sql<RunRow>`
@@ -361,6 +370,7 @@ const makeSweep = Effect.gen(function* () {
           nowMs,
           Number.isFinite(resetMs) ? resetMs : undefined,
           run.failure?.message?.slice(0, 200),
+          TIME_SCALE,
         ),
       );
       const contextTokens = yield* readContextTokens(row.thread_id).pipe(
@@ -430,6 +440,7 @@ const makeSweep = Effect.gen(function* () {
                 nowMs,
                 Number.isFinite(resetMs) ? resetMs : undefined,
                 run?.failure?.message?.slice(0, 200),
+                TIME_SCALE,
               ),
         );
         yield* journal(nowMs, {
@@ -501,6 +512,7 @@ const makeSweep = Effect.gen(function* () {
           nowMs,
           Number.isFinite(hint) ? hint : undefined,
           "reported exhausted",
+          TIME_SCALE,
         ),
       );
       dirty = true;
@@ -510,6 +522,7 @@ const makeSweep = Effect.gen(function* () {
     const allocation = allocateQuotaQueue({
       state,
       nowMs,
+      costs: COSTS,
       candidatesFor: (intent) =>
         compatibleQuotaRoutes({
           chosen: intent.chosen,

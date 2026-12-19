@@ -40,6 +40,36 @@ const newSessionErrorData =
         process.env.T3_ACP_NEW_SESSION_ERROR_DATA,
       );
 const promptResponseText = process.env.T3_ACP_PROMPT_RESPONSE_TEXT;
+// Quota replay: a JSON file of seats, each `{ exhausted?: boolean, remaining?: number }`.
+// An exhausted seat answers every prompt with a typed `refusal` (a usage limit); `remaining`
+// counts accepted prompts down to exhaustion. Every prompt is logged to `<file>.log`.
+const quotaControlFile = process.env.T3_ACP_QUOTA_CONTROL_FILE;
+const quotaSeat = process.env.T3_ACP_QUOTA_SEAT ?? "default";
+function quotaDecision(promptText: string): "accept" | "refuse" {
+  if (quotaControlFile === undefined) return "accept";
+  let seats: Record<string, { exhausted?: boolean; remaining?: number }> = {};
+  try {
+    seats = JSON.parse(NodeFS.readFileSync(quotaControlFile, "utf8"));
+  } catch {
+    seats = {};
+  }
+  const seat = seats[quotaSeat] ?? {};
+  let decision: "accept" | "refuse" = seat.exhausted === true ? "refuse" : "accept";
+  if (decision === "accept" && typeof seat.remaining === "number") {
+    if (seat.remaining <= 0) {
+      decision = "refuse";
+      seats[quotaSeat] = { ...seat, exhausted: true };
+    } else {
+      seats[quotaSeat] = { ...seat, remaining: seat.remaining - 1 };
+    }
+    NodeFS.writeFileSync(quotaControlFile, JSON.stringify(seats));
+  }
+  NodeFS.appendFileSync(
+    `${quotaControlFile}.log`,
+    `${JSON.stringify({ at: Date.now(), seat: quotaSeat, decision, text: promptText.slice(0, 400) })}\n`,
+  );
+  return decision;
+}
 const initializeDelayMs = Number(process.env.T3_ACP_INITIALIZE_DELAY_MS ?? "0");
 const supportsSessionLifecycle = process.env.T3_ACP_SESSION_LIFECYCLE === "1";
 const supportsAcpMcp = process.env.T3_ACP_MCP_ACP === "1";
@@ -549,6 +579,15 @@ const program = Effect.gen(function* () {
         });
       }
       promptCount += 1;
+      if (quotaControlFile !== undefined) {
+        const promptText = (Array.isArray(request.prompt) ? request.prompt : [])
+          .map((block) => (block as { text?: unknown }).text)
+          .filter((text): text is string => typeof text === "string")
+          .join("\n");
+        if (quotaDecision(promptText) === "refuse") {
+          return yield* finishPrompt(requestedSessionId, "refusal");
+        }
+      }
 
       if (completeFirstPromptOnCancel && promptCount === 1) {
         yield* send({
