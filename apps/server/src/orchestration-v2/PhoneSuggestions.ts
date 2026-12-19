@@ -346,10 +346,12 @@ function generation(
           },
         };
       });
-    const resolvePoolFallback = () =>
+    type GeneratorCandidate = NonNullable<Effect.Success<ReturnType<typeof resolveGenerator>>>;
+    const resolvePoolFallbacks = () =>
       Effect.gen(function* () {
-        if (!runtime.providerInstances.listInstances) return null;
+        if (!runtime.providerInstances.listInstances) return [] as GeneratorCandidate[];
         const instances = yield* runtime.providerInstances.listInstances;
+        const viable: GeneratorCandidate[] = [];
         for (const candidate of instances) {
           if (!candidate.enabled || !candidate.textGeneration?.generateOpportunity) continue;
           const snapshot = yield* candidate.snapshot.getSnapshot;
@@ -373,25 +375,35 @@ function generation(
             exhaustedUsageWindow(snapshot, Date.now(), modelSlug)
           )
             continue;
-          return {
+          viable.push({
             generate: candidate.textGeneration.generateOpportunity,
             modelSelection: {
               model: modelSlug,
               instanceId: snapshot.instanceId as OrchestrationV2Run["providerInstanceId"],
             },
-          };
+          });
         }
-        return null;
+        return viable;
       });
-    const resolved =
-      (run.modelSelection.instanceId === run.providerInstanceId
-        ? yield* resolveGenerator(run.providerInstanceId, run.modelSelection.model)
-        : null) ??
-      (fallbackSelection && fallbackSelection.model
-        ? yield* resolveGenerator(fallbackSelection.instanceId, fallbackSelection.model)
-        : null) ??
-      (yield* resolvePoolFallback());
-    if (!resolved) return null;
+    const candidates: GeneratorCandidate[] = [];
+    const seenInstances = new Set<string>();
+    const addCandidate = (cand: GeneratorCandidate | null) => {
+      if (!cand) return;
+      const id = String(cand.modelSelection.instanceId);
+      if (seenInstances.has(id)) return;
+      seenInstances.add(id);
+      candidates.push(cand);
+    };
+    if (run.modelSelection.instanceId === run.providerInstanceId) {
+      addCandidate(yield* resolveGenerator(run.providerInstanceId, run.modelSelection.model));
+    }
+    if (fallbackSelection && fallbackSelection.model) {
+      addCandidate(yield* resolveGenerator(fallbackSelection.instanceId, fallbackSelection.model));
+    }
+    for (const poolCand of yield* resolvePoolFallbacks()) {
+      addCandidate(poolCand);
+    }
+    if (candidates.length === 0) return null;
     const clean = (s: string) =>
       redactPrivateTokens(stripTransportRefs(s))
         .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
@@ -482,21 +494,39 @@ function generation(
       unfinished: ctx.unfinished,
     };
     const prompt = brief + "\n" + JSON.stringify(payloadObj);
-    const runModel = (promptText: string) =>
-      Effect.acquireUseRelease(
-        Effect.tryPromise(() => mkdtemp(join(tmpdir(), "t3-idea-"))),
-        (cwd) =>
-          resolved
-            .generate({
-              cwd,
-              prompt: promptText,
-              modelSelection: resolved.modelSelection,
-            })
-            .pipe(Effect.timeout("55 seconds")),
-        (cwd) => Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
-      );
-    const response = yield* runModel(prompt);
-    const rawFirst = response.text.trim();
+    const providerQuotaOrError =
+      /(?:you['’]?ve hit your (?:weekly|usage|rate|session) limit|out of usage credits|usage limit reached|rate[- ]?limit(?:ed)?|quota exceeded|too many requests|credit balance is too low|overloaded_error)/i;
+    const runModel = (
+      promptText: string,
+      preferred?: (typeof candidates)[number],
+    ) =>
+      Effect.gen(function* () {
+        const ordered = preferred
+          ? [preferred, ...candidates.filter((c) => c !== preferred)]
+          : candidates;
+        for (const cand of ordered) {
+          const res = yield* Effect.acquireUseRelease(
+            Effect.tryPromise(() => mkdtemp(join(tmpdir(), "t3-idea-"))),
+            (cwd) =>
+              cand
+                .generate({
+                  cwd,
+                  prompt: promptText,
+                  modelSelection: cand.modelSelection,
+                })
+                .pipe(Effect.timeout("45 seconds")),
+            (cwd) => Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
+          ).pipe(Effect.orElseSucceed(() => null));
+          const trimmed = res?.text?.trim() ?? "";
+          if (trimmed && !providerQuotaOrError.test(trimmed)) {
+            return { text: trimmed, candidate: cand };
+          }
+        }
+        return null;
+      });
+    const firstResult = yield* runModel(prompt);
+    if (!firstResult) return null;
+    const rawFirst = firstResult.text;
     let idea = authoredFor(run, records.messages, records.runs, rawFirst, priorSuggestions);
     // When the quality/scope gate rejects a non-empty draft, regenerate ONCE with the exact
     // rejection reasons so the thread gets an ambitious, compliant suggestion instead of nothing.
@@ -524,10 +554,8 @@ function generation(
               "Your previous draft was rejected for the listed reasons. Regenerate one genuinely ambitious, thread-specific assignment anchored in at least two concrete specifics from this thread with a clear mechanism and falsifier. Avoid filesystem paths, URLs, stock templates, lifted quotes, repetition, and unauthorized deploy/publish/merge/send directives.",
           },
         });
-      const retryResponse = yield* runModel(retryPrompt).pipe(
-        Effect.orElseSucceed(() => ({ text: "" })),
-      );
-      const rawRetry = retryResponse.text.trim();
+      const retryResult = yield* runModel(retryPrompt, firstResult.candidate);
+      const rawRetry = retryResult?.text ?? "";
       if (rawRetry) {
         idea = authoredFor(run, records.messages, records.runs, rawRetry, priorSuggestions);
       }

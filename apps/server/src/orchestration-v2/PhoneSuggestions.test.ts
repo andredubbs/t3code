@@ -843,3 +843,102 @@ it.effect(
       }
     }),
 );
+
+it.effect(
+  "fails over across runtime provider candidates when the primary text-generation model hits a weekly limit",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "t3-phone-failover-"));
+      try {
+        const completed = turn(1);
+        const records = {
+          thread,
+          runs: [{ ...completed.run, providerInstanceId: "opencode" as OrchestrationV2Run["providerInstanceId"] }],
+          messages: [
+            { ...completed.ask, text: "Audit Gerb's alert 4 routing fallback so missed deadlines auto-deliver." },
+            {
+              ...completed.answer,
+              text: "Alert 4 remains queued for 7:00 AM ET — if Gerb sends it, the gate stays; if it declines or misses the 20-minute deadline, the verified direct fallback goes out automatically.",
+            },
+          ],
+        };
+        const failoverIdea =
+          "Compare Gerb's actual 20-minute alert 4 handoff latency against a direct verified delivery pipeline across the last month of scheduled notifications, borrowing circuit-breaker telemetry from SRE paging so any silent deadline slip disables the discretionary gate automatically and proves zero missed alerts on the next cycle.";
+        const attempted: string[] = [];
+        type Params = Parameters<typeof subscribePhoneSuggestions>;
+        const claudeCandidate = {
+          enabled: true,
+          snapshot: {
+            getSnapshot: Effect.succeed({
+              instanceId: "claudeAgent",
+              driver: "claudeAgent",
+              auth: { type: "max", status: "authenticated" },
+              models: [{ slug: "claude-sonnet-5-5", isDefault: true }],
+            }),
+          },
+          textGeneration: {
+            generateOpportunity: () => {
+              attempted.push("claudeAgent");
+              return Effect.succeed({
+                text: "You've hit your weekly limit · resets 3pm (America/New_York) · out of usage credits",
+              });
+            },
+          },
+        };
+        const codexCandidate = {
+          enabled: true,
+          snapshot: {
+            getSnapshot: Effect.succeed({
+              instanceId: "codex-gmail",
+              driver: "codex",
+              auth: { type: "chatgpt", status: "authenticated" },
+              models: [{ slug: "gpt-6.2-sol", isDefault: true }],
+            }),
+          },
+          textGeneration: {
+            generateOpportunity: () => {
+              attempted.push("codex-gmail");
+              return Effect.succeed({ text: failoverIdea });
+            },
+          },
+        };
+        const runtime = {
+          stateDir,
+          providerInstances: {
+            getInstance: (id: string) =>
+              Effect.succeed(id === "claudeAgent" ? claudeCandidate : id === "codex-gmail" ? codexCandidate : undefined),
+            listInstances: Effect.succeed([claudeCandidate, codexCandidate]),
+          },
+        } as unknown as Params[4];
+        const emitted = Array.from(
+          yield* Stream.runCollect(
+            subscribePhoneSuggestions(
+              thread.id,
+              { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+              {
+                latestApplicationSequence: Effect.succeed(1),
+                streamProjectedApplicationEvents: () => Stream.empty,
+              },
+              {
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  promptSuggestionsEnabled: true,
+                  textGenerationModelSelection: {
+                    instanceId: "claudeAgent" as OrchestrationV2Run["providerInstanceId"],
+                    model: "claude-sonnet-5-5",
+                  },
+                }),
+                subscribeChanges: Effect.succeed(Stream.empty),
+              },
+              runtime,
+            ),
+          ),
+        );
+        expect(attempted).toEqual(["claudeAgent", "codex-gmail"]);
+        expect(emitted.at(-1)?.text).toBe(failoverIdea);
+        expect(emitted.at(-1)?.authored).toBe(true);
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+);

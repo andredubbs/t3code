@@ -89,6 +89,12 @@ describe("suggestion quality gate (release checks against real failure classes)"
     expect(verdict.reasons).toContain("lifted_filler_phrase");
     expect(verdict.reasons).toContain("waiting_on_human_input");
     expect(isWaitingOnHumanInput(camberCtx.reply)).toBe(true);
+    // Polite optional closing offers at the end of a completed deliverable are NOT waiting on human input.
+    expect(
+      isWaitingOnHumanInput(
+        "Already dropped both flashcard sets (Set A — 21 cards, Set B — 15 cards). Let me know if you also want custom multiple-choice wrong answers to paste into any cards, or want me to rapid-fire quiz you here in chat.",
+      ),
+    ).toBe(false);
   });
 
   it("rejects all mined Mad-Lib capability templates and mixed-case lifted typos", () => {

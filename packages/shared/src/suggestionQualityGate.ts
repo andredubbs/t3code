@@ -89,8 +89,10 @@ const UNGROUNDED_GENERIC_OPENING =
   /^(?:start at the point where i would actually use|take the strongest proposed solution and construct two almost identical|let me decide whether i need to act from the opening alone|find the moments where my only contribution was to tell the system to keep going|give me a way to find the first missing result without checking every item|show me which parts of the full set i asked for could vanish|make the second visit at my usual entry point|show me the first place the delivered version and the one i actually reach diverge|find one item marked complete that i still cannot use|replay the last case without my reminder|find the observation most likely to reverse the leading recommendation|separate what the checks established from what happens at my usual entry point|find the earliest moment a better decision would have spared me a correction|find the first point where what i can use diverges from what was built|find the first signal that says success even though the action i tried can still fail)/i;
 
 // Replies where the assistant explicitly handed control back to the user for missing facts or a choice.
+// Polite optional closing offers ("Let me know if you also want...") at the end of a completed reply
+// do NOT mean the assistant is blocked on human input.
 const WAITING_ON_HUMAN_TAIL =
-  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:if|which|whether|what|how you want)|tell me (?:which|whether|if) you want|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
+  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:which|whether|what|how you want|if you (?:approve|confirm|authorize|grant|prefer|choose|decided|have the))|tell me (?:which|whether) you (?:want|prefer)|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
 
 // Narrow single-step checks that stop short of any larger outcome or systemic lever.
 const NARROW_NEXT_TEST =

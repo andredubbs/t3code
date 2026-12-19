@@ -21,6 +21,12 @@ NodeTest.test("desktop suggestion quality gate catches every real complained-abo
   NodeAssert.equal(suggestionQualityFailure(camberBad, camberContext), "mad_lib_template");
   NodeAssert.equal(validSuggestion(camberBad, true, camberContext), false);
   NodeAssert.equal(isWaitingOnHumanInput(camberContext.reply), true);
+  NodeAssert.equal(
+    isWaitingOnHumanInput(
+      "Already dropped both flashcard sets (Set A — 21 cards, Set B — 15 cards). Let me know if you also want custom multiple-choice wrong answers to paste into any cards, or want me to rapid-fire quiz you here in chat.",
+    ),
+    false,
+  );
 
   const heliumBad =
     'Extend the new “finish” capability into the next cycle so each real outcome automatically sharpens the next run without my intervention. Reject any shortcut where metrics look healthy while I still have to fix the output by hand.';
