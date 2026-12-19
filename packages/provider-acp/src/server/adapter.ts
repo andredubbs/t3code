@@ -8005,7 +8005,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       unassignedEndedDetachedAwaitedIds,
                       new Set(),
                     );
-                    yield* reconcileFinishedDetachedAwaitedTasks(notification.sessionId, unassigned);
+                    yield* reconcileFinishedDetachedAwaitedTasks(
+                      notification.sessionId,
+                      unassigned,
+                    );
                   }
                 }),
               );

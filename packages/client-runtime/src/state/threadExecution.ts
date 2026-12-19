@@ -936,7 +936,9 @@ function finishedAwaitedCommandIds(projection: ThreadStructure | null): Readonly
   if (
     projection === null ||
     !projection.providerThreads.some((thread) =>
-      thread.pendingBackgroundTasks?.some((task) => task.kind === "command" && task.awaited === true),
+      thread.pendingBackgroundTasks?.some(
+        (task) => task.kind === "command" && task.awaited === true,
+      ),
     )
   ) {
     return finished;
