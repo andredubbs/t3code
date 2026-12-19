@@ -194,9 +194,22 @@ const server = NodeHttp.createServer(async (req, res) => {
       const parsed = JSON.parse(body);
       const outcome = typeof parsed.outcome === "string" && /^[a-z0-9_-]{1,40}$/.test(parsed.outcome) ? parsed.outcome : "client_unknown";
       const rule = typeof parsed.rule === "string" && /^[a-zA-Z0-9_.:-]{1,64}$/.test(parsed.rule) ? parsed.rule : null;
+      const lensId = typeof parsed.lensId === "string" && /^[a-z0-9]+:[a-z0-9-]{2,80}$/.test(parsed.lensId) ? parsed.lensId : undefined;
+      const deJargoned = typeof parsed.deJargoned === "boolean" ? parsed.deJargoned : undefined;
       const draftChars = Number.isSafeInteger(parsed.draftChars) ? parsed.draftChars : undefined;
       const historyCount = Number.isSafeInteger(parsed.historyCount) ? parsed.historyCount : undefined;
-      recordEvent({ endpoint: "/client-event", method: "client", httpStatus: 204, outcome, rule, ms: 0, draftChars, historyCount });
+      recordEvent({
+        endpoint: "/client-event",
+        method: "client",
+        httpStatus: 204,
+        outcome,
+        rule,
+        ...(lensId ? { lensId } : {}),
+        ...(deJargoned !== undefined ? { deJargoned } : {}),
+        ms: 0,
+        draftChars,
+        historyCount,
+      });
       return end(204);
     }
     if (req.url === "/suggest") {
@@ -415,6 +428,9 @@ const server = NodeHttp.createServer(async (req, res) => {
                 backend,
                 ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
                 ...(directoryLensIds.length ? { directoryLensIds } : {}),
+                ...(entry.options.some((o) => o.lensId)
+                  ? { attributedLensIds: [...new Set(entry.options.map((o) => o.lensId).filter(Boolean))] }
+                  : {}),
                 outputChars: validText.length,
                 optionCount: entry.options.length,
               });
