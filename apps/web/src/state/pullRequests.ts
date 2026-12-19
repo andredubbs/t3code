@@ -902,6 +902,42 @@ export function useLinkedThreadPullRequestSummary(
   return useAtomValue(linkedThreadPullRequestSummaryAtom(environmentId, projectId, link));
 }
 
+const emptyThreadPullRequestSummaries = Atom.make<ReadonlyArray<PullRequestSummary | null>>([]);
+const threadPullRequestSummariesFamily = Atom.family((key: string) => {
+  const [environmentId, projectId, links] = JSON.parse(key) as [
+    EnvironmentId,
+    ProjectId | null,
+    ReadonlyArray<LinkedPullRequestIdentity>,
+  ];
+  return Atom.make((get) =>
+    links.map((link) => get(linkedThreadPullRequestSummaryAtom(environmentId, projectId, link))),
+  ).pipe(
+    Atom.withEquality<ReadonlyArray<PullRequestSummary | null>>(
+      (previous, next) =>
+        previous.length === next.length &&
+        previous.every((summary, index) => summary === next[index]),
+    ),
+  );
+});
+
+export function useThreadPullRequestSummaries(
+  environmentId: EnvironmentId | null,
+  projectId: ProjectId | null,
+  links: ReadonlyArray<LinkedPullRequestIdentity> | undefined,
+): ReadonlyArray<PullRequestSummary | null> {
+  return useAtomValue(
+    environmentId === null || !links?.length
+      ? emptyThreadPullRequestSummaries
+      : threadPullRequestSummariesFamily(
+          JSON.stringify([
+            environmentId,
+            projectId,
+            links.map(({ host, repository, number }) => ({ host, repository, number })),
+          ]),
+        ),
+  );
+}
+
 const emptyThreadPullRequestBadge = Atom.make(null);
 const threadPullRequestBadges = Atom.family((key: string) => {
   const [environmentId, projectId, links] = JSON.parse(key) as [

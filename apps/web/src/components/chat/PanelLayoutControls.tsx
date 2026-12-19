@@ -13,6 +13,7 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
+import type { ThreadDetailsAttentionBadge } from "./threadDetailsAttention";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
 import { Toggle } from "../ui/toggle";
@@ -30,6 +31,7 @@ export interface PanelLayoutControlsProps {
   terminalOpen: boolean;
   terminalShortcutLabel: string | null;
   threadPanelOpen: boolean;
+  threadPanelAttention?: ThreadDetailsAttentionBadge | null;
   threadPanelPresentation: ThreadPanelPresentation;
   threadPanelPopoverHandle?: ReturnType<typeof PopoverCreateHandle>;
   threadPanelShortcutLabel: string | null;
@@ -50,6 +52,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   terminalOpen,
   terminalShortcutLabel,
   threadPanelOpen,
+  threadPanelAttention = null,
   threadPanelPresentation,
   threadPanelPopoverHandle,
   threadPanelShortcutLabel,
@@ -64,26 +67,44 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   const gt = useGT();
   const ownerDocument = useOwnerWindow().document;
   const closeFromPanelByPointer = useRef(false);
+  const visibleThreadPanelAttention = !threadPanelOpen ? threadPanelAttention : null;
+  const threadPanelBaseTooltip = threadPanelShortcutLabel
+    ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
+    : gt`Toggle thread details`;
+  const threadPanelTooltipLabel = visibleThreadPanelAttention
+    ? `${threadPanelBaseTooltip} — ${visibleThreadPanelAttention.summary}`
+    : threadPanelBaseTooltip;
+  const threadPanelAriaLabel = visibleThreadPanelAttention
+    ? gt`Toggle thread details panel (${{ summary: visibleThreadPanelAttention.summary }})`
+    : gt`Toggle thread details panel`;
   const threadPanelToggle = (
     <Toggle
       className="relative shrink-0 [-webkit-app-region:no-drag]"
       pressed={threadPanelOpen}
       onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
-      aria-label={gt`Toggle thread details panel`}
+      aria-label={threadPanelAriaLabel}
       variant="ghost"
       size="sm"
     >
       <SquareMenuIcon className="size-4" />
+      {visibleThreadPanelAttention ? (
+        <span
+          aria-hidden
+          data-thread-details-attention={visibleThreadPanelAttention.severity}
+          className={cn(
+            "pointer-events-none absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-background",
+            visibleThreadPanelAttention.severity === "error"
+              ? "bg-destructive"
+              : "bg-amber-500 dark:bg-amber-400",
+          )}
+        />
+      ) : null}
     </Toggle>
   );
   const threadPanelControl = (
     <SharedTooltipTrigger
       render={<span className="flex shrink-0" data-thread-panel-toggle />}
-      label={
-        threadPanelShortcutLabel
-          ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
-          : gt`Toggle thread details`
-      }
+      label={threadPanelTooltipLabel}
       side="bottom"
     >
       {threadPanelPresentation === "popover" ? (

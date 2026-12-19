@@ -412,6 +412,7 @@ import {
   ThreadPanelHeaderControl,
   WorkspaceTitlebarControls,
 } from "./chat/PanelLayoutControls";
+import { useThreadDetailsAttention } from "./chat/threadDetailsAttention";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
@@ -4075,6 +4076,18 @@ export default function ChatView(props: ChatViewProps) {
     openToolDiff: onOpenToolDiffStable,
     runShellCommand: runSideChatShellCommandStable,
   };
+  const threadPanelAttention = useThreadDetailsAttention({
+    enabled: !embedded && isServerThread && activeThread !== null,
+    environmentId: activeThread?.environmentId ?? null,
+    projectId: activeThread?.projectId ?? null,
+    sessions: activeThreadKnownSessions,
+    pullRequests: visiblePullRequests,
+    fallbackPullRequestLink:
+      activeThreadShell?.linkedPullRequest ?? activeThreadShell?.branchPullRequest,
+    worktreePath: activeThread?.worktreePath ?? null,
+    gitStatus: gitStatusQuery.data ?? null,
+    isWorking,
+  });
 
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
@@ -4144,6 +4157,7 @@ export default function ChatView(props: ChatViewProps) {
     terminalOpen: terminalUiState.terminalOpen,
     terminalShortcutLabel: shortcutLabelForCommand(keybindings, "terminal.toggle"),
     threadPanelOpen,
+    threadPanelAttention,
     threadPanelPresentation,
     threadPanelPopoverHandle,
     threadPanelShortcutLabel: shortcutLabelForCommand(keybindings, "threadPanel.toggle"),
