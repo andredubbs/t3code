@@ -514,7 +514,7 @@ if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload), "utf8");
       },
       "suggest",
     );
-    NodeAssert.equal(res.backend, "codex");
+    NodeAssert.match(res.backend, /^codex(?::|$)/);
     NodeAssert.equal(res.options.length, 1);
     NodeAssert.match(res.text, /28 GB of RAM/);
     NodeAssert.equal(res.qualityRejection, null);
