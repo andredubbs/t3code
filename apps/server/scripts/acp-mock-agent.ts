@@ -45,7 +45,7 @@ const promptResponseText = process.env.T3_ACP_PROMPT_RESPONSE_TEXT;
 // counts accepted prompts down to exhaustion. Every prompt is logged to `<file>.log`.
 const quotaControlFile = process.env.T3_ACP_QUOTA_CONTROL_FILE;
 const quotaSeat = process.env.T3_ACP_QUOTA_SEAT ?? "default";
-function quotaDecision(promptText: string): "accept" | "refuse" {
+function quotaDecision(promptText: string, session: string): "accept" | "refuse" {
   if (quotaControlFile === undefined) return "accept";
   let seats: Record<string, { exhausted?: boolean; remaining?: number }> = {};
   try {
@@ -66,7 +66,7 @@ function quotaDecision(promptText: string): "accept" | "refuse" {
   }
   NodeFS.appendFileSync(
     `${quotaControlFile}.log`,
-    `${JSON.stringify({ at: Date.now(), seat: quotaSeat, decision, text: promptText.slice(0, 400) })}\n`,
+    `${JSON.stringify({ at: Date.now(), seat: quotaSeat, session, decision, text: promptText.slice(0, 400) })}\n`,
   );
   return decision;
 }
@@ -584,7 +584,7 @@ const program = Effect.gen(function* () {
           .map((block) => (block as { text?: unknown }).text)
           .filter((text): text is string => typeof text === "string")
           .join("\n");
-        if (quotaDecision(promptText) === "refuse") {
+        if (quotaDecision(promptText, requestedSessionId) === "refuse") {
           return yield* finishPrompt(requestedSessionId, "refusal");
         }
       }
