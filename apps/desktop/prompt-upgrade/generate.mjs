@@ -394,10 +394,9 @@ export async function generateDetailed(input, method, signal) {
     const sentUserMessages = Array.isArray(input.threadArc)
       ? input.threadArc.filter((m) => m?.role === "user").map((m) => m.text)
       : [];
-    const prior = [
-      ...(Array.isArray(input.priorSuggestions) ? input.priorSuggestions : []),
-      ...sentUserMessages,
-    ];
+    // Only pass prior offered suggestions (never short sent user asks) to repeatsSuggestion,
+    // which uses containment ratio; sentUserMessages are checked with Jaccard in suggestionQualityFailure.
+    const prior = Array.isArray(input.priorSuggestions) ? [...input.priorSuggestions] : [];
     const qualityContext = {
       goal: input.goal,
       originalGoal: input.originalGoal,

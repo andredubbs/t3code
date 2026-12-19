@@ -271,10 +271,10 @@ const CELEBRATORY_SUCCESS =
   /\b(?:now that [^\n.!?]{0,60}(?:works?|(?:is|are) (?:working|done|fixed|in place|live)|succeeded)|build on this (?:win|success)|turn this (?:win|success) into)\b/i;
 
 const LEVER_SIGNAL =
-  /\b(?:compar\w*|eliminat\w*|remov\w*|reus\w*|automat\w*|second cycle|next cycle|reopen\w*|held[- ]out|backtest\w*|borrow\w*|displac\w*|across (?:all|every|both)|without (?:me|my|another|a) (?:remind\w*|nudg\w*|chasing|hand)|root cause|default|shared|blind(?:ed)?|instead of|versus|vs\.?|tradeoff|breakpoint|disprove|reverse the|walk[- ]away|destination|real (?:device|phone|screen|use|data)|end[- ]to[- ]end|scale|bottleneck|population|ingestion|contract|rubric|confusion matrix|fallback|guard)\b/i;
+  /\b(?:compar\w*|eliminat\w*|remov\w*|reus\w*|automat\w*|second cycle|next cycle|reopen\w*|held[- ]out|backtest\w*|borrow\w*|displac\w*|across (?:all|every|both)|without (?:me|my|another|a|waiting|touching|chasing|contacting|remembering|hand)\b|root cause|default|shared|blind(?:ed)?|instead|versus|vs\.?|tradeoff|breakpoint|disprove|reverse\w*|walk[- ]away|destination|real (?:device|phone|screen|use|data)|end[- ]to[- ]end|scale|bottleneck|population|ingestion|contract|rubric|confusion matrix|fallback|guard|replay\w*|reconstruct\w*|control loop|single source|source of truth|drift|triage|tiered|reservoir|steady[- ]state|runway|canary|heartbeat|dead[- ]man|ablation|pre[- ]save|gate|receipt|audit|permanent\w*|ownership|decoupl\w*|unblock\w*|synthetic|multi[- ]day|burst|floor|threshold|cap|budget|separate\w*|redesign\w*|rethink\w*|one switch|shadow|sbar|clinical|hospital|aviation|newsroom|sre)\b/i;
 
 const FALSIFIER_SIGNAL =
-  /\b(?:fail\w* if|treat (?:it|that|this) as a failure|reject (?:it|any|either)|disprove|reverse\w* (?:the|my) (?:choice|decision|recommendation)|prove\w*|confirm\w*|verify|verif\w*|measure\w*|flag\w*|catch\w*|evaluat\w*|determin\w*|distinguish\w*|surfac\w*|detect\w*|spot\w*|isolat\w*|prevent\w*|tell me (?:which|whether|if)|show (?:me )?(?:which|whether|how|where)|check (?:that|whether)|reopen\w*|second (?:cycle|visit|run|week|attempt)|held[- ]out|control|even if)\b|\bwhich [^\n.?]{3,100}\?/i;
+  /\b(?:fail\w* if|treat(?:ing)? [^\n.!?]{1,48} as a failure|reject (?:it|any|either)|disprove|reverse\w*|convince|overturn\w*|prove\w*|confirm\w*|verify|verif\w*|measur\w*|flag\w*|catch\w*|evaluat\w*|determin\w*|distinguish\w*|surfac\w*|detect\w*|spot\w*|isolat\w*|prevent\w*|explain\w*|reconstruct\w*|estimate\w*|replay\w*|diff\w*|survive\w*|break\w*|block\w*|drift\w*|silent|hidden|masking|hiding|mismatch|diverge\w*|contradict\w*|disagree\w*|add up|how many|what share|what evidence|what observation|what would|tell me (?:which|whether|if|what|how|where)|show (?:me )?(?:which|whether|how|where|what)|check (?:that|whether)|reopen\w*|second (?:cycle|visit|run|week|attempt)|held[- ]out|control|even if|until)\b|\b(?:which|would|could|should|what) [^\n.?]{3,110}\?/i;
 
 export function isWaitingOnHumanInput(reply) {
   const tail = String(reply || "").trim().slice(-650);
@@ -340,9 +340,13 @@ export function suggestionQualityFailure(text, context = null) {
   if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";
   if ((NARROW_NEXT_TEST.test(trimmed) || trimmed.split(/\s+/).length < 22) && !LEVER_SIGNAL.test(trimmed))
     return "narrow_next_test_only";
-  if (!LEVER_SIGNAL.test(trimmed) || !FALSIFIER_SIGNAL.test(trimmed))
-    return "weak_ambition_no_mechanism_or_falsifier";
-  if (!context) return null;
+  const hasLever = LEVER_SIGNAL.test(trimmed);
+  const hasFalsifier = FALSIFIER_SIGNAL.test(trimmed);
+  const wordCount = trimmed.split(/\s+/).length;
+  if (!context) {
+    if (!hasLever || !hasFalsifier) return "weak_ambition_no_mechanism_or_falsifier";
+    return null;
+  }
   if (isWaitingOnHumanInput(context.reply || context.result || "")) return "waiting_on_human_input";
   if (
     (context.turnKind === "frustrated_correction" || context.unfinished === true) &&
@@ -362,6 +366,9 @@ export function suggestionQualityFailure(text, context = null) {
     return "ungrounded_generic_template";
   const minAnchors = threadTerms.size >= 6 ? 2 : threadTerms.size >= 2 ? 1 : 0;
   if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
+  const substantiveAnchored = wordCount >= 55 && sharedDomain >= 3;
+  if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever || !hasFalsifier)
+    return "weak_ambition_no_mechanism_or_falsifier";
   if (repeatsSuggestion(trimmed, Array.isArray(context.priorSuggestions) ? context.priorSuggestions : []))
     return "repeated_across_turns";
   const candWords = suggestionTerms(trimmed);
@@ -396,13 +403,13 @@ export function validSuggestion(text, advisory = false, context = null) {
   if (asksForBrevity(trimmed)) return false;
   if (advisory) {
     if (
-      !/^(?:how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that)\b/i.test(
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that)\b/i.test(
         trimmed,
       )
     )
       return false;
     if (
-      /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|apply|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove|apply)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
+      /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
         trimmed,
       )
     )

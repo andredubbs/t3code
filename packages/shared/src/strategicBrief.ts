@@ -25,9 +25,23 @@ export function hasPrivateText(text: string): boolean {
   return privateText.test(text.replace(transportRefs, " ").replace(plainUuid, " "));
 }
 export const stop =
-  /(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)\b|\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b/i;
+  /\b(?:reply (?:with )?(?:only|exactly)|respond (?:with )?(?:only|exactly)|verbatim|exact edit|(?<!\bif\s)(?<!\bwhen\s)(?<!\bunless\s)nothing else|no follow[- ]?up)\b|^\s*(?:please\s+)?(?:pause|stop|hold off|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[.!?,](?:\s|$)|$)|^(?:\s*(?:please\s+)?(?:pause|stop|hold off|wait|never mind|leave it|thanks|thank you|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$)){1,3}$|^(?:[^\n]{0,120}(?:^|[.!?\n]\s*)(?:please\s+)?(?:pause here|stop here|stop now|hold off|never mind|leave it|that[’']s (?:all|enough)|do not continue|don[’']t continue)(?:[\s.!?,]|$))/i;
 const decision =
   /\b(?:need(?:s)? (?:your|you to) (?:approval|approve|permission|confirm\w*|decide|choose|sign in|log in)|(?:awaiting|waiting (?:for|on)|requires?) (?:your |manual )?(?:approval|permission|confirmation|sign.in|login|decision)|(?:please |you must )(?:confirm|approve|choose|sign in)|should I|which (?:one|option|do you)|do you (?:want|prefer)|before I (?:can |proceed|continue))\b/i;
+const negatedDecision =
+  /\b(?:no|not|never|without|doesn[’']t|does not|don[’']t|do not|didn[’']t|did not)\s+(?:need(?:ing|s)?|require(?:s|d)?|await(?:ing)?|wait(?:ing)?\s+(?:for|on)|ask(?:ing)?\s+for)\s+(?:your\s+|manual\s+)?(?:approval|permission|confirmation|sign.in|login|decision|input)\b/gi;
+function replyRequestsHumanDecision(reply: string): boolean {
+  const tail = reply
+    .slice(-1000)
+    .replace(/“[^”\n]{1,120}”|"[^"\n]{1,120}"|`[^`\n]{1,120}`/gu, " ")
+    .replace(negatedDecision, " ");
+  return (
+    decision.test(tail) ||
+    /\b(?:pending acceptance|pending approval|waiting for you|your sign.off|manual sign.in|needs your input)\b/i.test(
+      tail,
+    )
+  );
+}
 export const gap =
   /\b(?:unverified|untested|unresolved|unknown|unclear|remaining|outstanding|missing|pending|next (?:step|move|test)|gap|still (?:needs?|fails?|missing|pending|open|blocked|unverified|requires?|cannot|depends?|waiting|only)|follow.up|couldn[’']t|didn[’']t|haven[’']t|hasn[’']t|unable to|not yet|not (?:tested|verified|confirmed|measured|deployed|validated|checked)|could not|have not|did not|remains? (?:open|unproven|incomplete|unverified|uncertain|unresolved|unknown|to be)|blocked|failed|fails|failing|not working|limitation|trade.off|hypothesis|prototype|if you want)\b/i;
 
@@ -264,7 +278,9 @@ export function turnContext(
         typeof ask.notification === "object" &&
         ask.notification !== null &&
         "source" in ask.notification &&
-        (ask.notification as { source?: { kind?: string } }).source?.kind === "background_task"));
+        ["background_task", "background_command", "command", "monitor"].includes(
+          String((ask.notification as { source?: { kind?: string } }).source?.kind ?? ""),
+        )));
   if (isBackgroundWakeup && ask) {
     const boundary = runs.findLast(
       (item) => item.threadId === run.threadId && item.ordinal <= origin.ordinal && item.freshContext,
@@ -324,14 +340,8 @@ export function turnContext(
     !request ||
     !reply ||
     stop.test(request) ||
-    decision.test(reply) ||
+    replyRequestsHumanDecision(reply) ||
     /^(?:\/|\[?scheduled task\b)/i.test(request)
-  )
-    return null;
-  if (
-    /\b(?:pending acceptance|pending approval|waiting for you|your sign.off|manual sign.in|needs your input)\b/i.test(
-      reply,
-    )
   )
     return null;
   // Success suppresses repair fallbacks. It need not silence a fresh opportunity.
@@ -340,7 +350,8 @@ export function turnContext(
       reply.slice(-500),
     );
   if (
-    /\b(?:prompt-upgrade|upgrade my prompt|return only (?:the|a) prompt|typo only|correct (?:only )?the spelling)\b/i.test(
+    /^\s*[$/]prompt-upgrade\s*$/i.test(request) ||
+    /\b(?:upgrade my prompt|return only (?:the|a) prompt|typo only|correct (?:only )?the spelling)\b/i.test(
       request,
     )
   )

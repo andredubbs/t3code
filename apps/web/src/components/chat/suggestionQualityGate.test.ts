@@ -247,4 +247,88 @@ describe("suggestion quality gate (release checks against real failure classes)"
     expect(verdict.reasons).toContain("canned_keyword_template");
     expect(threadOpportunity(asiaTrip.run, asiaTrip.messages, [asiaTrip.run])).toBeNull();
   });
+
+  it("recovers context on background_command/monitor wakeups, mid-prompt stops, quoted decisions, and site local-only mentions", () => {
+    // 1. background_command wakeup resolves back to the preceding human ask
+    const base = makeTurn(
+      1,
+      "Check Stencil Pass subscription value and compare the $8/month plan with our existing workflow.",
+      "Initial analysis started.",
+    );
+    const wakeupRun: OrchestrationV2Run = {
+      ...base.run,
+      id: RunId.make("run-2"),
+      ordinal: 2,
+      userMessageId: MessageId.make("wakeup-bg-cmd"),
+    };
+    const wakeupMsg: OrchestrationV2ConversationMessage = {
+      ...base.messages[0]!,
+      id: wakeupRun.userMessageId,
+      runId: wakeupRun.id,
+      createdBy: "agent",
+      text: 'Background command "Land PR 282 after the repo checks pass" completed (exit code 0)',
+      notification: {
+        source: { kind: "background_command" },
+        outcome: "completed",
+        summary: "Command finished",
+      } as unknown as OrchestrationV2ConversationMessage["notification"],
+    };
+    const wakeupReply: OrchestrationV2ConversationMessage = {
+      ...base.messages[1]!,
+      id: MessageId.make("ans-2"),
+      runId: wakeupRun.id,
+      text: "The Stencil Pass $8/month plan adds Spotlight and shared workspaces, while the base tier already covers local runs.",
+    };
+    const wakeupPayload = buildSuggestionPayload(
+      wakeupRun,
+      [...base.messages, wakeupMsg, wakeupReply],
+      [base.run, wakeupRun],
+    );
+    expect(wakeupPayload).not.toBeNull();
+    expect(wakeupPayload?.goal).toContain("Stencil Pass");
+
+    // 2. Casual "wait" opener and mid-prompt "Stop doing X" are not standalone stop commands
+    const casualWait = makeTurn(
+      3,
+      "wait i have the tomato weights missing too for the Cornell crop report dataset: 216, 134, 106.",
+      "Updated the Cornell crop report dataset with the missing tomato weights and recalculated the ANOVA table.",
+    );
+    expect(buildSuggestionPayload(casualWait.run, casualWait.messages, [casualWait.run])).not.toBeNull();
+
+    // 3. Quoted "should I proceed?" in reply explanation does not suppress suggestions
+    const quotedDecision = makeTurn(
+      4,
+      "Fix the custom workflow buttons in the T3 composer.",
+      'The Finish button also tells the agent not to stop at a plan, a checkpoint or "should I proceed?". The sidebar still needs thread-spanning work.',
+    );
+    expect(
+      buildSuggestionPayload(quotedDecision.run, quotedDecision.messages, [quotedDecision.run]),
+    ).not.toBeNull();
+
+    // 4. Mentioning "local-only" for a staging site does not disable composer suggestions,
+    // while "keep this conversation local-only" still suppresses them.
+    const stagingSite = makeTurn(
+      5,
+      "Keep the Cornell staging site local-only until we finish the footer layout.",
+      "The Cornell staging site stays local-only and the footer layout is ready to inspect.",
+    );
+    expect(buildSuggestionPayload(stagingSite.run, stagingSite.messages, [stagingSite.run])).not.toBeNull();
+
+    const privateThread = makeTurn(
+      6,
+      "Keep this conversation local-only and summarize the Cornell notes.",
+      "Summary ready.",
+    );
+    expect(buildSuggestionPayload(privateThread.run, privateThread.messages, [privateThread.run])).toBeNull();
+
+    // 5. Substantive deeply-anchored cross-field prompts pass without false weak_ambition rejections
+    const triagePrompt =
+      "Borrow triage from emergency medicine, where a tiered queue stops low-acuity housekeeping from burying the critical outage. Apply that lens to the needs-me action list in Today so the 9 Datadog monitors reporting no data stay separate from routine branch cleanup and survive the next morning's run without manual sorting.";
+    const triageVerdict = evaluateSuggestionQuality(triagePrompt, {
+      goal: "Stress-test the Estate Work Today update and needs-me action list.",
+      reply:
+        "Outside paging (9 of 10 Datadog monitors reporting no data) is in Supporting evidence alongside routine branch cleanup in Today.",
+    });
+    expect(triageVerdict.ok).toBe(true);
+  });
 });

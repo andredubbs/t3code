@@ -51,6 +51,7 @@ type DesktopSuggestionEntry = {
 // Kept in memory across thread switches and backed by the editor's disk cache on reopen.
 let desktopSuggestions: ReadonlyMap<string, DesktopSuggestionEntry> = new Map();
 const desktopInFlight = new Set<string>();
+const desktopFailures = new Map<string, { attempts: number; retryAfter: number }>();
 const reportedRejections = new Set<string>();
 // Track what earlier runs offered per thread so later turns never repeat an earlier offer.
 const offeredByThread = new Map<string, Map<string, readonly string[]>>();
@@ -262,60 +263,8 @@ export function usePromptSuggestion(
       ? data.text.trim()
       : null;
 
-  const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
-  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
-  const payload =
-    enabled &&
-    desktopActive &&
-    typeof requestSuggestion === "function" &&
-    !authored &&
-    key &&
-    !dismissed.has(key) &&
-    run &&
-    messages
-      ? buildSuggestionPayload(run, messages, runs, priorOffered)
-      : null;
-
-  // Keep payload in a ref and key the effect on the stable runKey string so
-  // unrelated ChatComposer re-renders never abort an in-flight /suggest request.
-  const latestPayloadRef = useRef(payload);
-  latestPayloadRef.current = payload;
-  const requestKey = key && payload ? `${key}\u0000${payload.runKey}` : null;
-  const hasCached = key ? cachedDesktop.has(key) : false;
-
-  useEffect(() => {
-    const activePayload = latestPayloadRef.current;
-    if (!key || !requestKey || !activePayload || hasCached || desktopInFlight.has(key)) return;
-    desktopInFlight.add(key);
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(48000)]);
-    void requestSuggestion(activePayload, signal)
-      .then((raw) => {
-        if (controller.signal.aborted) return;
-        const parsed = parseDesktopResponse(raw);
-        recordDesktopSuggestion(key, parsed);
-        if (tKey && runId) {
-          const texts = parsed.options.length
-            ? parsed.options.map((o) => o.text)
-            : parsed.text
-              ? [parsed.text]
-              : [];
-          recordOfferedForRun(tKey, runId, texts);
-        }
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        recordDesktopSuggestion(key, { text: null, options: [], unavailable: true });
-      })
-      .finally(() => {
-        desktopInFlight.delete(key);
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [key, requestKey, hasCached, tKey, runId]);
-
   const oppCtx = run && messages ? opportunityContext(run, messages, runs) : null;
+  const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
   const qualityCtx: SuggestionQualityContext | null = oppCtx
     ? {
         goal: oppCtx.request,
@@ -344,7 +293,89 @@ export function usePromptSuggestion(
     return candidate;
   };
 
+  // Gate the server-authored suggestion BEFORE deciding whether to call /suggest.
+  // If an older server returns a stale or weak suggestion that fails the quality gate,
+  // desktop must still request a fresh /suggest set rather than dropping to nothing.
   const gatedAuthored = checkQuality(authored);
+
+  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
+  const payload =
+    enabled &&
+    desktopActive &&
+    typeof requestSuggestion === "function" &&
+    !gatedAuthored &&
+    key &&
+    !dismissed.has(key) &&
+    run &&
+    messages
+      ? buildSuggestionPayload(run, messages, runs, priorOffered)
+      : null;
+
+  // Keep payload in a ref and key the effect on the stable runKey string so
+  // unrelated ChatComposer re-renders never abort an in-flight /suggest request.
+  const latestPayloadRef = useRef(payload);
+  latestPayloadRef.current = payload;
+  const requestKey = key && payload ? `${key}\u0000${payload.runKey}` : null;
+  const hasCached = key ? cachedDesktop.has(key) : false;
+
+  useEffect(() => {
+    const activePayload = latestPayloadRef.current;
+    if (!key || !requestKey || !activePayload || hasCached || desktopInFlight.has(key)) return;
+    const priorFailure = desktopFailures.get(key);
+    if (priorFailure && priorFailure.attempts >= 2 && Date.now() < priorFailure.retryAfter) return;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
+
+    const runRequest = () => {
+      if (cancelled || desktopInFlight.has(key)) return;
+      desktopInFlight.add(key);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(48000)]);
+      void requestSuggestion(activePayload, signal)
+        .then((raw) => {
+          if (controller.signal.aborted) return;
+          desktopFailures.delete(key);
+          const parsed = parseDesktopResponse(raw);
+          recordDesktopSuggestion(key, parsed);
+          if (tKey && runId) {
+            const texts = parsed.options.length
+              ? parsed.options.map((o) => o.text)
+              : parsed.text
+                ? [parsed.text]
+                : [];
+            recordOfferedForRun(tKey, runId, texts);
+          }
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          // Do not permanently poison desktopSuggestions on transient 429/restart errors.
+          const nextAttempts = (desktopFailures.get(key)?.attempts ?? 0) + 1;
+          desktopFailures.set(key, { attempts: nextAttempts, retryAfter: Date.now() + 15_000 });
+          if (nextAttempts < 2 && !cancelled) {
+            retryTimer = setTimeout(runRequest, 2_500);
+          }
+        })
+        .finally(() => {
+          desktopInFlight.delete(key);
+        });
+    };
+
+    const delay =
+      priorFailure && priorFailure.retryAfter > Date.now()
+        ? Math.min(priorFailure.retryAfter - Date.now(), 5_000)
+        : 0;
+    if (delay > 0) {
+      retryTimer = setTimeout(runRequest, delay);
+    } else {
+      runRequest();
+    }
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      controller.abort();
+    };
+  }, [key, requestKey, hasCached, tKey, runId]);
+
   const desktopEntry = key ? cachedDesktop.get(key) : undefined;
   const desktopOptions = (desktopEntry?.options ?? []).filter(
     (item) => checkQuality(item.text) !== null,

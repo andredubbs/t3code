@@ -2037,28 +2037,109 @@ it("never falls back to hard-coded canned templates like 'still get into the cab
       updatedAt: run.completedAt!,
     },
   ];
-  promptSuggester.mockRejectedValueOnce(new Error("Editor unavailable"));
-  using _environment = installFakeEnvironment([{ ...base, messages }], {
-    settings: { promptSuggestionsEnabled: true },
-  });
-  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-    Stream.make(null).pipe(Stream.concat(Stream.never)),
+  promptSuggester.mockImplementation(() => Promise.reject(new Error("Editor unavailable")));
+  try {
+    using _environment = installFakeEnvironment([{ ...base, messages }], {
+      settings: { promptSuggestionsEnabled: true },
+    });
+    using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+      Stream.make(null).pipe(Stream.concat(Stream.never)),
+    );
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+    );
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(page.getByText(`Answer 0 for ${base.id}.`)).toBeVisible();
+    await expect.element(page.getByText(/still get into the cabin/i)).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
+    await expect.element(page.getByText(/Fit the load and the cabin/i)).not.toBeInTheDocument();
+    await expect.element(page.getByText(/Type the outcome you want/)).toBeVisible();
+  } finally {
+    promptSuggester.mockImplementation(async () => "");
+  }
+});
+
+it("falls through to /suggest when a server-authored suggestion fails the quality gate", async () => {
+  await page.viewport(1400, 900);
+  const base = threadWithHistory("server-authored-rejected-fallthrough", 1);
+  const run = base.runs[0]!;
+  const messages: FakeThread["messages"] = [
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: run.userMessageId,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Fix fseventsd eating 28 GB of RAM due to opencode throwaway build directories.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+    },
+    {
+      threadId: base.id,
+      runId: run.id,
+      id: MessageId.make("fseventsd-answer-1"),
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: "fseventsd leaked 28 GB of RAM because opencode opened 39,000 watchers on throwaway builds.XXXXXX folders. Restart fseventsd and reuse fixed build paths.",
+      streaming: false,
+      attachments: [],
+      createdAt: run.completedAt!,
+      updatedAt: run.completedAt!,
+    },
+  ];
+  const recoveredText =
+    "Eliminate the recurring 28 GB fseventsd watcher leak permanently by routing opencode build directories into a fixed path and measuring watcher counts before and after a 20-build stress loop, treating any monotonic watcher climb as a failure.";
+  promptSuggester.mockImplementation(async () =>
+    JSON.stringify({
+      text: recoveredText,
+      options: [
+        {
+          move: "remove_recurrence",
+          label: "Stop watcher leak",
+          reason: "Replaces the throwaway builds.XXXXXX pattern.",
+          text: recoveredText,
+        },
+      ],
+    }),
   );
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
-  );
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(page.getByText(`Answer 0 for ${base.id}.`)).toBeVisible();
-  await expect.element(page.getByText(/still get into the cabin/i)).not.toBeInTheDocument();
-  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).not.toBeInTheDocument();
-  await page.getByRole("button", { name: "Compare assignments", exact: true }).click();
-  await expect.element(page.getByText(/Fit the load and the cabin/i)).not.toBeInTheDocument();
-  await expect.element(page.getByText(/Type the outcome you want/)).toBeVisible();
+  try {
+    using _environment = installFakeEnvironment([{ ...base, messages }], {
+      settings: { promptSuggestionsEnabled: true },
+    });
+    using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
+      Stream.make({
+        runId: run.id,
+        authored: true,
+        text: "Find the moments where my only contribution was to tell the system to keep going. Reconstruct the last stalled handoffs and separate real decisions only I can make from waits where the next safe action was already known.",
+      }).pipe(Stream.concat(Stream.never)),
+    );
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${base.id}`] }),
+    );
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(page.getByText(`Answer 0 for ${base.id}.`)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).toBeVisible();
+    await expect.element(page.getByText(/Eliminate the recurring 28 GB fseventsd/)).toBeVisible();
+  } finally {
+    promptSuggester.mockImplementation(async () => "");
+  }
 });
 
 it("a confirmed sidebar rename shows the new title while the server is saving it", async () => {

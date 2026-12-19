@@ -1577,7 +1577,7 @@ export type SuggestionPayload = {
 };
 
 const localOnlyBoundary =
-  /\b(?:local[- ]only|offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |it )?(?:strictly )?(?:private|local))\b/i;
+  /\b(?:offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |the )?(?:thread|conversation|chat|draft) (?:strictly )?(?:private|local|local[- ]only)|keep (?:this |it )?strictly (?:private|local))\b/i;
 
 export function buildSuggestionPayload(
   run: Parameters<typeof turnContext>[0],

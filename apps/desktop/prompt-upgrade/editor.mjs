@@ -235,9 +235,28 @@ const server = NodeHttp.createServer(async (req, res) => {
         !Array.isArray(priorSuggestions) ||
         priorSuggestions.length > 16 ||
         !priorSuggestions.every((item) => typeof item === "string" && item.length <= 600)
-      )
+      ) {
+        recordEvent({
+          endpoint: "/suggest",
+          method: "suggest",
+          httpStatus: 400,
+          outcome: "invalid_payload",
+          rule: Math.abs(time - Date.now()) > 15000 ? "clockSkew" : "schema",
+          ms: 0,
+        });
         return end(400);
-      if (!claudeEditorConfigured()) return end(409);
+      }
+      if (!claudeEditorConfigured()) {
+        recordEvent({
+          endpoint: "/suggest",
+          method: "suggest",
+          httpStatus: 409,
+          outcome: "unconfigured",
+          rule: "textGenerationModelSelection",
+          ms: 0,
+        });
+        return end(409);
+      }
       const payload = {
         threadArc,
         goal,
@@ -295,7 +314,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
-        if (suggestInFlight.size >= 2) {
+        if (suggestInFlight.size >= 4) {
           recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 429, outcome: "busy", rule: null, ms: 0 });
           return end(429);
         }

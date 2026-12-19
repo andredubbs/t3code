@@ -174,3 +174,70 @@ process.stdout.write(JSON.stringify(payload) + "\\n");
     NodeFS.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+NodeTest.test("short sent user messages never trigger false repeatsSuggestion and advisory questions pass", async () => {
+  const advisoryPrompt =
+    "Who should own the install that carries commit cb262e85 to the Air and clears the duplicate reply sentence from the nine rulebooks, so I never have to ask again? Compare a hook that runs whenever main moves with a release gate, and tell me what observation would show the install drifted.";
+  NodeAssert.equal(
+    validSuggestion(advisoryPrompt, true, {
+      goal: "Why is the duplicate reply sentence still on Air?",
+      reply:
+        "Commit cb262e85 landed on main, but the old reply sentence still sits in the nine rulebooks on Air until someone installs it.",
+      advisory: true,
+    }),
+    true,
+  );
+
+  // A short 5-word user message in threadArc must NOT cause repeatsSuggestion to drop
+  // a grounded 90-word suggestion that naturally shares 3-4 topic words.
+  const fakeHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-shortarc-home-"));
+  const binDir = NodePath.join(fakeHome, ".local/bin");
+  NodeFS.mkdirSync(binDir, { recursive: true });
+  const fakeClaude = NodePath.join(binDir, "claude");
+  NodeFS.writeFileSync(
+    fakeClaude,
+    `#!/usr/bin/env node
+const payload = {
+  type: "result",
+  is_error: false,
+  structured_output: {
+    winner: 0,
+    suggestions: [
+      {
+        move: "remove_recurrence",
+        label: "Fix Air scheduler cause",
+        reason: "Eliminates the recurring watch band-aid on Air.",
+        text: "The watch is only covering for the Air scheduler, not fixing why it stopped self-starting while swap sits at 15.4 of 16.4 GB. Trace which processes hold the memory behind the 526 restarts, compare capping that memory with restarting the scheduler on a clean floor, and prove Air starts two scheduled jobs on its own after the watch is paused."
+      }
+    ]
+  }
+};
+process.stdout.write(JSON.stringify(payload) + "\\n");
+`,
+    { mode: 0o755 },
+  );
+  const origHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+  try {
+    const res = await generateDetailed(
+      {
+        goal: "Fix the Air scheduler and swap restarts",
+        result: "Air scheduler has 526 restarts while swap sits at 15.4 of 16.4 GB.",
+        turnKind: "frustrated_correction",
+        unfinished: true,
+        advisory: false,
+        threadArc: [{ role: "user", text: "Fix Air scheduler swap restarts" }],
+        priorCapabilities: [],
+        priorSuggestions: [],
+      },
+      "suggest",
+    );
+    NodeAssert.equal(res.options.length, 1);
+    NodeAssert.match(res.text, /15\.4 of 16\.4 GB/);
+    NodeAssert.equal(res.qualityRejection, null);
+  } finally {
+    stopWarm();
+    process.env.HOME = origHome;
+    NodeFS.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
