@@ -19,6 +19,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mjs";
+import { directoryHealth } from "./directory.mjs";
 import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
@@ -884,6 +885,7 @@ async function main() {
 
   const service = checkServiceAndWarm();
   const backends = backendStatus();
+  const directory = directoryHealth();
   const config = checkSettingsAndFrontend();
   const handshake =
     config.port && config.key
@@ -915,6 +917,7 @@ async function main() {
     failed,
     service,
     backends,
+    directory,
     config: {
       ok: config.ok,
       deliveryMode: config.deliveryMode,
@@ -937,6 +940,13 @@ async function main() {
       ? `codex:${backends.codexSeats[0]?.id ?? "none"} (claude limited)`
       : "claude";
     extras.push(`backend=${activeBackend}`);
+    if (directory.entryCount > 0) {
+      extras.push(
+        `directory=${directory.entryCount} (${Math.round(directory.outsideRatio * 100)}% outside, ${directory.distinctDomains} domains, ${directory.digest})`,
+      );
+    } else {
+      extras.push("directory=missing");
+    }
     if (canary) extras.push(`live canary ${canary.ms}ms (${canary.outputChars} chars, boundary kept)`);
     if (uiClick) extras.push(`UI click ok (${uiClick.allowCase.ms}ms rewrite, genuine stop held)`);
     const extraStr = extras.length ? " | " + extras.join(" | ") : "";

@@ -1,3 +1,4 @@
+import { directoryDigest } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -300,6 +301,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         return end(409);
       }
       const payload = {
+        runKey,
         threadArc,
         goal,
         ...(originalGoal ? { originalGoal } : {}),
@@ -324,7 +326,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         priorSuggestions,
         sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
       };
-      const cacheId = mac("cache:v5:" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v6:" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -375,6 +377,7 @@ const server = NodeHttp.createServer(async (req, res) => {
               backend = "claude",
               regenerated = false,
               firstAttemptRule = null,
+              directoryLensIds = [],
               scopeRejection,
               qualityRejection,
               modelNoChange,
@@ -411,6 +414,7 @@ const server = NodeHttp.createServer(async (req, res) => {
                 fallbackCold,
                 backend,
                 ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
+                ...(directoryLensIds.length ? { directoryLensIds } : {}),
                 outputChars: validText.length,
                 optionCount: entry.options.length,
               });
@@ -473,7 +477,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
     upgradeInFlight += 1;
     owns = true;
-    const { text, warmUsed, fallbackCold, backend, scopeRejection, modelNoChange } =
+    const { text, warmUsed, fallbackCold, backend, directoryLensIds = [], scopeRejection, modelNoChange } =
       await generateDetailed({ draft, history }, method, controller.signal);
     const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
     if (extraReason) {
@@ -504,6 +508,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       warmUsed,
       fallbackCold,
       backend,
+      ...(directoryLensIds.length ? { directoryLensIds } : {}),
       draftChars,
       historyCount,
       historyChars,
