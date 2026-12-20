@@ -5846,7 +5846,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             assert.match(reads[1]!, /^SEARCH item USING INDEX .* \(turn_item_id=\?\)$/);
             assert.lengthOf(
               plan.filter(
-                (detail) => detail.includes("COVERING INDEX") && detail.includes("thread_ordinal_idx"),
+                (detail) =>
+                  detail.includes("COVERING INDEX") && detail.includes("thread_ordinal_idx"),
               ),
               2,
               plan.join("\n"),
@@ -11813,11 +11814,41 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ),
         );
 
+        const planItemId = TurnItemId.make("item:provider-switch-history:plan");
+        yield* store.apply({
+          id: EventId.make("event:provider-switch-history:4"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run1,
+          occurredAt: at,
+          payload: {
+            id: planItemId,
+            threadId,
+            runId: run1,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 4,
+            type: "todo_list",
+            status: "completed",
+            title: null,
+            planId: PlanId.make("plan:switch"),
+            steps: [{ id: "a", text: "Verify delivery", status: "pending" }],
+            startedAt: at,
+            completedAt: at,
+            updatedAt: at,
+          },
+        });
+
         const traced = traceSqlStatements();
         const run1Items = yield* store
           .getProviderSwitchHistory(threadId, [run1])
           .pipe(Effect.withTracer(traced.tracer));
-        assert.lengthOf(run1Items, 2);
+        assert.lengthOf(run1Items, 3);
+        assert.equal(run1Items[2]?.id, planItemId);
+        assert.isFalse("skipped" in run1Items[2]!);
         assert.equal(run1Items[0]?.id, msgId);
         assert.isFalse("skipped" in run1Items[0]!);
         assert.deepEqual(run1Items[1], { id: reasoningId, skipped: true });
@@ -11846,7 +11877,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.deepEqual(yield* store.getTurnStartHistory(threadId, []), []);
         assert.deepEqual(
           (yield* store.getTurnStartHistory(threadId, manyRunIds)).map((item) => item.id),
-          [msgId],
+          [msgId, planItemId],
         );
 
         // One command more than a handoff can hold: the oldest keeps its place, unread.

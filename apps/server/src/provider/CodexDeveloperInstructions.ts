@@ -1,6 +1,9 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 import type { V2AdditionalContextEntry } from "effect-codex-app-server/schema";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildRuntimeInstructions,
+  PULL_REQUEST_LINKING_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
@@ -59,8 +62,9 @@ export function buildCodexAdditionalContext(
     ),
     t3_code_runtime: {
       kind: "application",
-      value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
+      value: buildRuntimeInstructions({ harness: "Codex", ...runtime, pullRequestLinking: false }),
     },
+    t3_code_runtime_links: { kind: "application", value: PULL_REQUEST_LINKING_INSTRUCTIONS },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
   };
 }

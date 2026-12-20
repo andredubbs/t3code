@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   ContextHandoffId,
   MessageId,
+  PlanId,
   ProviderThreadId,
   RunId,
   ThreadId,
@@ -136,6 +137,18 @@ describe("handoff budget", () => {
       completedAt: now,
       updatedAt: now,
     };
+    const plan = historicalMessage({
+      ...base,
+      type: "todo_list",
+      planId: PlanId.make("plan:handoff"),
+      steps: [
+        { id: "1", status: "completed", text: "Inspect" },
+        { id: "2", status: "running", text: "Build" },
+        { id: "3", status: "pending", text: "Verify" },
+      ],
+    })!;
+    assert.equal(plan.role, "assistant");
+    assert.include(plan.text, "[completed] Inspect\n[running] Build\n[pending] Verify");
     const command = historicalMessage({
       ...base,
       type: "command_execution",
@@ -173,6 +186,23 @@ describe("handoff budget", () => {
       }),
     );
     assert.equal(historyResponseItems([command!], "Activity")[1]?.type, "message");
+  });
+
+  it("carries only the latest checklist through both budgets without displacing human steering", () => {
+    const first = { ...message("old", "assistant", "Previous scope"), kind: "todo_list" };
+    const plan = { ...first, itemId: TurnItemId.make("plan"), text: "Build and verify" };
+    const stop = { ...message("stop", "user", "Review only"), createdBy: "user" as const };
+    const noise = { ...message("log", "assistant", "x".repeat(3500)), kind: "command_execution" };
+    const select = (items: OrchestrationV2HistoricalMessage[], budget = 6000) =>
+      selectHistory({ messages: items, coverage: "History", budget }).messages;
+    const prepared = select([first, plan, noise, stop]);
+    assert.deepEqual(prepared, [plan, noise, stop]);
+    assert.deepEqual(select(prepared, 1900), [plan, stop]);
+    const older = message("scope", "user", "Only use the local files");
+    const largePlan = { ...plan, text: "x".repeat(2400) };
+    const instructions = [message("start", "user", "Research"), older, stop];
+    assert.deepEqual(select([...instructions, largePlan], 3400), instructions);
+    assert.deepEqual(select([first, { ...plan, text: "x".repeat(8000) }, stop]), [stop]);
   });
 
   it("keeps dynamic tool calls such as Read and MCP calls in the handoff history", () => {
