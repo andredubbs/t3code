@@ -102,6 +102,58 @@ it.effect("retries the same attempt past a stale zero window without duplicate l
   );
 });
 
+it.effect("sends why a lease is pinned and the thread that started it; unknown stays absent", () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  return withPool(
+    (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return admitted();
+    },
+    (pool) =>
+      Effect.gen(function* () {
+        yield* pool.acquireAttemptLease({
+          ...request,
+          attemptId: "attempt:child",
+          pinReason: "delegated_subagent",
+          parentThreadId: "thread:parent",
+        });
+        yield* pool.acquireAttemptLease({ ...request, attemptId: "attempt:plain" });
+        const child = bodies.find((body) => body.attemptId === "attempt:child");
+        const plain = bodies.find((body) => body.attemptId === "attempt:plain");
+        assert.strictEqual(child?.pinReason, "delegated_subagent");
+        assert.strictEqual(child?.parentThreadId, "thread:parent");
+        assert.notProperty(plain ?? {}, "pinReason");
+        assert.notProperty(plain ?? {}, "parentThreadId");
+      }),
+  );
+});
+
+it("names who chose the account from the run and its lineage", () => {
+  const plain = {};
+  const top = { relationshipToParent: null };
+  const reason = Admission.leasePinReason;
+  assert.strictEqual(reason(plain, top), "explicit_user");
+  assert.strictEqual(reason(plain, { relationshipToParent: "fork" }), "explicit_user");
+  assert.strictEqual(reason(plain, { relationshipToParent: "subagent" }), "delegated_subagent");
+  assert.strictEqual(reason({ delegatedTaskId: "node:1" }, top), "delegated_subagent");
+  assert.strictEqual(
+    reason(plain, { relationshipToParent: null, workflowStep: true }),
+    "workflow_step",
+  );
+  assert.strictEqual(
+    reason({ restartContinuationOfRunId: "run:1" }, top),
+    "restart_continuation",
+  );
+  // An automatic switch after a usage limit outranks everything else: the router moved the work.
+  assert.strictEqual(
+    reason(
+      { usageLimitContinuationOfRunId: "run:1", delegatedTaskId: "node:1" },
+      { relationshipToParent: "subagent" },
+    ),
+    "usage_limit_fallback",
+  );
+});
+
 it.effect("backs off until a slot opens", () => {
   let calls = 0;
   return withPool(

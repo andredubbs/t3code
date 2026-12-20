@@ -114,7 +114,11 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { recoveryContext } from "./RecoveryPacing.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { ProviderPoolDeniedError, ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
+import {
+  leasePinReason,
+  ProviderPoolDeniedError,
+  ProviderPoolLeaseService,
+} from "./ProviderPoolAdmission.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -3501,6 +3505,8 @@ export const layer: Layer.Layer<
                 lane,
                 // The session and its model have already been bound to this account.
                 explicitTarget: true,
+                pinReason: leasePinReason(run, projection.thread.lineage),
+                parentThreadId: projection.thread.lineage.parentThreadId ?? undefined,
               }),
             );
       const withAttemptLease = <A>(
