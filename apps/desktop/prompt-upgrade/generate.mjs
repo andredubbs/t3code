@@ -844,13 +844,16 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
   }
 }
 
-// Foreground text work uses one verified route. The Pro prefers its
-// admitted OpenCode allowance. Elsewhere use a measured ChatGPT subscription
-// with headroom and an explicit zero-credit allowance.
+export function canGenerateDemandSuggestion() {
+  return goAvailable(true);
+}
+
+// Use the admitted OpenCode allowance for automatic fallback. An explicit
+// upgrade uses a measured ChatGPT subscription with no paid credits.
 async function invokeDemand(prompt, payload, signal, schema, usage) {
   // Automatic fallback stays on the lower-cost allowance. Deliberate edits
   // can use the verified subscription and its structured meaning review.
-  if (schema) return goAvailable(true) ? goRewrite(prompt, payload, signal, usage) : null;
+  if (schema) return canGenerateDemandSuggestion() ? goRewrite(prompt, payload, signal, usage) : null;
   const tracker = readUsageTracker();
   const seat = resolveCodexSeats().find(candidate => {
     const limits = tracker?.providers?.find(provider => provider.id === candidate.id);

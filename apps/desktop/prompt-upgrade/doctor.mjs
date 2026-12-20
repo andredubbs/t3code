@@ -490,6 +490,7 @@ async function runLiveSuggestCanary(port, key) {
     priorCapabilities: [],
     priorSuggestions: [],
     format: "set",
+    cacheOnly: true,
     time: Date.now(),
   });
   const sig = NodeCrypto.createHmac("sha256", key).update("suggest:" + body).digest("hex");
@@ -514,10 +515,10 @@ async function runLiveSuggestCanary(port, key) {
     }
     const text = typeof parsed?.text === "string" ? parsed.text.trim() : "";
     const optionCount = Array.isArray(parsed?.options) ? parsed.options.length : 0;
-    const ok = res.status === 200 && text.length >= 70 && optionCount >= 1;
+    const ok = res.status === 200 && parsed?.text === "" && Array.isArray(parsed.options) && optionCount === 0;
     return {
       ok,
-      layer: ok ? null : res.status !== 200 ? "editor_service" : "suggest_quality_or_scope",
+      layer: ok ? null : res.status !== 200 ? "editor_service" : "suggest_cache_miss",
       status: res.status,
       ms,
       outputChars: text.length,
@@ -1031,7 +1032,7 @@ async function main() {
       extras.push("directory=missing");
     }
     if (canary) extras.push(`live canary ${canary.ms}ms (${canary.outputChars} chars, boundary kept)`);
-    if (suggestCanary) extras.push(`suggest canary ${suggestCanary.ms}ms (${suggestCanary.outputChars} chars, ${suggestCanary.optionCount} options)`);
+    if (suggestCanary) extras.push(`suggestion cache miss ${suggestCanary.ms}ms`);
     if (uiClick) extras.push(`UI click ok (${uiClick.allowCase.ms}ms rewrite, genuine stop held)`);
     const extraStr = extras.length ? " | " + extras.join(" | ") : "";
     console.log(

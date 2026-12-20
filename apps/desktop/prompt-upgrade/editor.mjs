@@ -9,7 +9,7 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { backendStatus, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -443,8 +443,8 @@ const server = NodeHttp.createServer(async (req, res) => {
           return respondSuggest({ text, options: [] });
         }
       }
-      if (cacheOnly || controller.signal.aborted || !opportunities?.owns(payload) ||
-          (suggestCooldowns.get(cacheId) ?? 0) > Date.now()) {
+      if (cacheOnly || controller.signal.aborted || !canGenerateDemandSuggestion() ||
+          !opportunities?.owns(payload) || (suggestCooldowns.get(cacheId) ?? 0) > Date.now()) {
         return respondSuggest({ text: "", options: [] });
       }
       let pending = suggestInFlight.get(cacheId);
