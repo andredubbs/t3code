@@ -55,6 +55,7 @@ import type * as McpProviderSession from "@t3tools/provider-core/server/mcpSessi
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  T3_CODE_VISUAL_TOOL_SEARCH_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -934,6 +935,11 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.equal(systemPrompt.preset, "claude_code");
     assert.include(systemPrompt.append ?? "", "Use `delegate_task`");
     assert.include(systemPrompt.append ?? "", "call `t3_background_wait`");
+    assert.include(systemPrompt.append ?? "", T3_CODE_VISUAL_TOOL_SEARCH_INSTRUCTIONS);
+    assert.include(
+      systemPrompt.append ?? "",
+      "select:mcp__t3-code__html_preview,mcp__t3-code__html_render",
+    );
     assert.notInclude(systemPrompt.append ?? "", "## T3 Code devices");
 
     const logged = ClaudeAdapter.loggedClaudeQueryOptions(options);
