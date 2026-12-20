@@ -858,7 +858,7 @@ async function invokeDemand(prompt, payload, signal, schema, usage) {
   // can use the verified subscription and its structured meaning review.
   if (schema) return canGenerateDemandSuggestion() ? goRewrite(prompt, payload, signal, usage) : null;
   const tracker = readUsageTracker();
-  const seat = resolveCodexSeats({ requireUsageAccess: true }).find(candidate => {
+  const seats = resolveCodexSeats({ requireUsageAccess: true }).filter(candidate => {
     const limits = tracker?.providers?.find(provider => provider.id === candidate.id);
     if (!(candidate.remainingPercent >= 15) || limits?.balance?.unit !== "credits" ||
         limits.balance.available !== false || limits.balance.remaining !== 0) return false;
@@ -869,16 +869,21 @@ async function invokeDemand(prompt, payload, signal, schema, usage) {
       return false;
     }
   });
-  if (!seat || !NodeFS.existsSync(codexPath())) return null;
+  if (!NodeFS.existsSync(codexPath())) return null;
   const model = "gpt-6.2-sol";
-  try {
-    const result = await invokeCodexOnce(seat.dir, prompt, payload, signal, 42_000, schema, model, usage);
-    return { result, backend: "codex:" + seat.id + ":" + model, warmUsed: false, fallbackCold: true };
-  } catch (error) {
-    if (error.limited) codexBlockedUntil.set(seat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
-    if (signal?.aborted) throw error;
-    return null;
+  for (const seat of seats.slice(0, 2)) {
+    try {
+      const result = await invokeCodexOnce(seat.dir, prompt, payload, signal, 42_000, schema, model, usage);
+      return { result, backend: "codex:" + seat.id + ":" + model, warmUsed: false, fallbackCold: true };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // A reported limit permits a second included seat. An uncertain failure
+      // may have accepted the request and must not trigger another inference.
+      if (!error.limited) return null;
+      codexBlockedUntil.set(seat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
+    }
   }
+  return null;
 }
 
 async function invokeCodexFallback(systemPrompt, inputText, signal, timeout, jsonSchema) {

@@ -1828,7 +1828,7 @@ it("F2 right after clicking the open thread's sidebar row still starts its renam
   expect(focusedKeys).toEqual([]);
 });
 
-it("recovers a temporarily unavailable preload in the same open composer without sending", async () => {
+it("retries an unavailable preload when the composer becomes visible again", async () => {
   await page.viewport(1400, 900);
   const base = threadWithHistory("retry-running-composer", 1);
   const run = base.runs[0]!;
@@ -1863,7 +1863,12 @@ it("recovers a temporarily unavailable preload in the same open composer without
     },
   ];
   const text = "Land the shared 1.4.0 source commit cleanly so all 21 remaining consumers can upgrade in waves, then verify Loupe and Candy Tunes keep their local overrides intact.";
-  promptSuggester.mockRejectedValueOnce(Object.assign(new Error("No capacity"), { code: "quota_exhausted" })).mockResolvedValueOnce(JSON.stringify({text, options: []}));
+  let visibility: DocumentVisibilityState = "visible";
+  using _visibility = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  promptSuggester.mockClear();
+  promptSuggester
+    .mockRejectedValueOnce(Object.assign(new Error("No capacity"), { code: "quota_exhausted" }))
+    .mockResolvedValueOnce(JSON.stringify({ text, options: [] }));
   using _environment = installFakeEnvironment([{ ...base, messages }], {
     settings: { promptSuggestionsEnabled: true },
   });
@@ -1880,7 +1885,19 @@ it("recovers a temporarily unavailable preload in the same open composer without
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
   const hint = page.getByRole("button", { name: "Use suggested prompt" });
+  await vi.waitFor(() => expect(promptSuggester).toHaveBeenCalledTimes(1));
+  await expect.element(hint).not.toBeInTheDocument();
+  await act(async () => {
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(promptSuggester).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
   await expect.element(hint, { timeout: 8000 }).toBeVisible();
+  expect(promptSuggester).toHaveBeenCalledTimes(2);
   await hint.click();
   await vi.waitFor(() => expect(page.getByTestId("composer-editor").element().textContent).toContain("21 remaining consumers"));
   expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");

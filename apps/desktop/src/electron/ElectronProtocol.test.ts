@@ -94,6 +94,11 @@ describe("ElectronProtocol", () => {
       assert.equal((yield* request("/%2e%2e%2fsecret.txt")).status, 404);
       assert.equal((yield* request("/%invalid")).status, 400);
       assert.equal((yield* request("/", { method: "POST" })).status, 405);
+      const editor = yield* request("/_prompt-editor/available", { method: "HEAD" });
+      assert.equal(editor.status, 204);
+      assert.equal(editor.headers.get("x-t3-prompt-editor"), "once");
+      assert.equal((yield* request("/_prompt-editor/other", { method: "POST" })).status, 404);
+      assert.equal((yield* request("/_prompt-editor/upgrade", { method: "POST" })).status, 403);
       assert.equal(netFetchMock.mock.calls.length, 0);
     }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
   );

@@ -99,6 +99,11 @@ let input = "";
 process.stdin.on("data", (d) => (input += d));
 process.stdin.on("end", () => {
   if (!outPath) process.exit(2);
+  const blocked = process.env.CODEX_HOME + "/test-failure";
+  if (fs.existsSync(blocked)) {
+    process.stderr.write(fs.readFileSync(blocked, "utf8"));
+    process.exit(1);
+  }
   if (hasSchema) {
     fs.writeFileSync(outPath, JSON.stringify({
       winner: 0,
@@ -591,5 +596,44 @@ test("demand upgrades use one explicitly allowed subscription and ignore the con
     NodeFS.writeFileSync(settingsFile, originalSettings);
     NodeFS.writeFileSync(authFile, originalAuth);
     stopWarm();
+  }
+});
+
+test("a demand upgrade retries an explicit limit but leaves an uncertain failure alone", async () => {
+  const settingsFile = NodePath.join(home, ".t3/userdata/settings.json");
+  const original = NodeFS.readFileSync(settingsFile);
+  const settings = JSON.parse(original);
+  const seats = ["codex-gmail", "codex-cornell"].map(id => settings.providerInstances[id]);
+  const originals = seats.map(seat => NodeFS.readFileSync(NodePath.join(seat.config.homePath, "auth.json")));
+  const marker = NodePath.join(seats[0].config.homePath, "test-failure");
+  try {
+    for (const seat of seats) {
+      seat.usageAccess = "allowed";
+      NodeFS.writeFileSync(NodePath.join(seat.config.homePath, "auth.json"), JSON.stringify({ auth_mode: "chatgpt" }));
+    }
+    NodeFS.writeFileSync(settingsFile, JSON.stringify(settings));
+    writeTracker(["codex-gmail", "codex-cornell"].map((id, index) => ({
+      id,
+      windows: [{ kind: "pool", remainingPercent: index === 0 ? 90 : 60 }],
+      balance: { unit: "credits", available: false, remaining: 0 },
+    })));
+    const input = { draft: "Check storage growth across the fleet.", history: [] };
+    clearCalls();
+    NodeFS.writeFileSync(marker, "Connection closed");
+    const uncertain = await generateDetailed(input, "rewrite", undefined, null, true);
+    assert.equal(uncertain.text, "NO_CHANGE");
+    assert.deepEqual(readCalls().map(call => call.codexHome), [seats[0].config.homePath]);
+
+    clearCalls();
+    NodeFS.writeFileSync(marker, "Usage limit reached");
+    const recovered = await generateDetailed(input, "rewrite", undefined, null, true);
+    assert.equal(recovered.backend, "codex:codex-cornell:gpt-6.2-sol");
+    assert.deepEqual(readCalls().slice(0, 2).map(call => call.codexHome), seats.map(seat => seat.config.homePath));
+  } finally {
+    NodeFS.rmSync(marker, { force: true });
+    NodeFS.writeFileSync(settingsFile, original);
+    for (const [index, seat] of seats.entries()) {
+      NodeFS.writeFileSync(NodePath.join(seat.config.homePath, "auth.json"), originals[index]);
+    }
   }
 });

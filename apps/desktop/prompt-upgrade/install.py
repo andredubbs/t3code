@@ -2,7 +2,9 @@
 
 Usage:
   python3 install.py <managed-frontend-dir>   # attach to a managed customFrontend
-  python3 install.py --standalone             # packaged T3 Code app mode (uses ElectronProtocol fallback)
+  python3 install.py --standalone             # packaged T3 Code app mode
+  python3 install.py --stage-only             # stage private files without changing any launch job
+  python3 install.py --legacy-service         # explicitly maintain an older desktop's listener
   python3 install.py                          # auto-detect customFrontend from desktop-settings.json or standalone
 """
 import json
@@ -23,6 +25,10 @@ app = root / "prompt-upgrade"
 bin_dir = home / ".local/bin"
 
 standalone = "--standalone" in sys.argv[1:]
+stage_only = "--stage-only" in sys.argv[1:]
+legacy_service = "--legacy-service" in sys.argv[1:]
+if stage_only and legacy_service:
+    raise SystemExit("Choose either --stage-only or --legacy-service")
 positional = [a for a in sys.argv[1:] if not a.startswith("--")]
 
 if positional:
@@ -32,7 +38,7 @@ if positional:
     selected = json.loads((home / ".t3/userdata/desktop-settings.json").read_text()).get("customFrontend") or {}
     if selected.get("directory") != str(frontend):
         raise SystemExit("Select this managed frontend in T3 before installation")
-elif not standalone:
+elif not standalone and not stage_only:
     settings_path = home / ".t3/userdata/desktop-settings.json"
     if settings_path.exists():
         selected = json.loads(settings_path.read_text()).get("customFrontend") or {}
@@ -56,6 +62,7 @@ files_to_copy = [
     (source / "doctor.mjs", app / "doctor.mjs"),
     (source / "regression-corpus.json", app / "regression-corpus.json"),
     (shared_guard, app / "client-guard.mjs"),
+    (source / "demand.mjs", app / "demand.mjs"),
 ]
 # Bundle the same TypeScript selectors the server uses, so the private
 # launch agent needs no dependency on a particular source checkout at runtime.
@@ -95,6 +102,10 @@ if not config.exists():
         sock.bind(("127.0.0.1", 0))
         config.write_text(json.dumps(dict(port=sock.getsockname()[1], key=secrets.token_hex(32))))
 config.chmod(0o600)
+
+if not legacy_service:
+    print(f"Staged prompt editor files in {app}")
+    raise SystemExit(0)
 
 node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
 label = "com.andrewfuller.t3-prompt-upgrade"

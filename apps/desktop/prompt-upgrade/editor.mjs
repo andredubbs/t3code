@@ -9,6 +9,7 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { backendStatus, canGenerateDemandSuggestion, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
@@ -16,6 +17,7 @@ import { backendStatus, canGenerateDemandSuggestion, generateDetailed, prioritiz
 const stateDir = NodePath.join(NodeOS.homedir(), ".local/state/t3-prompt-upgrade");
 const eventsFile = NodePath.join(stateDir, "events.jsonl");
 const statusFile = NodePath.join(stateDir, "status.json");
+let once = false;
 const startedAt = new Date().toISOString();
 const counters = {
   total: 0,
@@ -47,6 +49,7 @@ function recordEvent(event) {
       counters.quality_rejections_by_rule[rule] = (counters.quality_rejections_by_rule[rule] || 0) + 1;
     } else if (entry.httpStatus >= 400 && entry.httpStatus < 500) counters.http_4xx += 1;
     else if (entry.outcome === "error" || entry.httpStatus >= 500) counters.error += 1;
+    if (once) return;
     const tmp = NodePath.join(stateDir, ".status." + NodeCrypto.randomUUID() + ".tmp");
     NodeFS.writeFileSync(
       tmp,
@@ -161,68 +164,26 @@ function editorConfigured() {
 }
 
 let lastClick = 0;
-const server = NodeHttp.createServer(async (req, res) => {
+async function edit(endpoint, body, proof, controller, reply) {
   const receivedAt = Date.now();
-  const end = (status, text = "") => {
-    res.writeHead(status);
-    res.end(text);
-  };
+  let contentType = "text/plain; charset=utf-8";
+  const end = (status, text = "") => reply({ status, text, contentType });
   const endError = (status, code, detail = null) => {
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    contentType = "application/json; charset=utf-8";
     end(status, JSON.stringify({ code, ...(detail ? { detail } : {}) }));
   };
-  if (
-    req.headers.host !== host + ":" + port ||
-    (req.url !== "/upgrade" && req.url !== "/suggest" && req.url !== "/client-event") ||
-    (req.headers.origin && req.headers.origin !== "t3code://app")
-  ) {
-    recordEvent({ endpoint: String(req.url || "").slice(0, 32), method: "guard", httpStatus: 403, outcome: "http_403", rule: "hostOrOrigin", ms: 0 });
-    return end(403);
-  }
-  res.setHeader("Access-Control-Allow-Origin", "t3code://app");
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("Content-Type", "text/plain; charset=utf-8");
-  if (req.method === "OPTIONS") {
-    res.setHeader("Access-Control-Allow-Methods", "POST");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Edit");
-    return end(204);
-  }
-  if (
-    req.method !== "POST" ||
-    req.headers["content-type"] !== "application/json" ||
-    !(Number(req.headers["content-length"]) <= 128000)
-  ) {
-    recordEvent({ endpoint: req.url, method: "guard", httpStatus: 400, outcome: "http_400", rule: "methodOrHeaders", ms: 0 });
-    return end(400);
-  }
-  const controller = new AbortController();
-  res.on("close", () => controller.abort());
   let owns = false;
   try {
-    let body = "";
-    req.setEncoding("utf8");
-    for await (const part of req) {
-      body += part;
-      if (body.length > 128000) {
-        recordEvent({ endpoint: req.url, method: "guard", httpStatus: 413, outcome: "http_413", rule: "bodyTooLarge", ms: 0 });
-        return end(413);
-      }
-    }
-    if (/^[0-9a-f-]{36}$/.test(body)) {
-      if (req.url === "/upgrade") lastClick = Date.now();
-      return end(200, mac("server:" + body));
-    }
-    const proof = String(req.headers["x-t3-edit"] ?? "");
     const prefix =
-      req.url === "/suggest" ? "suggest:" : req.url === "/client-event" ? "event:" : "draft:";
+      endpoint === "/suggest" ? "suggest:" : endpoint === "/client-event" ? "event:" : "draft:";
     if (
       !/^[a-f0-9]{64}$/.test(proof) ||
       !NodeCrypto.timingSafeEqual(Buffer.from(proof), Buffer.from(mac(prefix + body)))
     ) {
-      recordEvent({ endpoint: req.url, method: "guard", httpStatus: 403, outcome: "http_403", rule: "badHmac", ms: 0 });
+      recordEvent({ endpoint, method: "guard", httpStatus: 403, outcome: "http_403", rule: "badHmac", ms: 0 });
       return end(403);
     }
-    if (req.url === "/client-event") {
+    if (endpoint === "/client-event") {
       const parsed = JSON.parse(body);
       if (parsed.outcome === "suggestion_visible") {
         if (typeof parsed.runKey !== "string" || parsed.runKey.length > 1024) return end(400);
@@ -257,9 +218,10 @@ const server = NodeHttp.createServer(async (req, res) => {
       });
       return end(204);
     }
-    if (req.url === "/suggest") {
+    if (endpoint === "/suggest") {
       const {
         runKey,
+        threadId,
         threadArc = [],
         goal,
         originalGoal,
@@ -312,7 +274,8 @@ const server = NodeHttp.createServer(async (req, res) => {
         typeof reconnectToTurn !== "boolean" ||
         typeof runKey !== "string" ||
         !runKey.trim() ||
-        runKey.length > 256 ||
+        runKey.length > 512 ||
+        (threadId !== undefined && (typeof threadId !== "string" || threadId.length > 256 || !threadId)) ||
         typeof advisory !== "boolean" ||
         typeof unfinished !== "boolean" ||
         !validTurnKinds.has(turnKind) ||
@@ -353,17 +316,6 @@ const server = NodeHttp.createServer(async (req, res) => {
         });
         return end(400);
       }
-      if (!editorConfigured()) {
-        recordEvent({
-          endpoint: "/suggest",
-          method: "suggest",
-          httpStatus: 409,
-          outcome: "unconfigured",
-          rule: "textGenerationModelSelection",
-          ms: 0,
-        });
-        return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
-      }
       const payload = {
         // Capability belongs to this request. Legacy callers still get
         // their own limit, including when a newer client warmed the cache.
@@ -384,6 +336,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           instruction: "The proposed options could not be tied to this turn. Write new options. Use the user's actual subject noun from goal naturally in each assignment and link it to specific work in result. For a terse continuation recover the subject from the prior user request. Do not echo complaints, assume permission, or invent a stop.",
         } } : {}),
       };
+      const scopedPayload = threadId ? { ...payload, threadId } : payload;
       const qualityContext = {
         goal,
         originalGoal,
@@ -399,7 +352,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       const cacheId = mac("cache:v8:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
         if (format === "set") {
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          contentType = "application/json; charset=utf-8";
           return end(200, JSON.stringify({ text: entry.text, options: entry.options }));
         }
         return end(200, entry.text);
@@ -407,6 +360,10 @@ const server = NodeHttp.createServer(async (req, res) => {
       // Only an opened composer can generate. Older preload callers may
       // still use this endpoint, so reject their background work here too.
       if (background || backfill) return respondSuggest({ text: "", options: [] });
+      const opportunities = await sharedOpportunities();
+      if (once && !opportunities?.isCurrent(scopedPayload)) {
+        return respondSuggest({ text: "", options: [] });
+      }
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
         const validOptions = prioritizeRecurringWork(cached.options.filter((item) =>
@@ -429,16 +386,19 @@ const server = NodeHttp.createServer(async (req, res) => {
           });
         }
         if (validText) {
+          if (once && !(await opportunities?.localPayload(scopedPayload))) {
+            return respondSuggest({ text: "", options: [] });
+          }
           const [best] = prioritizeRecurringWork([{ text: validText }, ...validOptions], qualityContext);
           recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 200,
             outcome: "cache_hit", ms: Date.now() - receivedAt });
           return respondSuggest({ text: best.text, options: validOptions });
         }
       }
-      const opportunities = await sharedOpportunities();
       if (opportunities && !reconnectToTurn) {
-        const text = await opportunities.lookup(payload).catch(() => undefined);
-        if (text && validSuggestion(text, advisory, qualityContext)) {
+        const text = await opportunities.lookup(scopedPayload).catch(() => undefined);
+        if (text && validSuggestion(text, advisory, qualityContext) &&
+            (!once || opportunities.isCurrent(scopedPayload))) {
           recordEvent({
             endpoint: "preload",
             method: "lookup",
@@ -451,13 +411,14 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (
         cacheOnly ||
         controller.signal.aborted ||
+        !editorConfigured() ||
         !canGenerateDemandSuggestion() ||
         !opportunities ||
         (suggestCooldowns.get(cacheId) ?? 0) > Date.now()
       ) {
         return respondSuggest({ text: "", options: [] });
       }
-      const localPayload = await opportunities.localPayload(payload);
+      const localPayload = await opportunities.localPayload(scopedPayload);
       if (!localPayload || controller.signal.aborted) {
         return respondSuggest({ text: "", options: [] });
       }
@@ -472,12 +433,12 @@ const server = NodeHttp.createServer(async (req, res) => {
         pending.result = (async () => {
           // This client already subscribes to the same feed as the phone.
           await delay(SERVER_SUGGESTION_HEAD_START_MS, undefined, { signal });
-          const saved = await opportunities.lookup(payload).catch(() => undefined);
+          const saved = await opportunities.lookup(scopedPayload).catch(() => undefined);
           if (saved && validSuggestion(saved, advisory, qualityContext)) return { saved };
           if (upgradeInFlight) return {};
           // The renderer can be viewing a peer. Release only context
           // re-derived from this host's current and eligible run.
-          const current = await opportunities.localPayload(payload);
+          const current = await opportunities.localPayload(scopedPayload);
           if (!current || signal.aborted) return {};
           t0 = Date.now();
           return {
@@ -497,7 +458,9 @@ const server = NodeHttp.createServer(async (req, res) => {
         })()
           .then(async ({ saved, generated }) => {
             if (saved) return { text: saved, options: [] };
-            if (!generated) return { text: "", options: [] };
+            if (!generated || !(await opportunities.localPayload(scopedPayload))) {
+              return { text: "", options: [] };
+            }
             const {
               text,
               options = [],
@@ -538,7 +501,7 @@ const server = NodeHttp.createServer(async (req, res) => {
             const entry = { text: validText, options: validText ? validOptions : [] };
             if (validText) {
               await writeSuggestCache(cacheId, entry);
-              await opportunities?.remember(payload, entry).catch(() => {});
+              await opportunities?.remember(scopedPayload, entry).catch(() => {});
             } else {
               deferSuggestion(cacheId);
             }
@@ -725,36 +688,114 @@ const server = NodeHttp.createServer(async (req, res) => {
   } catch (err) {
     const errDetail = err?.message ? String(err.message).slice(0, 120) : "Upgrade backend failed.";
     recordEvent({
-      endpoint: req.url,
-      method: req.url === "/suggest" ? "suggest" : "upgrade",
-      httpStatus: res.headersSent ? 0 : 503,
+      endpoint: endpoint,
+      method: endpoint === "/suggest" ? "suggest" : "upgrade",
+      httpStatus: 503,
       outcome: controller.signal.aborted ? "aborted" : "error",
       rule: err?.message ? String(err.message).slice(0, 80) : "exception",
       ms: Date.now() - receivedAt,
     });
-    if (!res.headersSent) {
-      endError(503, controller.signal.aborted ? "aborted" : "backend_error", errDetail);
-    }
+    endError(503, controller.signal.aborted ? "aborted" : "backend_error", errDetail);
   } finally {
     if (owns) {
       lastClick = Date.now();
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
     }
   }
-});
-server.requestTimeout = 10000;
-server.listen(port, host, () => {
-  followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
-  recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
-});
-// A managed update sends TERM once. Finish the handshake, rewrite and
-// immediate repair before relinquishing the listener to launchd.
-function drainEditor() {
-  if (upgradeInFlight || Date.now() - lastClick < 1500) {
-    setTimeout(drainEditor, 150);
-    return;
-  }
-  process.exit(0);
 }
-process.once("SIGTERM", drainEditor);
-process.once("SIGINT", () => process.exit(0));
+
+async function readRequest(stream) {
+  let body = "";
+  stream.setEncoding("utf8");
+  for await (const part of stream) {
+    body += part;
+    if (Buffer.byteLength(body) > 128000) throw new Error("Request too large");
+  }
+  return body;
+}
+
+export async function editOnce() {
+  once = true;
+  const [endpoint, proof] = process.argv.slice(3);
+  if (!["/upgrade", "/suggest", "/client-event"].includes(endpoint)) return;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.once("SIGTERM", abort);
+  try {
+    const body = await readRequest(process.stdin);
+    await edit(endpoint, body, proof ?? "", controller, (result) => {
+      if (!controller.signal.aborted) process.stdout.write(JSON.stringify(result));
+    });
+  } finally {
+    process.removeListener("SIGTERM", abort);
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) serveLegacyEditor();
+
+function serveLegacyEditor() {
+  const server = NodeHttp.createServer(async (req, res) => {
+    const receivedAt = Date.now();
+    const end = (status, text = "") => {
+      res.writeHead(status);
+      res.end(text);
+    };
+    if (
+      req.headers.host !== host + ":" + port ||
+      (req.url !== "/upgrade" && req.url !== "/suggest" && req.url !== "/client-event") ||
+      (req.headers.origin && req.headers.origin !== "t3code://app")
+    ) {
+      recordEvent({ endpoint: String(req.url || "").slice(0, 32), method: "guard", httpStatus: 403, outcome: "http_403", rule: "hostOrOrigin", ms: 0 });
+      return end(403);
+    }
+    res.setHeader("Access-Control-Allow-Origin", "t3code://app");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    if (req.method === "OPTIONS") {
+      res.setHeader("Access-Control-Allow-Methods", "POST");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Edit");
+      return end(204);
+    }
+    if (
+      req.method !== "POST" ||
+      req.headers["content-type"] !== "application/json" ||
+      !(Number(req.headers["content-length"]) <= 128000)
+    ) {
+      recordEvent({ endpoint: req.url, method: "guard", httpStatus: 400, outcome: "http_400", rule: "methodOrHeaders", ms: 0 });
+      return end(400);
+    }
+    const controller = new AbortController();
+    res.on("close", () => controller.abort());
+    try {
+      const body = await readRequest(req);
+      if (/^[0-9a-f-]{36}$/.test(body)) {
+        if (req.url === "/upgrade") lastClick = Date.now();
+        return end(200, mac("server:" + body));
+      }
+      await edit(req.url, body, String(req.headers["x-t3-edit"] ?? ""), controller,
+        ({ status, text, contentType }) => {
+          if (res.destroyed || res.headersSent) return;
+          res.setHeader("Content-Type", contentType);
+          end(status, text);
+        });
+    } catch {
+      if (!res.destroyed && !res.headersSent) end(413);
+    }
+  });
+  server.requestTimeout = 10000;
+  server.listen(port, host, () => {
+    followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
+    recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
+  });
+  // A managed update sends TERM once. Finish the handshake, rewrite and
+  // immediate repair before relinquishing the listener to launchd.
+  function drainEditor() {
+    if (upgradeInFlight || Date.now() - lastClick < 1500) {
+      setTimeout(drainEditor, 150);
+      return;
+    }
+    process.exit(0);
+  }
+  process.once("SIGTERM", drainEditor);
+  process.once("SIGINT", () => process.exit(0));
+}

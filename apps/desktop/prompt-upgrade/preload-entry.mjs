@@ -124,7 +124,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
 // A changed option history or directory version need not cost another
 // model call. Only reuse a server-validated answer to this exact turn.
 export async function lookupOffer(db, root, payload) {
-  const threadId = payload.runKey.split(":")[0];
+  const threadId = payload.threadId ?? payload.runKey.split(":")[0];
   const run = readRun(db, threadId);
   if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return;
   let saved;
@@ -140,7 +140,7 @@ export async function lookupOffer(db, root, payload) {
 // Opening a thread can be the first time a pre-watcher run gets a
 // suggestion. Give the server the same checked proposal on the next visit.
 export async function rememberOffer(db, root, payload, entry, onReady) {
-  const threadId = payload.runKey.split(":")[0];
+  const threadId = payload.threadId ?? payload.runKey.split(":")[0];
   const run = readRun(db, threadId);
   if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return "stale";
   return prepare(db, root, threadId, run.id, async input =>
@@ -153,8 +153,14 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 export function openOpportunityCache(root) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
   return {
+    isCurrent(payload) {
+      if (!enabled(root)) return false;
+      const threadId = payload.threadId ?? payload.runKey.split(":")[0];
+      const run = readRun(db, threadId);
+      return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+    },
     async localPayload(payload) {
-      const threadId = payload.runKey.split(":")[0];
+      const threadId = payload.threadId ?? payload.runKey.split(":")[0];
       const run = readRun(db, threadId);
       if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return null;
       let local = null;
@@ -162,7 +168,8 @@ export function openOpportunityCache(root) {
         if (
           input.goal === payload.goal &&
           input.result === payload.result &&
-          input.advisory === payload.advisory
+          input.advisory === payload.advisory &&
+          JSON.stringify(input.threadArc) === JSON.stringify(payload.threadArc)
         )
           local = input;
       };

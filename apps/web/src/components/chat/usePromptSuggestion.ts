@@ -14,7 +14,7 @@ import {
   evaluateSuggestionQuality,
   type SuggestionQualityContext,
 } from "@t3tools/shared/suggestionQualityGate";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
@@ -61,7 +61,6 @@ type DesktopSuggestionEntry = {
 // Kept in memory across thread switches and backed by the editor's disk cache on reopen.
 let desktopSuggestions: ReadonlyMap<string, DesktopSuggestionEntry> = new Map();
 const desktopInFlight = new Map<string, AbortController>();
-const desktopFailures = new Map<string, { attempts: number; retryAfter: number }>();
 const reportedRejections = new Set<string>();
 // Track what earlier runs offered per thread so later turns never repeat an earlier offer.
 const offeredByThread = new Map<string, Map<string, readonly string[]>>();
@@ -72,11 +71,7 @@ const subscribeDesktopSuggestions = (listener: () => void) => {
 };
 const readDesktopSuggestions = () => desktopSuggestions;
 
-function recordOfferedForRun(
-  tKey: string,
-  runId: string,
-  texts: readonly string[],
-) {
+function recordOfferedForRun(tKey: string, runId: string, texts: readonly string[]) {
   const clean = texts.map((t) => t.trim()).filter(Boolean);
   if (!clean.length) return;
   let byRun = offeredByThread.get(tKey);
@@ -197,9 +192,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
       /* Fall through to plain-text handling. */
     }
   }
-  return validProposal(trimmed, 70)
-    ? { text: trimmed, options: [] }
-    : { text: null, options: [] };
+  return validProposal(trimmed, 70) ? { text: trimmed, options: [] } : { text: null, options: [] };
 }
 
 /**
@@ -281,8 +274,12 @@ export function usePromptSuggestion(
       candidate.threadId === thread?.id &&
       (candidate.status === "completed" || candidate.status === "failed"),
   );
+  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
+  const title = thread?.title;
   const localOptions =
-    run && thread && messages ? assignmentsForTurn(thread.title, run, messages, runs) : [];
+    !desktopActive && run && title && messages
+      ? assignmentsForTurn(title, run, messages, runs)
+      : [];
 
   const { data } = useEnvironmentQuery(
     canRequest && run && thread && key && !dismissed.has(key)
@@ -305,11 +302,8 @@ export function usePromptSuggestion(
 
   const oppCtx = run && messages ? opportunityContext(run, messages, runs) : null;
   const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
-  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   const preliminaryPayload =
-    canRequest &&
-    run &&
-    messages
+    canRequest && run && messages
       ? buildSuggestionPayload(run, messages, runs, priorOffered)
       : null;
   const qualityCtx: SuggestionQualityContext | null = oppCtx
@@ -357,76 +351,44 @@ export function usePromptSuggestion(
       ? preliminaryPayload
       : null;
 
-  // Keep payload in a ref and key the effect on the stable runKey string so
-  // unrelated ChatComposer re-renders never abort an in-flight /suggest request.
-  const latestPayloadRef = useRef(payload);
-  latestPayloadRef.current = payload;
-  const requestKey = key && payload ? `${key}\u0000${payload.runKey}` : null;
+  const requestKey = key && payload ? JSON.stringify(payload) : null;
   const hasCached = key ? cachedDesktop.has(key) : false;
+  const threadId = thread?.id;
+  const readPayload = useEffectEvent(() => payload);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the cancellable desktop request while its completed turn is visible.
   useEffect(() => {
-    const activePayload = latestPayloadRef.current;
-    if (!key || !requestKey || !activePayload || hasCached || desktopInFlight.has(key)) return;
-    const priorFailure = desktopFailures.get(key);
-
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const payload = readPayload();
+    if (!key || !requestKey || !payload || !threadId || hasCached || desktopInFlight.has(key))
+      return;
     const controller = new AbortController();
-
-    const runRequest = () => {
-      if (cancelled || desktopInFlight.has(key)) return;
-      desktopInFlight.set(key, controller);
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(245_000)]);
-      void requestSuggestion(activePayload, signal)
-        .then((raw) => {
-          if (controller.signal.aborted) return;
-          const parsed = parseDesktopResponse(raw);
-          desktopFailures.delete(key);
-          // An empty reply can be an abstention or an older helper at quota.
-          // Do not pin either one to this run across subsequent visits.
-          if (!parsed.text && !parsed.options.length) return;
-          recordDesktopSuggestion(key, parsed);
-          if (tKey && runId) {
-            const texts = parsed.options.length
-              ? parsed.options.map((o) => o.text)
-              : parsed.text
-                ? [parsed.text]
-                : [];
-            recordOfferedForRun(tKey, runId, texts);
-          }
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted) return;
-          const code = error instanceof Error && "code" in error ? error.code : undefined;
-          if (code === "invalid_payload" || code === "invalid_config" ||
-              code === "unrecognized_editor" || code === "desktop_required") return;
-          // Do not permanently poison desktopSuggestions on transient 429/restart errors.
-          const nextAttempts = (desktopFailures.get(key)?.attempts ?? 0) + 1;
-          const retryIn = Math.min(120_000, 2500 * 2 ** Math.min(nextAttempts - 1, 6));
-          desktopFailures.set(key, { attempts: nextAttempts, retryAfter: Date.now() + retryIn });
-          if (!cancelled) retryTimer = setTimeout(runRequest, retryIn);
-        })
-        .finally(() => {
-          if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
-        });
-    };
-
-    const delay =
-      priorFailure && priorFailure.retryAfter > Date.now()
-        ? Math.min(priorFailure.retryAfter - Date.now(), 5_000)
-        : 0;
-    if (delay > 0) {
-      retryTimer = setTimeout(runRequest, delay);
-    } else {
-      runRequest();
-    }
+    desktopInFlight.set(key, controller);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]);
+    void requestSuggestion({ ...payload, threadId }, signal)
+      .then((raw) => {
+        if (controller.signal.aborted) return;
+        const parsed = parseDesktopResponse(raw);
+        if (!parsed.text && !parsed.options.length) return;
+        recordDesktopSuggestion(key, parsed);
+        if (tKey && runId) {
+          const texts = parsed.options.length
+            ? parsed.options.map((o) => o.text)
+            : parsed.text
+              ? [parsed.text]
+              : [];
+          recordOfferedForRun(tKey, runId, texts);
+        }
+      })
+      // Another attempt needs a newly opened eligible composer.
+      .catch(() => {})
+      .finally(() => {
+        if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
+      });
     return () => {
-      cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
       if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
       controller.abort();
     };
-  }, [key, requestKey, hasCached, tKey, runId]);
+  }, [key, requestKey, hasCached, tKey, runId, threadId]);
 
   const desktopEntry = key ? cachedDesktop.get(key) : undefined;
   const desktopOptions = (desktopEntry?.options ?? []).filter(
@@ -455,13 +417,16 @@ export function usePromptSuggestion(
     mergedOptions.push(fallback);
   }
   const fallbackSuggestion =
-    allowLocalFallback && run && messages ? checkQuality(threadOpportunity(run, messages, runs)) : null;
+    allowLocalFallback && run && messages
+      ? checkQuality(threadOpportunity(run, messages, runs))
+      : null;
   const suggestion =
     enabled && key && !dismissed.has(key)
       ? (gatedAuthored ?? desktopIdea ?? fallbackSuggestion)
       : null;
 
   const firstRejectedRule = rejectedRules[0] ?? null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Record the filter outcome once in the external editor log.
   useEffect(() => {
     if (!key || !firstRejectedRule || suggestion !== null) return;
     const dedupeKey = `${key}\u0000${firstRejectedRule}`;
@@ -472,16 +437,12 @@ export function usePromptSuggestion(
   }, [key, firstRejectedRule, suggestion]);
 
   const suggestionOption =
-    suggestion !== null
-      ? (mergedOptions.find((o) => o.text === suggestion) ?? null)
-      : null;
+    suggestion !== null ? (mergedOptions.find((o) => o.text === suggestion) ?? null) : null;
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Attribute the actual visible offer in the existing external telemetry registry.
   useEffect(() => {
     if (tKey && runId && suggestion) {
-      recordOfferedForRun(tKey, runId, [
-        suggestion,
-        ...mergedOptions.map((o) => o.text),
-      ]);
+      recordOfferedForRun(tKey, runId, [suggestion, ...mergedOptions.map((o) => o.text)]);
       suggestionTelemetry.noteOffered(
         tKey,
         runId,
@@ -489,7 +450,7 @@ export function usePromptSuggestion(
         mergedOptions.map((o) => ({ text: o.text, lensId: o.lensId ?? null })),
       );
     }
-  }, [tKey, runId, suggestion, suggestionOption?.lensId, mergedOptions.length]);
+  }, [tKey, runId, suggestion, suggestionOption?.lensId, mergedOptions]);
 
   return {
     suggestion,
@@ -503,16 +464,8 @@ export function usePromptSuggestion(
     ) => {
       if (!tKey || !runId) return;
       const matched =
-        option ??
-        mergedOptions.find((o) => o.text === acceptedText) ??
-        suggestionOption;
-      suggestionTelemetry.noteAccepted(
-        tKey,
-        runId,
-        acceptedText,
-        matched?.lensId ?? null,
-        source,
-      );
+        option ?? mergedOptions.find((o) => o.text === acceptedText) ?? suggestionOption;
+      suggestionTelemetry.noteAccepted(tKey, runId, acceptedText, matched?.lensId ?? null, source);
     },
     submit: (sentText: string, offerWasVisible: boolean) => {
       if (!tKey) return;

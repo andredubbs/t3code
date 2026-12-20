@@ -1,13 +1,12 @@
 export const desktopEditor =
-  typeof location !== "undefined" &&
-  location.protocol === "t3code:" &&
-  location.hostname === "app";
+  typeof location !== "undefined" && location.protocol === "t3code:" && location.hostname === "app";
 export function isDesktopEditor(): boolean {
   return desktopEditor;
 }
 export type UpgradeInput = { draft: string; history: readonly { role: string; text: string }[] };
 export type SuggestInput = {
   runKey: string;
+  threadId?: string;
   threadArc: readonly { role: "user" | "assistant"; text: string }[];
   goal: string;
   originalGoal?: string;
@@ -41,6 +40,7 @@ export type UpgradeClientErrorCode =
   | "invalid_config"
   | "unrecognized_editor";
 
+// oxlint-disable-next-line effecttsgo/extends-native-error -- This client reports promise rejections to the browser composer.
 export class UpgradeClientError extends Error {
   readonly code: UpgradeClientErrorCode;
   readonly status?: number;
@@ -101,10 +101,7 @@ function classifyHttpError(
 }
 
 function isTimeoutError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException || error instanceof Error) &&
-    error.name === "TimeoutError"
-  );
+  return (error instanceof DOMException || error instanceof Error) && error.name === "TimeoutError";
 }
 
 async function callLocalEditor(
@@ -149,10 +146,10 @@ async function callLocalEditor(
     const hash = await crypto.subtle.sign("HMAC", signing, bytes.encode(value));
     return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
   }
-  const post = async (body: string, proof?: string) => {
+  const post = async (url: string, body: string, proof?: string) => {
     let response: Response;
     try {
-      response = await fetch("http://127.0.0.1:" + port + endpoint, {
+      response = await fetch(url, {
         method: "POST",
         redirect: "error",
         credentials: "omit",
@@ -163,23 +160,34 @@ async function callLocalEditor(
     } catch (error) {
       if (isTimeoutError(error)) throw new UpgradeClientError("timeout", "Upgrade timed out");
       if (signal.aborted) throw error;
-      throw new UpgradeClientError(
-        "service_unreachable",
-        "Local upgrade service is not reachable",
-      );
+      throw new UpgradeClientError("service_unreachable", "Local upgrade service is not reachable");
     }
     if (!response.ok) {
       throw classifyHttpError(response.status, await parseErrorBody(response));
     }
     return response.text();
   };
+  // Probe without a body. An older packaged protocol or custom frontend
+  // must never receive draft bytes at a route it does not implement.
+  const bridge = await fetch("/_prompt-editor/available", {
+    method: "HEAD",
+    cache: "no-store",
+    signal,
+    redirect: "error",
+  }).catch(() => null);
+  signal.throwIfAborted();
+  if (bridge?.status === 204 && bridge.headers.get("x-t3-prompt-editor") === "once") {
+    const body = JSON.stringify({ ...payload, time: Date.now() });
+    return post("/_prompt-editor" + endpoint, body, await sign(proofPrefix + body));
+  }
+  const legacy = "http://127.0.0.1:" + port + endpoint;
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
-  if ((await post(nonce)) !== (await sign("server:" + nonce)))
+  if ((await post(legacy, nonce)) !== (await sign("server:" + nonce)))
     throw new UpgradeClientError("unrecognized_editor", "Unrecognized editor");
   const body = JSON.stringify({ ...payload, time: Date.now() });
-  return post(body, await sign(proofPrefix + body));
+  return post(legacy, body, await sign(proofPrefix + body));
 }
 
 export async function requestUpgrade(
@@ -202,11 +210,13 @@ export async function requestUpgrade(
   throw new UpgradeClientError("service_unreachable", "Editor unavailable");
 }
 
-export async function requestSuggestion(
-  input: SuggestInput,
-  signal: AbortSignal,
-): Promise<string> {
-  return callLocalEditor("/suggest", "suggest:", { ...input, fullBrief: true, format: input.format ?? "set" }, signal);
+export async function requestSuggestion(input: SuggestInput, signal: AbortSignal): Promise<string> {
+  return callLocalEditor(
+    "/suggest",
+    "suggest:",
+    { ...input, fullBrief: true, format: input.format ?? "set" },
+    signal,
+  );
 }
 
 export function reportUpgradeEvent(event: {
@@ -221,6 +231,6 @@ export function reportUpgradeEvent(event: {
   draftChars?: number;
   historyCount?: number;
 }): void {
-  if (!desktopEditor) return;
+  if (!desktopEditor || event.outcome === "suggestion_visible") return;
   void callLocalEditor("/client-event", "event:", event, AbortSignal.timeout(3000)).catch(() => {});
 }

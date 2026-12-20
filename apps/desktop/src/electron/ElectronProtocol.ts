@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The local editor capability checks native owner and mode bits before reading its key.
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as NodePath from "node:path";
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
 import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
 import { proxyRequest } from "./FrontendServer.ts";
+import { runPromptEditor } from "./PromptEditor.ts";
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
@@ -184,20 +186,6 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   }
   const contents = yield* fileSystem.readFile(readPath).pipe(Effect.orElseSucceed(() => null));
   if (contents === null) {
-    // Allow the user's private local prompt-upgrade editor capability to work
-    // directly from the packaged t3code://app desktop build without requiring a
-    // customFrontend directory (so Air and post-update Nightly installs stay wired).
-    if (pathname === "/upgrade-local.json" && url.protocol === `${DESKTOP_PRODUCTION_SCHEME}:`) {
-      const localCfg = readPrivateUpgradeLocalConfig();
-      if (localCfg !== null) {
-        return new Response(request.method === "HEAD" ? null : localCfg, {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-          },
-        });
-      }
-    }
     return new Response(null, { status: 404 });
   }
   // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
@@ -266,6 +254,36 @@ export const make = Effect.gen(function* () {
         Effect.try({
           try: () => {
             Electron.protocol.handle(input.scheme, async (request) => {
+              const url = new URL(request.url);
+              if (
+                input.scheme === DESKTOP_PRODUCTION_SCHEME &&
+                url.host === DESKTOP_HOST &&
+                url.pathname === "/upgrade-local.json" &&
+                (request.method === "GET" || request.method === "HEAD")
+              ) {
+                const localCfg = readPrivateUpgradeLocalConfig();
+                if (localCfg !== null) {
+                  return new Response(request.method === "HEAD" ? null : localCfg, {
+                    headers: {
+                      "content-type": "application/json; charset=utf-8",
+                      "cache-control": "no-store",
+                    },
+                  });
+                }
+              }
+              if (
+                input.scheme === DESKTOP_PRODUCTION_SCHEME &&
+                url.host === DESKTOP_HOST &&
+                url.pathname.startsWith("/_prompt-editor/")
+              ) {
+                if (url.pathname === "/_prompt-editor/available" && request.method === "HEAD") {
+                  return new Response(null, {
+                    status: 204,
+                    headers: { "x-t3-prompt-editor": "once", "cache-control": "no-store" },
+                  });
+                }
+                return runPromptEditor(request, url.pathname.slice("/_prompt-editor".length));
+              }
               const custom = input.custom();
               const source = custom ?? input;
               const response = await runPromise(
