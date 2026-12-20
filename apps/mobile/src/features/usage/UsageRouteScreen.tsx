@@ -176,10 +176,7 @@ function UsageScreen(props: {
     !headerOnly,
   );
   const isFocused = useIsFocused();
-  const limits = useRefreshLimits(
-    selectedEnvironmentIds,
-    isFocused && view === "limits" && !headerOnly,
-  );
+  const limits = useRefreshLimits(null, isFocused && view === "limits" && !headerOnly);
   const sourceMessages = usageSourceMessages(
     selectedEnvironments.flatMap((environment) => environment.summary?.sources ?? []),
     m,
@@ -257,7 +254,8 @@ function UsageScreen(props: {
     timeZone: window.timeZone,
   };
 
-  const showEnvironmentFilter = environments.length > 0 || selectedEnvironmentIds !== null;
+  const showEnvironmentFilter =
+    !showingLimits && (environments.length > 0 || selectedEnvironmentIds !== null);
   const providerGroup = {
     id: "providers",
     title: gt`Providers`,
@@ -364,7 +362,7 @@ function UsageScreen(props: {
                 <UsageLimitsSection
                   now={limits.now}
                   failedLabels={limits.failedLabels}
-                  selectedEnvironmentIds={selectedEnvironmentIds}
+                  selectedEnvironmentIds={null}
                   wide={wide}
                 />
               ) : (

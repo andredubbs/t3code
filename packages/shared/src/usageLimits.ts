@@ -1459,6 +1459,175 @@ export interface LimitAccount {
   readonly limits: ServerProviderUsageLimits;
 }
 
+const HTTP_QUOTA_STATUS_RANK: Readonly<Record<string, number>> = {
+  live: 5,
+  observed: 4,
+  estimated: 3,
+  stale: 2,
+  unreachable: 1,
+  unknown: 0,
+};
+
+type HttpQuotaAccountSnapshot = NonNullable<UsageLimitSourceSnapshot["quotaAccounts"]>[number];
+type HttpQuotaWindowSnapshot = HttpQuotaAccountSnapshot["windows"][number];
+
+function canonicalHttpWindowKey(window: HttpQuotaWindowSnapshot): string {
+  const rawId = window.id.trim().toLowerCase();
+  const isGrant =
+    rawId.includes("grant") ||
+    rawId.includes("promo") ||
+    (window.unit?.toLowerCase() === "usd" && Boolean(window.resetsAt));
+  if (isGrant && window.resetsAt) {
+    const expDay = /^\d{4}-\d{2}-\d{2}/.test(window.resetsAt)
+      ? window.resetsAt.slice(0, 10)
+      : "none";
+    return `${rawId}@${expDay}`;
+  }
+  return rawId;
+}
+
+function httpWindowQualityRank(window: HttpQuotaWindowSnapshot): number {
+  const statusRank = HTTP_QUOTA_STATUS_RANK[window.status ?? "live"] ?? 3;
+  const measured = window.hasPercent !== false && Number.isFinite(window.usedPercent) ? 1 : 0;
+  return statusRank * 2 + measured;
+}
+
+function mergeHttpQuotaWindow(
+  previous: HttpQuotaWindowSnapshot,
+  next: HttpQuotaWindowSnapshot,
+): HttpQuotaWindowSnapshot {
+  const prevRank = httpWindowQualityRank(previous);
+  const nextRank = httpWindowQualityRank(next);
+  let winner = previous;
+  let fallback = next;
+  if (nextRank > prevRank) {
+    winner = next;
+    fallback = previous;
+  } else if (nextRank === prevRank) {
+    // Compare genuine window observation timestamps so a duplicate copy on a second machine
+    // with a newer wrapper checkedAt never makes an old reading appear current.
+    const prevTs = previous.lastRefreshedAt ? Date.parse(previous.lastRefreshedAt) : Number.NaN;
+    const nextTs = next.lastRefreshedAt ? Date.parse(next.lastRefreshedAt) : Number.NaN;
+    const nextIsStrictlyFresher =
+      Number.isFinite(nextTs) && (!Number.isFinite(prevTs) || nextTs > prevTs);
+    if (nextIsStrictlyFresher) {
+      winner = next;
+      fallback = previous;
+    }
+  }
+  return {
+    ...fallback,
+    ...winner,
+    ...(winner.resetsAt !== undefined
+      ? { resetsAt: winner.resetsAt }
+      : fallback.resetsAt !== undefined
+        ? { resetsAt: fallback.resetsAt }
+        : {}),
+    ...(winner.valueText !== undefined
+      ? { valueText: winner.valueText }
+      : fallback.valueText !== undefined
+        ? { valueText: fallback.valueText }
+        : {}),
+    ...(winner.unit !== undefined
+      ? { unit: winner.unit }
+      : fallback.unit !== undefined
+        ? { unit: fallback.unit }
+        : {}),
+    ...(winner.basis !== undefined
+      ? { basis: winner.basis }
+      : fallback.basis !== undefined
+        ? { basis: fallback.basis }
+        : {}),
+    ...(winner.window !== undefined
+      ? { window: winner.window }
+      : fallback.window !== undefined
+        ? { window: fallback.window }
+        : {}),
+    ...(winner.accountLabel !== undefined
+      ? { accountLabel: winner.accountLabel }
+      : fallback.accountLabel !== undefined
+        ? { accountLabel: fallback.accountLabel }
+        : {}),
+    ...(winner.lastRefreshedAt !== undefined
+      ? { lastRefreshedAt: winner.lastRefreshedAt }
+      : fallback.lastRefreshedAt !== undefined
+        ? { lastRefreshedAt: fallback.lastRefreshedAt }
+        : {}),
+  };
+}
+
+function mergeHttpQuotaAccounts(
+  previousAccounts: readonly HttpQuotaAccountSnapshot[],
+  nextAccounts: readonly HttpQuotaAccountSnapshot[],
+): HttpQuotaAccountSnapshot[] {
+  const byAccountId = new Map<string, HttpQuotaAccountSnapshot>();
+  for (const account of [...previousAccounts, ...nextAccounts]) {
+    const existing = byAccountId.get(account.id);
+    if (!existing) {
+      byAccountId.set(account.id, account);
+      continue;
+    }
+    const windowsByKey = new Map<string, HttpQuotaWindowSnapshot>();
+    for (const w of existing.windows) {
+      windowsByKey.set(canonicalHttpWindowKey(w), w);
+    }
+    for (const w of account.windows) {
+      const key = canonicalHttpWindowKey(w);
+      const prevW = windowsByKey.get(key);
+      windowsByKey.set(key, prevW ? mergeHttpQuotaWindow(prevW, w) : w);
+    }
+    byAccountId.set(account.id, {
+      ...existing,
+      ...account,
+      label: account.label || existing.label,
+      windows: [...windowsByKey.values()],
+    });
+  }
+  return [...byAccountId.values()];
+}
+
+function mergePoolModelBreakdowns(
+  previous: UsageLimitSourceSnapshot["poolModelBreakdown"],
+  next: UsageLimitSourceSnapshot["poolModelBreakdown"],
+): UsageLimitSourceSnapshot["poolModelBreakdown"] {
+  if (!previous?.length) return next;
+  if (!next?.length) return previous;
+  const byDriver = new Map<
+    string,
+    NonNullable<UsageLimitSourceSnapshot["poolModelBreakdown"]>[number]
+  >();
+  for (const entry of [...previous, ...next]) {
+    const seen = byDriver.get(entry.driver);
+    if (!seen) {
+      byDriver.set(entry.driver, entry);
+      continue;
+    }
+    const prevMs = seen.lastRefreshedAt ? Date.parse(seen.lastRefreshedAt) : Number.NaN;
+    const nextMs = entry.lastRefreshedAt ? Date.parse(entry.lastRefreshedAt) : Number.NaN;
+    const nextHasMore = seen.models.length === 0 && entry.models.length > 0;
+    const nextFresher =
+      entry.models.length > 0 &&
+      Number.isFinite(nextMs) &&
+      (!Number.isFinite(prevMs) || nextMs > prevMs);
+    if (nextHasMore || nextFresher) {
+      byDriver.set(entry.driver, entry);
+    }
+  }
+  return [...byDriver.values()];
+}
+
+function mergeInactiveAudits(
+  previous: UsageLimitSourceSnapshot["inactiveAudit"],
+  next: UsageLimitSourceSnapshot["inactiveAudit"],
+): UsageLimitSourceSnapshot["inactiveAudit"] {
+  if (!previous) return next;
+  if (!next) return previous;
+  const prevMs = previous.generatedAt ? Date.parse(previous.generatedAt) : Number.NaN;
+  const nextMs = next.generatedAt ? Date.parse(next.generatedAt) : Number.NaN;
+  if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) return next;
+  return previous;
+}
+
 function sharesQuotaAccounts(
   left: UsageLimitSourceSnapshot,
   right: UsageLimitSourceSnapshot,
@@ -1474,34 +1643,23 @@ function mergeHttpQuotaSource(
 ): UsageLimitSourceSnapshot {
   const prevHasAccounts = (previous.quotaAccounts?.length ?? 0) > 0;
   const nextHasAccounts = (next.quotaAccounts?.length ?? 0) > 0;
+  const poolModelBreakdown = mergePoolModelBreakdowns(
+    previous.poolModelBreakdown,
+    next.poolModelBreakdown,
+  );
+  const inactiveAudit = mergeInactiveAudits(previous.inactiveAudit, next.inactiveAudit);
   if (prevHasAccounts && !nextHasAccounts) {
     return {
       ...previous,
-      ...(previous.poolModelBreakdown?.length
-        ? {}
-        : next.poolModelBreakdown?.length
-          ? { poolModelBreakdown: next.poolModelBreakdown }
-          : {}),
-      ...(previous.inactiveAudit
-        ? {}
-        : next.inactiveAudit
-          ? { inactiveAudit: next.inactiveAudit }
-          : {}),
+      ...(poolModelBreakdown?.length ? { poolModelBreakdown } : {}),
+      ...(inactiveAudit ? { inactiveAudit } : {}),
     };
   }
   if (nextHasAccounts && !prevHasAccounts) {
     return {
       ...next,
-      ...(next.poolModelBreakdown?.length
-        ? {}
-        : previous.poolModelBreakdown?.length
-          ? { poolModelBreakdown: previous.poolModelBreakdown }
-          : {}),
-      ...(next.inactiveAudit
-        ? {}
-        : previous.inactiveAudit
-          ? { inactiveAudit: previous.inactiveAudit }
-          : {}),
+      ...(poolModelBreakdown?.length ? { poolModelBreakdown } : {}),
+      ...(inactiveAudit ? { inactiveAudit } : {}),
     };
   }
   const prevTs = Date.parse(previous.checkedAt);
@@ -1510,19 +1668,14 @@ function mergeHttpQuotaSource(
   const fresher = nextIsFresher ? next : previous;
   const older = nextIsFresher ? previous : next;
   if (!prevHasAccounts && !nextHasAccounts) return fresher;
-  const seenIds = new Set((fresher.quotaAccounts ?? []).map((account) => account.id));
-  const mergedAccounts = [
-    ...(fresher.quotaAccounts ?? []),
-    ...(older.quotaAccounts ?? []).filter((account) => !seenIds.has(account.id)),
-  ];
-  const poolModelBreakdown = fresher.poolModelBreakdown?.length
-    ? fresher.poolModelBreakdown
-    : older.poolModelBreakdown;
-  const inactiveAudit = fresher.inactiveAudit ?? older.inactiveAudit;
+  const mergedAccounts = mergeHttpQuotaAccounts(
+    older.quotaAccounts ?? [],
+    fresher.quotaAccounts ?? [],
+  );
   return {
     ...fresher,
     quotaAccounts: mergedAccounts,
-    ...(poolModelBreakdown ? { poolModelBreakdown } : {}),
+    ...(poolModelBreakdown?.length ? { poolModelBreakdown } : {}),
     ...(inactiveAudit ? { inactiveAudit } : {}),
   };
 }

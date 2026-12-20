@@ -881,6 +881,158 @@ describe("pools", () => {
     expect(withErroredPeer[0]?.quotaAccounts).toHaveLength(2);
   });
 
+  it("handles partial window overlap, distinct grant expiries, anti-staleness, and metadata preservation across Pro and Air", () => {
+    const proAudit = {
+      path: "/Users/test/.config/t3-limits-bridge/inactive-keys-audit.json",
+      count: 12,
+      generatedAt: "2026-12-20T15:00:00.000Z",
+    };
+    const proSource = {
+      ...source,
+      id: UsageLimitSourceId.make("estate-limits"),
+      kind: "http" as const,
+      label: "Estate limits",
+      endpoint: "http://127.0.0.1:8790/quota",
+      checkedAt: "2026-12-20T15:00:00.000Z",
+      accounts: [],
+      inactiveAudit: proAudit,
+      quotaAccounts: [
+        {
+          id: "estate-api",
+          label: "API & Credits",
+          windows: [
+            {
+              ...window,
+              id: "github-core",
+              label: "GitHub API",
+              usedPercent: 2,
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:00:00.000Z",
+            },
+            {
+              ...window,
+              id: "openai-promo-grant",
+              label: "OpenAI Nov Grant",
+              usedPercent: 0,
+              unit: "USD",
+              resetsAt: "2026-12-29T23:59:59.000Z",
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:00:00.000Z",
+            },
+            {
+              ...window,
+              id: "openai-promo-grant",
+              label: "OpenAI Dec Grant",
+              usedPercent: 0,
+              unit: "USD",
+              resetsAt: "2027-01-14T23:59:59.000Z",
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:00:00.000Z",
+            },
+            {
+              ...window,
+              id: "codex-icloud",
+              label: "Codex iCloud",
+              usedPercent: 38,
+              status: "stale" as const,
+              lastRefreshedAt: "2026-12-20T11:51:04.000Z",
+            },
+          ],
+        },
+        {
+          id: "estate-tools",
+          label: "Tools",
+          windows: [
+            {
+              ...window,
+              id: "devin-weekly",
+              label: "Devin",
+              usedPercent: 10,
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    };
+    const airSource = {
+      ...source,
+      id: UsageLimitSourceId.make("estate-limits"),
+      kind: "http" as const,
+      label: "Estate limits",
+      endpoint: "http://127.0.0.1:8790/quota",
+      checkedAt: "2026-12-20T15:06:00.000Z",
+      accounts: [],
+      quotaAccounts: [
+        {
+          id: "estate-api",
+          label: "API & Credits",
+          windows: [
+            {
+              // Stale timeout on Air with newer checkedAt must NOT overwrite Pro live reading
+              ...window,
+              id: "github-core",
+              label: "GitHub API",
+              usedPercent: 0,
+              status: "stale" as const,
+              lastRefreshedAt: "2026-12-20T12:00:00.000Z",
+            },
+            {
+              // Fresh live Codex iCloud on Air upgrades Pro stale reading
+              ...window,
+              id: "codex-icloud",
+              label: "Codex iCloud",
+              usedPercent: 38,
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:05:45.000Z",
+            },
+            {
+              // Air-only discovered account joins cleanly
+              ...window,
+              id: "air-discovered-pool",
+              label: "Air Pool",
+              usedPercent: 15,
+              status: "live" as const,
+              lastRefreshedAt: "2026-12-20T15:05:45.000Z",
+            },
+          ],
+        },
+      ],
+    };
+
+    const merged = collectHttpQuotaSources(
+      new Map([
+        [
+          EnvironmentId.make("env-pro"),
+          {
+            entry: { target: { label: "MacBook Pro" } },
+            serverConfig: { providers: [], usageLimitSources: [proSource] },
+          },
+        ],
+        [
+          EnvironmentId.make("env-air"),
+          {
+            entry: { target: { label: "MacBook Air" } },
+            serverConfig: { providers: [], usageLimitSources: [airSource] },
+          },
+        ],
+      ]),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.label).toBe("Estate limits");
+    expect(merged[0]?.inactiveAudit).toEqual(proAudit);
+    const api = merged[0]?.quotaAccounts?.find((a) => a.id === "estate-api");
+    expect(api?.windows).toHaveLength(5);
+    expect(api?.windows.find((w) => w.id === "github-core")?.status).toBe("live");
+    expect(api?.windows.find((w) => w.id === "github-core")?.usedPercent).toBe(2);
+    expect(api?.windows.find((w) => w.id === "codex-icloud")?.status).toBe("live");
+    expect(api?.windows.find((w) => w.id === "codex-icloud")?.lastRefreshedAt).toBe(
+      "2026-12-20T15:05:45.000Z",
+    );
+    expect(api?.windows.filter((w) => w.id === "openai-promo-grant")).toHaveLength(2);
+    expect(merged[0]?.quotaAccounts?.find((a) => a.id === "estate-tools")?.windows).toHaveLength(1);
+  });
+
   it("keeps unreachable HTTP quota sources visible when they return no accounts", () => {
     const input = new Map([
       [
