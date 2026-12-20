@@ -59,6 +59,7 @@ import {
 } from "../../keybindings";
 import {
   useEnvironmentModelPreferences,
+  useEnvironmentAutoFavorites,
   useToggleEnvironmentModelFavorite,
 } from "~/hooks/useSettings";
 import { announce } from "~/lib/announce";
@@ -397,6 +398,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   useLayoutEffect(() => registerModelPickerContent(view.document), [view]);
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
+  // The server keeps the list in order of use, so the tab shows it in that order, and the stars are fixed.
+  const autoFavorites = useEnvironmentAutoFavorites(props.environmentId);
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
   );
@@ -738,6 +741,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       favoriteModelKeys: favoritesSet,
       groupFavorites: selectedInstanceId !== "favorites",
       instanceOrder: selectedInstanceId === "favorites" ? instanceOrder : [],
+      ...(autoFavorites && selectedInstanceId === "favorites"
+        ? { modelKeyOrder: favorites.map((fav) => providerModelKey(fav.provider, fav.model)) }
+        : {}),
     });
   })();
 
@@ -1255,6 +1261,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     unavailable={model.isUnavailable === true}
                     jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                     disabledReason={disabledReason}
+                    favoriteLocked={autoFavorites}
                     onToggleFavorite={toggleFavorite}
                   />
                 );

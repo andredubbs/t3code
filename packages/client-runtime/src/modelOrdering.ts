@@ -61,12 +61,15 @@ export function sortProviderModelItems<T extends ProviderModelItem>(
     readonly favoriteModelKeys?: ReadonlySet<string> | ReadonlyArray<string>;
     readonly groupFavorites?: boolean;
     readonly instanceOrder?: ReadonlyArray<ProviderInstanceId>;
+    /** Keys in the order to show them; a model not listed follows those that are. */
+    readonly modelKeyOrder?: ReadonlyArray<string>;
   },
 ): T[] {
   const favoriteModelKeys = toSet(options?.favoriteModelKeys);
   const instanceOrder = new Map(
     Arr.map(options?.instanceOrder ?? [], (instanceId, index) => [instanceId, index] as const),
   );
+  const modelKeyOrder = rankByValue(options?.modelKeyOrder ?? []);
   const originalOrder = rankByValue(
     Arr.map(items, (item) => providerModelKey(item.instanceId, item.slug)),
   );
@@ -78,6 +81,13 @@ export function sortProviderModelItems<T extends ProviderModelItem>(
           ),
         ]
       : []),
+    ...(options?.modelKeyOrder === undefined
+      ? []
+      : [
+          byOptionalRank<T>((item) =>
+            modelKeyOrder.get(providerModelKey(item.instanceId, item.slug)),
+          ),
+        ]),
     byOptionalRank((item) => instanceOrder.get(item.instanceId)),
     byOptionalRank((item) => originalOrder.get(providerModelKey(item.instanceId, item.slug))),
   ];

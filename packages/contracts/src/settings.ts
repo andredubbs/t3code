@@ -390,6 +390,31 @@ export const ModelFavorite = Schema.Struct({
   model: TrimmedNonEmptyString,
 });
 export const ModelFavorites = Schema.Array(ModelFavorite);
+
+const AUTO_FAVORITE_MODELS_MAX_LIMIT = 24;
+const AUTO_FAVORITE_MODELS_MAX_HALF_LIFE_DAYS = 90;
+
+const AutoFavoriteModelsLimit = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: AUTO_FAVORITE_MODELS_MAX_LIMIT }),
+);
+const AutoFavoriteModelsHalfLifeDays = Schema.Number.check(
+  Schema.isBetween({ minimum: 0.5, maximum: AUTO_FAVORITE_MODELS_MAX_HALF_LIFE_DAYS }),
+);
+
+/**
+ * Keeps `favorites` equal to the models that handled the most turns, weighted toward recent
+ * use. Hiding a model vetoes it; nothing else needs curating while this is on.
+ */
+export const AutoFavoriteModels = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** The most models kept in `favorites`. */
+  limit: AutoFavoriteModelsLimit.pipe(Schema.withDecodingDefault(Effect.succeed(8))),
+  /** Days until a turn counts half as much, so a new favorite catches up in days. */
+  halfLifeDays: AutoFavoriteModelsHalfLifeDays.pipe(
+    Schema.withDecodingDefault(Effect.succeed(3.5)),
+  ),
+});
+export type AutoFavoriteModels = typeof AutoFavoriteModels.Type;
 export const ProviderModelPreferences = Schema.Record(
   ProviderInstanceId,
   Schema.Struct({
@@ -1537,6 +1562,9 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  autoFavorites: AutoFavoriteModels.pipe(
+    Schema.withDecodingDefault(Effect.succeed({ enabled: true, limit: 8, halfLifeDays: 3.5 })),
+  ),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -2352,6 +2380,13 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ provider: ProviderInstanceId, modelOrder: Schema.Array(TrimmedString) }),
   ),
   favorites: Schema.optionalKey(ModelFavorites),
+  autoFavorites: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean),
+      limit: Schema.optionalKey(AutoFavoriteModelsLimit),
+      halfLifeDays: Schema.optionalKey(AutoFavoriteModelsHalfLifeDays),
+    }),
+  ),
   providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
   // Applied under the settings service's write lock, only while still unset.
   migrateModelPreferences: Schema.optionalKey(

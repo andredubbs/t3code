@@ -48,6 +48,7 @@ import { isHostedStaticApp } from "~/hostedPairing";
 import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerSettingsAtom, serverEnvironment } from "~/state/server";
 import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
+import { environmentPresentations } from "~/state/presentation";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useTheme } from "./useTheme";
 import { type M, useMessages, msg } from "gt-react";
@@ -474,6 +475,15 @@ export function useToggleEnvironmentModelFavorite(environmentId: EnvironmentId |
   const save = useUpdateEnvironmentModelPreferences(environmentId);
   return async (provider: ProviderInstanceId, model: string) => {
     if (!environmentId) return;
+    // The server rewrites the list from what is used, so a star set here would not last.
+    if (registry.get(autoFavoriteModelsAtom(environmentId))) {
+      toastManager.add({
+        type: "info",
+        title: m(msg("Favorites follow what you use")),
+        description: m(msg("Hide a model to keep it out of the list.")),
+      });
+      return;
+    }
     const settingsAtom = serverEnvironment.settingsValueAtom(environmentId);
     const settings = registry.get(settingsAtom);
     if (!settings) return;
@@ -529,6 +539,28 @@ export function useToggleEnvironmentModelFavorite(environmentId: EnvironmentId |
 }
 
 const noEnvironmentSettingsAtom = Atom.make<ServerSettings | null>(null);
+
+/**
+ * Whether this environment's server keeps its favorites by itself, from the models used most. A
+ * server that predates the feature does not say so, and its favorites stay in the user's hands.
+ */
+const autoFavoriteModelsAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => {
+    const environment = get(environmentPresentations.presentationAtom(environmentId));
+    const settings = get(serverEnvironment.settingsValueAtom(environmentId));
+    return (
+      environment?.serverConfig?.environment.capabilities.autoFavoriteModels === true &&
+      settings?.autoFavorites.enabled === true
+    );
+  }).pipe(Atom.withLabel(`web-auto-favorite-models:${environmentId}`)),
+);
+const noAutoFavoriteModelsAtom = Atom.make(false);
+
+export function useEnvironmentAutoFavorites(environmentId: EnvironmentId | null): boolean {
+  return useAtomValue(
+    environmentId ? autoFavoriteModelsAtom(environmentId) : noAutoFavoriteModelsAtom,
+  );
+}
 
 export function useEnvironmentModelPreferences(environmentId: EnvironmentId | null) {
   const settings = useAtomValue(
