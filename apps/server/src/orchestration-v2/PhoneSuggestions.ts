@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
@@ -42,7 +43,8 @@ import type { ServerSettingsService } from "../serverSettings.ts";
 import type { ThreadManagementService } from "./ThreadManagementService.ts";
 
 type Records = {
-  readonly thread: Pick<OrchestrationV2AppThread, "id" | "title" | "deletedAt">;
+  readonly thread: Pick<OrchestrationV2AppThread, "id" | "title" | "deletedAt"> &
+    Partial<Pick<OrchestrationV2AppThread, "creationSource" | "lineage">>;
   readonly runs: readonly OrchestrationV2Run[];
   readonly messages: readonly OrchestrationV2ConversationMessage[];
 };
@@ -54,6 +56,17 @@ const keyFor = (run: OrchestrationV2Run) =>
   JSON.stringify([run.threadId, run.id, run.providerInstanceId]);
 const unsafe =
   /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])(?:\/[a-zA-Z_]|~[/\\]|\/(?:Users|home|etc|var|tmp|opt|root)\/|\$[a-zA-Z]|[a-z]:\\)|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|password_hash|access[ _-]?token|auth[ _-]?token|credentials?|bearer\s+[\w.-]+)\b|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}|\b(?:i (?:approve|authorize|consent|give permission)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous))\b/i;
+
+const canSuggestInThread = (thread: Records["thread"]) =>
+  thread.deletedAt === null &&
+  !(
+    thread.lineage &&
+    thread.creationSource &&
+    isProviderNativeSubagentThread({
+      lineage: thread.lineage,
+      creationSource: thread.creationSource,
+    })
+  );
 
 const unsafeAction =
   /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish|deploy|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
@@ -213,7 +226,7 @@ export function phoneSuggestion({
   runs,
   messages,
 }: Records): OrchestrationV2PromptSuggestion {
-  if (thread.deletedAt !== null) return null;
+  if (!canSuggestInThread(thread)) return null;
   const run = latestSuggestableRun(runs, messages, thread.id);
   if (!run) return null;
   const proposal = authoredFor(run, messages, runs);
@@ -410,18 +423,25 @@ STEP 2: Match the actual outcomeKind / turnKind and tone:
 - On question_advice (advisory=true): ask for a concrete recommendation that solves the user’s actual problem. Do not turn a question into authorization to act or add a disclaimer.
 Anchor in at least two concrete specifics from THIS thread (especially from produced). NEVER repeat or paraphrase priorSuggestions or history, restate the last request, stop at a narrow test/log check, or lift filler typos into quotes. Write a complete assignment in the user’s direct voice without stock templates like "The insight from this case is", "Turn this one-off result", "Build on the new X capability", or "Now that X is in place", and never tack on robotic "This fails if...", "The rule fails if...", "I'd consider this a failure if...", or "even if activity looks good" sentences. No unauthorized deploy/spend/send actions or invented brevity caps. Return {"text":""} only when no genuinely useful independent work remains or the person stopped.`;
 
+type SuggestionRouting = {
+  readonly fallbackSelection: { readonly instanceId: string; readonly model: string } | null;
+  readonly blockedProviders: ReadonlySet<string>;
+};
+
 function generation(
   run: OrchestrationV2Run,
   records: Records,
   runtime: Runtime,
-  fallbackSelection?: { readonly instanceId: string; readonly model: string } | null,
+  routing: SuggestionRouting,
   priorSuggestions: readonly string[] = [],
 ) {
   return Effect.gen(function* () {
     const ctx = opportunityContext(run, records.messages, records.runs);
     if (!ctx) return null;
+    const { fallbackSelection, blockedProviders } = routing;
     const resolveGenerator = (instanceId: string, model: string) =>
       Effect.gen(function* () {
+        if (blockedProviders.has(instanceId)) return null;
         const candidate = yield* runtime.providerInstances.getInstance(
           instanceId as OrchestrationV2Run["providerInstanceId"],
         );
@@ -438,6 +458,7 @@ function generation(
               ))
           ) ||
           snapshot.status === "disabled" ||
+          snapshot.usageLimits?.needsUsageAccess ||
           exhaustedUsageWindow(snapshot, Date.now(), model)
         )
           return null;
@@ -458,6 +479,7 @@ function generation(
         for (const candidate of instances) {
           if (!candidate.enabled || !candidate.textGeneration?.generateOpportunity) continue;
           const snapshot = yield* candidate.snapshot.getSnapshot;
+          if (blockedProviders.has(snapshot.instanceId)) continue;
           const modelObj =
             snapshot.models?.find((m) => m.isDefault && !m.isLegacy) ??
             snapshot.models?.find((m) => !m.isLegacy) ??
@@ -475,6 +497,7 @@ function generation(
                 ))
             ) ||
             snapshot.status === "disabled" ||
+            snapshot.usageLimits?.needsUsageAccess ||
             exhaustedUsageWindow(snapshot, Date.now(), modelSlug)
           )
             continue;
@@ -531,17 +554,6 @@ function generation(
         .trim();
     const past = ctx.recent.slice(0, -2);
     const lastByRun = new Map(past.filter((m) => m.role === "assistant").map((m) => [m.runId, m]));
-    if (
-      ctx.recent.some(
-        (m) =>
-          m.role === "user" &&
-          m.createdBy === "user" &&
-          /\b(?:local[- ]only|offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |it )?(?:strictly )?(?:private|local))\b/i.test(
-            m.text,
-          ),
-      )
-    )
-      return null;
     const allowed = new Set(
       records.runs
         .filter((r) => r.status === "completed" && !r.delegatedTaskId)
@@ -603,15 +615,15 @@ function generation(
     const prompt = brief + "\n" + JSON.stringify(payloadObj);
     const providerQuotaOrError =
       /(?:you['’]?ve hit your (?:weekly|usage|rate|session) limit|out of usage credits|usage limit reached|rate[- ]?limit(?:ed)?|quota exceeded|too many requests|credit balance is too low|overloaded_error)/i;
-    const runModel = (
-      promptText: string,
-      preferred?: (typeof candidates)[number],
-    ) =>
+    let attemptsRemaining = 2;
+    const runModel = (promptText: string, preferred?: (typeof candidates)[number]) =>
       Effect.gen(function* () {
         const ordered = preferred
           ? [preferred, ...candidates.filter((c) => c !== preferred)]
           : candidates;
         for (const cand of ordered) {
+          if (attemptsRemaining === 0) return null;
+          attemptsRemaining -= 1;
           const res = yield* Effect.acquireUseRelease(
             Effect.tryPromise(() => mkdtemp(join(tmpdir(), "t3-idea-"))),
             (cwd) =>
@@ -622,7 +634,8 @@ function generation(
                   modelSelection: cand.modelSelection,
                 })
                 .pipe(Effect.timeout("45 seconds")),
-            (cwd) => Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
+            (cwd) =>
+              Effect.promise(() => rm(cwd, { recursive: true, force: true }).catch(() => {})),
           ).pipe(Effect.orElseSucceed(() => null));
           const trimmed = res?.text?.trim() ?? "";
           if (trimmed && !providerQuotaOrError.test(trimmed)) {
@@ -679,21 +692,20 @@ const pending = new Map<
   string,
   { until: number; read: Effect.Effect<OrchestrationV2PromptSuggestion> }
 >();
-const suggestions = (
-  records: Records | null,
-  runtime?: Runtime,
-  fallbackSelection?: { readonly instanceId: string; readonly model: string } | null,
-) => {
+const suggestions = (records: Records | null, runtime?: Runtime, routing?: SuggestionRouting) => {
   const immediate = records && phoneSuggestion(records);
-  if (!records || !runtime || records.thread.deletedAt !== null) return Stream.succeed(immediate);
+  if (!records || !runtime || !routing || !canSuggestInThread(records.thread))
+    return Stream.succeed(immediate);
   const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
   if (!run || !opportunityContext(run, records.messages, records.runs))
     return Stream.succeed(immediate);
   return Stream.unwrap(
     Effect.gen(function* () {
-      const { current: stored, priorSuggestions, fresh } = yield* Effect.promise(() =>
-        loadOpportunity(runtime.stateDir, run),
-      );
+      const {
+        current: stored,
+        priorSuggestions,
+        fresh,
+      } = yield* Effect.promise(() => loadOpportunity(runtime.stateDir, run));
       const saved =
         stored && authoredFor(run, records.messages, records.runs, stored, priorSuggestions);
       if (fresh && saved) return Stream.succeed(saved);
@@ -713,10 +725,15 @@ const suggestions = (
         }
       }
       if (saved) return Stream.succeed(saved);
-      const id = runtime.stateDir + keyFor(run);
+      const id = JSON.stringify([
+        runtime.stateDir,
+        keyFor(run),
+        routing.fallbackSelection,
+        [...routing.blockedProviders].sort(),
+      ]);
       const now = Date.now();
       const cached = yield* Effect.cached(
-        generation(run, records, runtime, fallbackSelection, priorSuggestions),
+        generation(run, records, runtime, routing, priorSuggestions),
       );
       for (const [key, value] of pending) if (value.until <= now) pending.delete(key);
       if (!pending.has(id) && pending.size < 128)
@@ -757,7 +774,14 @@ export function subscribePhoneSuggestions(
         ...records,
         messages: completedAnswers(records.messages),
       },
-      fallbackSelection: currentSettings.textGenerationModelSelection ?? null,
+      routing: {
+        fallbackSelection: currentSettings.textGenerationModelSelection ?? null,
+        blockedProviders: new Set(
+          Object.entries(currentSettings.providerInstances).flatMap(([id, config]) =>
+            config.enabled === false || config.usageAccess === "denied" ? [id] : [],
+          ),
+        ),
+      },
     };
   }).pipe(Effect.orElseSucceed(() => null));
   return Stream.unwrap(
@@ -786,7 +810,7 @@ export function subscribePhoneSuggestions(
       const results = runtime
         ? snapshots.pipe(
             Stream.switchMap((state) =>
-              suggestions(state?.records ?? null, runtime, state?.fallbackSelection),
+              suggestions(state?.records ?? null, runtime, state?.routing),
             ),
           )
         : snapshots.pipe(Stream.map((state) => (state ? phoneSuggestion(state.records) : null)));

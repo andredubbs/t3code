@@ -278,6 +278,7 @@ export function useThreadDraftForThread(input: {
 
 export function useThreadComposerState(input: {
   readonly workspaceMissing?: boolean;
+  readonly suggestionsVisible?: boolean;
   /** Forks the thread into a side chat that gets `message`; resolves false when it did not start. */
   readonly startSideChat: (
     source: ScopedThreadRef,
@@ -532,8 +533,19 @@ export function useThreadComposerState(input: {
       : null;
   // Older servers decode the missing setting as false, so true also proves the method exists.
   const latestRun = selectedThread?.latestRun ?? null;
+  const canShowPromptSuggestion =
+    input.suggestionsVisible !== false &&
+    !activeThreadBusy &&
+    selectedThreadQueuedMessages.length === 0 &&
+    selectedThreadPendingAcknowledgedMessages.length === 0 &&
+    !isCompacting &&
+    queuedRunEdit === null &&
+    selectedDraft.freshContext !== true;
   const promptSuggestionQuery = useEnvironmentQuery(
-    selectedThread && latestRun !== null && serverConfig?.settings.promptSuggestionsEnabled === true
+    canShowPromptSuggestion &&
+      selectedThread &&
+      latestRun !== null &&
+      serverConfig?.settings.promptSuggestionsEnabled === true
       ? orchestrationEnvironment.v2.promptSuggestion({
           environmentId: selectedThread.environmentId,
           input: { threadId: selectedThread.id },
@@ -542,19 +554,13 @@ export function useThreadComposerState(input: {
   );
   // A fresh session cannot see what the suggestion refers to; a queued edit owns the composer.
   // A sent message is not yet a run, so the last run's suggestion would return until it starts.
-  const promptSuggestion =
-    activeThreadBusy ||
-    selectedThreadQueuedMessages.length > 0 ||
-    selectedThreadPendingAcknowledgedMessages.length > 0 ||
-    isCompacting ||
-    queuedRunEdit !== null ||
-    selectedDraft.freshContext === true
-      ? null
-      : (offeredPromptSuggestion(
-          promptSuggestionQuery.data,
-          latestRun,
-          selectedThreadProjection?.projection.runs ?? [],
-        )?.text ?? null);
+  const promptSuggestion = !canShowPromptSuggestion
+    ? null
+    : (offeredPromptSuggestion(
+        promptSuggestionQuery.data,
+        latestRun,
+        selectedThreadProjection?.projection.runs ?? [],
+      )?.text ?? null);
   const nowMinuteMs = useNowMinuteMs();
   const compactTokens =
     selectedDraft.freshContext === true

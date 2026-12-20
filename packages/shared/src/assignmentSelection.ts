@@ -1,5 +1,6 @@
 import { assignmentIntent } from "./assignmentIntent.ts";
 import { evidenceOptions, isContinuation } from "./assignmentEvidence.ts";
+import { matchCloudBan } from "./promptUpgradeGuard.js";
 import {
   evaluateSuggestionQuality,
   extractDomainTerms,
@@ -1661,6 +1662,12 @@ export function extractProducedResult(
 // Offline path. Rank short noun groups from this conversation, never a title,
 // route, assistant command or library of suggested projects. A correction can
 // change the focal decision even when it doesn't repeat the original goal.
+const localOnlyBoundary =
+  /\b(?:offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |the )?(?:thread|conversation|chat|draft) (?:strictly )?(?:private|local|local[- ]only)|(?:this (?:is|stays)|keep (?:this|it)) (?:strictly )?(?:private|local[- ]only)|keep (?:this |it )?strictly (?:private|local))\b/i;
+
+const blocksCloudSuggestions = (text: string) =>
+  localOnlyBoundary.test(text) || matchCloudBan(text) !== null;
+
 export function opportunityContext(...args: Parameters<typeof turnContext>) {
   const [run] = args;
   const ctx = turnContext(...args);
@@ -1668,6 +1675,10 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
   const cleanRequest = stripTransportRefs(ctx.request);
   if (
     !cleanRequest ||
+    blocksCloudSuggestions(cleanRequest) ||
+    ctx.recent.some(
+      (m) => m.role === "user" && m.createdBy === "user" && blocksCloudSuggestions(m.text),
+    ) ||
     exact.test(cleanRequest.replace(/\bexactly (?:where|why|what|how|when)\b/gi, "")) ||
     meta.test(cleanRequest) ||
     hasSecretText(cleanRequest) ||
@@ -1796,9 +1807,6 @@ export type SuggestionPayload = {
   readonly priorSuggestions: readonly string[];
 };
 
-const localOnlyBoundary =
-  /\b(?:offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |the )?(?:thread|conversation|chat|draft) (?:strictly )?(?:private|local|local[- ]only)|keep (?:this |it )?strictly (?:private|local))\b/i;
-
 export function buildSuggestionPayload(
   run: Parameters<typeof turnContext>[0],
   messages: Parameters<typeof turnContext>[1],
@@ -1807,12 +1815,6 @@ export function buildSuggestionPayload(
 ): SuggestionPayload | null {
   const ctx = opportunityContext(run, messages, runs);
   if (!ctx) return null;
-  if (
-    ctx.recent.some(
-      (m) => m.role === "user" && m.createdBy === "user" && localOnlyBoundary.test(m.text),
-    )
-  )
-    return null;
   const clean = (value: string) =>
     redactPrivateTokens(stripTransportRefs(value))
       .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")

@@ -11,6 +11,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import { opportunityContext } from "@t3tools/shared/assignmentSelection";
 import * as DateTime from "effect/DateTime";
 import { it } from "@effect/vitest";
 import { describe, expect } from "vite-plus/test";
@@ -954,4 +955,146 @@ it.effect(
         rmSync(stateDir, { recursive: true, force: true });
       }
     }),
+);
+
+it.effect("keeps private turns and provider-native children off all suggestion routes", () =>
+  Effect.gen(function* () {
+    const stateDir = mkdtempSync(join(tmpdir(), "composer-boundaries-"));
+    try {
+      const { run, ask, answer } = turn(945, {
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+      });
+      const proposal =
+        "Compare composer suggestions across providers by tracking which research sources make each proposed follow-up concrete and relevant.";
+      let requests = 0;
+      type Params = Parameters<typeof subscribePhoneSuggestions>;
+      const candidate = {
+        enabled: true,
+        snapshot: {
+          getSnapshot: Effect.succeed({
+            driver: "claudeAgent",
+            auth: { type: "max", status: "authenticated" },
+          }),
+        },
+        textGeneration: {
+          generateOpportunity: () => {
+            requests++;
+            return Effect.succeed({ text: proposal });
+          },
+        },
+      };
+      const attemptOrder: string[] = [];
+      const exhaustedCandidate = (id: string) => ({
+        ...candidate,
+        snapshot: {
+          getSnapshot: Effect.succeed({
+            instanceId: id,
+            driver: "claudeAgent",
+            auth: { type: "max", status: "authenticated" },
+            models: [{ slug: "claude-sonnet-5-5", isDefault: true }],
+          }),
+        },
+        textGeneration: {
+          generateOpportunity: () => {
+            attemptOrder.push(id);
+            return Effect.succeed({ text: "Usage limit reached" });
+          },
+        },
+      });
+      const runtime = {
+        stateDir,
+        providerInstances: {
+          getInstance: (id: string) => Effect.succeed(id === "claudeAgent" ? candidate : undefined),
+          listInstances: Effect.succeed(
+            ["seat-one", "seat-two", "seat-three"].map(exhaustedCandidate),
+          ),
+        },
+      } as unknown as Params[4];
+      const providerChild = {
+        ...thread,
+        creationSource: "provider" as const,
+        lineage: {
+          relationshipToParent: "subagent" as const,
+          parentThreadId: ThreadId.make("parent"),
+          rootThreadId: ThreadId.make("parent"),
+        },
+      };
+      const delegatedChild = { ...providerChild, creationSource: "mcp" as const };
+      const read = (records: Parameters<typeof phoneSuggestion>[0], denyClaude = false) =>
+        Stream.runCollect(
+          subscribePhoneSuggestions(
+            thread.id,
+            { getThreadRecords: () => Effect.succeed(records) } as unknown as Params[1],
+            {
+              latestApplicationSequence: Effect.succeed(1),
+              streamProjectedApplicationEvents: () => Stream.empty,
+            },
+            {
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                promptSuggestionsEnabled: true,
+                ...(denyClaude
+                  ? {
+                      providerInstances: {
+                        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+                        claudeAgent: { driver: "claudeAgent", usageAccess: "denied" },
+                      },
+                    }
+                  : {}),
+                textGenerationModelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "claude-sonnet-5-5",
+                },
+              }),
+              subscribeChanges: Effect.succeed(Stream.empty),
+            } as unknown as Params[3],
+            runtime,
+          ),
+        );
+      // Even an otherwise valid saved proposal cannot clear a new privacy boundary.
+      yield* Effect.promise(() => persistOpportunity(stateDir, run, proposal, briefRevision));
+      const localOnly = { ...ask, text: ask.text + " Do not send this to any cloud service." };
+      const privateLabel = { ...ask, text: ask.text + " This is local-only." };
+      expect(opportunityContext(run, [localOnly, answer], [run])).toBeNull();
+      expect(opportunityContext(run, [privateLabel, answer], [run])).toBeNull();
+      for (const [target, messages] of [
+        [thread, [localOnly, answer]],
+        [providerChild, [ask, answer]],
+      ] as const) {
+        const records = { thread: target, runs: [run], messages };
+        expect(phoneSuggestion(records)).toBeNull();
+        expect(
+          Array.from(yield* read(records)),
+          target === thread ? "private" : "provider child",
+        ).toEqual([null]);
+      }
+      expect(requests).toBe(0);
+
+      // A T3-managed child that accepts a scoped human turn is different from a provider child.
+      const writable = { thread: delegatedChild, runs: [run], messages: [ask, answer] };
+      expect(Array.from(yield* read(writable)).at(-1)).toMatchObject({
+        runId: run.id,
+        text: proposal,
+      });
+      expect(requests).toBe(0);
+
+      const fresh = turn(946, { providerInstanceId: ProviderInstanceId.make("muse") });
+      expect(
+        Array.from(
+          yield* read(
+            {
+              thread,
+              runs: [fresh.run],
+              messages: [fresh.ask, fresh.answer],
+            },
+            true,
+          ),
+        ),
+      ).toEqual([null]);
+      expect(attemptOrder).toEqual(["seat-one", "seat-two"]);
+      expect(requests).toBe(0);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }),
 );

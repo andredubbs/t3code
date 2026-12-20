@@ -439,12 +439,26 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (opportunities && !reconnectToTurn) {
         const text = await opportunities.lookup(payload).catch(() => undefined);
         if (text && validSuggestion(text, advisory, qualityContext)) {
-          recordEvent({ endpoint: "preload", method: "lookup", outcome: "ready", ms: Date.now() - receivedAt });
+          recordEvent({
+            endpoint: "preload",
+            method: "lookup",
+            outcome: "ready",
+            ms: Date.now() - receivedAt,
+          });
           return respondSuggest({ text, options: [] });
         }
       }
-      if (cacheOnly || controller.signal.aborted || !canGenerateDemandSuggestion() ||
-          !opportunities?.owns(payload) || (suggestCooldowns.get(cacheId) ?? 0) > Date.now()) {
+      if (
+        cacheOnly ||
+        controller.signal.aborted ||
+        !canGenerateDemandSuggestion() ||
+        !opportunities ||
+        (suggestCooldowns.get(cacheId) ?? 0) > Date.now()
+      ) {
+        return respondSuggest({ text: "", options: [] });
+      }
+      const localPayload = await opportunities.localPayload(payload);
+      if (!localPayload || controller.signal.aborted) {
         return respondSuggest({ text: "", options: [] });
       }
       let pending = suggestInFlight.get(cacheId);
@@ -457,94 +471,125 @@ const server = NodeHttp.createServer(async (req, res) => {
         let t0;
         pending.result = (async () => {
           // This client already subscribes to the same feed as the phone.
-          // Give it the first chance to answer and reuse that exact turn.
           await delay(SERVER_SUGGESTION_HEAD_START_MS, undefined, { signal });
           const saved = await opportunities.lookup(payload).catch(() => undefined);
-          if (saved && validSuggestion(saved, advisory, qualityContext)) return { text: saved, options: [] };
-          if (upgradeInFlight || !opportunities.owns(payload)) return { text: "", options: [] };
+          if (saved && validSuggestion(saved, advisory, qualityContext)) return { saved };
+          if (upgradeInFlight) return {};
+          // The renderer can be viewing a peer. Release only context
+          // re-derived from this host's current and eligible run.
+          const current = await opportunities.localPayload(payload);
+          if (!current || signal.aborted) return {};
           t0 = Date.now();
-          return null;
-        })().then(saved => saved ?? generateDetailed(payload, "suggest",
-          AbortSignal.any([signal, AbortSignal.timeout(50_000)]), null, true)
-          .then(
-            async ({
+          return {
+            generated: await generateDetailed(
+              {
+                ...current,
+                ...(payload.legacyComposerChars
+                  ? { legacyComposerChars: payload.legacyComposerChars }
+                  : {}),
+              },
+              "suggest",
+              AbortSignal.any([signal, AbortSignal.timeout(50_000)]),
+              null,
+              true,
+            ),
+          };
+        })()
+          .then(async ({ saved, generated }) => {
+            if (saved) return { text: saved, options: [] };
+            if (!generated) return { text: "", options: [] };
+            const {
               text,
               options = [],
               warmUsed,
               fallbackCold,
-              backend = "claude",
+              backend = "none",
               fallbackReason,
               usage,
-              regenerated = false,
-              firstAttemptRule = null,
+              regenerated,
+              firstAttemptRule,
               directoryLensIds = [],
               scopeRejection,
               qualityRejection,
               modelNoChange,
-            }) => {
-              if (backend === "none") {
-                // A temporary outage is not a model abstention. A successful empty response
-                // would suppress future preloads for this run in older desktop clients.
-                recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 503,
-                  outcome: "error", rule: "quota_exhausted", backend, fallbackReason, ms: Date.now() - t0 });
-                deferSuggestion(cacheId);
-                return { text: "", options: [] };
-              }
-              const validOptions = options.filter((item) =>
-                validSuggestion(item.text, advisory, qualityContext),
-              );
-              const validText =
-                text && validSuggestion(text, advisory, qualityContext)
-                  ? text
-                  : validOptions[0]?.text ?? "";
-              const entry = { text: validText, options: validText ? validOptions : [] };
-              if (validText) {
-                await writeSuggestCache(cacheId, entry);
-                await opportunities?.remember(payload, entry).catch(() => {});
-              } else {
-                deferSuggestion(cacheId);
-              }
-              const extraQualityRule =
-                !validText && text ? suggestionQualityFailure(text, qualityContext) : null;
-              const finalQualityRule = qualityRejection || extraQualityRule;
+            } = generated;
+            if (backend === "none") {
+              // Leave the composer empty and avoid repeated allowance probes.
               recordEvent({
                 endpoint: "/suggest",
                 method: "suggest",
                 httpStatus: 200,
-                outcome: validText
-                  ? "rewritten"
-                  : finalQualityRule
-                    ? "quality_rejected"
-                    : scopeRejection
-                      ? "scope_rejected"
-                      : "model_no_change",
-                rule:
-                  finalQualityRule ||
-                  scopeRejection ||
-                  (!validText && !modelNoChange ? "invalidSuggestion" : null),
-                ms: Date.now() - t0,
-                warmUsed,
-                fallbackCold,
+                outcome: "error",
+                rule: "quota_exhausted",
                 backend,
                 fallbackReason,
-                ...(usage && Object.keys(usage).length ? { usage } : {}),
-                ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
-                ...(directoryLensIds.length ? { directoryLensIds } : {}),
-                ...(entry.options.some((o) => o.lensId)
-                  ? { attributedLensIds: [...new Set(entry.options.map((o) => o.lensId).filter(Boolean))] }
-                  : {}),
-                outputChars: validText.length,
-                optionCount: entry.options.length,
+                ms: Date.now() - t0,
               });
-              return entry;
-            },
-          ))
-          .catch(error => {
+              deferSuggestion(cacheId);
+              return { text: "", options: [] };
+            }
+            const validOptions = options.filter((item) =>
+              validSuggestion(item.text, advisory, qualityContext),
+            );
+            const validText =
+              text && validSuggestion(text, advisory, qualityContext)
+                ? text
+                : (validOptions[0]?.text ?? "");
+            const entry = { text: validText, options: validText ? validOptions : [] };
+            if (validText) {
+              await writeSuggestCache(cacheId, entry);
+              await opportunities?.remember(payload, entry).catch(() => {});
+            } else {
+              deferSuggestion(cacheId);
+            }
+            const extraQualityRule =
+              !validText && text ? suggestionQualityFailure(text, qualityContext) : null;
+            const finalQualityRule = qualityRejection || extraQualityRule;
+            recordEvent({
+              endpoint: "/suggest",
+              method: "suggest",
+              httpStatus: 200,
+              outcome: validText
+                ? "rewritten"
+                : finalQualityRule
+                  ? "quality_rejected"
+                  : scopeRejection
+                    ? "scope_rejected"
+                    : "model_no_change",
+              rule:
+                finalQualityRule ||
+                scopeRejection ||
+                (!validText && !modelNoChange ? "invalidSuggestion" : null),
+              ms: Date.now() - t0,
+              warmUsed,
+              fallbackCold,
+              backend,
+              fallbackReason,
+              ...(usage && Object.keys(usage).length ? { usage } : {}),
+              ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
+              ...(directoryLensIds.length ? { directoryLensIds } : {}),
+              ...(entry.options.some((o) => o.lensId)
+                ? {
+                    attributedLensIds: [
+                      ...new Set(entry.options.map((o) => o.lensId).filter(Boolean)),
+                    ],
+                  }
+                : {}),
+              outputChars: validText.length,
+              optionCount: entry.options.length,
+            });
+            return entry;
+          })
+          .catch((error) => {
             if (signal.aborted) return { text: "", options: [] };
             deferSuggestion(cacheId);
-            recordEvent({ endpoint: "/suggest", method: "suggest", outcome: "error",
+            recordEvent({
+              endpoint: "/suggest",
+              method: "suggest",
+              outcome: "error",
               rule: error?.message === "Private input" ? "private_input" : "backend_error",
-              ms: t0 ? Date.now() - t0 : 0 });
+              ms: t0 ? Date.now() - t0 : 0,
+            });
             return { text: "", options: [] };
           })
           .finally(() => suggestInFlight.delete(cacheId));

@@ -3305,6 +3305,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const expandMobileComposerStable = useStableCallback(expandMobileComposer);
 
+  // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
+  const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
+  const canRequestPromptSuggestion =
+    !hiddenThread &&
+    phase !== "running" &&
+    !isSendBusy &&
+    !freshSessionArmed &&
+    !voiceInputActive &&
+    !isEditingQueuedMessage &&
+    incomingPendingUserInputs.length === 0 &&
+    composerContextRecords.size === 0 &&
+    !isComposerApprovalState &&
+    !activePendingProgress &&
+    !projectSelectionRequired &&
+    !showProviderUnavailable;
   // Escape dismisses the suggestion so Tab moves focus again.
   const {
     suggestion: promptSuggestion,
@@ -3314,25 +3329,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     accept: acceptPromptSuggestion,
     submit: submitPromptSuggestion,
     dismiss: dismissPromptSuggestion,
-  } = usePromptSuggestion(environmentId, activeThread, activeThreadRuns, activeThreadMessages);
-  // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
-  const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
-  // Offered only where the default placeholder would show, so it never hides a pending question.
+  } = usePromptSuggestion(
+    environmentId,
+    activeThread,
+    activeThreadRuns,
+    activeThreadMessages,
+    canRequestPromptSuggestion,
+  );
   const offeredPromptSuggestion =
-    phase !== "running" &&
-    !isSendBusy &&
-    !freshSessionArmed &&
-    !voiceInputActive &&
-    !isEditingQueuedMessage &&
-    !hasMessageToSend &&
-    incomingPendingUserInputs.length === 0 &&
-    composerContextRecords.size === 0 &&
-    !isComposerApprovalState &&
-    !activePendingProgress &&
-    !projectSelectionRequired &&
-    !showProviderUnavailable
-      ? promptSuggestion
-      : null;
+    canRequestPromptSuggestion && !hasMessageToSend ? promptSuggestion : null;
 
   // Server and memory hits bypass /suggest on return. Signal a visible
   // preview by run only. Never send composer text ahead of a click.

@@ -516,3 +516,80 @@ test("an allowance in a draft is not evidence of a recurring payment", async () 
   assert.equal(withinScopeReason(draft,"Find out how much of the $500 in credits is being used."),null);
   assert.equal(withinScopeReason("We pay $500 for credits.","We pay $500 for credits."),null);
 });
+
+test("demand upgrades use one explicitly allowed subscription and ignore the conversation's router", async () => {
+  const settingsFile = NodePath.join(home, ".t3/userdata/settings.json");
+  const authFile = NodePath.join(home, ".codex-cornell/auth.json");
+  const originalSettings = NodeFS.readFileSync(settingsFile);
+  const originalAuth = NodeFS.readFileSync(authFile);
+  const settings = JSON.parse(originalSettings);
+  const input = { draft: "Check storage growth across the fleet.", history: [] };
+  const window = { kind: "pool", remainingPercent: 60 };
+  const included = { unit: "credits", available: false, remaining: 0 };
+  const funded = { unit: "credits", available: true, remaining: 100 };
+  try {
+    NodeFS.writeFileSync(authFile, JSON.stringify({ auth_mode: "chatgpt" }));
+    settings.providerInstances["codex-gmail"].usageAccess = "allowed";
+    writeTracker([
+      { id: "codex-gmail", windows: [window], balance: funded },
+      { id: "codex-cornell", windows: [window], balance: included },
+    ]);
+
+    for (const instanceId of ["claudeAgent", "opencode", "antigravity", "muse", "omp", "dsrun"]) {
+      clearCalls();
+      stopWarm();
+      settings.textGenerationModelSelection = { instanceId, model: "fixture-model" };
+      settings.providerInstances["codex-cornell"].usageAccess = "allowed";
+      NodeFS.writeFileSync(settingsFile, JSON.stringify(settings));
+      const output = await generateDetailed(input, "rewrite", undefined, null, true);
+      assert.equal(output.backend, "codex:codex-cornell:gpt-6.2-sol");
+      assert.ok(readCalls().length >= 1);
+      assert.ok(
+        readCalls().every(
+          (call) =>
+            call.bin === "codex" &&
+            call.codexHome === NodePath.dirname(authFile) &&
+            call.args.includes("gpt-6.2-sol"),
+        ),
+      );
+    }
+
+    for (const usageAccess of [undefined, "denied", "allowed"]) {
+      clearCalls();
+      stopWarm();
+      settings.providerInstances["codex-cornell"].usageAccess = usageAccess;
+      NodeFS.writeFileSync(settingsFile, JSON.stringify(settings));
+      if (usageAccess === "allowed") {
+        writeTracker([
+          {
+            id: "codex-cornell",
+            windows: [{ ...window, remainingPercent: 10 }],
+            balance: included,
+          },
+        ]);
+      }
+      const blocked = await generateDetailed(input, "rewrite", undefined, null, true);
+      assert.equal(blocked.text, "NO_CHANGE");
+      assert.deepEqual(readCalls(), []);
+    }
+
+    await assert.rejects(
+      generateDetailed(
+        {
+          draft: "Check this document. Do not send this to any cloud service.",
+          history: [],
+        },
+        "rewrite",
+        undefined,
+        null,
+        true,
+      ),
+      /Private input/,
+    );
+    assert.deepEqual(readCalls(), []);
+  } finally {
+    NodeFS.writeFileSync(settingsFile, originalSettings);
+    NodeFS.writeFileSync(authFile, originalAuth);
+    stopWarm();
+  }
+});

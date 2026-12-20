@@ -30,6 +30,14 @@ import {
 import { cleanLensId, suggestionTelemetry } from "./suggestionTelemetry";
 import { announcedRun } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
+const readDocumentVisible = () =>
+  typeof document === "undefined" || document.visibilityState !== "hidden";
+const subscribeDocumentVisibility = (onChange: () => void) => {
+  if (typeof document === "undefined") return () => {};
+  document.addEventListener("visibilitychange", onChange);
+  return () => document.removeEventListener("visibilitychange", onChange);
+};
+
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
 // across remounts. Run ids derive from thread ids, which can repeat across environments.
 let dismissedKeys: ReadonlySet<string> = new Set();
@@ -254,8 +262,11 @@ export function usePromptSuggestion(
   thread: Thread | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
   messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
+  visibleComposer: boolean,
 ) {
+  const documentVisible = useSyncExternalStore(subscribeDocumentVisibility, readDocumentVisible);
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
+  const canRequest = enabled && visibleComposer && documentVisible;
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
   const cachedDesktop = useSyncExternalStore(subscribeDesktopSuggestions, readDesktopSuggestions);
   const runId = thread ? completedRunId(thread.latestRun, runs, messages) : null;
@@ -274,7 +285,7 @@ export function usePromptSuggestion(
     run && thread && messages ? assignmentsForTurn(thread.title, run, messages, runs) : [];
 
   const { data } = useEnvironmentQuery(
-    enabled && run && thread && key && !dismissed.has(key)
+    canRequest && run && thread && key && !dismissed.has(key)
       ? orchestrationEnvironment.v2.promptSuggestion({
           environmentId,
           input: { threadId: thread.id },
@@ -296,7 +307,7 @@ export function usePromptSuggestion(
   const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
   const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   const preliminaryPayload =
-    enabled &&
+    canRequest &&
     run &&
     messages
       ? buildSuggestionPayload(run, messages, runs, priorOffered)
@@ -337,7 +348,7 @@ export function usePromptSuggestion(
   const gatedAuthored = checkQuality(authored);
 
   const payload =
-    enabled &&
+    canRequest &&
     desktopActive &&
     typeof requestSuggestion === "function" &&
     !gatedAuthored &&

@@ -151,14 +151,36 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 // Open only on the first foreground request. Reuse the existing run-bound
 // server cache without watching the DB, scanning threads or starting work.
 export function openOpportunityCache(root) {
-  const db = new DatabaseSync(join(root, "statev2.sqlite"), {readOnly: true});
+  const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
   return {
-    owns(payload) {
+    async localPayload(payload) {
       const threadId = payload.runKey.split(":")[0];
       const run = readRun(db, threadId);
-      return !!run && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+      if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return null;
+      let local = null;
+      const match = (input) => {
+        if (
+          input.goal === payload.goal &&
+          input.result === payload.result &&
+          input.advisory === payload.advisory
+        )
+          local = input;
+      };
+      await prepare(
+        db,
+        root,
+        threadId,
+        run.id,
+        async (input) => {
+          match(input);
+          return { text: "", options: [] };
+        },
+        undefined,
+        match,
+      );
+      return local;
     },
-    lookup: payload => lookupOffer(db, root, payload),
+    lookup: (payload) => lookupOffer(db, root, payload),
     remember: (payload, entry) => rememberOffer(db, root, payload, entry),
   };
 }

@@ -407,7 +407,7 @@ function expandHomeDir(p, home) {
   return p;
 }
 
-export function resolveCodexSeats() {
+export function resolveCodexSeats({ requireUsageAccess = false } = {}) {
   const home = NodeOS.homedir();
   const now = Date.now();
   const seats = [];
@@ -417,7 +417,10 @@ export function resolveCodexSeats() {
     const settings = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"));
     const instances = settings?.providerInstances || {};
     for (const [id, cfg] of Object.entries(instances)) {
-      if (cfg?.driver !== "codex" || cfg?.enabled === false || (cfg.usageAccess && cfg.usageAccess !== "allowed")) continue;
+      const usageAllowed = requireUsageAccess
+        ? cfg?.usageAccess === "allowed"
+        : cfg?.usageAccess !== "denied";
+      if (cfg?.driver !== "codex" || cfg.enabled === false || !usageAllowed) continue;
       const dir = expandHomeDir(cfg?.config?.homePath || "", home);
       if (!dir || seenHomes.has(dir)) continue;
       seenHomes.add(dir);
@@ -426,7 +429,7 @@ export function resolveCodexSeats() {
   } catch {
     /* Fall back to well-known local Codex homes when settings.json is absent. */
   }
-  if (!seats.length && !NodeFS.existsSync(NodePath.join(home, ".t3/userdata/settings.json"))) {
+  if (!requireUsageAccess && !seats.length && !NodeFS.existsSync(NodePath.join(home, ".t3/userdata/settings.json"))) {
     for (const [id, rel] of [
       ["codex-cornell", ".codex-cornell"],
       ["codex-gmail", ".codex"],
@@ -855,7 +858,7 @@ async function invokeDemand(prompt, payload, signal, schema, usage) {
   // can use the verified subscription and its structured meaning review.
   if (schema) return canGenerateDemandSuggestion() ? goRewrite(prompt, payload, signal, usage) : null;
   const tracker = readUsageTracker();
-  const seat = resolveCodexSeats().find(candidate => {
+  const seat = resolveCodexSeats({ requireUsageAccess: true }).find(candidate => {
     const limits = tracker?.providers?.find(provider => provider.id === candidate.id);
     if (!(candidate.remainingPercent >= 15) || limits?.balance?.unit !== "credits" ||
         limits.balance.available !== false || limits.balance.remaining !== 0) return false;

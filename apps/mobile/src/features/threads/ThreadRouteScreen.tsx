@@ -30,6 +30,7 @@ import {
   useEffectEvent,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -63,7 +64,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vcs-action-state";
 import { vcsEnvironment } from "../../state/vcs";
 import { LoadingScreen } from "../../components/LoadingScreen";
-import { Platform, Pressable, View } from "react-native";
+import { AppState, Platform, Pressable, View } from "react-native";
 import { HeaderHeightContext } from "@react-navigation/elements";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -736,6 +737,12 @@ function ThreadRouteHeader(
   );
 }
 
+const appIsActive = () => AppState.currentState === "active";
+const subscribeAppState = (onChange: () => void) => {
+  const subscription = AppState.addEventListener("change", onChange);
+  return () => subscription.remove();
+};
+
 function ThreadRouteContent(
   props: ThreadRouteScreenProps & {
     readonly detailStatus: ReturnType<typeof useSelectedThreadDetailStatus>;
@@ -776,8 +783,16 @@ function ThreadRouteContent(
   const { selectedThreadCwd, selectedThreadWorktreePath } = useSelectedThreadWorktree();
   const startSideChat = useStartSideChat();
   const missingWorkspace = useMissingWorkspace(selectedThread);
+  const composerFocused = useIsFocused();
+  const composerAppActive = useSyncExternalStore(subscribeAppState, appIsActive);
   const composer = useThreadComposerState({
     startSideChat,
+    suggestionsVisible:
+      composerFocused &&
+      composerAppActive &&
+      canOperateThread &&
+      selectedThread !== null &&
+      !isProviderNativeSubagentThread(selectedThread.source),
     workspaceMissing: missingWorkspace !== null,
   });
   const gitState = useSelectedThreadGitState();

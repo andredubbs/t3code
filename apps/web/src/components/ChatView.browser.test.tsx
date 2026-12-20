@@ -1920,6 +1920,8 @@ it("loads a multi-move /suggest set into Tab and Compare without aborting on com
       updatedAt: run.completedAt!,
     },
   ];
+  let visibility: DocumentVisibilityState = "hidden";
+  using _visibility = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
   const deferred = Promise.withResolvers<string>();
   let suggestSignal: AbortSignal | undefined;
   promptSuggester.mockImplementationOnce((_payload, signal) => {
@@ -1941,6 +1943,10 @@ it("loads a multi-move /suggest set into Tab and Compare without aborting on com
   );
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  expect(suggestSignal).toBeUndefined();
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
   await vi.waitFor(() => expect(suggestSignal).toBeDefined());
   // Trigger composer re-renders while /suggest is in flight; signal must NOT abort.
   const editor = page.getByTestId("composer-editor");
