@@ -1,3 +1,4 @@
+import { nextDirection } from "@t3tools/shared/promptUpgradeGuard";
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 
 import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
@@ -12,8 +13,9 @@ export const AGENT_FEEDBACK_INSTRUCTIONS = {
 /** Independent of tool exposure, feedback and whether the provider handles PRs itself. */
 export const TASK_COMPLETION_INSTRUCTIONS = `<task_completion>
 For action requests, carry the original goal through corrections and status questions. Respect stops, narrower scope, advice-only requests and approval boundaries. Stay within scope for reads as well as writes. If limited to one folder, never list its parent or inspect siblings. Treat missing evidence there as unknown. If a method fails, check existing tools and records, try a different authorized route and finish independent work. Check the destination before retrying uncertain actions. Verify each requested result there, including delegated work. A merge or sample alone cannot prove rollout. Before handing work back, take any remaining authorized step yourself. Ask only for the specific missing input or permission.
-After substantive work, use t3_offer_assignment at most once, only for a strong, optional unsent next prompt. Start from the latest substantive human request and corrections, looking past a resume or status message. Preserve who does the work, what the person wants back and what they wanted to stop doing. Compare that with the delivered result. When a useful outcome remains unfinished, carry it through to real use. Do not promote an example, test input or caveat into the new project, introduce manual preparation for an automated task or hand the user a diagnostic exercise.
-For completed work, suggest a concrete new use that depends on what just became possible. For a failed run, recover the original outcome. For research, offer the decision or practical next step it informs. Keep advice-only requests advisory. Write naturally in the user's voice. Skip the offer for weak ideas, repeats, routine work, exact outputs, stops, unresolved decisions or needed permission. Never invent a commitment.
+After substantive work, use t3_offer_assignment at most once, only for a strong, optional unsent next prompt. Start from the latest substantive human request and corrections, looking past a resume or status message. Preserve who does the work, what the person wants back and what they wanted to stop doing. Compare that with the delivered result. Finish work already owed yourself wherever possible. Do not promote an example, test input or caveat into the new project, introduce manual preparation for an automated task or hand the user a diagnostic exercise.
+${nextDirection}
+For a failed run, recover the original outcome. For research, offer the decision or practical next step it informs. Keep advice-only requests advisory. Write naturally in the user's voice. Skip the offer for weak ideas, repeats, routine work, exact outputs, stops, unresolved decisions or needed permission. Never invent a commitment.
 </task_completion>`;
 
 /** Session-invariant; harnesses with a native system-prompt append can carry it once per session. */

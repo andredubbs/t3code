@@ -156,3 +156,29 @@ test("the active rewrite path cannot replace criticism with a project on retry",
     assert.equal(text, "NO_CHANGE");
   }
 });
+
+test("open edits and demand suggestions retain the same ambition as agent offers", async () => {
+  const { demandSuggestion } = await import("./generate.mjs");
+  const { openDirection, nextDirection, assignmentDepth } = await import("./client-guard.mjs");
+  assert.ok(demandSuggestion.includes(nextDirection));
+  assert.ok(assignmentDepth.includes(nextDirection));
+  assert.ok(propose.includes(openDirection));
+  assert.match(openDirection, /reusable capability.*technique from another field/);
+  assert.match(nextDirection, /work already owed/);
+  const draft = "Design a way to direct a scene from a sketch.";
+  const inputs = [];
+  await editByPart({ draft, history: [] }, async (prompt, value) => {
+    inputs.push(value);
+    return prompt === propose
+      ? [[draft, "open", draft, "Explore letting the artist mark a camera path directly on the sketch."]]
+      : [[true, true]];
+  });
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[1].directoryLenses, undefined);
+  for (const text of ["Fix the typo in the label", "Why did you build this again?"]) {
+    await editByPart({ draft: text, history: [] }, async (_, value) => {
+      assert.equal(value.directoryLenses, undefined);
+      return [];
+    });
+  }
+});

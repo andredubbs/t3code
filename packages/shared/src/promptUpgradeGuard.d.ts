@@ -1,6 +1,8 @@
 export declare const resumeRequest: RegExp;
 export declare const MAX_DRAFT_CHARS: number;
 export declare const MAX_SUGGESTION_CHARS: number;
+export declare const openDirection: string;
+export declare const nextDirection: string;
 export declare const assignmentDepth: string;
 
 export interface GuardMatch {
