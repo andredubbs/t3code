@@ -103,7 +103,13 @@ export function gateRefused(
     ? gate.consecutiveRefusals
     : gate.consecutiveRefusals + 1;
   const hint = resetHintMs !== undefined && resetHintMs > nowMs ? resetHintMs : undefined;
-  const nextCheckAtMs = hint ?? nowMs + refusalBackoffMs(consecutiveRefusals) * backoffScale;
+  // A reset the seat reported earlier is still a reason to check then, even after a refusal.
+  const knownReset =
+    hint ??
+    (gate.resetHintMs !== undefined && gate.resetHintMs > nowMs ? gate.resetHintMs : undefined);
+  const backoffAt = nowMs + refusalBackoffMs(consecutiveRefusals) * backoffScale;
+  const nextCheckAtMs =
+    hint ?? (knownReset === undefined ? backoffAt : Math.min(backoffAt, knownReset));
   return {
     ...gate,
     state: "closed",

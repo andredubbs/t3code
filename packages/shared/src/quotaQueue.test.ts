@@ -439,3 +439,17 @@ describe("sibling probes", () => {
     expect(result.dispatches.map((d) => [d.intentId, d.seatKey])).toEqual([["a", ICLOUD]]);
   });
 });
+
+describe("reset after refusal", () => {
+  it("still checks at a reported reset after a probe before it was refused", () => {
+    let gate = gateWithResetHint(
+      gateRefused(newGate(STUNK), t0, undefined),
+      t0 + 30 * MIN,
+      t0 + MIN,
+    );
+    for (let i = 0; i < 2; i += 1)
+      gate = gateRefused(gateTick(gate, gate.nextCheckAtMs!), gate.nextCheckAtMs!, undefined);
+    // Backoff alone would wait until minute 35; the reported reset brings it to 30.
+    expect(gate.nextCheckAtMs).toBe(t0 + 30 * MIN);
+  });
+});
