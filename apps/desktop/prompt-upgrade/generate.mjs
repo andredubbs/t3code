@@ -848,7 +848,9 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
 // admitted OpenCode allowance. Elsewhere use a measured ChatGPT subscription
 // with headroom and an explicit zero-credit allowance.
 async function invokeDemand(prompt, payload, signal, schema, usage) {
-  if (goAvailable(true)) return goRewrite(prompt, payload, signal, usage);
+  // Automatic fallback stays on the lower-cost allowance. Deliberate edits
+  // can use the verified subscription and its structured meaning review.
+  if (schema) return goAvailable(true) ? goRewrite(prompt, payload, signal, usage) : null;
   const tracker = readUsageTracker();
   const seat = resolveCodexSeats().find(candidate => {
     const limits = tracker?.providers?.find(provider => provider.id === candidate.id);

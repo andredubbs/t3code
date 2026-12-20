@@ -8,6 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { backendStatus, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
@@ -74,6 +75,7 @@ let upgradeInFlight = 0;
 const suggestInFlight = new Map();
 const suggestCooldowns = new Map();
 const SUGGEST_RETRY_MS = 5 * 60_000;
+const SERVER_SUGGESTION_HEAD_START_MS = 15_000;
 let opportunityCache;
 
 function sharedOpportunities() {
@@ -441,15 +443,29 @@ const server = NodeHttp.createServer(async (req, res) => {
           return respondSuggest({ text, options: [] });
         }
       }
-      if (cacheOnly || (suggestCooldowns.get(cacheId) ?? 0) > Date.now())
+      if (cacheOnly || controller.signal.aborted || !opportunities?.owns(payload) ||
+          (suggestCooldowns.get(cacheId) ?? 0) > Date.now()) {
         return respondSuggest({ text: "", options: [] });
+      }
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
         if (upgradeInFlight || suggestInFlight.size) {
           return endError(429, "busy", "The editor is handling another composer request.");
         }
-        const t0 = Date.now();
-        pending = generateDetailed(payload, "suggest", AbortSignal.timeout(50_000), null, true)
+        pending = { waiters: 0, controller: new AbortController(), result: null };
+        const signal = pending.controller.signal;
+        let t0;
+        pending.result = (async () => {
+          // This client already subscribes to the same feed as the phone.
+          // Give it the first chance to answer and reuse that exact turn.
+          await delay(SERVER_SUGGESTION_HEAD_START_MS, undefined, { signal });
+          const saved = await opportunities.lookup(payload).catch(() => undefined);
+          if (saved && validSuggestion(saved, advisory, qualityContext)) return { text: saved, options: [] };
+          if (upgradeInFlight || !opportunities.owns(payload)) return { text: "", options: [] };
+          t0 = Date.now();
+          return null;
+        })().then(saved => saved ?? generateDetailed(payload, "suggest",
+          AbortSignal.any([signal, AbortSignal.timeout(50_000)]), null, true)
           .then(
             async ({
               text,
@@ -522,26 +538,34 @@ const server = NodeHttp.createServer(async (req, res) => {
               });
               return entry;
             },
-          )
+          ))
           .catch(error => {
+            if (signal.aborted) return { text: "", options: [] };
             deferSuggestion(cacheId);
             recordEvent({ endpoint: "/suggest", method: "suggest", outcome: "error",
               rule: error?.message === "Private input" ? "private_input" : "backend_error",
-              ms: Date.now() - t0 });
+              ms: t0 ? Date.now() - t0 : 0 });
             return { text: "", options: [] };
           })
           .finally(() => suggestInFlight.delete(cacheId));
         suggestInFlight.set(cacheId, pending);
       }
-      const entry = await Promise.race([
-        pending,
-        new Promise((_, reject) => {
-          controller.signal.addEventListener("abort", () => reject(new Error("Aborted")), {
-            once: true,
-          });
-        }),
-      ]);
-      return respondSuggest(entry);
+      pending.waiters += 1;
+      let onAbort;
+      try {
+        const entry = await Promise.race([
+          pending.result,
+          new Promise((_, reject) => {
+            onAbort = () => reject(new Error("Aborted"));
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+        return respondSuggest(entry);
+      } finally {
+        controller.signal.removeEventListener("abort", onAbort);
+        pending.waiters -= 1;
+        if (!pending.waiters) pending.controller.abort();
+      }
     }
     const t0 = Date.now();
     const { draft, history, time, repair = false } = JSON.parse(body);

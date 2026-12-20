@@ -153,6 +153,11 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 export function openOpportunityCache(root) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), {readOnly: true});
   return {
+    owns(payload) {
+      const threadId = payload.runKey.split(":")[0];
+      const run = readRun(db, threadId);
+      return !!run && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+    },
     lookup: payload => lookupOffer(db, root, payload),
     remember: (payload, entry) => rememberOffer(db, root, payload, entry),
   };
