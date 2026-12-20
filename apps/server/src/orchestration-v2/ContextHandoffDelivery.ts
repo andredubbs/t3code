@@ -69,7 +69,9 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
       coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
     }
-    if (historyCost([], `${coverage}\n${HANDOFF_CONTINUITY_GUIDANCE}`) <= Math.min(4_000, budget / 2)) {
+    if (
+      historyCost([], `${coverage}\n${HANDOFF_CONTINUITY_GUIDANCE}`) <= Math.min(4_000, budget / 2)
+    ) {
       coverage = `${coverage}\n${HANDOFF_CONTINUITY_GUIDANCE}`;
     }
     const seen = new Set(input.alreadyDeliveredItemIds);
