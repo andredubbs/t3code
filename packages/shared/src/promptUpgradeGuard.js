@@ -2,10 +2,16 @@
 // Imported by PromptUpgradeButton.tsx, t3-upgrade-doctor, and regression tests
 // so the live UI and diagnostic gates always execute identical rule logic.
 
+// The composer, proposal filter and installed editor must resolve the same
+// subjectless follow-ups. A named subject always stays in the current draft.
+export const resumeRequest =
+  /^(?:(?:please|ok(?:ay)?|let['’]?s|can (?:we|you))[, ]+)*(?:continue|resume|keep going|pick (?:it |this )?up|carry on|go on|try again|retry)(?: (?:with |on )?(?:this|that|the|our|the same|it|work|task|project|here|now|again|please|from here|where (?:we|you) left off))*[.!?…\s]*$/i;
+
 export const MAX_DRAFT_CHARS = 48_000;
 // Payload ceiling shared by the renderer, helper and phone. Never a writing target.
 export const MAX_SUGGESTION_CHARS = 12_000;
-export const assignmentDepth = `For open work, write a developed assignment in my voice that another agent could take on cold. Use as many paragraphs as the problem needs. My shorthand is a starting point. I want you to contribute the missing idea, not just tell the next agent to think bigger. Show the moment I get a capability I don't have today and explain the specific insight from this thread that makes it possible. Work out what I'd still be doing by hand if the apparent fix worked perfectly. Explore replacing the premise, improving the existing approach, and transferring a concrete technique from a different field. Choose the strongest direction on its merits. Explain how it works on a difficult case, why it could beat the obvious alternative, and what observation would change the design. When research matters, name the actual concept or system to investigate and the decision it informs. Do not imply research was performed. Keep verification in service of the gain.
+export const assignmentDepth = `Preserve who should do the work and what the person should get back. For a continuation recover that from the latest substantive human request. Treat examples, test inputs and limitations in a report as evidence. Do not turn them into the new project or make the user do a step they wanted automated.
+For open work, write a developed assignment in my voice that another agent could take on cold. Use as many paragraphs as the problem needs. My shorthand is a starting point. I want you to contribute the missing idea, not just tell the next agent to think bigger. Show the moment I get a capability I don't have today and explain the specific insight from this thread that makes it possible. Work out what I'd still be doing by hand if the apparent fix worked perfectly. Explore replacing the premise, improving the existing approach, and transferring a concrete technique from a different field. Choose the strongest direction on its merits. Explain how it works on a difficult case, why it could beat the obvious alternative, and what observation would change the design. When research matters, name the actual concept or system to investigate and the decision it informs. Do not imply research was performed. Keep verification in service of the gain.
 Do not split one necessary solution among alternatives. When a continuation spans several workstreams, find which outcome dominates the original request and the evidence. Keep that whole outcome in each candidate, including the affected population and current work. An unrelated item at the end of a status report, a recommendation about a single exception, or one subsystem's repair cannot become the assignment. When temporary relief and ongoing accumulation coexist, address both, including the source of new demand. Let earlier response-format requests and generic operating reminders expire with their turn. Apply real limits silently when selecting actions. Do not restate them in the next prompt.
 For a recurring problem, trace what creates the work, change that mechanism across the affected population and finish the current examples through it. Find the step that keeps useful results proportional to my time. Design for an order of magnitude more finished outcomes per intervention while holding quality constant. Show how cases beyond my examples enter, what happens automatically to a new case and what gets better with use as the system learns from exceptions. Prove it on today's work, an unseen case and a second cycle. Compare the human effort, coverage, quality and cost that matter for this particular result. Use concrete evidence to refine the design and keep the better version. Express the idea in the language of this project, without repeating a generic benchmark or checklist. After success, exploit an asset that now exists. In a long thread, preserve rejected directions and use what has already been learned to advance beyond the last proposal. If the draft still works after swapping two project nouns, rethink the idea. Give the user the winning assignment, never this checklist. Respect an explicit request for brevity. Exact changes, narrow questions and literal tasks stay focused.`;
 
@@ -244,6 +250,17 @@ export function addedRestriction(text, draft = "") {
 // Catch a proposed change of roles or a day-in-the-life exercise when
 // that scenario came from the answer rather than the person's question.
 export function switchesObjective(text, goal, originalGoal = "") {
+  // Requesting an automatic outcome and offering to do the preparation
+  // by hand are different objectives, even with perfect topic overlap.
+  const automation = /\b(?:automatic(?:ally)?|automate|hands[- ]off|without (?:coaching|manual (?:work|input|steps?|cleanup)|(?:me|us) (?:having to|needing to))|on its own)\b/i;
+  const manual = /^(?:please )?(?:let (?:me|us)|have (?:me|us)|ask (?:me|us) to|(?:i|we) (?:can|will|should|need to)|(?:i|we)['’]ll|(?:give|add|build) (?:me |us )?(?:an? )?(?:way|tool|button|picker|control) to) (?:manually )?(tap|click|mark|tag|label|draw|trace|crop|select|pick|sort|match|enter|type|copy|paste|clean up|isolate|identify|classify|annotate|highlight)\b/i;
+  const action = manual.exec(text.trim())?.[1];
+  if (action && automation.test(goal)) {
+    const requested = new RegExp(`\\b(?:let (?:me|us)|(?:i|we) (?:can|want to|choose to)|allow (?:me|us) to|way to|option to) (?:manually )?${action}\\b`, "i");
+    // Choosing or revising the finished output can be the point of automation.
+    const outputChoice = /^(?:let (?:me|us)|(?:i|we) can) (?:pick|select|tap|click) (?:my |our |the |a |an )?(?:favou?rite|winner|final|finished|preferred|best|one of|between|from)\b/i;
+    if (!requested.test(goal) && !outputChoice.test(text.trim())) return true;
+  }
   const scenario = /\b(?:day (?:at home|away|in the life)|(?:typical|normal|ordinary) (?:work)?day|(?:primary|everyday|main|daily) (?:driver|laptop|machine|device|computer|workspace|tool)|(?:swap|switch|trade|reverse|split) (?:their |the )?roles|do (?:all )?the heavy lifting)\b/i;
   if (!scenario.test(text) || scenario.test(goal) || scenario.test(originalGoal)) return false;
   const opening = text.split(/[.!?](?:\s|$)/)[0];

@@ -1,3 +1,4 @@
+export declare const resumeRequest: RegExp;
 export declare const MAX_DRAFT_CHARS: number;
 export declare const MAX_SUGGESTION_CHARS: number;
 export declare const assignmentDepth: string;

@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import {
   phoneSuggestion,
+  authoredFor,
   briefRevision,
   loadOpportunity,
   persistOpportunity,
@@ -1098,3 +1099,33 @@ it.effect("keeps private turns and provider-native children off all suggestion r
     }
   }),
 );
+
+it("keeps automatic work with the agent across a short resume and a recovered failure", () => {
+  const old = turn(810);
+  const { run, ask, answer } = turn(811);
+  const runs = [old.run, run];
+  const goal = "Turn a phone photo into a finished studio animation. Isolate the subject automatically. Compare GPU use with the old route. " +
+    "Preserve the lighting during revisions. ".repeat(52) + "A fresh agent should do it without coaching.";
+  const messages = [
+    { ...old.ask, text: goal }, old.answer, { ...ask, text: "continue the work here" },
+    { ...answer, text: "I recovered the files and finished both studio animations. The workflow is installed. We recorded GPU time and photo credits. The original attempts had failed during inference. The wooden cups overlapped in the crowded phone photo." },
+  ];
+  const detour = "Let me tap the cup I mean in a crowded photo and see what the camera missed. Use the wooden cups to test whether one tap can isolate the whole product, and ask for a second angle only where another object hides the rim or base.";
+  const next = "Give the agent a folder of product photos and have it turn them into a collection of matching studio animations. Use the vase and case as the first pair. Let me change the camera move once and see both shots side by side with their original lighting and materials intact.";
+  const ctx = opportunityContext(run, messages, runs);
+  expect(ctx?.request).toContain("Turn a phone photo");
+  expect(ctx?.request).toContain("without coaching");
+  expect(ctx?.turnKind).toBe("continuation");
+  expect(ctx?.produced.outcomeKind).toBe("shipped_feature");
+  expect(authoredFor(run, messages, runs, detour)).toBeNull();
+  expect(authoredFor(run, messages, runs, next)?.text).toBe(next);
+  expect(rememberAssignment({ ...run, status: "running" }, detour)).toBe(true);
+  const fallback = phoneSuggestion({ thread, messages, runs })?.text;
+  expect(fallback).not.toBe(detour);
+  expect(fallback ?? "").not.toMatch(/GPU capacity|expiry rules/);
+  const current = [...messages.slice(0, -1), { ...answer, text: messages.at(-1)!.text + " The latest export job failed." }];
+  expect(opportunityContext(run, current, runs)?.turnKind).toBe("failed_run");
+  const fresh = { ...run, freshContext: true };
+  expect(opportunityContext(fresh, messages, [old.run, fresh])).toBeNull();
+  expect(opportunityContext(run, [{ ...old.ask, text: "Stop." }, ...messages.slice(1)], runs)).toBeNull();
+});

@@ -1424,7 +1424,7 @@ function computeAssignmentsForTurn(
     .split(/(?<=[.!?])\s+|\n/)
     .filter((l) => gap.test(l))
     .join(" ");
-  return rank(
+  const options = rank(
     goal,
     observations,
     recent.map((m) => m.text.slice(-4000)),
@@ -1434,6 +1434,15 @@ function computeAssignmentsForTurn(
     resolved,
     priorOffered,
   );
+  // Keyword templates are guesses. For a developed brief, require that
+  // the proposed work shares the subject of the opening request. Incidental
+  // mentions in the report (a device, a quota, a benchmark) do not qualify.
+  const subject = extractDomainTerms(goal.slice(0, 420));
+  if (subject.size < 10) return options;
+  return options.filter(({ text }) => {
+    const lead = extractDomainTerms(text.split(/\n|(?<=[.!?])\s+/)[0] ?? "");
+    return [...lead].filter(term => subject.has(term)).length >= 2;
+  });
 }
 
 function collectPriorLocalOffers(args: Parameters<typeof turnContext>) {
@@ -1551,8 +1560,15 @@ export function extractProducedResult(
 ): ProducedResult {
   const safeText = stripTransportRefs(reply);
   const runFailed = options?.runStatus === "failed";
+  // Completed reports often explain an earlier failed attempt after leading
+  // with the recovery. A separate present failure still takes precedence.
+  const recovered = /\brecovered\b[^.!?\n]{0,140}\b(?:finished|completed|delivered|installed)\b/i.test(safeText);
+  const historical = (s: string) => recovered &&
+    /\b(?:original|earlier|previous|initial|first)\b[^.!?\n]{0,100}\bhad (?:failed|timed out)\b/i.test(s) &&
+    !/\b(?:still|again|now|latest|current)\b/i.test(s);
   const replyHasFailure =
-    explicitRunFailureSignal.test(safeText) && !failureRecoveredSignal.test(safeText.slice(-700));
+    explicitRunFailureSignal.test(safeText) && !failureRecoveredSignal.test(safeText.slice(-700)) &&
+    (!recovered || safeText.split(/\n+|(?<=[.!?])\s+/).some(s => explicitRunFailureSignal.test(s) && !historical(s)));
   const isFailed = runFailed || replyHasFailure;
 
   const artifacts = new Set<string>();
@@ -1595,7 +1611,7 @@ export function extractProducedResult(
   for (const sentence of sentences) {
     if (
       !failureReason &&
-      isFailed &&
+      isFailed && !historical(sentence) &&
       /\b(?:failed|error|exit(?:ed)? with|permission denied|timed out|econn|revert|rolled back|crash|unable to|broken|not working)\b/i.test(
         sentence,
       )
@@ -1672,7 +1688,8 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
   const [run] = args;
   const ctx = turnContext(...args);
   if (!ctx) return null;
-  const cleanRequest = stripTransportRefs(ctx.request);
+  const current = stripTransportRefs(ctx.request);
+  let cleanRequest = current;
   if (
     !cleanRequest ||
     blocksCloudSuggestions(cleanRequest) ||
@@ -1705,8 +1722,24 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
   );
   const history = prior
     .slice(boundary + 1)
-    .map((m) => stripTransportRefs(m.text).slice(-1400))
+    .map((m) => turnExcerpt(stripTransportRefs(m.text), 1400))
     .filter(Boolean);
+  // Retain both the opening objective and the closing constraints. Resolve
+  // against the most recent human turn, never an agent report or older topic.
+  if (isContinuation(current)) {
+    const latest = ctx.recent.slice(0, -2).findLast(
+      (m) => m.role === "user" && m.createdBy === "user" && !isContinuation(m.text),
+    );
+    if (
+      !latest ||
+      !prior.slice(boundary + 1).includes(latest) ||
+      exact.test(latest.text) ||
+      hasSecretText(latest.text) ||
+      blocksCloudSuggestions(latest.text)
+    ) return null;
+    cleanRequest = turnExcerpt(stripTransportRefs(latest.text), 2800);
+    if (!cleanRequest) return null;
+  }
   const previous = history.findLast((t) => t.length > 20 && !exact.test(t));
   const intent = assignmentIntent(cleanRequest);
   const explicitAdviceOnly = explicitAdviceOnlyBoundary.test(cleanRequest);
@@ -1775,7 +1808,7 @@ export function opportunityContext(...args: Parameters<typeof turnContext>) {
           ctx.reply,
         )));
   const continuation =
-    isContinuation(cleanRequest) || /^(?:go|continue|resume|keep going|do it)[!.\s]*$/i.test(cleanRequest);
+    isContinuation(current) || /^(?:go|continue|resume|keep going|do it)[!.\s]*$/i.test(cleanRequest);
   const turnKind: TurnKind = failedRun
     ? "failed_run"
     : frustrated

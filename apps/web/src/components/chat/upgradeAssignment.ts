@@ -1,3 +1,5 @@
+import { resumeRequest } from "../../../../../packages/shared/src/promptUpgradeGuard.js";
+
 type UpgradeHistoryMessage = { role: "user" | "assistant"; text: string };
 
 const HISTORY_BUDGET = 3_500;
@@ -17,8 +19,7 @@ const STOP_WORDS = new Set(
 const ACKNOWLEDGEMENT =
   /^(?:yes|no|ok(?:ay)?|sure|thanks|thank you|got it|go ahead|done|sounds good|great|proceed|agreed)[.!\s]*$/i;
 // "Continue" in a prior turn or "here" in a progress update is not a topic.
-const RESUME =
-  /^(?:(?:please|ok(?:ay)?|let['’]?s|can (?:we|you))[, ]+)*(?:continue|resume|keep going|pick (?:it |this )?up|carry on|go on|try again|retry)(?: (?:with |on )?(?:this|that|the|our|the same|it|work|task|project|here|now|again|please|from here|where (?:we|you) left off))*[.!?…\s]*$/i;
+const RESUME = resumeRequest;
 // An action without a subject points to the proposal above it. A named
 // object ("implement billing") still goes through normal topic matching.
 function followUpAction(text: string) {

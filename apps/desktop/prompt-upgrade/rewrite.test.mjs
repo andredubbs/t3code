@@ -113,3 +113,46 @@ test("a review must detect a change of meaning from punctuation alone", async ()
     ? [[input.draft,"fixed","No, more.",""]] : [[false,false]]);
   assert.equal(text, "NO_CHANGE");
 });
+
+test("resume and retry preserve who does the work, including after an optimistic review", async () => {
+  const draft = "continue the work here";
+  const goal = "Match incoming invoices to orders automatically without manual input.";
+  const history = [{role:"user", text:goal}, {role:"assistant", text:"A sample invoice was unclear."}];
+  for (const retry of [false, true]) {
+    let reviewed = false;
+    const result = await editByPart({draft,history}, async (prompt, input) => {
+      assert.equal(input.earlierUserWords, goal);
+      if (prompt === propose) return [[draft,"fixed","Let me match the invoice to an order by hand.",""]];
+      reviewed = true;
+      return [[true,false]];
+    }, undefined, retry);
+    assert.equal(result, "NO_CHANGE");
+    assert.ok(reviewed);
+  }
+  await editByPart({draft:"Continue writing my speech.",history}, async (_, input) => {
+    assert.equal(input.earlierUserWords, undefined);
+    return [];
+  });
+});
+
+test("an explicit manual choice survives an automated workflow", async () => {
+  const draft = "Let me select the cover. Lay out the pages automatically.";
+  const replacement = "Let me select the cover. Arrange the pages automatically.";
+  const text = await editByPart({draft,history:[]}, async prompt =>
+    prompt === propose ? [[draft,"fixed",replacement,""]] : [[true,false]]);
+  assert.equal(text, replacement);
+});
+
+test("the active rewrite path cannot replace criticism with a project on retry", async () => {
+  const draft = "This is atrocious. It's gone to shit.";
+  const input = { draft, history: [{ role:"assistant", text:"Try a manual picker." }] };
+  for (const retry of [false, true]) {
+    const text = await editByPart(input, async (prompt, data) => {
+      assert.doesNotMatch(JSON.stringify(data), /manual picker/);
+      if (prompt === propose)
+        return [[draft, "open", "This could be better.", "Ask me to label every image."]];
+      return [[true, true]];
+    }, undefined, retry);
+    assert.equal(text, "NO_CHANGE");
+  }
+});

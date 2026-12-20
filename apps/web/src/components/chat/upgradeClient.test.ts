@@ -21,9 +21,16 @@ function mockDesktopLocation() {
   vi.stubGlobal("location", { protocol: "t3code:", hostname: "app" });
 }
 
+function legacyProbe(init?: RequestInit) {
+  expect(init?.method).toBe("HEAD");
+  expect(init?.body).toBeUndefined();
+  return new Response(null, { status: 404 });
+}
+
 function mockFetchWithUpgradeStatus(status: number, body: unknown) {
   let call = 0;
-  return vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (url === "/_prompt-editor/available") return legacyProbe(init);
     call += 1;
     if (call === 1) {
       return new Response(JSON.stringify(validConfig), {
@@ -48,11 +55,38 @@ describe("upgradeClient error classification", () => {
     vi.unstubAllGlobals();
   });
 
+  it("delivers a deliberate edit through the on-demand desktop bridge without a listener", async () => {
+    mockDesktopLocation();
+    const calls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      calls.push(String(url));
+      if (url === "/upgrade-local.json") return Response.json(validConfig);
+      if (url === "/_prompt-editor/available") {
+        expect(init?.method).toBe("HEAD");
+        expect(init?.body).toBeUndefined();
+        return new Response(null, { status: 204, headers: { "x-t3-prompt-editor": "once" } });
+      }
+      expect(url).toBe("/_prompt-editor/upgrade");
+      expect(JSON.parse(String(init?.body)).draft).toBe("continue the work here");
+      return new Response("Continue the work here.");
+    });
+    const draft = "continue the work here";
+    expect(await requestUpgrade({ draft, history: [] }, new AbortController().signal)).toBe(
+      "Continue the work here.",
+    );
+    expect(calls).toEqual([
+      "/upgrade-local.json",
+      "/_prompt-editor/available",
+      "/_prompt-editor/upgrade",
+    ]);
+  });
+
   it("renews the proof after a dropped connection and never sends an unverified draft", async () => {
     mockDesktopLocation();
     let attempts = 0;
     const nonces: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/_prompt-editor/available") return legacyProbe(init);
       if (url === "/upgrade-local.json") return Response.json(validConfig);
       const body = String(init?.body);
       if (!body.startsWith("{")) {
@@ -62,7 +96,9 @@ describe("upgradeClient error classification", () => {
       if (++attempts === 1) throw new TypeError("Connection lost");
       return new Response("Restored");
     });
-    expect(await requestUpgrade({ draft: "Test", history: [] }, new AbortController().signal)).toBe("Restored");
+    expect(await requestUpgrade({ draft: "Test", history: [] }, new AbortController().signal)).toBe(
+      "Restored",
+    );
     expect(new Set(nonces).size).toBe(2);
   });
 
@@ -98,7 +134,10 @@ describe("upgradeClient error classification", () => {
     });
 
     vi.restoreAllMocks();
-    mockFetchWithUpgradeStatus(503, { code: "quota_exhausted", detail: "All enabled seats rate-limited." });
+    mockFetchWithUpgradeStatus(503, {
+      code: "quota_exhausted",
+      detail: "All enabled seats rate-limited.",
+    });
     await expect(
       requestUpgrade({ draft: "Check this.", history: [] }, controller.signal),
     ).rejects.toMatchObject({
@@ -121,7 +160,8 @@ describe("upgradeClient error classification", () => {
   it("classifies TimeoutError and refused connections distinctly", async () => {
     mockDesktopLocation();
     let call = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/_prompt-editor/available") return legacyProbe(init);
       call += 1;
       if (call === 1) return new Response(JSON.stringify(validConfig), { status: 200 });
       throw new DOMException("The operation timed out.", "TimeoutError");
@@ -135,7 +175,8 @@ describe("upgradeClient error classification", () => {
 
     vi.restoreAllMocks();
     call = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/_prompt-editor/available") return legacyProbe(init);
       call += 1;
       if (call % 2 === 1) return new Response(JSON.stringify(validConfig), { status: 200 });
       throw new TypeError("Failed to fetch");

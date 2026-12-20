@@ -565,7 +565,7 @@ function generation(
           m.runId &&
           allowed.has(m.runId) &&
           (m.role === "user"
-            ? m.createdBy === "user" && ctx.history.includes(stripTransportRefs(m.text).slice(-1400))
+            ? m.createdBy === "user" && ctx.history.includes(turnExcerpt(stripTransportRefs(m.text), 1400))
             : m.role === "assistant" && m.createdBy === "agent" && lastByRun.get(m.runId) === m),
       )
       .map((m) => [m.role, turnExcerpt(clean(m.text), 420)] as const)

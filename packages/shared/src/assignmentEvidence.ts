@@ -1,3 +1,4 @@
+import { resumeRequest } from "./promptUpgradeGuard.js";
 import { msg } from "gt-i18n";
 import { echoes, gap, pressure, privateText, stop } from "./strategicBrief.ts";
 import type { Assignment } from "./assignmentSelection.ts";
@@ -185,6 +186,7 @@ const subjects: readonly [RegExp, string][] = [
 const continuation =
   /^(?:(?:sure|ok(?:ay)?|yes|please)[,\s]+)*(?:continue|keep going|carry on|finish (?:this|it)|try again|pick up where we left off)[.!\s]*$/i;
 export function isContinuation(text: string) {
+  if (resumeRequest.test(text.trim())) return true;
   return continuation.test(text.trim());
 }
 
