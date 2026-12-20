@@ -3416,7 +3416,11 @@ describe("failover from a seat that cannot serve the model keeps the tier ceilin
       const { resolution, trace } = onlyFrontierLeft(tierIntent);
       expect(resolution).toBeNull();
       expect(trace.skipped).toContainEqual(
-        expect.objectContaining({ model: "claude-opus-5-5", reason: "above_tier" }),
+        // Refused for its tier, or for its cost class when Claude is only open to Claude threads.
+        expect.objectContaining({
+          model: "claude-opus-5-5",
+          reason: expect.stringMatching(/^(above_tier|pricier_tier)$/),
+        }),
       );
     }
   });
