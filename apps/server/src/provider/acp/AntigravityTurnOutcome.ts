@@ -116,8 +116,11 @@ const NETWORK_ISSUE_BANNER =
 const TRANSPORT_ERROR_LINE =
   /\b(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z_])/;
 const NATIVE_SESSION_ID = /^[\w-]+$/;
+// agy can acknowledge end_turn while its final error step is still being written.
+const TERMINAL_STEP_GRACE = "150 millis";
 
 interface LastStep {
+  readonly index: number;
   readonly type: number;
   readonly status: number | null;
   readonly payload: Uint8Array | null;
@@ -161,7 +164,7 @@ const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
 
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
 const lastStepAfter =
-  (index: number, turnStartIndex: number, steered: boolean) =>
+  (index: number, turnStartIndex: number, steered: boolean, beforeNewInput?: number) =>
   (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
     const columns = new Set(
       database
@@ -179,7 +182,15 @@ const lastStepAfter =
          FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
       )
       .get(MAX_ERROR_PAYLOAD_BYTES, index);
-    if (typeof row?.type !== "number") return undefined;
+    if (typeof row?.type !== "number" || typeof row.idx !== "number") return undefined;
+    if (
+      beforeNewInput !== undefined &&
+      database
+        .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
+        .get(beforeNewInput, USER_INPUT_STEP_TYPE) !== undefined
+    ) {
+      return undefined;
+    }
     const status = typeof row.status === "number" ? row.status : null;
     // A DONE planner step with tool calls still expects tool execution, not turn completion.
     let plannerFinal = row.type === PLANNER_RESPONSE_STEP_TYPE && status === DONE_STEP_STATUS;
@@ -210,6 +221,7 @@ const lastStepAfter =
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
         .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
     return {
+      index: row.idx,
       type: row.type,
       status,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
@@ -497,6 +509,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     result: EffectAcpSchema.PromptResponse,
     options?: { readonly retired?: boolean },
   ) {
+    if (result.stopReason === "cancelled") return undefined;
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
       try: () => antigravityManagedPath(before.root, segments, "file"),
@@ -506,7 +519,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       after !== undefined &&
       (before.identity === undefined ||
         (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
-    const step = sameFile
+    let step = sameFile
       ? yield* readSteps(
           after.path,
           lastStepAfter(startIndex, turnStartIndex, turnStart !== undefined),
@@ -519,6 +532,26 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const retired = options?.retired === true;
+    if (
+      !retired &&
+      result.stopReason === "end_turn" &&
+      after !== undefined &&
+      step !== undefined &&
+      step.type !== ERROR_STEP_TYPE &&
+      !step.plannerFinal &&
+      (step.type !== PLANNER_RESPONSE_STEP_TYPE || step.status !== null)
+    ) {
+      yield* Effect.sleep(TERMINAL_STEP_GRACE);
+      const current = yield* Effect.promise(() =>
+        antigravityManagedPath(before.root, segments, "file"),
+      );
+      if (current?.info.dev === after.info.dev && current.info.ino === after.info.ino) {
+        step = yield* readSteps(
+          current.path,
+          lastStepAfter(startIndex, turnStartIndex, turnStart !== undefined, step.index),
+        ).pipe(Effect.orElseSucceed(() => undefined));
+      }
+    }
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
     // The reply finished but session/prompt never answered.
