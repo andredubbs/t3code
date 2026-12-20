@@ -19,6 +19,9 @@ const SLASH_COMMAND = /^\s*\/[^\s/]+(?:\s|$)/u;
 const QUOTED_SLASH_COMMAND = /(?<=^|\s)\/(?=[^\s/]+(?:\s|$))/gu;
 const quoteSlashCommands = (text: string) => text.replace(QUOTED_SLASH_COMMAND, "/\u2060");
 
+export const HANDOFF_CONTINUITY_GUIDANCE =
+  "Use these historical records for factual continuity (established decisions, user corrections, unresolved items, and referenced artifacts); reply in natural conversational prose matching the current request rather than imitating the formatting style of earlier assistant messages.";
+
 /** Providers only run a native command that opens the prompt, so its turn defers inline context to the next one. */
 export const isSlashCommandMessage = (message: {
   readonly role: string;
@@ -65,6 +68,11 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (historyCost([], coverage) > Math.min(4_000, budget / 2)) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
       coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
+    }
+    if (
+      historyCost([], `${coverage}\n${HANDOFF_CONTINUITY_GUIDANCE}`) <= Math.min(4_000, budget / 2)
+    ) {
+      coverage = `${coverage}\n${HANDOFF_CONTINUITY_GUIDANCE}`;
     }
     const seen = new Set(input.alreadyDeliveredItemIds);
     const messages = pending

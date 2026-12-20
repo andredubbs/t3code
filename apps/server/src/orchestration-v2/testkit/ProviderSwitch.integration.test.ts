@@ -3508,7 +3508,8 @@ describe("orchestration v2 provider switching", () => {
         if (native) {
           assert.equal(delivered.text, "Continue");
           assert.notInclude(deliveredHistory, '"text":"Continue"');
-          assert.include(deliveredHistory, '"role":"assistant"');
+          assert.include(deliveredHistory, "[Historical assistant;");
+          assert.notInclude(deliveredHistory, '"role":"assistant"');
           assert.include(deliveredHistory, '"role":"user"');
           assert.equal(handoff?.delivery?.status, "injected");
         } else {
