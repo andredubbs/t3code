@@ -810,6 +810,39 @@ function isFreeOpenCodeBackstop(candidate: ModelSelection): boolean {
   );
 }
 
+/**
+ * What a turn costs the user, independent of model capability: 0 free, 1 a flat subscription
+ * (Antigravity, Codex, Muse, ACP seats), 2 the Claude subscription, whose weekly meter is the
+ * scarce one. Antigravity's Claude models bill Google's pool, so they stay class 1.
+ */
+export function fallbackCostClass(
+  provider: Pick<ServerProvider, "driver" | "instanceId"> | undefined,
+  selection: ModelSelection,
+): 0 | 1 | 2 {
+  if (provider?.driver === "claudeAgent") return 2;
+  if (provider?.driver === "acpRegistry" && /(^|[-_])claude([-_]|$)/i.test(selection.instanceId)) {
+    return 2;
+  }
+  if (provider?.driver === "opencode" && isFreeOpenCodeBackstop(selection)) return 0;
+  return 1;
+}
+
+/**
+ * An automatic move never lands on a pricier cost class than the thread left. Claude is reachable
+ * only from a thread the user put on Claude; anything else waits or steps sideways/down.
+ */
+export function isPricierFallback(input: {
+  readonly current: ModelSelection;
+  readonly currentProvider: Pick<ServerProvider, "driver" | "instanceId"> | undefined;
+  readonly candidate: ModelSelection;
+  readonly candidateProvider: Pick<ServerProvider, "driver" | "instanceId"> | undefined;
+}): boolean {
+  return (
+    fallbackCostClass(input.candidateProvider, input.candidate) >
+    fallbackCostClass(input.currentProvider, input.current)
+  );
+}
+
 // Astra continuity requires the original model and options, even when a global
 // fallback chain or the stall watchdog prefers another provider.
 function requiresSameModel(model: string): boolean {
@@ -979,7 +1012,25 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     readonly resolution: UsageLimitFallbackResolution | null;
     readonly trace: UsageLimitFallbackTrace;
   } => {
-    const bounded = boundResolution(input.current, resolution);
+    let bounded = boundResolution(input.current, resolution);
+    // Last line of defense for every tier: never a pricier cost class than the thread left.
+    if (
+      bounded !== null &&
+      isPricierFallback({
+        current: input.current,
+        currentProvider,
+        candidate: bounded.selection,
+        candidateProvider: bounded.provider,
+      })
+    ) {
+      skipped.push({
+        instanceId: bounded.selection.instanceId,
+        model: bounded.selection.model,
+        tier: bounded.tier,
+        reason: "pricier_tier",
+      });
+      bounded = null;
+    }
     const trace: UsageLimitFallbackTrace = {
       origin: input.current,
       lane,
@@ -1080,6 +1131,23 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           });
           continue;
         }
+      }
+      // Cost ceiling: never onto a pricier cost class (Claude only from a Claude thread).
+      if (
+        isPricierFallback({
+          current: input.current,
+          currentProvider,
+          candidate,
+          candidateProvider: provider,
+        })
+      ) {
+        skipped.push({
+          instanceId: candidate.instanceId,
+          model: candidate.model,
+          tier: "configured",
+          reason: "pricier_tier",
+        });
+        continue;
       }
       // Tier ceiling: a fallback never climbs above the failing thread's model family.
       if (isAboveModelFamily(candidate.model, ceilingFamily)) {
@@ -1278,6 +1346,22 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
             model,
             tier: "bridge",
             reason: "above_tier",
+          });
+          return [];
+        }
+        if (
+          isPricierFallback({
+            current: input.current,
+            currentProvider,
+            candidate: { instanceId: provider.instanceId, model },
+            candidateProvider: provider,
+          })
+        ) {
+          skipped.push({
+            instanceId: provider.instanceId,
+            model,
+            tier: "bridge",
+            reason: "pricier_tier",
           });
           return [];
         }

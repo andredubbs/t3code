@@ -381,8 +381,9 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
       ],
     });
     assert.isNotNull(reroute);
-    assert.equal(reroute!.command.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
-    assert.equal(reroute!.command.modelSelection?.model, "claude-sonnet-5-5");
+    // 2026-12-20: a Codex child never climbs onto the Claude subscription; the free bridge takes it.
+    assert.equal(reroute!.command.modelSelection?.instanceId, ProviderInstanceId.make("opencode"));
+    assert.match(reroute!.command.modelSelection?.model ?? "", /^opencode\//);
     assert.equal(reroute!.command.manualContinuationOfRunId, candidate.runId);
     assert.deepEqual(reroute!.command.dispatchMode, { type: "start_immediately" });
 
@@ -395,7 +396,8 @@ describe("buildDelegatedStallFallbackCommand & notices", () => {
     });
     assert.isFalse(notice.includes("\n"));
     assert.include(notice, "Check Chrome autofill");
-    assert.include(notice, "Claude (claude-sonnet-5-5)");
+    assert.include(notice, reroute!.targetModel);
+    assert.notInclude(notice, "claude-sonnet-5-5");
   });
 
   it("builds a restart_active nudge turn for an idle run", () => {
@@ -555,9 +557,9 @@ it.effect(
         usedPercent: 100,
       });
       const healthyOpus = makeProvider({
-        instanceId: "claudeAgent",
-        driver: "claudeAgent",
-        displayName: "Claude",
+        instanceId: "antigravity-icloud",
+        driver: "antigravity",
+        displayName: "Antigravity iCloud (Opus on the Google pool)",
         models: ["claude-opus-5-5"],
         usedPercent: 25,
       });
@@ -570,10 +572,14 @@ it.effect(
             driver: ProviderDriverKind.make("antigravity"),
             enabled: true,
           },
+          [ProviderInstanceId.make("antigravity-icloud")]: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+          },
         },
         fallbackModelSelections: [
           {
-            instanceId: ProviderInstanceId.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("antigravity-icloud"),
             model: "claude-opus-5-5",
             options: [{ id: "effort", value: "xhigh" }],
           },
@@ -597,7 +603,7 @@ it.effect(
       assert.isNotNull(planned);
       assert.equal(
         planned!.command.modelSelection?.instanceId,
-        ProviderInstanceId.make("claudeAgent"),
+        ProviderInstanceId.make("antigravity-icloud"),
       );
       assert.equal(planned!.command.modelSelection?.model, "claude-opus-5-5");
 
@@ -657,7 +663,7 @@ it.effect(
             cmd.type === "message.dispatch",
         );
         assert.isDefined(fallback);
-        assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("claudeAgent"));
+        assert.equal(fallback!.modelSelection?.instanceId, ProviderInstanceId.make("antigravity-icloud"));
         assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");
         assert.equal(fallback!.manualContinuationOfRunId, currentCandidate.runId);
         assert.deepEqual(fallback!.dispatchMode, { type: "start_immediately" });
@@ -787,9 +793,9 @@ it.effect(
         usedPercent: 85,
       });
       const healthyOpus = makeProvider({
-        instanceId: "claudeAgent",
-        driver: "claudeAgent",
-        displayName: "Claude",
+        instanceId: "antigravity-icloud",
+        driver: "antigravity",
+        displayName: "Antigravity iCloud (Opus on the Google pool)",
         models: ["claude-opus-5-5"],
         usedPercent: 25,
       });
@@ -802,10 +808,14 @@ it.effect(
             driver: ProviderDriverKind.make("antigravity"),
             enabled: true,
           },
+          [ProviderInstanceId.make("antigravity-icloud")]: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+          },
         },
         fallbackModelSelections: [
           {
-            instanceId: ProviderInstanceId.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("antigravity-icloud"),
             model: "claude-opus-5-5",
             options: [{ id: "effort", value: "xhigh" }],
           },
@@ -869,7 +879,7 @@ it.effect(
         const fallback = dispatched.find(
           (cmd): cmd is Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> =>
             cmd.type === "message.dispatch" &&
-            cmd.modelSelection?.instanceId === ProviderInstanceId.make("claudeAgent"),
+            cmd.modelSelection?.instanceId === ProviderInstanceId.make("antigravity-icloud"),
         );
         assert.isDefined(fallback);
         assert.equal(fallback!.modelSelection?.model, "claude-opus-5-5");

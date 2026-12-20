@@ -941,7 +941,8 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
       });
     }
   });
-  it("still walks the configured chain in order after a Zen cap while another provider is open", () => {
+  // 2026-12-20: a free thread never steps up to a paid subscription; it stays on free models.
+  it("keeps a Zen-capped free thread on free models instead of climbing the paid chain", () => {
     const cmd = limitFallbackCommand({
       thread: zenFailure(RunId.make("run:limited"), "opencode/deepseek-v4.1-flash-free"),
       nowMs,
@@ -951,7 +952,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
     });
     assert.equal(cmd?.type, "message.dispatch");
     if (cmd?.type === "message.dispatch") {
-      assert.equal(cmd.modelSelection?.instanceId, antigravity.instanceId);
+      assert.equal(cmd.modelSelection?.instanceId, opencode.instanceId);
     }
   });
 });

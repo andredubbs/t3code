@@ -24,6 +24,7 @@ import {
   intervalCapacity,
   resolveUsageLimitFallbackSelection,
   resolveUsageLimitFallbackSelectionWithTrace,
+  fallbackCostClass,
   isPrimaryModelSelectionRecovered,
   type BridgePoolBucketStatus,
 } from "./usageLimits.ts";
@@ -3050,10 +3051,11 @@ describe("fallback reasoning ceiling", () => {
       ...(id === "medium" ? { isDefault: true } : {}),
     })),
   };
+  // The target is a flat-subscription seat serving Opus: a Claude-subscription target is now
+  // refused outright for a Gemini thread (see "fallback cost ceiling").
   const claude = (defaultEffort?: string) =>
     provider({
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      driver: ProviderDriverKind.make("claudeAgent"),
+      instanceId: ProviderInstanceId.make("opus-seat"),
       models: [
         {
           slug: "claude-opus-5-5",
@@ -3082,7 +3084,7 @@ describe("fallback reasoning ceiling", () => {
     },
   });
   const opusAt = (effort?: string) => ({
-    instanceId: ProviderInstanceId.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("opus-seat"),
     model: "claude-opus-5-5",
     ...(effort === undefined ? {} : { options: [{ id: "effort", value: effort }] }),
   });
@@ -3101,6 +3103,12 @@ describe("fallback reasoning ceiling", () => {
       providers: [gemini, target],
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: Object.fromEntries(
+          [gemini, target].map(({ instanceId, driver }) => [
+            instanceId,
+            { driver, enabled: true, config: {} },
+          ]),
+        ),
         autoFallbackLimitedThreads: true,
         fallbackModelSelections: [chainEntry],
       },
@@ -3222,5 +3230,114 @@ describe("fallback family ceiling (model-families tiers)", () => {
         allowBridgeDiscovery: false,
       }).resolution?.selection.model,
     ).toBe("gemini-helium");
+  });
+});
+
+describe("fallback cost ceiling (Claude only from Claude)", () => {
+  const exhausted = (instanceId: string, driver: string) =>
+    provider({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, usedPercent: 100 }],
+      },
+    });
+  const healthy = (instanceId: string, driver: string) =>
+    provider({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+    });
+  const settingsFor = (
+    providers: ReadonlyArray<ReturnType<typeof provider>>,
+    chain: ReadonlyArray<{ instanceId: string; model: string }>,
+  ) => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: Object.fromEntries(
+      providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+    ),
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelections: chain.map(({ instanceId, model }) => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      model,
+    })),
+  });
+
+  // 2026-12-19 21:18Z: stunkcandy ran out of Gemini and 20 threads moved onto Claude in 3 minutes.
+  it("skips Claude at the top of the chain for an exhausted Gemini thread", () => {
+    const gemini = exhausted("antigravity-stunkcandy", "antigravity");
+    const claude = healthy("claudeAgent", "claudeAgent");
+    const codex = healthy("codex-cornell", "codex");
+    const providers = [gemini, claude, codex];
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: gemini.instanceId, model: "gemini-helium" },
+      providers,
+      settings: settingsFor(providers, [
+        { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+        { instanceId: "codex-cornell", model: "gpt-6.2-sol" },
+      ]),
+      now,
+      allowSiblingSeats: false,
+      allowBridgeDiscovery: false,
+    });
+    expect(resolution?.selection.instanceId).toBe("codex-cornell");
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({ instanceId: "claudeAgent", reason: "pricier_tier" }),
+    );
+  });
+
+  it("waits instead of moving when Claude is the only candidate left", () => {
+    const gemini = exhausted("antigravity-stunkcandy", "antigravity");
+    const claude = healthy("claudeAgent", "claudeAgent");
+    const freed = healthy("claude-freed", "claudeAgent");
+    const providers = [gemini, claude, freed];
+    const { resolution } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: gemini.instanceId, model: "gemini-4-neon" },
+      providers,
+      settings: settingsFor(providers, [
+        { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+        { instanceId: "claude-freed", model: "claude-sonnet-5-5" },
+      ]),
+      now,
+    });
+    expect(resolution).toBeNull();
+  });
+
+  it("never steps a free OpenCode thread up to a paid subscription", () => {
+    const free = exhausted("opencode", "opencode");
+    const codex = healthy("codex-cornell", "codex");
+    const providers = [free, codex];
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: free.instanceId, model: "opencode/big-pickle" },
+      providers,
+      settings: settingsFor(providers, [{ instanceId: "codex-cornell", model: "gpt-6.2-sol" }]),
+      now,
+      allowSiblingSeats: false,
+      allowBridgeDiscovery: false,
+    });
+    expect(resolution).toBeNull();
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({ instanceId: "codex-cornell", reason: "pricier_tier" }),
+    );
+  });
+
+  it("keeps a Claude thread on Claude through a sibling seat", () => {
+    const claude = exhausted("claudeAgent", "claudeAgent");
+    const freed = healthy("claude-freed", "claudeAgent");
+    const providers = [claude, freed];
+    const { resolution } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: claude.instanceId, model: "claude-sonnet-5-5" },
+      providers,
+      settings: settingsFor(providers, []),
+      now,
+    });
+    expect(resolution?.selection.instanceId).toBe("claude-freed");
+  });
+
+  it("classes Antigravity's Claude models as a flat subscription, not the Claude meter", () => {
+    const ag = healthy("antigravity", "antigravity");
+    expect(fallbackCostClass(ag, { instanceId: ag.instanceId, model: "claude-opus-5-5" })).toBe(1);
+    const cc = healthy("claude-cloud", "acpRegistry");
+    expect(fallbackCostClass(cc, { instanceId: cc.instanceId, model: "x" })).toBe(2);
   });
 });

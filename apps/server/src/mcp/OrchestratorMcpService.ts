@@ -103,7 +103,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
-import { isFreeOpenCodeModel } from "@t3tools/shared/usageLimits";
+import { fallbackCostClass, isFreeOpenCodeModel } from "@t3tools/shared/usageLimits";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import { fileChangeOperation } from "@t3tools/shared/toolActivity";
 import {
@@ -2234,6 +2234,24 @@ const make = Effect.gen(function* () {
     }
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+    // Automatic picks (pool recommendations, tier step-down) reach the Claude subscription only
+    // when the parent is on Claude or the caller named Claude; otherwise a child of a Gemini or
+    // Codex thread would quietly spend the scarce Claude weekly meter.
+    const parentSelection = input.parent.thread.modelSelection;
+    const claudeAutoPickAllowed =
+      requestedDriver === "claudeAgent" ||
+      (requestedInstanceId !== undefined &&
+        fallbackCostClass(
+          input.providers.find((candidate) => candidate.instanceId === requestedInstanceId),
+          { instanceId: requestedInstanceId, model: input.target?.model ?? "" },
+        ) === 2) ||
+      fallbackCostClass(
+        input.providers.find((candidate) => candidate.instanceId === parentSelection.instanceId),
+        parentSelection,
+      ) === 2;
+    const isClaudeAutoPick = (candidate: ServerProvider, model: string) =>
+      !claudeAutoPickAllowed &&
+      fallbackCostClass(candidate, { instanceId: candidate.instanceId, model }) === 2;
     if (input.delegation !== undefined && !hasPinnedTarget(input.target)) {
       const recommendations = yield* pool.recommendProviderTarget({
         role: input.delegation.role ?? "general",
@@ -2254,6 +2272,7 @@ const make = Effect.gen(function* () {
         if (advertised === undefined) continue;
         // Tier ceiling: a recommendation never lifts a child above its tier.
         if (tierCeiling !== undefined && isAboveModelFamily(advertised.slug, tierCeiling)) continue;
+        if (isClaudeAutoPick(provider, advertised.slug)) continue;
         if (
           provider.driver === "opencode" &&
           /^(opencode|opencode-go)\//i.test(advertised.slug) &&
@@ -2463,6 +2482,7 @@ const make = Effect.gen(function* () {
           }));
         if (!enabled) continue;
         for (const slug of tierModelsFor(candidate, ceiling)) {
+          if (isClaudeAutoPick(candidate, slug)) continue;
           const resolved = yield* resolveTarget({
             parent: input.parent,
             providers: input.providers,
