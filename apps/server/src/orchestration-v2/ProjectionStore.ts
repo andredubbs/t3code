@@ -270,6 +270,11 @@ export type ProjectionLimitRecoveryCandidate = Pick<
 > & {
   /** Set when the latest run is a continuation the provider refused with no later reset. */
   readonly refusedContinuationOfRunId?: RunId;
+  /**
+   * Set when the latest run is an automatic fallback hop whose seat refused the model
+   * (failure code `model_unavailable`): the seat is the problem, so the chain may go on.
+   */
+  readonly seatUnavailable?: true;
 } & Partial<Pick<OrchestrationV2AppThread, "projectId" | "modelSelection">>;
 
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
@@ -1124,6 +1129,11 @@ export interface ProjectionStoreV2Shape {
     readonly autoResume: boolean;
     readonly snooze: boolean;
     readonly autoFallback?: boolean;
+    /**
+     * Threads already on an automatic fallback hop. Only these can be candidates for a hop whose
+     * seat refused the model, which keeps the scan off every other thread's errors.
+     */
+    readonly seatUnavailableThreadIds?: ReadonlyArray<ThreadId>;
   }) => Effect.Effect<ReadonlyArray<LimitRecoveryRow>, ProjectionStoreV2Error>;
   /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
   readonly getLimitRecoveryWakeAt: (
@@ -7574,6 +7584,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
+        // A seat that refused the model only matters to automatic fallback, never to resume or snooze.
+        const seatUnavailableIds =
+          options.autoFallback === true && options.activeLimitsOnly !== true
+            ? [...(options.seatUnavailableThreadIds ?? [])]
+            : [];
         const rows = yield* sql<{
           readonly payload_json: string;
           readonly updated_at: string;
@@ -7636,17 +7651,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             -- The sweep runs every scheduler tick. Without this list the latest-run
             -- lookup above sorts every run of every thread, tens of milliseconds
             -- for one long thread; only threads with a usage-limit failure qualify.
-            AND t.thread_id IN (
-              SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
-              -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
-              WHERE failure.type = 'error' AND failure.status = 'failed'
-                AND ${options.threadId === undefined ? sql`1` : sql`failure.thread_id = ${options.threadId}`}
-                AND CASE WHEN json_valid(failure.payload_json) THEN
-                  json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
-                  ELSE 0 END
+            AND (
+              t.thread_id IN (
+                SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
+                -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
+                WHERE failure.type = 'error' AND failure.status = 'failed'
+                  AND ${options.threadId === undefined ? sql`1` : sql`failure.thread_id = ${options.threadId}`}
+                  AND CASE WHEN json_valid(failure.payload_json) THEN
+                    json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
+                    ELSE 0 END
+              )
+              ${seatUnavailableIds.length === 0 ? sql`` : sql`OR t.thread_id IN ${sql.in(seatUnavailableIds)}`}
             )
             AND json_valid(item.payload_json)
-            AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+            AND (
+              json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+              ${
+                seatUnavailableIds.length === 0
+                  ? sql``
+                  : sql`OR (
+                    t.thread_id IN ${sql.in(seatUnavailableIds)}
+                    AND json_extract(item.payload_json, '$.failure.code') = 'model_unavailable'
+                    AND json_extract(r.payload_json, '$.manualContinuationOfRunId') IS NOT NULL
+                  )`
+              }
+            )
             AND ${
               options.activeLimitsOnly
                 ? sql`(julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
@@ -7730,7 +7759,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             item.type === "error" ? item.failure : null,
             row.last_error,
           );
-          if (summary.lastErrorClass !== "usage_limit") continue;
+          const seatUnavailable =
+            summary.lastErrorClass !== "usage_limit" &&
+            item.type === "error" &&
+            item.failure?.code === "model_unavailable" &&
+            seatUnavailableIds.includes(thread.id);
+          if (summary.lastErrorClass !== "usage_limit" && !seatUnavailable) continue;
           const refusedSource =
             !options.activeLimitsOnly && row.refusals > 0 ? row.continuation_of_run_id : null;
           candidates.push({
@@ -7750,6 +7784,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ...(refusedSource === null
               ? {}
               : { refusedContinuationOfRunId: RunId.make(refusedSource) }),
+            ...(seatUnavailable ? { seatUnavailable: true as const } : {}),
             latestRunId: RunId.make(row.run_id),
             ...(row.completed_at === null
               ? { latestRunRequestedAt: DateTime.makeUnsafe(row.requested_at) }

@@ -573,6 +573,115 @@ describe("limitFallbackCommand automatic failover", () => {
     }
   });
 
+  // 2026-12-20 17:11Z: 18 threads whose Claude seat was limited moved to antigravity-icloud, whose live
+  // session no longer offered Helium. The refusal is not a usage limit, so the chain stopped after
+  // one hop although antigravity-stunkcandy still served the model.
+  describe("a fallback seat that refuses the model", () => {
+    const run1 = RunId.make("run:1");
+    const run2 = RunId.make("run:2");
+    const refused = (instance: string): ProjectionStore.ProjectionLimitRecoveryCandidate => ({
+      ...failedThread(30_000, -48 * HOUR_MS),
+      latestRunId: run2,
+      lastErrorClass: "provider_error",
+      usageLimitResetAt: null,
+      seatUnavailable: true,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make(instance),
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+    });
+    const chain = [
+      { id: run1, providerInstanceId: ProviderInstanceId.make("antigravity") },
+      {
+        id: run2,
+        providerInstanceId: ProviderInstanceId.make("antigravity-icloud"),
+        manualContinuationOfRunId: run1,
+      },
+    ];
+
+    it("continues on the healthy seat that serves the same model and names why", () => {
+      const cmd = limitFallbackCommand({
+        thread: refused("antigravity-icloud"),
+        nowMs,
+        providers,
+        settings,
+        runs: chain,
+      });
+      assert.equal(cmd?.type, "message.dispatch");
+      if (cmd?.type === "message.dispatch") {
+        assert.equal(cmd.manualContinuationOfRunId, run2);
+        assert.deepEqual(cmd.modelSelection, {
+          instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+          model: "gemini-4-neon",
+          options: [{ id: "thought_level", value: "high" }],
+        });
+        assert.include(cmd.notification?.summary ?? "", "could not serve gemini-4-neon");
+      }
+    });
+
+    it("never goes back to a seat that already failed in the chain", () => {
+      const thread = {
+        ...refused("antigravity-stunkcandy"),
+        latestRunId: RunId.make("run:3"),
+      };
+      const cmd = limitFallbackCommand({
+        thread,
+        nowMs,
+        providers: [agStunkcandy, agIcloud],
+        settings,
+        runs: [
+          ...chain,
+          {
+            id: RunId.make("run:3"),
+            providerInstanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+            manualContinuationOfRunId: run2,
+          },
+        ],
+      });
+      assert.isNull(cmd);
+    });
+
+    it("leaves a refusal alone when the router did not put the thread on that seat", () => {
+      const onlyHop = [{ id: run2, providerInstanceId: ProviderInstanceId.make("antigravity-icloud") }];
+      assert.isNull(
+        limitFallbackCommand({
+          thread: refused("antigravity-icloud"),
+          nowMs,
+          providers,
+          settings,
+          runs: onlyHop,
+        }),
+      );
+    });
+
+    it("is not a candidate unless the candidate query marked the seat unavailable", () => {
+      const thread = { ...refused("antigravity-icloud") } as {
+        -readonly [K in keyof ProjectionStore.ProjectionLimitRecoveryCandidate]: ProjectionStore.ProjectionLimitRecoveryCandidate[K];
+      };
+      delete thread.seatUnavailable;
+      assert.isNull(limitFallbackCommand({ thread, nowMs, providers, settings, runs: chain }));
+    });
+
+    it("keeps the hop cap", () => {
+      const hops = [1, 2, 3, 4, 5].map((n) => RunId.make(`run:h${n}`));
+      const longChain = hops.map((id, index) => ({
+        id,
+        providerInstanceId: ProviderInstanceId.make(index % 2 === 0 ? "antigravity" : "antigravity-icloud"),
+        ...(index === 0 ? {} : { manualContinuationOfRunId: hops[index - 1]! }),
+      }));
+      assert.isNull(
+        limitFallbackCommand({
+          thread: { ...refused("antigravity-icloud"), latestRunId: hops[4]! },
+          nowMs,
+          providers,
+          settings,
+          runs: longChain,
+        }),
+      );
+    });
+  });
+
   it("does not ambush stale failures older than 15 minutes or already-armed runs", () => {
     const stale: ProjectionStore.ProjectionLimitRecoveryCandidate = {
       ...failedThread(20 * 60 * 1000, -48 * HOUR_MS),

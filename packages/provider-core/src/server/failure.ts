@@ -377,6 +377,36 @@ function boundedText(value: string, maxLength: number): string {
   return `${graphemePrefix(redacted, maxLength - 1)}…`;
 }
 
+/**
+ * The seat's live session refused the model (it does not offer it, or answered the selection with
+ * invalid params). The model is fine on other seats, so recovery may continue elsewhere.
+ */
+export const MODEL_UNAVAILABLE_FAILURE_CODE = "model_unavailable";
+const MODEL_UNAVAILABLE_TAGS: ReadonlySet<string> = new Set([
+  "AcpModelSelectionError",
+  "CursorModelUnavailableError",
+]);
+
+export function isModelUnavailableCause(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 16 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    try {
+      if (Cause.isCause(cause)) {
+        cause = Cause.squash(cause);
+        continue;
+      }
+      if (typeof cause !== "object") return false;
+      const tag = (cause as Record<string, unknown>)._tag;
+      if (typeof tag === "string" && MODEL_UNAVAILABLE_TAGS.has(tag)) return true;
+      cause = (cause as Record<string, unknown>).cause;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 const decodeVerificationUrl = Schema.decodeUnknownOption(GoogleAccountVerificationUrl);
 
 export function makeProviderFailure(input: {
@@ -402,7 +432,11 @@ export function makeProviderFailure(input: {
     ? REQUEST_TOO_LARGE_MESSAGE
     : (quoted ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? curated.code ?? null;
+  const rawCode =
+    input.code ??
+    stringField(input.cause, "code") ??
+    curated.code ??
+    (isModelUnavailableCause(input.cause) ? MODEL_UNAVAILABLE_FAILURE_CODE : null);
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));

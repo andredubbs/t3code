@@ -16,8 +16,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import {
+  isModelUnavailableCause,
   knownProviderFailureMessage,
   makeProviderFailure,
+  MODEL_UNAVAILABLE_FAILURE_CODE,
   makeProviderFailureTurnItem,
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
@@ -320,3 +322,21 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
+
+it("codes a seat that refuses the model so recovery can continue on another seat", () => {
+  const refusal = { _tag: "AcpModelSelectionError", model: "gemini-helium", cause: new Error("no") };
+  // The refusal usually arrives wrapped by the adapter's turn-start error.
+  const wrapped = { _tag: "ProviderAdapterTurnStartError", cause: refusal };
+  assert.isTrue(isModelUnavailableCause(wrapped));
+  assert.isTrue(isModelUnavailableCause(Cause.fail(wrapped)));
+  const failure = makeProviderFailure({ cause: wrapped, class: "provider_error" });
+  assert.strictEqual(failure.code, MODEL_UNAVAILABLE_FAILURE_CODE);
+  assert.strictEqual(failure.class, "provider_error");
+  // An explicit code, or any other cause, is left alone.
+  assert.strictEqual(
+    makeProviderFailure({ cause: wrapped, code: "custom", class: "provider_error" }).code,
+    "custom",
+  );
+  assert.isFalse(isModelUnavailableCause({ _tag: "AcpRequestError", code: -32000 }));
+  assert.isNull(makeProviderFailure({ cause: new Error("boom"), class: "provider_error" }).code);
+});

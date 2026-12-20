@@ -1,5 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId, type ModelSelection, } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
@@ -3339,5 +3339,92 @@ describe("fallback cost ceiling (Claude only from Claude)", () => {
     expect(fallbackCostClass(ag, { instanceId: ag.instanceId, model: "claude-opus-5-5" })).toBe(1);
     const cc = healthy("claude-cloud", "acpRegistry");
     expect(fallbackCostClass(cc, { instanceId: cc.instanceId, model: "x" })).toBe(2);
+  });
+});
+
+describe("failover from a seat that cannot serve the model keeps the tier ceiling", () => {
+  const icloud = provider({
+    instanceId: ProviderInstanceId.make("antigravity-icloud"),
+    driver: ProviderDriverKind.make("antigravity"),
+  });
+  const stunkcandy = provider({
+    instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+    driver: ProviderDriverKind.make("antigravity"),
+  });
+  const providers = [icloud, stunkcandy];
+  const settings = (fallbackModelSelections: ModelSelection[] = []) => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: Object.fromEntries(
+      providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+    ),
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelections,
+  });
+  const helium = { instanceId: icloud.instanceId, model: "gemini-helium" };
+  const resolve = (
+    current: ModelSelection,
+    extra: { tierIntent?: "low-cost" | "workhorse" | "frontier"; fallbacks?: ModelSelection[] } = {},
+  ) =>
+    resolveUsageLimitFallbackSelectionWithTrace({
+      current,
+      providers,
+      settings: settings(extra.fallbacks),
+      now,
+      // The failed hop's seat, which the worker excludes: the model is fine, that seat is not.
+      excludedInstanceIds: new Set([icloud.instanceId]),
+      allowSiblingSeats: true,
+      allowBridgeDiscovery: false,
+      ...(extra.tierIntent === undefined ? {} : { tierIntent: extra.tierIntent }),
+    });
+
+  it("lands the same workhorse model on the next healthy seat", () => {
+    const { resolution } = resolve(helium, { tierIntent: "workhorse" });
+    expect(resolution?.selection).toEqual({
+      instanceId: stunkcandy.instanceId,
+      model: "gemini-helium",
+    });
+    expect(resolution?.tier).toBe("sibling");
+  });
+
+  it("never steps up to a frontier model when no workhorse seat is left", () => {
+    const claude = provider({
+      instanceId: ProviderInstanceId.make("claude"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+    });
+    const opus = { instanceId: claude.instanceId, model: "claude-opus-5-5" };
+    const onlyFrontierLeft = (tierIntent?: "workhorse") =>
+      resolveUsageLimitFallbackSelectionWithTrace({
+        current: helium,
+        providers: [icloud, claude],
+        settings: {
+          ...settings([opus]),
+          providerInstances: Object.fromEntries(
+            [icloud, claude].map(({ instanceId, driver }) => [
+              instanceId,
+              { driver, enabled: true, config: {} },
+            ]),
+          ),
+        },
+        now,
+        excludedInstanceIds: new Set([icloud.instanceId]),
+        allowSiblingSeats: true,
+        allowBridgeDiscovery: false,
+        ...(tierIntent === undefined ? {} : { tierIntent }),
+      });
+    // The thread's model is workhorse, so the ceiling is too, with or without a recorded tier.
+    for (const tierIntent of [undefined, "workhorse"] as const) {
+      const { resolution, trace } = onlyFrontierLeft(tierIntent);
+      expect(resolution).toBeNull();
+      expect(trace.skipped).toContainEqual(
+        expect.objectContaining({ model: "claude-opus-5-5", reason: "above_tier" }),
+      );
+    }
+  });
+
+  it("does not keep a frontier model across seats for work created below frontier", () => {
+    const opus = { instanceId: icloud.instanceId, model: "claude-opus-5-5" };
+    // The thread was switched up to Opus after it was created as workhorse work.
+    const { resolution } = resolve(opus, { tierIntent: "workhorse" });
+    expect(resolution?.selection.model).not.toBe("claude-opus-5-5");
   });
 });

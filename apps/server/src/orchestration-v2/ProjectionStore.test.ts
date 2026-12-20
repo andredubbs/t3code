@@ -9392,6 +9392,96 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect(
+    "offers a fallback hop whose seat refused the model only to threads the router moved",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const refusedHop = Effect.fnUntraced(function* (suffix: string, continued: boolean) {
+          const threadId = yield* addRolledBackRecoveryCandidate(suffix);
+          const original = (yield* store.getThreadProjection(threadId)).runs[0]!;
+          yield* store.apply({
+            id: EventId.make(`event:${suffix}:error`),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${suffix}:error`),
+              threadId,
+              runId: original.id,
+              nodeId: original.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "failed" as const,
+              title: "The agent did not accept the model",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error" as const,
+              failure: {
+                class: "provider_error" as const,
+                message: "The agent did not accept the model.",
+                code: "model_unavailable",
+                retryable: null,
+              },
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:${suffix}:run`),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...original,
+              status: "failed",
+              ...(continued ? { manualContinuationOfRunId: RunId.make(`run:${suffix}:origin`) } : {}),
+            },
+          });
+          return threadId;
+        });
+        const hop = yield* refusedHop("seat-hop", true);
+        const notMoved = yield* refusedHop("seat-not-moved", true);
+        const firstRun = yield* refusedHop("seat-first-run", false);
+        const options = { now, autoResume: false, snooze: false, autoFallback: true } as const;
+        const ids = (rows: ReadonlyArray<{ readonly id: ThreadId }>) => rows.map((row) => row.id);
+
+        // Without the router's own list, a refusal is not a limit and never a candidate.
+        assert.deepEqual(ids(yield* store.getLimitRecoveryCandidates(options)), []);
+        const moved = yield* store.getLimitRecoveryCandidates({
+          ...options,
+          seatUnavailableThreadIds: [hop, firstRun],
+        });
+        assert.deepEqual(ids(moved), [hop]);
+        assert.isTrue(moved[0]!.seatUnavailable);
+        assert.notInclude(ids(moved), notMoved);
+        // Only automatic fallback looks: resume, snooze and the active-limits view never do.
+        assert.deepEqual(
+          ids(
+            yield* store.getLimitRecoveryCandidates({
+              ...options,
+              autoFallback: false,
+              seatUnavailableThreadIds: [hop],
+            }),
+          ),
+          [],
+        );
+        assert.deepEqual(
+          ids(
+            yield* store.getLimitRecoveryCandidates({
+              ...options,
+              activeLimitsOnly: true,
+              seatUnavailableThreadIds: [hop],
+            }),
+          ),
+          [],
+        );
+      }),
+  );
+
   it.effect("projects only the latest failed root turn's limit into SQL and memory shells", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

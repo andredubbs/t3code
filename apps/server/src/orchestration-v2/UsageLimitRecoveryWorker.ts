@@ -309,7 +309,7 @@ export function limitFallbackDecision(input: {
   if (
     !settings.autoFallbackLimitedThreads ||
     thread.status !== "failed" ||
-    thread.lastErrorClass !== "usage_limit" ||
+    (thread.lastErrorClass !== "usage_limit" && thread.seatUnavailable !== true) ||
     !thread.latestRunId ||
     !thread.modelSelection ||
     thread.archivedAt !== null ||
@@ -339,6 +339,11 @@ export function limitFallbackDecision(input: {
 
   const chain = failoverChainState(thread.latestRunId, input.runs ?? []);
   if (chain.hops >= MAX_AUTO_FALLBACK_HOPS) {
+    return { command: null, trace: null };
+  }
+  // A seat that refused the model continues the chain only when the router put the thread there:
+  // the same refusal on a seat the person chose stays theirs to see and change.
+  if (thread.seatUnavailable === true && chain.hops < 1) {
     return { command: null, trace: null };
   }
   chain.excludedInstanceIds.add(thread.modelSelection.instanceId);
@@ -388,7 +393,10 @@ export function limitFallbackDecision(input: {
       notification: {
         source: { kind: "system" },
         outcome: "updated",
-        summary: `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
+        summary:
+          thread.seatUnavailable === true
+            ? `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} could not serve ${thread.modelSelection.model}`
+            : `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
       },
     },
     trace,
@@ -548,7 +556,13 @@ const makeSweep = Effect.gen(function* () {
             now,
             autoResume: preferences.autoResumeLimitedThreads,
             snooze: preferences.snoozeLimitedThreads,
-            ...(autoFallback ? { autoFallback: true } : {}),
+            ...(autoFallback
+              ? {
+                  autoFallback: true,
+                  // Threads the router moved: a seat that then refuses the model continues the chain.
+                  seatUnavailableThreadIds: [...pendingFallbackReturns.keys()],
+                }
+              : {}),
           });
     let providersCache: readonly ServerProvider[] | undefined;
     let bridgeBucketsCache: readonly BridgePoolBucketStatus[] | null | undefined;
