@@ -148,6 +148,16 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
     !input.reconnectToTurn ? entry : { text: "", options: [] }, onReady);
 }
 
+// Open only on the first foreground request. Reuse the existing run-bound
+// server cache without watching the DB, scanning threads or starting work.
+export function openOpportunityCache(root) {
+  const db = new DatabaseSync(join(root, "statev2.sqlite"), {readOnly: true});
+  return {
+    lookup: payload => lookupOffer(db, root, payload),
+    remember: (payload, entry) => rememberOffer(db, root, payload, entry),
+  };
+}
+
 // Read only the latest run per human thread. Keep all open conversations
 // covered, including older ones and completions missed while the helper was
 // down. Recently settled threads are also frequently reopened.

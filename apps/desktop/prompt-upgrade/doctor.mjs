@@ -490,7 +490,6 @@ async function runLiveSuggestCanary(port, key) {
     priorCapabilities: [],
     priorSuggestions: [],
     format: "set",
-    background: true,
     time: Date.now(),
   });
   const sig = NodeCrypto.createHmac("sha256", key).update("suggest:" + body).digest("hex");

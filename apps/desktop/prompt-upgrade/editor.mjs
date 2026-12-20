@@ -1,5 +1,5 @@
 import { assignmentDepth } from "./client-guard.mjs";
-import { directoryDigest, scheduleTelemetrySync } from "./directory.mjs";
+import { directoryDigest } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -8,7 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { learnFromFollowups, backendStatus, generateDetailed, keepWarm, prioritizeRecurringWork, previewRewrites, previewSeats, stopWarm } from "./generate.mjs";
+import { backendStatus, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -71,31 +71,27 @@ const mac = (data) => NodeCrypto.createHmac("sha256", key).update(data).digest("
 const host = "127.0.0.1";
 const cacheDir = new URL("./suggest-cache/", import.meta.url);
 let upgradeInFlight = 0;
-const MAX_UPGRADE_IN_FLIGHT = 3;
 const suggestInFlight = new Map();
-const previews = previewRewrites();
-let completions;
-let activeUntil = 0;
-function prepareUpgrade(input, current, visible) {
-  previews.enqueue(input, current, visible);
-  setImmediate(drainPreviews);
+const suggestCooldowns = new Map();
+const SUGGEST_RETRY_MS = 5 * 60_000;
+let opportunityCache;
+
+function sharedOpportunities() {
+  return opportunityCache ??= import("./preload.mjs")
+    .then(({ openOpportunityCache }) =>
+      openOpportunityCache(NodePath.join(NodeOS.homedir(), ".t3/userdata")),
+    ).catch(() => {
+      opportunityCache = undefined;
+      return null;
+    });
 }
 
-function drainPreviews() {
-  try {
-    if (upgradeInFlight || Date.now() >= activeUntil || !editorConfigured()) return;
-    const seat = previewSeats({ forRewrite: true }).find(s => s.remainingPercent >= 20);
-    const task = previews.next(seat);
-    if (!task) return;
-    const started = Date.now();
-    void task.work.then(edit => {
-      recordEvent({ endpoint: "preview", method: "rewrite", draftChars: task.draftChars,
-        outcome: edit ? "prepared" : "skipped", ms: Date.now() - started });
-      setImmediate(drainPreviews);
-    });
-  } catch {
-    recordEvent({ endpoint: "preview", method: "rewrite", outcome: "deferred" });
+function deferSuggestion(cacheId) {
+  suggestCooldowns.delete(cacheId);
+  if (suggestCooldowns.size >= 128) {
+    suggestCooldowns.delete(suggestCooldowns.keys().next().value);
   }
+  suggestCooldowns.set(cacheId, Date.now() + SUGGEST_RETRY_MS);
 }
 
 async function readSuggestCache(cacheId) {
@@ -228,11 +224,6 @@ const server = NodeHttp.createServer(async (req, res) => {
       const parsed = JSON.parse(body);
       if (parsed.outcome === "suggestion_visible") {
         if (typeof parsed.runKey !== "string" || parsed.runKey.length > 1024) return end(400);
-        activeUntil = Date.now() + 15 * 60_000;
-        // The run id stays local and out of event logs. Only previously
-        // validated server content can supply a draft on this path.
-        void completions?.remember({ runKey: parsed.runKey }, { text: "", options: [] })
-          .catch(() => recordEvent({ endpoint: "preload", method: "visible", outcome: "deferred" }));
         return end(204);
       }
       const outcome = typeof parsed.outcome === "string" && /^[a-z0-9_-]{1,40}$/.test(parsed.outcome) ? parsed.outcome : "client_unknown";
@@ -262,9 +253,6 @@ const server = NodeHttp.createServer(async (req, res) => {
         draftChars,
         historyCount,
       });
-      if (outcome.startsWith("suggestion_")) {
-        scheduleTelemetrySync(600);
-      }
       return end(204);
     }
     if (req.url === "/suggest") {
@@ -408,17 +396,15 @@ const server = NodeHttp.createServer(async (req, res) => {
       };
       const cacheId = mac("cache:v8:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
-        if (!background && !cacheOnly && entry.text && completions) {
-          activeUntil = Date.now() + 15 * 60_000;
-          setImmediate(() => void completions.remember(payload, entry).catch(() =>
-            recordEvent({ endpoint: "preload", method: "remember", outcome: "deferred" })));
-        }
         if (format === "set") {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           return end(200, JSON.stringify({ text: entry.text, options: entry.options }));
         }
         return end(200, entry.text);
       };
+      // Only an opened composer can generate. Older preload callers may
+      // still use this endpoint, so reject their background work here too.
+      if (background || backfill) return respondSuggest({ text: "", options: [] });
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
         const validOptions = prioritizeRecurringWork(cached.options.filter((item) =>
@@ -442,32 +428,28 @@ const server = NodeHttp.createServer(async (req, res) => {
         }
         if (validText) {
           const [best] = prioritizeRecurringWork([{ text: validText }, ...validOptions], qualityContext);
+          recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 200,
+            outcome: "cache_hit", ms: Date.now() - receivedAt });
           return respondSuggest({ text: best.text, options: validOptions });
         }
       }
-      if (!background && completions && !reconnectToTurn) {
-        const text = await completions.lookup(payload).catch(() => undefined);
+      const opportunities = await sharedOpportunities();
+      if (opportunities && !reconnectToTurn) {
+        const text = await opportunities.lookup(payload).catch(() => undefined);
         if (text && validSuggestion(text, advisory, qualityContext)) {
           recordEvent({ endpoint: "preload", method: "lookup", outcome: "ready", ms: Date.now() - receivedAt });
           return respondSuggest({ text, options: [] });
         }
       }
-      if (cacheOnly) return respondSuggest({ text: "", options: [] });
+      if (cacheOnly || (suggestCooldowns.get(cacheId) ?? 0) > Date.now())
+        return respondSuggest({ text: "", options: [] });
       let pending = suggestInFlight.get(cacheId);
       if (!pending) {
-        if (suggestInFlight.size >= 4) {
-          recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 429, outcome: "busy", rule: null, ms: 0 });
-          return endError(429, "busy", "Suggestion queue is busy.");
+        if (upgradeInFlight || suggestInFlight.size) {
+          return endError(429, "busy", "The editor is handling another composer request.");
         }
         const t0 = Date.now();
-        // Older settled work only uses spare subscription capacity. Keep
-        // interactive generation and the latest completions ahead of it.
-        const spare = backfill && background;
-        const seat = spare ? previewSeats().find(s => s.remainingPercent >= 20) : null;
-        if (spare && (!seat || upgradeInFlight || suggestInFlight.size > 1)) {
-          return endError(429, "busy", "Background preparation deferred.");
-        }
-        pending = generateDetailed(payload, "suggest", undefined, seat)
+        pending = generateDetailed(payload, "suggest", AbortSignal.timeout(50_000), null, true)
           .then(
             async ({
               text,
@@ -476,6 +458,7 @@ const server = NodeHttp.createServer(async (req, res) => {
               fallbackCold,
               backend = "claude",
               fallbackReason,
+              usage,
               regenerated = false,
               firstAttemptRule = null,
               directoryLensIds = [],
@@ -488,7 +471,8 @@ const server = NodeHttp.createServer(async (req, res) => {
                 // would suppress future preloads for this run in older desktop clients.
                 recordEvent({ endpoint: "/suggest", method: "suggest", httpStatus: 503,
                   outcome: "error", rule: "quota_exhausted", backend, fallbackReason, ms: Date.now() - t0 });
-                return null;
+                deferSuggestion(cacheId);
+                return { text: "", options: [] };
               }
               const validOptions = options.filter((item) =>
                 validSuggestion(item.text, advisory, qualityContext),
@@ -498,7 +482,12 @@ const server = NodeHttp.createServer(async (req, res) => {
                   ? text
                   : validOptions[0]?.text ?? "";
               const entry = { text: validText, options: validText ? validOptions : [] };
-              if (validText) await writeSuggestCache(cacheId, entry);
+              if (validText) {
+                await writeSuggestCache(cacheId, entry);
+                await opportunities?.remember(payload, entry).catch(() => {});
+              } else {
+                deferSuggestion(cacheId);
+              }
               const extraQualityRule =
                 !validText && text ? suggestionQualityFailure(text, qualityContext) : null;
               const finalQualityRule = qualityRejection || extraQualityRule;
@@ -522,6 +511,7 @@ const server = NodeHttp.createServer(async (req, res) => {
                 fallbackCold,
                 backend,
                 fallbackReason,
+                ...(usage && Object.keys(usage).length ? { usage } : {}),
                 ...(regenerated ? { regenerated: true, firstAttemptRule } : {}),
                 ...(directoryLensIds.length ? { directoryLensIds } : {}),
                 ...(entry.options.some((o) => o.lensId)
@@ -530,12 +520,16 @@ const server = NodeHttp.createServer(async (req, res) => {
                 outputChars: validText.length,
                 optionCount: entry.options.length,
               });
-              if (directoryLensIds.length) {
-                scheduleTelemetrySync(800);
-              }
               return entry;
             },
           )
+          .catch(error => {
+            deferSuggestion(cacheId);
+            recordEvent({ endpoint: "/suggest", method: "suggest", outcome: "error",
+              rule: error?.message === "Private input" ? "private_input" : "backend_error",
+              ms: Date.now() - t0 });
+            return { text: "", options: [] };
+          })
           .finally(() => suggestInFlight.delete(cacheId));
         suggestInFlight.set(cacheId, pending);
       }
@@ -547,7 +541,6 @@ const server = NodeHttp.createServer(async (req, res) => {
           });
         }),
       ]);
-      if (!entry) return endError(503, "quota_exhausted");
       return respondSuggest(entry);
     }
     const t0 = Date.now();
@@ -584,9 +577,9 @@ const server = NodeHttp.createServer(async (req, res) => {
       });
       return endError(400, "invalid_payload", invalidRule);
     }
-    if (upgradeInFlight >= MAX_UPGRADE_IN_FLIGHT) {
+    if (upgradeInFlight) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
-      return endError(429, "busy", `All ${MAX_UPGRADE_IN_FLIGHT} local upgrade slots are busy.`);
+      return endError(429, "busy", "Another prompt upgrade is still running.");
     }
     if (!editorConfigured()) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
@@ -595,11 +588,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
-    activeUntil = Date.now() + 15 * 60_000;
     const input = { draft, history };
-    const prepared = repair ? null : await previews.take(input, controller.signal, previewSeats({ forRewrite: true }));
-    const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange } =
-      prepared ?? await generateDetailed(input, method, controller.signal);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(56_000)]);
+    const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
+      await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {
       recordEvent({
         endpoint: "/upgrade",
@@ -653,11 +645,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       fallbackCold,
       backend,
       fallbackReason,
+      ...(usage && Object.keys(usage).length ? { usage } : {}),
       ...(directoryLensIds.length ? { directoryLensIds } : {}),
       draftChars,
       historyCount,
       historyChars,
-      prepared: !!prepared,
       outputChars: text === "NO_CHANGE" ? 0 : text.length,
     });
     end(200, text);
@@ -678,31 +670,13 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (owns) {
       lastClick = Date.now();
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
-      setImmediate(drainPreviews);
     }
   }
 });
 server.requestTimeout = 10000;
 server.listen(port, host, () => {
   followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
-  // Completion uses the same authenticated, coalesced request as opening a
-  // thread. A background miss must never disable the interactive editor.
-  import("./preload.mjs").then(({ observeCompletions }) => {
-    const note = outcome => recordEvent({ endpoint: "preload", method: "prepare", outcome });
-    completions = observeCompletions(NodePath.join(NodeOS.homedir(), ".t3/userdata"), async (payload, cacheOnly = false, backfill = false) => {
-      const body = JSON.stringify({ ...payload, background: true, fullBrief: true, backfill, cacheOnly, format: "set", time: Date.now() });
-      const response = await fetch("http://" + host + ":" + port + "/suggest", {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(245_000), body,
-        headers: { "Content-Type": "application/json", Origin: "t3code://app", "X-T3-Edit": mac("suggest:" + body) },
-      });
-      if (!response.ok) throw new Error("Preload deferred");
-      return response.json();
-    }, note, prepareUpgrade, () => !upgradeInFlight && suggestInFlight.size < 2 &&
-      previewSeats().some(s => s.remainingPercent >= 20), learnFromFollowups);
-  }).catch(() => recordEvent({ endpoint: "preload", method: "prepare", outcome: "unavailable" }));
-  // Keep the editor's model process started ahead of the next click.
-  keepWarm();
-  setInterval(keepWarm, 60_000).unref();
+  recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
 });
 // A managed update sends TERM once. Finish the handshake, rewrite and
 // immediate repair before relinquishing the listener to launchd.
@@ -711,9 +685,7 @@ function drainEditor() {
     setTimeout(drainEditor, 150);
     return;
   }
-  stopWarm();
   process.exit(0);
 }
 process.once("SIGTERM", drainEditor);
 process.once("SIGINT", () => process.exit(0));
-process.on("exit", stopWarm);

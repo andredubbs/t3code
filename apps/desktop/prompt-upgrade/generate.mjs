@@ -561,7 +561,7 @@ export function readGoEdit(stdout) {
   return events.filter(e => e.type === "text").map(e => e.part.text).join("").trim() || null;
 }
 
-async function goRewrite(prompt, payload, signal) {
+async function goRewrite(prompt, payload, signal, usage) {
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-text-"));
   try {
     const check = await runTextTool(tool("route-pick"), ["preflight", "--role", "short_extract_prose",
@@ -593,6 +593,13 @@ async function goRewrite(prompt, payload, signal) {
     }
     const raw = readGoEdit(stdout);
     if (!raw) return null;
+    if (usage) {
+      const finish = JSON.parse(stdout.trim().split("\n").at(-1)).part;
+      for (const name of ["input", "output"]) {
+        if (Number.isFinite(finish.tokens?.[name])) usage[name] = finish.tokens[name];
+      }
+      if (Number.isFinite(finish.cost)) usage.reportedCost = finish.cost;
+    }
     return { result: { is_error: false, result: raw }, warmUsed: false, fallbackCold: true,
       backend: "opencode:" + goModel };
   } catch {
@@ -740,7 +747,7 @@ export function backendStatus() {
   };
 }
 
-async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeout, jsonSchema) {
+async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeout, jsonSchema, model = null, usage = null) {
   const cwd = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-codex-editor-"));
   const outPath = NodePath.join(cwd, "out.txt");
   const schemaPath = jsonSchema ? NodePath.join(cwd, "schema.json") : null;
@@ -778,6 +785,7 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
       "daybreak=false",
       "-c",
       "model_reasoning_effort=low",
+      ...(model ? ["--model", model] : []),
       ...(schemaPath ? ["--output-schema", schemaPath] : []),
       "-o",
       outPath,
@@ -811,6 +819,8 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
             err.limited = limited;
             return reject(err);
           }
+          const total = stderr?.match(/tokens used\s+([\d,]+)/i)?.[1];
+          if (usage && total) usage.total = Number(total.replaceAll(",", ""));
           resolve(null);
         },
       );
@@ -826,6 +836,35 @@ async function invokeCodexOnce(codexHome, systemPrompt, inputText, signal, timeo
     return { is_error: false, result: rawOut };
   } finally {
     await NodeFSP.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+// Foreground text work uses one verified route. The Pro prefers its
+// admitted OpenCode allowance. Elsewhere use a measured ChatGPT subscription
+// with headroom and an explicit zero-credit allowance.
+async function invokeDemand(prompt, payload, signal, schema, usage) {
+  if (goAvailable()) return goRewrite(prompt, payload, signal, usage);
+  const tracker = readUsageTracker();
+  const seat = resolveCodexSeats().find(candidate => {
+    const limits = tracker?.providers?.find(provider => provider.id === candidate.id);
+    if (!(candidate.remainingPercent >= 15) || limits?.balance?.unit !== "credits" ||
+        limits.balance.available !== false || limits.balance.remaining !== 0) return false;
+    try {
+      const auth = JSON.parse(NodeFS.readFileSync(NodePath.join(candidate.dir, "auth.json"), "utf8"));
+      return auth.auth_mode === "chatgpt";
+    } catch {
+      return false;
+    }
+  });
+  if (!seat || !NodeFS.existsSync(codexPath())) return null;
+  const model = "gpt-6.2-sol";
+  try {
+    const result = await invokeCodexOnce(seat.dir, prompt, payload, signal, 42_000, schema, model, usage);
+    return { result, backend: "codex:" + seat.id + ":" + model, warmUsed: false, fallbackCold: true };
+  } catch (error) {
+    if (error.limited) codexBlockedUntil.set(seat.id, Date.now() + CODEX_LIMIT_COOLDOWN_MS);
+    if (signal?.aborted) throw error;
+    return null;
   }
 }
 
@@ -1118,7 +1157,7 @@ export function stopWarm() {
   warm.clear();
 }
 
-export async function generateDetailed(input, method, signal, previewSeat = null) {
+export async function generateDetailed(input, method, signal, previewSeat = null, demandOnly = false) {
   if (method === "suggest" && isWaitingOnHumanInput(input.result)) {
     return {
       text: "",
@@ -1133,10 +1172,14 @@ export async function generateDetailed(input, method, signal, previewSeat = null
   if (signal?.aborted) throw new Error("Aborted");
   const source = JSON.stringify(input);
   if (matchCloudBan(source) || matchCredential(source)) throw new Error("Private input");
-  const tryGo = method === "rewrite" && !previewSeat && goAvailable();
-  if (!tryGo && method !== "compare" && isClaudeBlocked() && !resolveCodexSeats().length && !resolveProfileSeats().length) {
-    return { backend: "none", fallbackReason: "quota", text: method === "suggest" ? "" : "NO_CHANGE",
-      options: [], warmUsed: false, fallbackCold: false, modelNoChange: true };
+  const usage = {};
+  const unavailable = {
+    backend: "none", fallbackReason: "quota", text: method === "suggest" ? "" : "NO_CHANGE",
+    options: [], warmUsed: false, fallbackCold: false, modelNoChange: true,
+  };
+  const tryGo = !demandOnly && method === "rewrite" && !previewSeat && goAvailable();
+  if (!demandOnly && !tryGo && method !== "compare" && isClaudeBlocked() && !resolveCodexSeats().length && !resolveProfileSeats().length) {
+    return unavailable;
   }
   if (method === "rewrite" || method === "repair") {
     const session = beginRewrite(input);
@@ -1145,7 +1188,9 @@ export async function generateDetailed(input, method, signal, previewSeat = null
       const body = JSON.stringify(value);
       const read = response => decode(response?.result?.result ?? "");
       const standard = job => invokeWithMeta("medium", prompt, body, job, 45_000, null, previewSeat);
-      meta = tryGo
+      meta = demandOnly
+        ? await invokeDemand(prompt, body, signal, null, usage)
+        : tryGo
         ? await firstUsableRewrite(input, job => goRewrite(prompt, body, job), standard, signal,
             12_000, response => read(response) !== null)
         : await standard(signal);
@@ -1155,6 +1200,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
     if (!previewSeat && text !== "NO_CHANGE") session.complete();
     return { text, backend: meta?.backend ?? "none", warmUsed: !!meta?.warmUsed,
       fallbackCold: !!meta?.fallbackCold, scopeRejection: null, modelNoChange: text === "NO_CHANGE",
+      ...(demandOnly ? { usage } : {}),
       ...(previewSeat ? { consume: session.complete } : {}) };
   }
   let modelInput = input;
@@ -1230,8 +1276,12 @@ export async function generateDetailed(input, method, signal, previewSeat = null
   const standard = requestSignal => invokeWithMeta(
     effort, systemPrompt, payload, requestSignal, method === "suggest" ? 75_000 : 60_000, schema, previewSeat,
   );
-  const { result, warmUsed, fallbackCold, backend } = await standard(signal);
-  if (method === "suggest") {
+  const response = demandOnly
+    ? await invokeDemand(systemPrompt, payload, signal, schema, usage)
+    : await standard(signal);
+  if (!response) return unavailable;
+  const { result, warmUsed, fallbackCold, backend } = response;
+  if (method === "suggest" && !demandOnly) {
     if (warmTimer) clearTimeout(warmTimer);
     warmTimer = setTimeout(() => {
       warmTimer = null;
@@ -1385,7 +1435,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
     // When the gate rejects every candidate from Attempt 1 (including a missed unfinished assignment),
     // regenerate ONCE with the exact rejection reasons so the thread gets an ambitious, compliant set
     // instead of an empty composer.
-    if (!evaluated.ok && (evaluated.hadRaw || (input.unfinished && !isWaitingOnHumanInput(input.result))) && !signal?.aborted) {
+    if (!demandOnly && !evaluated.ok && (evaluated.hadRaw || (input.unfinished && !isWaitingOnHumanInput(input.result))) && !signal?.aborted) {
       const uniqueReasons = evaluated.hadRaw ? [...new Set(evaluated.failureReasons)].slice(0, 4) : ["unfinished_work"];
       firstAttemptRule = uniqueReasons[0] ?? "invalidSuggestion";
       const repairInput = {
@@ -1425,6 +1475,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
         fallbackCold,
         backend,
         regenerated,
+        ...(demandOnly ? { usage } : {}),
         firstAttemptRule,
         directoryLensIds: retrievedLensIds,
         scopeRejection: evaluated.hadRaw && isScope ? firstFailure : null,
@@ -1439,6 +1490,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
       fallbackCold,
       backend,
       regenerated,
+      ...(demandOnly ? { usage } : {}),
       firstAttemptRule,
       directoryLensIds: retrievedLensIds,
       scopeRejection: null,
