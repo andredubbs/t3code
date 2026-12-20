@@ -198,14 +198,16 @@ export function historyResponseItems(
   messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
   context: string,
 ) {
+  // Deliver historical turns as user-role reference records so prior assistant
+  // formatting does not act as an assistant-role style demonstration.
   return [
     { type: "message", role: "user", content: [{ type: "input_text", text: context }] },
     ...messages.map((message) => ({
       type: "message",
-      role: message.role,
+      role: "user" as const,
       content: [
         {
-          type: message.role === "user" ? "input_text" : "output_text",
+          type: "input_text" as const,
           text: renderHistoricalMessage(message),
         },
       ],

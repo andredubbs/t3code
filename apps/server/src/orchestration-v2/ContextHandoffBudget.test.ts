@@ -28,7 +28,10 @@ import {
   historicalMessage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import { projectContextHandoffForWire } from "./WireProjection.ts";
-import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
+import {
+  deliverContextHandoffs,
+  HANDOFF_CONTINUITY_GUIDANCE,
+} from "./ContextHandoffDelivery.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeHandoff = Schema.decodeUnknownSync(OrchestrationV2ContextHandoff);
@@ -710,6 +713,27 @@ describe("handoff delivery", () => {
       });
       assert.include(result.context, "Agent teams");
       assert.notMatch(result.context, /(?:^|\s)\/(?:goal|swarm|teamwork)\b/u);
+    }),
+  );
+
+  it.effect("frames historical assistant turns as neutral reference records without assistant-role replay", () =>
+    Effect.gen(function* () {
+      const items = historyResponseItems(messages, "Context handoff");
+      assert.equal(items.length, 3);
+      for (const item of items) {
+        assert.equal(item.role, "user");
+        assert.equal(item.content[0]?.type, "input_text");
+      }
+      assert.include(items[2]?.content[0]?.text, "[Historical assistant;");
+
+      const delivered = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 16_000,
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      });
+      assert.include(delivered.context, HANDOFF_CONTINUITY_GUIDANCE);
     }),
   );
 });
