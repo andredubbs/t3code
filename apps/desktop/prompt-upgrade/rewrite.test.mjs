@@ -182,3 +182,28 @@ test("open edits and demand suggestions retain the same ambition as agent offers
     });
   }
 });
+
+test("align accepts keyed proposal objects and blocks mid-sentence capitalization", async () => {
+  const openDraft = "I want to design a better tool, and keep the output readable.";
+  const objRes = await editByPart({ draft: openDraft, history: [] }, async (prompt) => {
+    if (prompt === propose) {
+      return [
+        { source: "I want to design a better tool,", kind: "open", improved: "I want to design a better tool,", development: "Explore turning the repeated manual step into a reusable check." },
+        { source: "and keep the output readable.", kind: "constraint", improved: "And keep the output readable.", development: "" },
+      ];
+    }
+    return [{ edit: false, development: true }];
+  });
+  assert.match(objRes, /Explore turning the repeated manual step/);
+  assert.match(objRes, /\band keep the output readable\./);
+  assert.doesNotMatch(objRes, /\bAnd keep the output readable\./);
+  // Spurious mid-sentence capitalization must be neutralized before calling check.
+  let checked = false;
+  const midRes = await editByPart({ draft: "I don't know what happened, but this is atrocious.", history: [] }, async (prompt) => {
+    if (prompt === propose) return [["but this is atrocious.", "judgment", "But this is atrocious.", ""]];
+    checked = true;
+    return [[true, false]];
+  });
+  assert.equal(checked, false);
+  assert.equal(midRes, "NO_CHANGE");
+});

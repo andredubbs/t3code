@@ -853,12 +853,16 @@ export function canGenerateDemandSuggestion() {
   return goAvailable(true);
 }
 
-// Use the admitted OpenCode allowance for automatic fallback. An explicit
-// upgrade uses a measured ChatGPT subscription with no paid credits.
+// Use the admitted OpenCode allowance first so neither automatic suggestions
+// nor deliberate upgrades burn Claude or silently return NO_CHANGE when Codex
+// seats carry credits or sit at 0% primary. Fall back only to a zero-credit
+// verified ChatGPT subscription seat when OpenCode Go is unavailable.
 async function invokeDemand(prompt, payload, signal, schema, usage) {
-  // Automatic fallback stays on the lower-cost allowance. Deliberate edits
-  // can use the verified subscription and its structured meaning review.
-  if (schema) return canGenerateDemandSuggestion() ? goRewrite(prompt, payload, signal, usage) : null;
+  if (canGenerateDemandSuggestion()) {
+    const go = await goRewrite(prompt, payload, signal, usage);
+    if (go) return go;
+  }
+  if (schema) return null;
   const tracker = readUsageTracker();
   const seats = resolveCodexSeats({ requireUsageAccess: true }).filter(candidate => {
     const limits = tracker?.providers?.find(provider => provider.id === candidate.id);

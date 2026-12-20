@@ -27,12 +27,42 @@ function anchors(text) {
 
 // A missing or malformed span leaves its source intact. Never search
 // backwards or use a model-supplied reconstruction as the recovery text.
+function normalizeProposalRow(row) {
+  if (Array.isArray(row) && row.length === 4 && row.every(x => typeof x === "string")) {
+    return row.map(x => x.trim());
+  }
+  // OpenCode Go models frequently emit keyed objects even when asked for tuples.
+  if (row && typeof row === "object" && !Array.isArray(row)) {
+    const source = row.source;
+    const kind = row.kind;
+    const edit = row.improved ?? row.edit;
+    const extra = row.development ?? row.extra ?? "";
+    if ([source, kind, edit, extra].every(x => typeof x === "string")) {
+      return [source.trim(), kind.trim(), edit.trim(), extra.trim()];
+    }
+  }
+  return null;
+}
+
+function normalizeVerdictRow(vote) {
+  if (Array.isArray(vote) && vote.length === 2 && vote.every(x => typeof x === "boolean")) {
+    return vote;
+  }
+  if (vote && typeof vote === "object" && !Array.isArray(vote)) {
+    const a = vote.edit ?? vote.keep ?? vote.keepEdit;
+    const b = vote.development ?? vote.extra ?? vote.keepDevelopment;
+    if (typeof a === "boolean" && typeof b === "boolean") return [a, b];
+  }
+  return null;
+}
+
 export function align(draft, proposals, continuation = "") {
   const parts = [];
   let cursor = 0;
-  for (const row of proposals ?? []) {
-    if (!Array.isArray(row) || row.length !== 4 || !row.every(x => typeof x === "string")) continue;
-    const [source, kind, edit, extra] = row.map(x => x.trim());
+  for (const rawRow of proposals ?? []) {
+    const row = normalizeProposalRow(rawRow);
+    if (!row) continue;
+    const [source, kind, edit, extra] = row;
     if (!source || !["judgment","history","question","constraint","fixed","open"].includes(kind)) continue;
     const start = draft.indexOf(source, cursor);
     if (start < 0) continue;
@@ -43,7 +73,13 @@ export function align(draft, proposals, continuation = "") {
     const grounded = originalAnchors === editedAnchors || (continuation && !originalAnchors &&
       editedAnchors.split("\n").every(a => anchors(continuation).split("\n").includes(a)));
     const losesQuestion = source.includes("?") && !edit.includes("?");
-    const replacement = edit && grounded && !losesQuestion ? edit : source;
+    // Never let an edit spuriously capitalize the first word of a mid-sentence span (e.g. ", But").
+    const startsSentence = start === 0 || /[.!?]\s+$/.test(draft.slice(0, start));
+    const spuriousMidCap = !startsSentence && edit && source &&
+      source[0] !== edit[0] &&
+      source[0].toLowerCase() === edit[0].toLowerCase() &&
+      source.slice(1) === edit.slice(1);
+    const replacement = edit && grounded && !losesQuestion && !spuriousMidCap ? edit : source;
     // A conditional branch is not permission to choose its contents now.
     const conditional = /^(?:if|unless|only (?:if|when)|provided that|after)\b/i.test(source);
     parts.push({ start, end, source, replacement, extra: kind === "open" && !conditional ? extra : "" });
@@ -105,11 +141,15 @@ export async function editByPart(input, invoke, signal, retry = false) {
   if (payload.length > 4 * MAX_DRAFT_CHARS || matchCredential(payload) || matchCloudBan(payload)) return "NO_CHANGE";
   // Mechanical case and sentence punctuation on plain dictation can be
   // checked directly. Never use this shortcut on quoted material, code,
-  // quantities, changed question boundaries or any added words.
-  const mechanical = rows.every(([before, after, extra]) => {
+  // quantities, changed question boundaries, mid-sentence capitalization,
+  // or any added words.
+  const mechanical = changes.every(p => {
+    const [before, after, extra] = [p.source, p.replacement, p.extra];
     if (extra || !/^[a-zA-Z ’'.,!?]+$/.test(before + after)) return false;
+    const startsSentence = p.start === 0 || /[.!?]\s+$/.test(original.slice(0, p.start));
+    if (!startsSentence && before[0] !== after[0]) return false;
     // Internal punctuation can change scope ("No more" vs "No, more").
-    const normalize = s => s.replace(/’/g, "'").replace(/\.$/, "").replace(/^[a-z]/, c => c.toUpperCase());
+    const normalize = s => s.replace(/’/g, "'").replace(/\.$/, "").replace(/^[a-z]/, c => startsSentence ? c.toUpperCase() : c);
     return normalize(before) === normalize(after);
   });
   const verdict = mechanical ? rows.map(() => [true, false]) :
@@ -118,8 +158,8 @@ export async function editByPart(input, invoke, signal, retry = false) {
   if (!Array.isArray(verdict) || verdict.length !== rows.length) return "NO_CHANGE";
   const accepted = [];
   for (const [i, p] of changes.entries()) {
-    const vote = verdict[i];
-    if (!Array.isArray(vote) || vote.length !== 2 || !vote.every(x => typeof x === "boolean")) continue;
+    const vote = normalizeVerdictRow(verdict[i]);
+    if (!vote) continue;
     if (vote[0] && p.replacement !== p.source) accepted.push({start:p.start, end:p.end, value:p.replacement});
     if (vote[1] && p.extra) accepted.push({start:p.end, end:p.end, value:"\n\n" + p.extra +
       (original.slice(p.end).trim() ? "\n\n" : "")});
