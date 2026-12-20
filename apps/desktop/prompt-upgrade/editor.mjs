@@ -623,7 +623,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         "No configured editor is available with current capacity.",
       );
     }
-    const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history)) : null);
+    const extraReason = scopeRejection || (text !== "NO_CHANGE" ? withinScopeReason(draft, text, userWords(history), { reviewed: true }) : null);
     if (extraReason) {
       recordEvent({
         endpoint: "/upgrade",

@@ -14,6 +14,9 @@ NodeFS.writeFileSync(
   `#!${process.execPath}
 const fs = require("node:fs");
 const streaming = process.argv.includes("stream-json");
+function response(input, prefix) {
+  return JSON.stringify(input.parts ? [[true,false]] : [[input.draft,"fixed",prefix+" rewrite of "+input.draft,""]]);
+}
 const marker = process.env.HOME + "/die";
 if (streaming && fs.existsSync(marker)) process.exit(1);
 let input = "";
@@ -22,19 +25,20 @@ process.stdin.on("data", (d) => {
   if (streaming && input.includes("\\n")) {
     const text = JSON.parse(input.split("\\n")[0]).message.content;
     process.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\\n");
-    process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "Warm rewrite of " + JSON.parse(text).draft }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: response(JSON.parse(text), "Warm") }) + "\\n");
   }
 });
 process.stdin.on("end", () => {
-  if (!streaming) process.stdout.write(JSON.stringify({ is_error: false, result: "Cold rewrite of " + JSON.parse(input).draft }));
+  if (!streaming) process.stdout.write(JSON.stringify({ is_error: false, result: response(JSON.parse(input), "Cold") }));
 });
 `,
   { mode: 0o755 },
 );
 NodeFS.mkdirSync(NodePath.join(home, ".t3/userdata"), { recursive: true });
 NodeFS.writeFileSync(NodePath.join(home, ".t3/userdata/settings.json"),
-  JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent"}}));
+  JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent",model:"claude-haiku-5-5"}}));
 process.env.HOME = home;
+process.env.T3_PROMPT_UPGRADE_ALLOW_CLAUDE = "1";
 const { generate, keepWarm, stopWarm } = await import("./generate.mjs");
 test.after(() => {
   stopWarm();

@@ -7,9 +7,10 @@ import { generateDetailed, stopWarm } from "./generate.mjs";
 import { isWaitingOnHumanInput, suggestionQualityFailure, validSuggestion } from "./scope.mjs";
 
 function selectClaude(home) {
+  process.env.T3_PROMPT_UPGRADE_ALLOW_CLAUDE = "1";
   NodeFS.mkdirSync(NodePath.join(home, ".t3/userdata"), { recursive: true });
   NodeFS.writeFileSync(NodePath.join(home, ".t3/userdata/settings.json"),
-    JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent"}}));
+    JSON.stringify({textGenerationModelSelection:{instanceId:"claudeAgent",model:"claude-haiku-5-5"}}));
 }
 
 NodeTest.test("desktop suggestion quality gate catches every real complained-about failure class", () => {

@@ -49,6 +49,9 @@ NodeFS.writeFileSync(
   `#!${process.execPath}
 const fs = require("node:fs");
 const streaming = process.argv.includes("stream-json");
+function response(input, prefix) {
+  return JSON.stringify(input.parts ? [[true,false]] : [[input.draft,"fixed",prefix+" rewrite of "+input.draft,""]]);
+}
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ bin: "claude", streaming }) + "\\n");
 const limited = fs.existsSync(process.env.HOME + "/claude-limited");
 const emit = (obj, code) => {
@@ -64,7 +67,7 @@ if (streaming) {
       emit({ type: "result", is_error: true, api_error_status: 429, api_error: "usage_limit_reached", api_error_type: "rate_limit_error", result: "You've hit your weekly limit" }, 0);
     } else {
       const text = JSON.parse(buf.split("\\n")[0]).message.content;
-      emit({ type: "result", is_error: false, result: "Claude rewrite of " + JSON.parse(text).draft }, 0);
+      emit({ type: "result", is_error: false, result: response(JSON.parse(text), "Claude") }, 0);
     }
   });
 } else {
@@ -74,7 +77,7 @@ if (streaming) {
     if (limited) {
       emit({ is_error: true, api_error_status: 429, api_error: "usage_limit_reached", api_error_type: "rate_limit_error", result: "You've hit your weekly limit" }, 1);
     } else {
-      emit({ is_error: false, result: "Claude rewrite of " + JSON.parse(buf).draft }, 0);
+      emit({ is_error: false, result: response(JSON.parse(buf), "Claude") }, 0);
     }
   });
 }
@@ -109,7 +112,9 @@ process.stdin.on("end", () => {
       }]
     }));
   } else {
-    fs.writeFileSync(outPath, "Codex rewrite preserving user intent.");
+    const data = JSON.parse(input.trim().split("\\n").at(-1));
+    fs.writeFileSync(outPath, JSON.stringify(data.parts ? [[true,false]] :
+      [[data.draft,"fixed","Codex rewrite preserving user intent.",""]]));
   }
   process.exit(0);
 });
@@ -118,6 +123,7 @@ process.stdin.on("end", () => {
 );
 
 process.env.HOME = home;
+process.env.T3_PROMPT_UPGRADE_ALLOW_CLAUDE = "1";
 const { backendStatus, generateDetailed, keepWarm, previewSeats, readGoEdit, resolveCodexSeats, stopWarm } = await import(
   "./generate.mjs"
 );
@@ -200,7 +206,7 @@ test("exhausted tracker skips Claude completely, spawns zero warm Claude process
     "must not invoke or warm-spawn Claude when tracker reports exhaustion",
   );
   const codexCalls = calls.filter((c) => c.bin === "codex");
-  assert.equal(codexCalls.length, 1);
+  assert.equal(codexCalls.length, 2);
   assert.equal(codexCalls[0].codexHome, NodePath.join(home, ".codex-cornell"));
   for (const required of [
     "--ephemeral",
@@ -388,9 +394,10 @@ if (bin === "route-pick") {
   process.exit(1);
 } else {
   const brief = fs.readFileSync(arg("--brief"), "utf8");
-  if (!brief.includes("444 jobs") || !brief.includes("let's continue!") || !brief.includes("For a continuation")) process.exit(5);
+  if (!brief.includes("444 jobs") || !brief.includes("let's continue!") || (!brief.includes("For a continuation") && !brief.includes("Independently check"))) process.exit(5);
   console.error(JSON.stringify({ account:arg("--account"), model:arg("--model"), effort:arg("--effort"), lean:true, write:false, nudges:0, stop_reason:"end_turn" }));
-  console.log("Verify what the 444 jobs produce where I use it, repair the failures, and rerun the affected workflows.");
+  console.log(JSON.stringify(brief.includes("Independently check") ? [[true,false]] :
+    [["let's continue!","fixed","Continue verifying the output of the 444 jobs.",""]]));
 }`,{mode:0o755});
   }
   try {
@@ -403,7 +410,7 @@ if (bin === "route-pick") {
     assert.match(out.text, /444 jobs/);
     assert.equal(out.backend, "antigravity:gemini-4-neon");
     const calls = readCalls();
-    assert.deepEqual(calls.map(c=>c.bin), ["route-pick","muse","gemini-worker"]);
+    assert.deepEqual(calls.map(c=>c.bin), ["route-pick","muse","gemini-worker","gemini-worker"]);
     assert.ok(calls[1].args.includes("--disable-shell") && calls[1].args.includes("max"));
     assert.ok(calls[2].args.includes("--lean") && !calls[2].args.includes("--write"));
     assert.equal(NodeFS.existsSync(calls[2].args[calls[2].args.indexOf("--brief")+1]),false);
@@ -477,9 +484,10 @@ if (bin === "route-pick") {
     selected:{bucket:args[args.indexOf("--bucket")+1],model:args[args.indexOf("--model")+1]}}));
 } else {
   const env = process.env;
+  const body = fs.readFileSync(0,"utf8");
   if (JSON.parse(env.OPENCODE_CONFIG_CONTENT).permission["*"] !== "deny" ||
-      !fs.readFileSync(0,"utf8").includes("storage growth")) process.exit(2);
-  for (const [type,part] of [["step_start",{}],["text",{text:"Fix storage growth across the fleet and verify that the next maintenance cycle keeps disk usage stable."}],["step_finish",{reason:"stop"}]])
+      !body.includes("storage growth")) process.exit(2);
+  for (const [type,part] of [["step_start",{}],["text",{text:JSON.stringify(body.includes("Independently check") ? [[true,false]] : [["Fix storage growth across the fleet","fixed","Resolve storage growth across the fleet.",""]])}],["step_finish",{reason:"stop"}]])
     console.log(JSON.stringify({type,part,sessionID:"one"}));
 }`,{mode:0o755});
   }
@@ -488,7 +496,7 @@ if (bin === "route-pick") {
     assert.equal(backendStatus().claudeBlocked, true);
     const result = await generateDetailed(input,"rewrite");
     assert.equal(result.backend, "opencode:"+model);
-    assert.deepEqual(readCalls().map(c=>c.bin),["route-pick","opencode"]);
+    assert.deepEqual(readCalls().map(c=>c.bin),["route-pick","opencode","route-pick","opencode"]);
     assert.ok(!JSON.stringify(readCalls()).includes(input.draft));
     clearCalls();
     NodeFS.writeFileSync(NodePath.join(home,"paid"),"");

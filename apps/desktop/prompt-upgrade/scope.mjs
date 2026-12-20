@@ -142,7 +142,7 @@ function feedbackWords(value) {
     .trim().replace(/\s+/gu, " ");
 }
 
-export function withinScopeDetail(draft, text, said = "") {
+export function withinScopeDetail(draft, text, said = "", { reviewed = false } = {}) {
   if (creditAllowance(draft)) {
     const claim = /\b(?:(?:we|I)(?:['’]re| am| are)? (?:pay(?:ing)?|spend(?:ing)?)|cost(?:s|ing) (?:me|us)|(?:we|I) (?:get|am|are) (?:billed|charged))\s+[$€£]\s*\d|\bgenerates? a bill\b/i;
     const match = text.match(claim);
@@ -220,15 +220,15 @@ export function withinScopeDetail(draft, text, said = "") {
     const added = addsActionMatch(draft, text);
     if (added) return { rule: "readOnlyAddedAction", matched: added };
   }
-  if (isFeedbackDraft(draft) && (feedbackWords(draft) !== feedbackWords(text) ||
+  if (!reviewed && isFeedbackDraft(draft) && (feedbackWords(draft) !== feedbackWords(text) ||
       (draft.includes("?") && !text.includes("?")))) {
     return { rule: "changedFeedback", matched: "(changed the words or question in feedback)" };
   }
   return null;
 }
 
-export function withinScopeReason(draft, text, said = "") {
-  return withinScopeDetail(draft, text, said)?.rule ?? null;
+export function withinScopeReason(draft, text, said = "", options) {
+  return withinScopeDetail(draft, text, said, options)?.rule ?? null;
 }
 
 export function withinScope(draft, text, said = "") {

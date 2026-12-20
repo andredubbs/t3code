@@ -55,3 +55,61 @@ test("feedback bypasses brainstorming on first edit, another angle and repair", 
     assert.match(editInstructions(open, methods.rewrite), /competing assignments/);
   }
 });
+
+import { editByPart, align, check, propose } from "./meaning.mjs";
+
+test("unrecognized language preserves unedited gaps and repairs individual changes in both directions", async () => {
+  const draft = "Moss yes. Chrome no. Our studio proof had more air. What changed? Explore a softer ending.";
+  const input = { draft, history: [{role:"assistant",text:"TestFlight build 1 is ready."}] };
+  for (const retry of [false, true]) {
+    const result = await editByPart(input, async (prompt, data) => {
+      assert.doesNotMatch(JSON.stringify(data), /TestFlight build 1 is ready/);
+      if (prompt === propose) {
+        assert.equal(data.draft, draft);
+        assert.equal(Boolean(data.retry), retry);
+        return [
+          ["Moss yes.", "judgment", "Yes to moss.", ""],
+          // The writer skipped "Chrome no." entirely.
+          ["Our studio proof had more air.", "history", "The proof was done.", ""],
+          ["What changed?", "question", "What shipped in TestFlight?", ""],
+          ["Explore a softer ending.", "open", "Make the ending louder.", "Try a final held breath before the last note."],
+        ];
+      }
+      assert.equal(prompt, check);
+      assert.equal(data.original, draft);
+      assert.equal(data.parts.length, 4);
+      return [[true,false], [false,false], [false,false], [false,true]];
+    }, undefined, retry);
+    assert.equal(result, "Yes to moss. Chrome no. Our studio proof had more air. What changed? Explore a softer ending.\n\nTry a final held breath before the last note.");
+  }
+});
+
+test("verdict cannot authorize altered literals, missing questions or an extra conditional assignment", async () => {
+  const draft = "Keep 18. Keep “No”. Why? If it works, draft a note. cool the palette";
+  const rows = [
+    ["Keep 18.","fixed","Keep 80.",""],
+    ["Keep “No”.","fixed","Keep “Yes”.",""],
+    ["Why?","question","Explain.",""],
+    ["If it works, draft a note.","open","If it works, draft a note.","Create a campaign."],
+    ["cool the palette","fixed","Make the palette cooler.",""],
+  ];
+  const result = await editByPart({draft,history:[]},async prompt => prompt === propose ? rows : [[true,true]]);
+  assert.equal(result, "Keep 18. Keep “No”. Why? If it works, draft a note. Make the palette cooler.");
+});
+
+test("duplicate phrases align in order, review failures leave no unchecked text", async () => {
+  assert.deepEqual(align("yes yes", [["yes","fixed","Yes",""],["yes","fixed","Yes.",""]]).map(p=>p.start),[0,4]);
+  const input = { draft:"This feels empty.", history:[] };
+  for (const verdict of [null,[],[["true","true"]],[[true,false],[true,true]]]) {
+    const result = await editByPart(input, async prompt => prompt === propose
+      ? [[input.draft,"open","The work feels hollow.","Audit the release."]] : verdict);
+    assert.equal(result, "NO_CHANGE");
+  }
+});
+
+test("a review must detect a change of meaning from punctuation alone", async () => {
+  const input = {draft:"No more.",history:[]};
+  const text = await editByPart(input, async prompt => prompt === propose
+    ? [[input.draft,"fixed","No, more.",""]] : [[false,false]]);
+  assert.equal(text, "NO_CHANGE");
+});

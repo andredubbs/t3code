@@ -48,6 +48,7 @@ shared_guard = source.parents[2] / "packages/shared/src/promptUpgradeGuard.js"
 
 files_to_copy = [
     (source / "editor.mjs", app / "editor.mjs"),
+    (source / "meaning.mjs", app / "meaning.mjs"),
     (source / "generate.mjs", app / "generate.mjs"),
     (source / "directory.mjs", app / "directory.mjs"),
     (source / "scope.mjs", app / "scope.mjs"),
