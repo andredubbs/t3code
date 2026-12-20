@@ -207,3 +207,24 @@ test("align accepts keyed proposal objects and blocks mid-sentence capitalizatio
   assert.equal(checked, false);
   assert.equal(midRes, "NO_CHANGE");
 });
+
+test("outside evidence can overturn a design choice and the lesson transfers to a new case", async () => {
+  const { demandSuggestion } = await import("./generate.mjs");
+  const { nextDirection, assignmentDepth } = await import("./client-guard.mjs");
+  for (const prompt of [propose, demandSuggestion, nextDirection, assignmentDepth]) {
+    assert.match(prompt, /fresh external research.*overturn the premise/);
+    assert.match(prompt, /Research Loop or Superloop.*real use.*hill-climb.*unfamiliar case/);
+    assert.match(prompt, /Never claim research happened or add work to a fixed request/);
+  }
+  const open = "Design a better way to remove a yarn cake from our winder.";
+  const fixed = "Keep the drill connection.";
+  const idea = "Use the Research Loop to compare collapsible winding mandrels with removable sleeves. Test which releases the cake without pulling out the center strand. Reuse the winning interface on a different spindle.";
+  const result = await editByPart({ draft: open + " " + fixed, history: [] }, async (prompt, input) => {
+    if (prompt === propose) return [[open, "open", open, idea], [fixed, "fixed", fixed, idea]];
+    // The fixed span must be filtered out before independent review.
+    assert.deepEqual(input.parts, [[open, open, idea]]);
+    return [[true, true]];
+  });
+  assert.equal(result.split(idea).length, 2);
+  assert.ok(result.endsWith(fixed));
+});
