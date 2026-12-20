@@ -183,6 +183,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     cachedLocalEnvironmentEnabled = undefined;
     return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
   },
+  getWorkflowThreads: (view) => ipcRenderer.invoke(IpcChannels.WORKFLOW_THREADS_CHANNEL, view),
   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
   setClientSettings: (settings) =>

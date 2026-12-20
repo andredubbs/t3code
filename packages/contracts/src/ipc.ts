@@ -1149,7 +1149,45 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+export const DesktopWorkflowView = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("recover"), threadId: Schema.NullOr(Schema.String) }),
+  Schema.Struct({ type: Schema.Literal("decisions") }),
+]);
+export type DesktopWorkflowView = typeof DesktopWorkflowView.Type;
+
+const DesktopWorkflowRecoverySchema = Schema.Struct({
+  threadId: Schema.String,
+  runId: Schema.String,
+  title: Schema.String,
+  reason: Schema.Literals([
+    "failed",
+    "interrupted",
+    "quota",
+    "timeout",
+    "asked_to_proceed",
+    "delivery_pending",
+  ]),
+});
+export type DesktopWorkflowRecovery = typeof DesktopWorkflowRecoverySchema.Type;
+
+const DesktopWorkflowDecisionSchema = Schema.Struct({
+  id: Schema.String,
+  threadId: Schema.String,
+  title: Schema.String,
+  question: Schema.String,
+  quote: Schema.String,
+});
+export type DesktopWorkflowDecision = typeof DesktopWorkflowDecisionSchema.Type;
+
+export const DesktopWorkflowResult = Schema.Struct({
+  environmentId: Schema.String,
+  recoveries: Schema.Array(DesktopWorkflowRecoverySchema),
+  decisions: Schema.Array(DesktopWorkflowDecisionSchema),
+});
+export type DesktopWorkflowResult = typeof DesktopWorkflowResult.Type;
+
 export interface DesktopBridge {
+  getWorkflowThreads?: (view: DesktopWorkflowView) => Promise<DesktopWorkflowResult>;
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
   chooseCustomFrontend?: () => Promise<void>;

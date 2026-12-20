@@ -1,6 +1,7 @@
 import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { desktopEditor } from "./upgradeClient";
+import { WorkflowComposerButtons } from "../workflowButtons/WorkflowComposerButtons";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, PencilLineIcon, Undo2Icon, XIcon, ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
@@ -214,15 +215,23 @@ export function AssignmentPicker({
     </Popover>
   );
   return desktopEditor ? (
-    <PromptUpgradeButton
-      key={runKey}
-      prompt={prompt}
-      messages={messages}
-      suggestedPrompt={suggestedPrompt ?? null}
-      onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
-    >
-      {picker}
-    </PromptUpgradeButton>
+    <>
+      <PromptUpgradeButton
+        key={runKey}
+        prompt={prompt}
+        messages={messages}
+        suggestedPrompt={suggestedPrompt ?? null}
+        onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
+      >
+        {picker}
+      </PromptUpgradeButton>
+      <WorkflowComposerButtons
+        key={`${runKey}:workflow`}
+        prompt={prompt}
+        messages={messages}
+        onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
+      />
+    </>
   ) : (
     picker
   );
