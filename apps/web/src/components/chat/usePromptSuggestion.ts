@@ -410,6 +410,7 @@ export function usePromptSuggestion(
   }, [
     active,
     authored,
+    canRequest,
     desktopActive,
     desktopEntry,
     messages,
