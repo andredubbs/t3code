@@ -417,3 +417,25 @@ describe("reset reports", () => {
     expect(hinted.nextCheckAtMs).toBe(t0 + 5 * MIN);
   });
 });
+
+describe("sibling probes", () => {
+  it("tests a sibling seat that refused once its check time comes", () => {
+    const sibling = gateTick(gateRefused(newGate(ICLOUD), t0, undefined), t0 + 6 * MIN);
+    expect(sibling.state).toBe("probing");
+    const result = allocateQuotaQueue({
+      state: {
+        ...EMPTY_QUOTA_QUEUE,
+        gates: { [STUNK]: gateRefused(newGate(STUNK), t0, t0 + 133 * MIN), [ICLOUD]: sibling },
+        intents: [
+          intent("a", { contextTokens: 5_000 }),
+          intent("b", { contextTokens: 5_000, enqueuedAtMs: t0 + 1 }),
+        ],
+      },
+      nowMs: t0 + 6 * MIN,
+      candidatesFor: () => [
+        { selection: neon("antigravity-icloud"), seatKey: ICLOUD, headroomPercent: null },
+      ],
+    });
+    expect(result.dispatches.map((d) => [d.intentId, d.seatKey])).toEqual([["a", ICLOUD]]);
+  });
+});

@@ -541,8 +541,8 @@ export function allocateQuotaQueue(input: AllocationInput): AllocationResult {
     const originRecoveryMs = gateRecoveryEstimateMs(gates[intent.seatKey], input.nowMs);
     const candidates = input
       .candidatesFor(intent)
-      .filter((candidate) => candidate.seatKey !== intent.seatKey && free(candidate.seatKey) > 0)
-      .filter((candidate) => gates[candidate.seatKey]?.state !== "probing");
+      // A probing seat takes one trial turn; nothing else would ever test a seat no thread calls home.
+      .filter((candidate) => candidate.seatKey !== intent.seatKey && free(candidate.seatKey) > 0);
     const decision = decideWaitOrSwitch({
       intent,
       originRecoveryMs,
