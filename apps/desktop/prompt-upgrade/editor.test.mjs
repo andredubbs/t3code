@@ -44,10 +44,11 @@ test("an advisory draft can restate its own actions without being discarded", ()
   assert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);
 });
 
-test("a frustrated why-complaint about the agent's own work is a repair request", () => {
-  // Replayed Dec 17: both attempts were discarded and the button did nothing.
+test("feedback keeps the complaint while clear defect reports can ask for a repair", () => {
+  // The editor cannot decide which control to remove on the user’s behalf.
   const draft = "why did you add this stupid shit?? this is just a fucking blocker";
-  assert.equal(withinScope(draft, "Remove the direction picker you added and verify one click upgrades."), true);
+  assert.equal(withinScope(draft, "Remove the direction picker you added and verify one click upgrades."), false);
+  assert.equal(withinScope(draft, "Why did you add this stupid shit? This is just a fucking blocker."), true);
   assert.equal(withinScope("Why isn't the button working?", "Fix the button and verify it."), true);
   // Genuine questions about how something works stay read-only.
   assert.equal(withinScope("Why is this limit so low?", "Raise the limit now."), false);

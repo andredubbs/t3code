@@ -156,8 +156,7 @@ NodeTest.test("a decision survives rewrite and repair, even when a feature summa
 });
 
 NodeTest.test("describing behavior briefly or quoting the user's one-sentence goal is not an invented cap", () => {
-  // Replayed Dec 17: these rewrites were discarded and the button kept the draft.
-  const blocker = "why did you add this stupid shit?? this is just a fucking blocker";
+  const blocker = "Remove the picker and explain why if you have to leave the text untouched.";
   NodeAssert.ok(
     withinScope(blocker, "Remove the picker. If nothing better is possible, leave my text untouched and say briefly why."),
   );

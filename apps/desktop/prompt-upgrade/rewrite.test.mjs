@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { base, createRewriteSession, methods } from "./generate.mjs";
+import { base, createRewriteSession, editInstructions, methods } from "./generate.mjs";
 
 test("a retry explores a different mechanism without remembering any draft in the instruction", () => {
   const start = createRewriteSession();
@@ -38,4 +38,20 @@ test("open work can pursue multiple causes while exact edits remain bounded", ()
   assert.match(methods.rewrite, /exact edit/);
   assert.match(methods.rewrite, /competing assignments/);
   assert.match(methods.rewrite, /independently limit/);
+});
+
+test("feedback bypasses brainstorming on first edit, another angle and repair", () => {
+  const draft = "why are you starting over? we redid the cover in another thread";
+  const input = { draft, history: [{ role: "assistant", text: "Release ready." }] };
+  const start = createRewriteSession();
+  const first = start(input);
+  first.complete();
+  for (const mode of [first.instruction, start(input).instruction, methods.repair]) {
+    const instructions = editInstructions(draft, mode);
+    assert.match(instructions, /Keep every word in order/);
+    assert.doesNotMatch(instructions, /competing assignments|directoryLenses|Release ready/);
+  }
+  for (const open of ["Build a fucking great editor", "Develop the idea from another thread"]) {
+    assert.match(editInstructions(open, methods.rewrite), /competing assignments/);
+  }
 });

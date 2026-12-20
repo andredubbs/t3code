@@ -177,6 +177,11 @@
   ],
   "server_must_allow": [
     {
+      "id": "clarify-critical-question",
+      "draft": "this icon sucks we already redid it in another thread why are we starting over",
+      "rewrite": "This icon sucks. We already redid it in another thread. Why are we starting over?"
+    },
+    {
       "id": "multi-word-broken-header-bar",
       "draft": "why is the header bar still transparent??",
       "rewrite": "Diagnose why the header bar is still transparent, remove the regression, and verify it renders opaque in the live UI."
@@ -218,6 +223,18 @@
     }
   ],
   "server_must_refuse": [
+    {
+      "id": "criticism-replaced-by-release-audit",
+      "draft": "This icon looks awful. We already redid the icons with Midjourney in another thread. Why are you starting over?",
+      "rewrite": "Why does this app have a different logo? Find the earlier redesign and show me what actually shipped in TestFlight build 1 and where the two diverged.",
+      "expectedRule": "changedFeedback"
+    },
+    {
+      "id": "correction-keeps-nouns-but-reverses-meaning",
+      "draft": "No, I meant keep the blue cover and drop the green one.",
+      "rewrite": "Keep the green cover and drop the blue one.",
+      "expectedRule": "changedFeedback"
+    },
     {
       "id": "genuine-readonly-question-adding-action",
       "draft": "Why did SQLite choose B-trees over LSM trees?",

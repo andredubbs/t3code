@@ -123,6 +123,25 @@ export function creditAllowance(draft) {
     !/\b(?:costs?|costing|paid|pay(?:ing)?|bills?|billed|charged|spend(?:ing)?|spent)\b/i.test(draft);
 }
 
+// Pushback is itself the message. Neither prior reports nor a retry should
+// get to turn it into an inferred assignment. Match calm corrections too.
+export function isFeedbackDraft(draft) {
+  const text = String(draft ?? "").trim();
+  const correction = /^no[,!]|\b(?:i (?:said|asked for|meant|didn['’]t ask)|you (?:missed|ignored|forgot|misunderstood|were supposed to|keep)|not what i|that['’]s not|why (?:are|did|do|would) you|why are we)\b/i;
+  const priorWork = /\b(?:(?:we|i) (?:just |already )+(?:did|redid|made|went through|fixed|agreed|decided|chose|picked|built|discussed)|(?:another|other|different|previous) thread)\b/i;
+  const criticism = /\b(?:sucks?|bullshit|awful|terrible|ugly|unacceptable|ridiculous|hate (?:this|that|it)|looks? (?:so |really )?bad|don['’]t (?:like|want) (?:this|that|it)|(?:chang(?:e[ds]?|ing)|lost|missed) (?:the |my |entire |whole )*(?:meaning|point))\b/i;
+  return correction.test(text) || criticism.test(text) ||
+    (priorWork.test(text) && /[?]|\b(?:why|again|still|already|over|instead|wrong|different|just)\b/i.test(text));
+}
+
+// Compare ordered words, including negation, names, numbers and qualifiers.
+// Preserve symbols and punctuation inside identifiers, paths and amounts.
+function feedbackWords(value) {
+  return value.toLowerCase().replaceAll("’", "'")
+    .replace(/(?<![.,!…?])[.,!…?]+(?=\s|$)/gu, " ")
+    .trim().replace(/\s+/gu, " ");
+}
+
 export function withinScopeDetail(draft, text, said = "") {
   if (creditAllowance(draft)) {
     const claim = /\b(?:(?:we|I)(?:['’]re| am| are)? (?:pay(?:ing)?|spend(?:ing)?)|cost(?:s|ing) (?:me|us)|(?:we|I) (?:get|am|are) (?:billed|charged))\s+[$€£]\s*\d|\bgenerates? a bill\b/i;
@@ -200,6 +219,10 @@ export function withinScopeDetail(draft, text, said = "") {
   if (readOnly) {
     const added = addsActionMatch(draft, text);
     if (added) return { rule: "readOnlyAddedAction", matched: added };
+  }
+  if (isFeedbackDraft(draft) && (feedbackWords(draft) !== feedbackWords(text) ||
+      (draft.includes("?") && !text.includes("?")))) {
+    return { rule: "changedFeedback", matched: "(changed the words or question in feedback)" };
   }
   return null;
 }
