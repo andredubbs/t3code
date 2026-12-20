@@ -214,6 +214,17 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     title: TrimmedNonEmptyString,
     generateTitle: Schema.optional(Schema.Boolean),
     modelSelection: Schema.optional(OrchestratorMcpModelSelection),
+    tier: Schema.optional(
+      Schema.Literals(["low-cost", "workhorse", "frontier"]).annotate({
+        description:
+          "Model family. Default workhorse (Sonnet, Helium, Sol…), never your frontier model; a model above it steps down. A named frontier `modelSelection` or tier `frontier` needs `tierReason`.",
+      }),
+    ),
+    tierReason: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(500)).annotate({
+        description: "Short written reason, required for frontier and logged.",
+      }),
+    ),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
     workspaceStrategy: Schema.optional(

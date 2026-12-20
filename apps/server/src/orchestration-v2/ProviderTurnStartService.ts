@@ -1,3 +1,4 @@
+
 import {
   CommandId,
   RunId,
@@ -38,6 +39,7 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { recordRunStart } from "../tierAdmission.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -1080,6 +1082,14 @@ export const layer: Layer.Layer<
       captureStartingRun(run);
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+      // Read back the model this run actually goes to, against the tier its thread was created
+      // with (tierAdmission.ts). Every retry and fallback attempt starts here too.
+      recordRunStart({
+        threadId,
+        runId,
+        ...(run.activeAttemptId == null ? {} : { attemptId: run.activeAttemptId }),
+        selection: run.modelSelection,
+      });
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === run.providerThreadId,
       );

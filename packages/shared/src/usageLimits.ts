@@ -657,8 +657,7 @@ function fallbackCandidateRejectionReason(input: {
   }
   if (!providerSupportsModel(provider, model)) return "model_unsupported";
   const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
-  const codexCreditRollover =
-    provider.driver === "codex" && hasActiveBridgeCreditOverflow(bucket);
+  const codexCreditRollover = provider.driver === "codex" && hasActiveBridgeCreditOverflow(bucket);
   if (!codexCreditRollover && exhaustedUsageWindow(provider, now, model)) {
     return "quota_exhausted";
   }
@@ -965,6 +964,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly allowSiblingSeats?: boolean | undefined;
   readonly allowBridgeDiscovery?: boolean | undefined;
   readonly preferFreeOpenCode?: boolean | undefined;
+  /** The tier the thread was created with, when recorded (server tier intents). */
+  readonly tierIntent?: "low-cost" | "workhorse" | "frontier" | undefined;
 }): {
   readonly resolution: UsageLimitFallbackResolution | null;
   readonly trace: UsageLimitFallbackTrace;
@@ -1005,8 +1006,16 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   // or step down; every other thread is capped at workhorse. A T3 thread does not record the tier
   // it was assigned, and cheap children often run a workhorse-tier task on a free model, so a
   // low-cost origin may step up to workhorse but never past it.
+  // A recorded tier wins: work created below frontier never falls back onto frontier, even if
+  // its model was later switched up without a reason.
   const ceilingFamily: "workhorse" | "frontier" =
-    modelFamilyOf(input.current.model) === "frontier" ? "frontier" : "workhorse";
+    input.tierIntent !== undefined
+      ? input.tierIntent === "frontier"
+        ? "frontier"
+        : "workhorse"
+      : modelFamilyOf(input.current.model) === "frontier"
+        ? "frontier"
+        : "workhorse";
 
   // Build ordered configured candidates with non-free subscription entries ahead of auto-injected free OpenCode backstops.
   const rawConfigured: ModelSelection[] = [];
@@ -1126,7 +1135,13 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   // breaking ties by the user's explicit fallbackModelSelections order before instanceId).
   // Staying on the same model across a healthy sibling seat beats cross-provider or free-model downgrades
   // while strictly respecting excludedInstanceIds so no seat is retried within the same incident.
-  if (input.allowSiblingSeats !== false && currentProvider !== undefined) {
+  // A sibling seat keeps the current model, so it is only a fallback when that model is within
+  // the tier ceiling (a thread created below frontier never keeps a frontier model this way).
+  if (
+    input.allowSiblingSeats !== false &&
+    currentProvider !== undefined &&
+    !isAboveModelFamily(input.current.model, ceilingFamily)
+  ) {
     const siblingProviders = input.providers.filter(
       (candidate) => candidate.driver === currentProvider.driver,
     );
@@ -1258,7 +1273,12 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         const model = concreteModelForBucket(provider, bucket);
         if (model === null) return [];
         if (isAboveModelFamily(model, ceilingFamily)) {
-          skipped.push({ instanceId: provider.instanceId, model, tier: "bridge", reason: "above_tier" });
+          skipped.push({
+            instanceId: provider.instanceId,
+            model,
+            tier: "bridge",
+            reason: "above_tier",
+          });
           return [];
         }
         const reason = fallbackCandidateRejectionReason({

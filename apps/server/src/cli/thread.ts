@@ -1076,6 +1076,35 @@ const messageArgument = Argument.String("message").pipe(
 );
 const threadArgument = Argument.String("thread").pipe(Argument.withDescription("Thread id."));
 
+/**
+ * `--tier` / `--tier-reason`, falling back to T3_TIER / T3_TIER_REASON so scripts can state a tier
+ * without breaking on builds that predate the flags. The server decides (tierAdmission.ts).
+ */
+const launchTier = Effect.fn("cli.thread.launchTier")(function* (input: {
+  readonly tier: Option.Option<string>;
+  readonly tierReason: Option.Option<string>;
+}) {
+  const rawTier = Option.getOrUndefined(input.tier) ?? process.env.T3_TIER;
+  const rawReason = Option.getOrUndefined(input.tierReason) ?? process.env.T3_TIER_REASON;
+  const tier = rawTier?.trim().toLowerCase();
+  if (
+    tier !== undefined &&
+    tier.length > 0 &&
+    !["low-cost", "workhorse", "frontier"].includes(tier)
+  ) {
+    return yield* new ThreadUsageError({
+      detail: `--tier must be low-cost, workhorse or frontier (got ${rawTier}).`,
+    });
+  }
+  const reason = rawReason?.trim();
+  return {
+    ...(tier === undefined || tier.length === 0
+      ? {}
+      : { tier: tier as "low-cost" | "workhorse" | "frontier" }),
+    ...(reason === undefined || reason.length === 0 ? {} : { tierReason: reason }),
+  };
+});
+
 const providerFlag = Flag.String("provider").pipe(
   Flag.withDescription("Provider instance id. Pass with --model."),
   Flag.optional,
@@ -1161,6 +1190,18 @@ const threadStartCommand = Command.make("start", {
     Flag.optional,
   ),
   option: modelOptionFlag,
+  tier: Flag.String("tier").pipe(
+    Flag.withDescription(
+      "Model family: low-cost, workhorse (default) or frontier. A default or inherited model above it steps down. Also read from T3_TIER.",
+    ),
+    Flag.optional,
+  ),
+  tierReason: Flag.String("tier-reason").pipe(
+    Flag.withDescription(
+      "Short reason, required for a frontier --model or --tier frontier, and logged. Also read from T3_TIER_REASON.",
+    ),
+    Flag.optional,
+  ),
   worktree: Flag.String("worktree").pipe(
     Flag.withDescription(
       "Run in a new git worktree based on this branch, tag, or commit, instead of the project folder.",
@@ -1182,6 +1223,7 @@ const threadStartCommand = Command.make("start", {
       const output = yield* readOutputSchema(flags.outputSchema);
       const workspaceStrategy = yield* launchWorkspaceStrategy(flags);
       const modelSelection = yield* launchModelSelection(flags);
+      const tier = yield* launchTier(flags);
       const launch = launchTitle(flags.title, message);
       const title = yield* decodeTitle(launch.title).pipe(
         Effect.mapError((cause) => new ThreadUsageError({ detail: "The title is empty.", cause })),
@@ -1200,6 +1242,7 @@ const threadStartCommand = Command.make("start", {
               ...output,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
               ...(modelSelection === undefined ? {} : { modelSelection }),
+              ...tier,
             },
             ThreadLaunchResult,
           );

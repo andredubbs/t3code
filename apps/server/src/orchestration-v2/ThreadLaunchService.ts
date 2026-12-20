@@ -85,6 +85,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { admitAndRecord, type LaunchTier } from "../tierAdmission.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -156,6 +157,11 @@ export interface ThreadLaunchInput {
   readonly launchedFrom?: OrchestrationV2ThreadReference;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /**
+   * The tier of the work being started (tierAdmission.ts). Absent for a person's own launch and
+   * for callers that predate tiers; those step down and are named in the tier receipts.
+   */
+  readonly tier?: LaunchTier;
 }
 
 type PreparationInput = Pick<
@@ -1639,7 +1645,7 @@ const make = Effect.gen(function* () {
       const launchStarted = yield* Clock.currentTimeNanos;
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
-      const input: ThreadLaunchInput =
+      let input: ThreadLaunchInput =
         request.workspaceStrategy.type === "worktree" &&
         (yield* managedFolders.isScratchProject(request.projectId))
           ? { ...request, workspaceStrategy: { type: "root" } }
@@ -1684,6 +1690,41 @@ const make = Effect.gen(function* () {
         (yield* ids.allocate
           .thread({ projectId: input.projectId })
           .pipe(Effect.mapError(mapError(input, "create-thread"))));
+
+      // One tier decision for every launch, whatever started it (tierAdmission.ts). A replay of
+      // an accepted launch keeps the model it was accepted with; a reused or imported thread
+      // keeps its own.
+      if (
+        Option.isNone(launchReceipt) &&
+        input.reuseExistingThread !== true &&
+        input.importedNativeThread === undefined
+      ) {
+        const providers = yield* providerRegistry.getProviders;
+        const enabled = new Set<string>();
+        for (const provider of providers) {
+          const ok = yield* threads
+            .isProviderInstanceEnabledForProject({
+              projectId: input.projectId,
+              instanceId: provider.instanceId,
+            })
+            .pipe(Effect.orElseSucceed(() => false));
+          if (ok) enabled.add(provider.instanceId);
+        }
+        const admitted = admitAndRecord({
+          selection: input.modelSelection,
+          launch: input.tier,
+          providers,
+          allowed: (instanceId) => enabled.has(instanceId),
+          threadId: candidateThreadId,
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          scheduledTaskId: input.initialMessage?.scheduledTaskId,
+        });
+        if (!admitted.ok) {
+          return yield* mapError(input, "create-thread", candidateThreadId)(admitted.error);
+        }
+        if (admitted.changed) input = { ...input, modelSelection: admitted.selection };
+      }
 
       if (reusableLaunchReceipt !== undefined) {
         const shell = yield* threads

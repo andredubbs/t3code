@@ -725,6 +725,21 @@ const launchesThread = McpToolAccess.startsThreads(
             }),
         createdBy: "agent",
         creationSource: "mcp",
+        // Tier (tierAdmission.ts): a named model is its own family and frontier needs a reason;
+        // an inherited caller model or project default above the tier steps down.
+        tier: {
+          ...(input.tier === undefined ? {} : { tier: input.tier }),
+          ...(input.tierReason === undefined ? {} : { reason: input.tierReason }),
+          explicitModel: launchedModel === undefined && validatedModelSelection !== undefined,
+          source:
+            input.tier !== undefined
+              ? "explicit"
+              : validatedModelSelection !== undefined
+                ? "explicit-model"
+                : caller !== undefined
+                  ? "inherited"
+                  : "default",
+        },
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         // Kept only alongside linkOrigin: thread.create drops it otherwise.
         ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),

@@ -208,6 +208,7 @@ import {
 import {
   clientForDriver,
   familyMembers,
+  recordTierIntent,
   refreshModelFamilies,
   writeTierReceipt,
 } from "../modelFamilyProjection.ts";
@@ -217,17 +218,28 @@ import {
  * otherwise `target.tier`, defaulting to workhorse rather than the parent's (possibly frontier)
  * model. Frontier needs a short written reason. Andrew, 2026-12-19.
  */
-const planTier = (target: {
-  readonly model?: string | undefined;
-  readonly tier?: ModelFamily | undefined;
-  readonly tierReason?: string | undefined;
-} | undefined):
-  | { readonly ok: true; readonly tier: ModelFamily; readonly source: "explicit" | "default" | "explicit-model"; readonly reason: string | null }
+const planTier = (
+  target:
+    | {
+        readonly model?: string | undefined;
+        readonly tier?: ModelFamily | undefined;
+        readonly tierReason?: string | undefined;
+      }
+    | undefined,
+):
+  | {
+      readonly ok: true;
+      readonly tier: ModelFamily;
+      readonly source: "explicit" | "default" | "explicit-model";
+      readonly reason: string | null;
+    }
   | { readonly ok: false; readonly error: string } => {
   refreshModelFamilies();
   const model = target?.model;
-  const tier: ModelFamily = model !== undefined ? modelFamilyOf(model) : (target?.tier ?? "workhorse");
-  const source = model !== undefined ? "explicit-model" : target?.tier !== undefined ? "explicit" : "default";
+  const tier: ModelFamily =
+    model !== undefined ? modelFamilyOf(model) : (target?.tier ?? "workhorse");
+  const source =
+    model !== undefined ? "explicit-model" : target?.tier !== undefined ? "explicit" : "default";
   const checked = checkFrontierReason(tier, target?.tierReason);
   if (!checked.ok) {
     return {
@@ -256,7 +268,9 @@ const tierModelsFor = (
     return index < 0 ? Number.MAX_SAFE_INTEGER : index;
   };
   const slugs = provider.models.map((model) => model.slug);
-  const exact = slugs.filter((slug) => modelFamilyOf(slug) === tier).sort((l, r) => rank(l) - rank(r));
+  const exact = slugs
+    .filter((slug) => modelFamilyOf(slug) === tier)
+    .sort((l, r) => rank(l) - rank(r));
   // Below the tier is allowed too (cheaper is fine), after the tier's own models.
   const lower = slugs.filter(
     (slug) => modelFamilyRank(modelFamilyOf(slug)) < modelFamilyRank(tier),
@@ -3291,6 +3305,12 @@ const make = Effect.gen(function* () {
             failure("orchestration_error", `Could not schedule task: ${error.message}`),
           ),
         );
+      // Each run of the schedule resolves its model again against this tier (tierAdmission.ts).
+      recordTierIntent(`schedule:${task.id}`, {
+        tier: tierPlan.tier,
+        reason: tierPlan.reason,
+        source: tierPlan.source,
+      });
       return yield* summarizeScheduledTask(scope, { parent, limits }, task);
     }),
     listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
@@ -3868,6 +3888,13 @@ const make = Effect.gen(function* () {
             : input.target?.model !== undefined
               ? "caller named the model"
               : "first healthy model in the tier (pool recommendation or family order)",
+          threadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
+        });
+        // Every later start of the child (retries, fallbacks) resolves against this tier.
+        recordTierIntent(`thread:${IdAllocator.derive.delegatedTaskThread({ commandId })}`, {
+          tier: plan.ok ? plan.tier : modelFamilyOf(target.modelSelection.model),
+          reason: plan.ok ? plan.reason : null,
+          source: plan.ok ? plan.source : "explicit-model",
         });
       }
       const runtimeMode = yield* resolveRuntimeMode(
@@ -4337,6 +4364,12 @@ const make = Effect.gen(function* () {
                   model: target.modelSelection.model,
                   modelFamily: modelFamilyOf(target.modelSelection.model),
                   why: "new agent-created thread: tier default instead of the parent's model",
+                  threadId,
+                });
+                recordTierIntent(`thread:${threadId}`, {
+                  tier: plan.ok ? plan.tier : modelFamilyOf(target.modelSelection.model),
+                  reason: plan.ok ? plan.reason : null,
+                  source: plan.ok ? plan.source : "explicit-model",
                 });
               }
               const runtimeMode = yield* resolveRuntimeMode(

@@ -239,6 +239,12 @@ const make = Effect.gen(function* () {
           initialMessage: { messageId, text: input.prompt, attachments: [], ...outputSchema },
           createdBy: "system",
           creationSource: "server",
+          // Unattended: a step naming a frontier model without a reason steps down, never fails.
+          tier: {
+            explicitModel: input.model !== undefined,
+            stepDownExplicit: true,
+            source: input.model !== undefined ? "explicit-model" : "default",
+          },
           workflowRun: { environmentId: here, ...input.origin },
         })
         .pipe(Effect.mapError(failed("Could not start the thread")));

@@ -12,6 +12,7 @@ import {
   type ServerSettings as ServerSettingsShape,
 } from "@t3tools/contracts/orchestrationV2";
 import { refreshModelFamilies } from "../modelFamilyProjection.ts";
+import { threadTierCeiling } from "../tierAdmission.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {
@@ -358,6 +359,9 @@ export function limitFallbackDecision(input: {
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     allowSiblingSeats: true,
     allowBridgeDiscovery: true,
+    ...(threadTierCeiling(thread.id) === undefined
+      ? {}
+      : { tierIntent: threadTierCeiling(thread.id) }),
     // This dispatch is createdBy "agent", which ProviderTurnStartService admits on the batch lane.
     lane: "batch",
   });
