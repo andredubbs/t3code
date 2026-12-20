@@ -731,38 +731,154 @@ describe("pools", () => {
   );
 
   it.each([
-    ["an anonymous remote quota source once", "http://100.64.0.1:8320/quota", ["Gateway"]],
     [
-      "a loopback quota source per environment",
+      "an anonymous remote quota source once",
+      "http://100.64.0.1:8320/quota",
+      "a",
+      "a",
+      ["Gateway"],
+    ],
+    [
+      "a loopback quota source with the same accounts once",
       "http://localhost:8320/quota",
+      "a",
+      "a",
+      ["Gateway"],
+    ],
+    [
+      "a loopback quota source with distinct accounts per environment",
+      "http://localhost:8320/quota",
+      "laptop-a",
+      "desktop-b",
       ["Laptop · Gateway", "Desktop · Gateway"],
     ],
-  ] as const)("shows %s", (_, endpoint, labels) => {
-    const quota = (at: string) => ({
+  ] as const)("shows %s", (_, endpoint, firstAccountId, secondAccountId, labels) => {
+    const quota = (at: string, accountId: string) => ({
       ...source,
       kind: "http" as const,
       label: "Gateway",
       endpoint,
       checkedAt: at,
       accounts: [],
-      quotaAccounts: [{ id: "a", label: at, windows: [window] }],
+      quotaAccounts: [{ id: accountId, label: at, windows: [window] }],
     });
     const input = new Map([
       [
         EnvironmentId.make("env-a"),
-        { ...laptop, serverConfig: { providers: [], usageLimitSources: [quota(checkedAt)] } },
+        {
+          ...laptop,
+          serverConfig: { providers: [], usageLimitSources: [quota(checkedAt, firstAccountId)] },
+        },
       ],
       [
         EnvironmentId.make("env-b"),
         {
           entry: { target: { label: "Desktop" } },
-          serverConfig: { providers: [], usageLimitSources: [quota("2026-09-03T11:30:00.000Z")] },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: [quota("2026-09-03T11:30:00.000Z", secondAccountId)],
+          },
         },
       ],
     ]);
     const sources = collectHttpQuotaSources(input);
     expect(sources.map((quotaSource) => quotaSource.label)).toEqual(labels);
     expect(sources.at(-1)?.quotaAccounts?.[0]?.label).toBe("2026-09-03T11:30:00.000Z");
+  });
+
+  it("merges identical loopback HTTP quota sources without dropping richer metadata or healthy data", () => {
+    const breakdown = [
+      {
+        driver: "codex",
+        window: "30d",
+        sourceName: "estate-limits",
+        totalTokens: 1000,
+        totalCostUsd: 0.5,
+        models: [{ id: "gpt-5.4", tokens: 1000, costUsd: 0.5, messages: 12, sharePercent: 100 }],
+      },
+    ];
+    const proSource = {
+      ...source,
+      id: UsageLimitSourceId.make("estate-limits"),
+      kind: "http" as const,
+      label: "Estate limits",
+      endpoint: "http://127.0.0.1:8790/quota",
+      checkedAt: "2026-12-20T13:00:00.000Z",
+      accounts: [],
+      quotaAccounts: [
+        { id: "estate-api", label: "API", windows: [window] },
+        { id: "estate-tools", label: "Tools", windows: [window] },
+      ],
+      poolModelBreakdown: breakdown,
+    };
+    const airFresher = {
+      ...source,
+      id: UsageLimitSourceId.make("estate-limits"),
+      kind: "http" as const,
+      label: "Estate limits",
+      endpoint: "http://127.0.0.1:8790/quota",
+      checkedAt: "2026-12-20T13:05:00.000Z",
+      accounts: [],
+      quotaAccounts: [{ id: "estate-api", label: "API fresh", windows: [window] }],
+    };
+    const merged = collectHttpQuotaSources(
+      new Map([
+        [
+          EnvironmentId.make("env-pro"),
+          {
+            entry: { target: { label: "MacBook Pro" } },
+            serverConfig: { providers: [], usageLimitSources: [proSource] },
+          },
+        ],
+        [
+          EnvironmentId.make("env-air"),
+          {
+            entry: { target: { label: "MacBook Air" } },
+            serverConfig: { providers: [], usageLimitSources: [airFresher] },
+          },
+        ],
+      ]),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.label).toBe("Estate limits");
+    expect(merged[0]?.quotaAccounts?.map((a) => `${a.id}:${a.label}`)).toEqual([
+      "estate-api:API fresh",
+      "estate-tools:Tools",
+    ]);
+    expect(merged[0]?.poolModelBreakdown).toEqual(breakdown);
+
+    const withErroredPeer = collectHttpQuotaSources(
+      new Map([
+        [
+          EnvironmentId.make("env-pro"),
+          {
+            entry: { target: { label: "MacBook Pro" } },
+            serverConfig: { providers: [], usageLimitSources: [proSource] },
+          },
+        ],
+        [
+          EnvironmentId.make("env-air"),
+          {
+            entry: { target: { label: "MacBook Air" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: [
+                {
+                  ...proSource,
+                  checkedAt: "2026-12-20T13:10:00.000Z",
+                  quotaAccounts: [],
+                  error: "Connection refused",
+                },
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+    expect(withErroredPeer).toHaveLength(1);
+    expect(withErroredPeer[0]?.label).toBe("Estate limits");
+    expect(withErroredPeer[0]?.error).toBeUndefined();
+    expect(withErroredPeer[0]?.quotaAccounts).toHaveLength(2);
   });
 
   it("keeps unreachable HTTP quota sources visible when they return no accounts", () => {

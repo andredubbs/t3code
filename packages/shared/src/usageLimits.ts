@@ -1459,6 +1459,74 @@ export interface LimitAccount {
   readonly limits: ServerProviderUsageLimits;
 }
 
+function sharesQuotaAccounts(
+  left: UsageLimitSourceSnapshot,
+  right: UsageLimitSourceSnapshot,
+): boolean {
+  const leftIds = new Set((left.quotaAccounts ?? []).map((account) => account.id));
+  if (leftIds.size === 0) return false;
+  return (right.quotaAccounts ?? []).some((account) => leftIds.has(account.id));
+}
+
+function mergeHttpQuotaSource(
+  previous: UsageLimitSourceSnapshot,
+  next: UsageLimitSourceSnapshot,
+): UsageLimitSourceSnapshot {
+  const prevHasAccounts = (previous.quotaAccounts?.length ?? 0) > 0;
+  const nextHasAccounts = (next.quotaAccounts?.length ?? 0) > 0;
+  if (prevHasAccounts && !nextHasAccounts) {
+    return {
+      ...previous,
+      ...(previous.poolModelBreakdown?.length
+        ? {}
+        : next.poolModelBreakdown?.length
+          ? { poolModelBreakdown: next.poolModelBreakdown }
+          : {}),
+      ...(previous.inactiveAudit
+        ? {}
+        : next.inactiveAudit
+          ? { inactiveAudit: next.inactiveAudit }
+          : {}),
+    };
+  }
+  if (nextHasAccounts && !prevHasAccounts) {
+    return {
+      ...next,
+      ...(next.poolModelBreakdown?.length
+        ? {}
+        : previous.poolModelBreakdown?.length
+          ? { poolModelBreakdown: previous.poolModelBreakdown }
+          : {}),
+      ...(next.inactiveAudit
+        ? {}
+        : previous.inactiveAudit
+          ? { inactiveAudit: previous.inactiveAudit }
+          : {}),
+    };
+  }
+  const prevTs = Date.parse(previous.checkedAt);
+  const nextTs = Date.parse(next.checkedAt);
+  const nextIsFresher = Number.isFinite(nextTs) && (!Number.isFinite(prevTs) || nextTs > prevTs);
+  const fresher = nextIsFresher ? next : previous;
+  const older = nextIsFresher ? previous : next;
+  if (!prevHasAccounts && !nextHasAccounts) return fresher;
+  const seenIds = new Set((fresher.quotaAccounts ?? []).map((account) => account.id));
+  const mergedAccounts = [
+    ...(fresher.quotaAccounts ?? []),
+    ...(older.quotaAccounts ?? []).filter((account) => !seenIds.has(account.id)),
+  ];
+  const poolModelBreakdown = fresher.poolModelBreakdown?.length
+    ? fresher.poolModelBreakdown
+    : older.poolModelBreakdown;
+  const inactiveAudit = fresher.inactiveAudit ?? older.inactiveAudit;
+  return {
+    ...fresher,
+    quotaAccounts: mergedAccounts,
+    ...(poolModelBreakdown ? { poolModelBreakdown } : {}),
+    ...(inactiveAudit ? { inactiveAudit } : {}),
+  };
+}
+
 export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {
   const sources = new Map<
     string,
@@ -1467,15 +1535,29 @@ export function collectHttpQuotaSources(presentations: Parameters<typeof collect
   for (const [environmentId, presentation] of presentations) {
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.kind !== "http" || (!source.quotaAccounts?.length && !source.error)) continue;
-      const key = hubIdentity(environmentId, source);
+      const candidateKey = hubIdentity(environmentId, source);
+      let key = candidateKey;
+      if (!sources.has(key) && candidateKey === `${environmentId}:${source.id}`) {
+        // Multiple machines often run identical loopback quota bridges (e.g. 127.0.0.1:8790/quota)
+        // exposing the same estate-wide accounts; unify them instead of repeating per machine.
+        for (const [existingKey, existing] of sources) {
+          if (existing.source.id !== source.id) continue;
+          const eitherErrored =
+            !existing.source.quotaAccounts?.length || !source.quotaAccounts?.length;
+          if (
+            sharesQuotaAccounts(existing.source, source) ||
+            (eitherErrored && existing.source.label === source.label)
+          ) {
+            key = existingKey;
+            break;
+          }
+        }
+      }
       const seen = sources.get(key);
       const environmentLabels = seen?.environmentLabels ?? new Set<string>();
       environmentLabels.add(presentation.entry.target.label);
-      const freshest =
-        seen && Date.parse(seen.source.checkedAt) >= Date.parse(source.checkedAt)
-          ? seen.source
-          : source;
-      sources.set(key, { source: freshest, environmentLabels });
+      const merged = seen ? mergeHttpQuotaSource(seen.source, source) : source;
+      sources.set(key, { source: merged, environmentLabels });
     }
   }
   return [...sources].map(([key, { source, environmentLabels }]) => ({
@@ -2027,6 +2109,9 @@ export function collectLimitNotices(
   const notices = new Set<string>();
   // A failed hub read needs no notice when another report already shows the account's row.
   const failedAccounts = unshownFailedHubAccounts(presentations);
+  const healthyHttpSources = collectHttpQuotaSources(presentations).filter(
+    (source) => (source.quotaAccounts?.length ?? 0) > 0,
+  );
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -2044,6 +2129,15 @@ export function collectLimitNotices(
       if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      if (
+        source.kind === "http" &&
+        healthyHttpSources.some(
+          (healthy) => healthy.id === source.id && healthy.label.endsWith(source.label),
+        ) &&
+        (source.error || !(source.quotaAccounts?.length ?? 0))
+      ) {
+        continue;
+      }
       if (source.error) {
         notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
       } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
