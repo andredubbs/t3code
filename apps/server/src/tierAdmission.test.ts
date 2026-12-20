@@ -4,7 +4,7 @@ import * as path from "node:path";
 
 import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
 import { resolveUsageLimitFallbackSelectionWithTrace } from "@t3tools/shared/usageLimits";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 
 import {
   recordTierIntent,
