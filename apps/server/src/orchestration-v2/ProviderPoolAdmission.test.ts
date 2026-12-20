@@ -184,8 +184,47 @@ it("coalesces repeated in-flight acquisition and allows independent concurrent a
       expect(
         bridge.acquisitions.find((body) => body.attemptId === "attempt:two"),
       ).not.toHaveProperty("exactTarget");
+      // Why the lease is pinned and the thread that started it travel to the bridge; unknown stays absent.
+      yield* pool.acquireAttemptLease({
+        ...request,
+        attemptId: "attempt:child",
+        pinReason: "delegated_subagent",
+        parentThreadId: "thread:parent",
+      });
+      expect(bridge.acquisitions.find((body) => body.attemptId === "attempt:child")).toMatchObject({
+        pinReason: "delegated_subagent",
+        parentThreadId: "thread:parent",
+      });
     }).pipe(Effect.provide(bridge.layer())),
   );
+});
+
+it("names who chose the account from the run and its lineage", () => {
+  const plain = {};
+  const top = { relationshipToParent: null };
+  expect(ProviderPoolAdmission.leasePinReason(plain, top)).toBe("explicit_user");
+  expect(ProviderPoolAdmission.leasePinReason(plain, { relationshipToParent: "fork" })).toBe(
+    "explicit_user",
+  );
+  expect(ProviderPoolAdmission.leasePinReason(plain, { relationshipToParent: "subagent" })).toBe(
+    "delegated_subagent",
+  );
+  expect(ProviderPoolAdmission.leasePinReason({ delegatedTaskId: "node:1" }, top)).toBe(
+    "delegated_subagent",
+  );
+  expect(
+    ProviderPoolAdmission.leasePinReason(plain, { relationshipToParent: null, workflowStep: true }),
+  ).toBe("workflow_step");
+  expect(ProviderPoolAdmission.leasePinReason({ restartContinuationOfRunId: "run:1" }, top)).toBe(
+    "restart_continuation",
+  );
+  // An automatic switch after a usage limit outranks everything else: the router, not a person, moved the work.
+  expect(
+    ProviderPoolAdmission.leasePinReason(
+      { usageLimitContinuationOfRunId: "run:1", delegatedTaskId: "node:1" },
+      { relationshipToParent: "subagent" },
+    ),
+  ).toBe("usage_limit_fallback");
 });
 
 it.each(["timeout", "refused connection", "missing key"] as const)(

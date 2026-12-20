@@ -175,10 +175,47 @@ export type ProviderRecommendation = {
   readonly funding?: string;
 };
 
+/** Why a lease sits on the account it does; the bridge copies it to the attempt receipt. */
+export type LeasePinReason =
+  | "explicit_user"
+  | "delegated_subagent"
+  | "workflow_step"
+  | "usage_limit_fallback"
+  | "restart_continuation";
+
+/**
+ * The turn is bound to its account before the lease is asked for, so the lease alone cannot say who
+ * chose it. The run and its thread lineage can: an automatic continuation inherits the choice, a
+ * subagent or workflow step was assigned by the agent that started it, and the rest are the user's.
+ */
+export const leasePinReason = (
+  run: {
+    readonly usageLimitContinuationOfRunId?: unknown;
+    readonly restartContinuationOfRunId?: unknown;
+    readonly delegatedTaskId?: unknown;
+  },
+  lineage: {
+    readonly relationshipToParent: string | null;
+    readonly workflowStep?: boolean | undefined;
+  },
+): LeasePinReason =>
+  run.usageLimitContinuationOfRunId !== undefined
+    ? "usage_limit_fallback"
+    : run.restartContinuationOfRunId !== undefined
+      ? "restart_continuation"
+      : lineage.workflowStep === true
+        ? "workflow_step"
+        : lineage.relationshipToParent === "subagent" || run.delegatedTaskId !== undefined
+          ? "delegated_subagent"
+          : "explicit_user";
+
 type AcquireAttemptLease = {
   readonly attemptId: string;
   readonly runId: string;
   readonly threadId: string;
+  /** The thread that started this one; the bridge finds that thread's live attempt as the parent. */
+  readonly parentThreadId?: string | undefined;
+  readonly pinReason?: LeasePinReason | undefined;
   readonly providerInstanceId: string;
   readonly lane: "interactive" | "batch";
   readonly explicitTarget: boolean;
@@ -455,6 +492,8 @@ const make = Effect.gen(function* () {
       const response = yield* post(key, "acquire", {
         attemptId: request.attemptId,
         threadId: request.threadId,
+        parentThreadId: request.parentThreadId,
+        pinReason: request.pinReason,
         exactTarget: request.explicitTarget ? request.providerInstanceId : undefined,
         lane: request.lane,
         role: request.role,
