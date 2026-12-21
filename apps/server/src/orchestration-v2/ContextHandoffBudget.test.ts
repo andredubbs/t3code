@@ -32,7 +32,7 @@ import {
   historicalMessage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import { projectContextHandoffForWire } from "./WireProjection.ts";
-import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
+import { deliverContextHandoffs, HANDOFF_CONTINUITY_GUIDANCE } from "./ContextHandoffDelivery.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeHandoff = Schema.decodeUnknownSync(OrchestrationV2ContextHandoff);
@@ -1140,5 +1140,34 @@ describe("handoff delivery", () => {
       assert.include(result.context, "Agent teams");
       assert.notMatch(result.context, /(?:^|\s)\/(?:goal|swarm|teamwork)\b/u);
     }),
+  );
+
+  it.effect(
+    "delivers historical assistant turns as neutral user-role context with continuity guidance",
+    () =>
+      Effect.gen(function* () {
+        const items = historyResponseItems(
+          [
+            message("item:u1", "user", "Summarize the deploy status"),
+            message("item:a1", "assistant", "- Done: Deployed v2.\n- Waiting: Smoke test."),
+          ],
+          "Context handoff coverage",
+        );
+        assert.equal(items.length, 3);
+        for (const item of items) {
+          assert.equal(item.role, "user");
+          assert.equal(item.content[0]?.type, "input_text");
+        }
+        assert.include(items[2]?.content[0]?.text ?? "", "[Historical assistant;");
+
+        const result = yield* deliverContextHandoffs({
+          handoffs: [handoff],
+          providerThread,
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+        assert.include(result.context, HANDOFF_CONTINUITY_GUIDANCE);
+      }),
   );
 });
