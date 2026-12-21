@@ -180,3 +180,97 @@ if (bucket !== "opencode-go") {
     NodeFS.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test("resolveEmptyUpgrade returns exact local /suggest preview and still refuses pending decisions", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { openOpportunityCache } = await import("./preload-entry.mjs");
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-empty-parity-"));
+  const dbPath = NodePath.join(root, "statev2.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
+  `);
+  NodeFS.writeFileSync(
+    NodePath.join(root, "settings.json"),
+    JSON.stringify({
+      promptSuggestionsEnabled: true,
+      textGenerationModelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash-fast" },
+    }),
+  );
+  const insertThread = (tid, userText, assistantText) => {
+    const runId = `run:${tid}:1`;
+    const run = {
+      id: runId,
+      threadId: tid,
+      ordinal: 1,
+      status: "completed",
+      userMessageId: "m1",
+      completedAt: "2026-12-21T16:00:00.000Z",
+    };
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?)").run(
+      tid,
+      JSON.stringify({ id: tid, title: "Test", createdBy: "user" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed', ?)").run(
+      tid,
+      runId,
+      JSON.stringify(run),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', '2026-12-21T15:59:00.000Z', ?)").run(
+      tid,
+      JSON.stringify({
+        id: "m1",
+        threadId: tid,
+        runId,
+        role: "user",
+        createdBy: "user",
+        creationSource: "web",
+        text: userText,
+        createdAt: "2026-12-21T15:59:00.000Z",
+      }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'assistant', '2026-12-21T16:00:00.000Z', ?)").run(
+      tid,
+      JSON.stringify({
+        id: "m2",
+        threadId: tid,
+        runId,
+        role: "assistant",
+        text: assistantText,
+        createdAt: "2026-12-21T16:00:00.000Z",
+      }),
+    );
+    return `${tid}:${runId}:1`;
+  };
+  try {
+    const repairRk = insertThread(
+      "thread-repair",
+      "The prompt upgrade button is still broken and timing out with 503 Aborted, fix it and make it live.",
+      "The warm daemon was restarted on Pro and now serves requests in 4 seconds. The Air host still failed with missing_evidence because the preview cache was bypassed.",
+    );
+    const pendingRk = insertThread(
+      "thread-pending",
+      "May I proceed with deploying the staging package now?",
+      "Waiting for your confirmation before pushing.",
+    );
+    const cache = openOpportunityCache(root);
+    const qualifies = (text, input) => developed(text, input);
+    const suggested = await cache.brief(
+      { threadId: "thread-repair", runKey: repairRk },
+      async () => ({ text: "", options: [] }),
+      qualifies,
+      false,
+    );
+    assert.ok(suggested.text.length > 100, "expected local preview from /suggest");
+    const emptyRes = await cache.resolveEmptyUpgrade("thread-repair", repairRk, qualifies);
+    assert.equal(emptyRes?.kind, "local_preview");
+    assert.equal(emptyRes?.text, suggested.text);
+    const pendingRes = await cache.resolveEmptyUpgrade("thread-pending", pendingRk, qualifies);
+    assert.deepEqual(pendingRes, { kind: "refuse", reason: "pending_decision" });
+  } finally {
+    db.close();
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
