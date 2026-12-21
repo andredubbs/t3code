@@ -446,13 +446,16 @@ async function edit(endpoint, body, proof, controller, reply) {
         priorSuggestions,
         sentUserMessages,
       };
-      const cacheId = mac("cache:v8:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
+      const cacheId = mac("cache:v9:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
+      const { canned } = await import("./preload.mjs");
       const respondSuggest = (entry) => {
+        const options = entry.options.filter(item => !canned(item.text));
+        const text = canned(entry.text) ? options[0]?.text ?? "" : entry.text;
         if (format === "set") {
           contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text: entry.text, options: entry.options }));
+          return end(200, JSON.stringify({ text, options }));
         }
-        return end(200, entry.text);
+        return end(200, text);
       };
       // Only an opened composer can generate. Older preload callers may
       // still use this endpoint, so reject their background work here too.

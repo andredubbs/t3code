@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
 
-export { researchFor };
+export { researchFor, canned };
 export function primeDiscovery() {
   const stopResearch = primeResearch();
   const stopCapabilities = primeCapabilities();

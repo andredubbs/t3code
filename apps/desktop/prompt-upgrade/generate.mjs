@@ -1363,8 +1363,8 @@ export async function developBrief(input, signal, upgrade = false) {
     quotedFeedback: input.quotedFeedback,
     corrections: threadArc?.filter(t => t.role === "user").slice(-3), priorSuggestions: priorSuggestions?.slice(0,3) });
   if (matchCloudBan(source) || matchCredential(source)) return empty;
-  const research = limitedBrief({ goal: goal || input.draft }) ? [] :
-    await import("./preload.mjs").then(m => m.researchFor(input)).catch(() => []);
+  const helper = await import("./preload.mjs").catch(() => null);
+  const research = limitedBrief({ goal: goal || input.draft }) ? [] : helper?.researchFor(input) ?? [];
   const direction = research.length ? "\nChallenge the strongest idea from the conversation alone with these public methods. Use a method only if it changes the outcome. Name what would disprove its usefulness. Do not claim to have run research. " + JSON.stringify(research) : "";
   const instruction = upgrade
     ? "Deepen the proposed user message in draft. Output ONLY new paragraphs to append. Preserve every constraint, never repeat the original. Make the central new idea different from anything already in draft."
@@ -1373,6 +1373,7 @@ export async function developBrief(input, signal, upgrade = false) {
   const raw = answer?.result?.result?.trim();
   if (!raw || raw === "NO_CHANGE" || matchCloudBan(raw) || matchCredential(raw)) return empty;
   const text = cleanAssignment(raw, source);
+  if (helper?.canned(text)) return empty;
   return { text, options: [], backend: answer.backend };
 }
 
@@ -1387,9 +1388,11 @@ export function openUpgrade(draft, accepted = false) {
 
 async function wholeUpgrade(input, signal, repair) {
   const {draft,history} = input;
-  const research = await import("./preload.mjs").then(m=>m.researchFor(input)).catch(()=>[]);
+  const helper = await import("./preload.mjs").catch(() => null);
+  const research = helper?.researchFor(input) ?? [];
   const instruction = [
     base, ambition,
+    "Return the finished draft directly. Spend the detail on one revealing use and what changes on the next use. Fold the research and comparison into those choices. Do not append a work plan, checklist or generic validation section.",
     "Rewrite the actual draft as one complete message I can send. Do not suggest a different assignment. Preserve every concrete request, constraint, name, number, correction and criticism. For an already developed assignment add the missing insight or implementation choice that would have the greatest effect. A copy edit alone is insufficient.",
     "Start with what I want to be able to do. Never quote the report, recap the conversation, or start with You wrote. Keep questions advisory. Work the external Research Loop, alternatives and hill-climbing into the concrete design choice they should settle when appropriate. Avoid generic closing instructions.",
     research.length ? "Possible research angles, only if useful: " + JSON.stringify(research) : "",
@@ -1402,7 +1405,7 @@ async function wholeUpgrade(input, signal, repair) {
   const text = cleanAssignment(raw,source);
   const said = userWords(history);
   if (evaluateClientAcceptance(text,draft,said) || withinScopeReason(draft,text,said,{reviewed:true}) ||
-      /^\s*(?:you wrote|you said|your report|you found)\b/i.test(text)) return;
+      helper?.canned(text)) return;
   return {text,backend:reply.backend,modelNoChange:false,warmUsed:false,fallbackCold:true};
 }
 

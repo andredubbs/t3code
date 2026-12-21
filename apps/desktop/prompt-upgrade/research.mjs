@@ -36,7 +36,7 @@ const methods = [
     "What did this attempt teach us that another agent should be able to use without seeing this conversation? Capture the actual operation, its prerequisites and a case where it should be refused.",
     "Compare rediscovery, written guidance and a reusable operation on the same unfamiliar case. Then withdraw a prerequisite. Reward independent recovery and penalize confident misuse."],
   ["outside:basiri-chaos-steady-state",
-    /recover|reliab|fail|interrup|resum|break|broken|outage|restart/i,
+    /recover|reliab|fail|interrup|resum|break|broken|outage|restart|all.or.nothing|partial (?:success|completion|rollback)/i,
     /fail|retry|resume|timeout|replay|recovered|restarted|unavailable|stuck|pending|blocked/i,
     "Basiri’s work on steady states in chaos engineering",
     "Which part of the experience must survive an interruption? Recreate the failure in isolation immediately before and immediately after the point where repeating the work would have consequences.",

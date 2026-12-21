@@ -1,7 +1,7 @@
 // A turn can contribute a concrete observation or a genuine user objective.
 // Never speak as the assistant, quote a report, or promote a permission prompt.
-const stock = /\b(?:you wrote|you (?:also )?(?:found|reported|flagged|described)|your (?:report|finding|other finding)|what would have to change for the progress here|put that alongside|the first finding i want|how does this finding change|keep the question tied|what can we do for the first time by putting|recover the original outcome from the last confirmed result)\b/i;
-const noise = /[<>@{}|$`\\]|https?:|\[id\]|\b(?:instructions?|approv\w*|ignore|grant|allow me|authoriz\w*|password|token|private|please|run this|click|email me|pay|consent|publish|send|may i|can i|should i|shall i|do you want|permission|coordinator policy|attached one|notification|pid|fuck\w*)\b/i;
+const stock = /\b(?:you wrote|you said|how should we act on your finding|you (?:also )?(?:found|reported|flagged|described)|your (?:report|finding|other finding)|what would have to change for the progress here|put that alongside|the first finding i want|how does this finding change|keep the question tied|what can we do for the first time by putting|recover the original outcome from the last confirmed result)\b/i;
+const noise = /[<>@{}|$`\\]|https?:|\[id\]|\b(?:instructions?|approv\w*|ignore|grant|allow me|authoriz\w*|password|token|private|please|run this|click|email me|pay|consent|publish|send|may i|can i|should i|shall i|do you want|permission|coordinator policy|attached one|notification(?! center\b)|pid|fuck\w*)\b/i;
 export function canned(text) {
   return stock.test(text ?? "") || /^(?:the (?:last )?report says|based on (?:your|the) (?:report|last (?:message|answer))|in your (?:last|previous) (?:response|message))\b/i.test(text?.trim() ?? "");
 }
@@ -16,7 +16,7 @@ export function observations(result) {
 }
 
 const limitation = /\b(?:but|still|yet|missing|cannot|couldn't|failed|remains?|unverified|blocked|waiting|until|except|only|did not|does not|no longer|without)\b/i;
-const demonstrated = /\b(?:can|works?|used|verified|shows?|available|completed|changed|now|ready|triggered|installed|reached|supports?|runs?|returns?|proved|recovered|built|saved|reduced)\b/i;
+const demonstrated = /\b(?:tracked|can|works?|used|verified|shows?|available|completed|changed|now|ready|triggered|installed|reached|supports?|runs?|returns?|proved|recovered|built|saved|reduced)\b/i;
 
 export function evidenceBrief(input, seed = "", idea) {
   const { result, goal, advisory, report } = input;
@@ -24,13 +24,20 @@ export function evidenceBrief(input, seed = "", idea) {
       /\b(?:briefly|one sentence|only change|no (?:external |outside )?research|offline only|do not browse|no web)\b/i.test(t ?? ""))) return "";
   const rows = observations(result);
   const gap = rows.find(s => limitation.test(s));
-  const fact = rows.find(s => s !== gap && demonstrated.test(s));
-  const second = gap ?? rows.find(s => s !== fact && demonstrated.test(s));
-  if (!fact || (!second && !seed)) return "";
+  // A clipped answer may have one usable observation. When a specific
+  // research method independently matches both the ask and the response,
+  // use that observation without manufacturing a second finding.
+  const terms = new Set(goal.toLowerCase().match(/[a-z0-9]+/g));
+  const relevant = idea && rows.find(s => s.split(/[^a-z0-9]+/i).some(w =>
+    w.length >= 6 && !/^(?:before|should|because|through|another|without|between|instead|result|already|change|across|against|original|different)$/i.test(w) &&
+    terms.has(w.toLowerCase())));
+  const fact = rows.find(s => s !== gap && demonstrated.test(s)) ?? relevant;
+  const second = (gap !== fact && gap) || rows.find(s => s !== fact && demonstrated.test(s));
+  if (!fact || (!second && !seed && !(idea && relevant))) return "";
   const ready = seed && !canned(seed) && !noise.test(seed);
   // A bare status update is not enough to invent a new commission.
   if (!ready && !idea && !(report && gap)) return "";
-  const evidence = [fact,second].filter(Boolean).join(" ");
+  const evidence = [fact,second ?? (relevant !== fact && relevant)].filter(Boolean).join(" ");
   const lead = ready ? seed : advisory || report
     ? "How would you explain the difference? " + evidence
     : evidence;

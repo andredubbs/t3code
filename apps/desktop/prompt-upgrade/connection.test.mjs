@@ -142,3 +142,34 @@ test("warming reads no private directory fields into a prompt and invalidates on
   symlinkSync(file+".old",file);
   assert.equal(feed.read(),undefined);
 });
+
+test("a clipped report can support an upgrade when its one observation matches the request", () => {
+  const result = "The composer suggestions now reflect corrections made to earlier drafts.";
+  const idea = researchPlan({...input,result}, new Set(["outside:hofmann-online-interleaving"]))[0];
+  assert.ok(idea);
+  const brief = evidenceBrief({...input,result},"",idea);
+  assert.ok(brief.startsWith(result));
+  assert.equal(brief.split(result).length,2);
+  assert.equal(evidenceBrief({...input,result}),"");
+  assert.equal(evidenceBrief({...input,result:"The foreign material arrived at the regional depot."},"",idea),"");
+});
+
+test("old quoted recaps cannot come back through a comparison or upgrade", async () => {
+  const {canned} = await import("./preload-entry.mjs");
+  for (const s of ["How should we act on your finding that the job failed?", "You wrote a report", "You said it was working"]) assert.ok(canned(s));
+  assert.equal(canned("When I shut the lid I want the next Mac to find the export."), false);
+});
+
+test("open draft upgrades preserve exact and narrow requests", async () => {
+  const {openUpgrade} = await import("./generate.mjs");
+  assert.ok(openUpgrade("Design a reusable way of handing off unfinished artwork."));
+  assert.ok(openUpgrade("Help me improve this idea.", true));
+  for (const draft of ["Just rename the project.", "Only fix the grammar.", "Build it exactly as written.", "No external research."]) assert.equal(openUpgrade(draft,true),false);
+});
+
+test("notification settings are evidence but automated notifications are not", async () => {
+  const {observations} = await import("./evidenceBrief.mjs");
+  const fact = "Notification Center and Banners are tracked separately for each app.";
+  assert.deepEqual(observations(fact),[fact]);
+  assert.deepEqual(observations("That notification is the previous job finishing after a timeout."),[]);
+});
