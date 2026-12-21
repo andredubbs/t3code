@@ -1264,4 +1264,103 @@ describe("handoff delivery", () => {
         );
       }),
   );
+  it("keeps the approved plan in force after a bare go-ahead and still retires it on a correction", () => {
+    const run1 = RunId.make("run:1");
+    const run2 = RunId.make("run:2");
+    const run3 = RunId.make("run:3");
+    const approved: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+      { ...message("u1", "user", "Make the sites fast."), createdBy: "user", runId: run1 },
+      {
+        ...message("plan", "assistant", "[pending] Pilot the edge\n[pending] Retire shims"),
+        kind: "todo_list",
+        runId: run1,
+      },
+      { ...message("a1", "assistant", "Plan ready."), runId: run1 },
+      {
+        ...message("u2", "user", "let's do it. all sounds good"),
+        createdBy: "user",
+        runId: run2,
+      },
+      { ...message("u3", "user", "continue"), createdBy: "user", runId: run3 },
+    ];
+    const texts = historyResponseItems(approved, "Context handoff").map(
+      (item) => item.content[0]?.text ?? "",
+    );
+    assert.include(texts[1], "latest-user-instruction; authoritative");
+    assert.notInclude(texts[2], "superseded-plan");
+    assert.notInclude(texts[2], "do-not-resume");
+    assert.notInclude(texts[3], "do-not-resume");
+    assert.include(texts[5], "user-go-ahead; continue-the-plan-in-force");
+    for (const text of texts) assert.notInclude(text, "do-not-resume");
+
+    // A real correction after the approval still retires the plan.
+    const corrected: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+      ...approved,
+      {
+        ...message("u4", "user", "Stop. Only touch Preffie, nothing else."),
+        createdBy: "user",
+        runId: RunId.make("run:4"),
+      },
+    ];
+    const correctedTexts = historyResponseItems(corrected, "Context handoff").map(
+      (item) => item.content[0]?.text ?? "",
+    );
+    assert.include(
+      correctedTexts[2],
+      "superseded-plan; pre-latest-user-instruction; do-not-resume",
+    );
+    assert.include(correctedTexts[6], "latest-user-instruction; authoritative");
+
+    // Longer or mixed messages are not go-aheads.
+    const mixed: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+      { ...message("m1", "user", "Plan the migration."), createdBy: "user" },
+      { ...message("m2", "assistant", "1. Move it."), kind: "proposed_plan" },
+      { ...message("m3", "user", "continue, but skip the database step"), createdBy: "user" },
+    ];
+    const mixedTexts = historyResponseItems(mixed, "Context handoff").map(
+      (item) => item.content[0]?.text ?? "",
+    );
+    assert.include(mixedTexts[2], "superseded-plan; pre-latest-user-instruction; do-not-resume");
+  });
+
+  it("hands over an excerpt of an oversized final report instead of only its ID", () => {
+    const report = `Result: shipped.\n${"detail line about the work. ".repeat(500)}\nVerdict: two of four classes missed the bar.`;
+    const history: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+      { ...message("u1", "user", "Do the work."), createdBy: "user" },
+      { ...message("a1", "assistant", report), phase: "final_answer" },
+      { ...message("u2", "user", "continue"), createdBy: "user" },
+    ];
+    const coverage = handoffCoverage({
+      threadId,
+      coveredRunOrdinals: { from: 1, to: 1 },
+      items: history.map((item) => ({ id: item.itemId })),
+    });
+    // The whole report cannot fit, but a few thousand characters can.
+    const budget = 9_000;
+    const selected = selectHistory({ messages: history, coverage, budget });
+    assert.isFalse(selected.missingRecentHumanInput);
+    const excerpt = selected.messages.find((item) => item.itemId === history[1]!.itemId);
+    assert.isDefined(excerpt);
+    assert.include(excerpt!.text, "[Excerpt:");
+    assert.include(excerpt!.text, "t3_thread_read");
+    assert.include(excerpt!.text, 'itemId:"' + history[1]!.itemId + '"');
+    assert.include(excerpt!.text, "Result: shipped.");
+    assert.include(excerpt!.text, "two of four classes missed the bar");
+    assert.isBelow(excerpt!.text.length, report.length);
+    // Counters stay true: the item is still counted and listed as omitted.
+    assert.include(selected.omittedItemIds, history[1]!.itemId);
+    assert.include(selected.context, "omitted 1 item.");
+    assert.isAtMost(historyCost(selected.messages, selected.context), budget);
+
+    // With room for the whole report there is no excerpt.
+    const roomy = selectHistory({ messages: history, coverage, budget: 60_000 });
+    assert.deepEqual(
+      roomy.messages.find((item) => item.itemId === history[1]!.itemId)?.text,
+      report,
+    );
+
+    // Too little room for a useful excerpt keeps the item omitted, never half a sentence.
+    const tiny = selectHistory({ messages: history, coverage, budget: 2_600 });
+    assert.isUndefined(tiny.messages.find((item) => item.itemId === history[1]!.itemId));
+  });
 });

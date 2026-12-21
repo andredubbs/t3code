@@ -163,6 +163,22 @@ const isHumanMessage = (message: OrchestrationV2HistoricalMessage): boolean =>
   isInstructionMessage(message) && message.createdBy === "user";
 
 const MAX_EPOCH_TAG = "delayed-from-earlier-run; ignore-superseded-actions; keep-relevant-facts";
+const GO_AHEAD_TAG = "user-go-ahead; continue-the-plan-in-force";
+
+// A short approval or nudge ("continue", "let's do it, all sounds good", "hello?") carries no new
+// direction. It must not retire the plan it approves. Anything longer or with other words is a
+// correction and keeps superseding earlier plans.
+const GO_AHEAD_CLAUSE =
+  /^(?:ok(?:ay)?|yes|yep|yeah|sure|go|go ahead|go on|continue|please continue|proceed|keep going|carry on|resume|retry|try again|do it|do it all|let'?s do it|let'?s go|sounds good|all sounds good|looks good|lgtm|approved?|ship it|finish|finish it|finish the (?:job|work)|hello|hi|hey|\?+)$/iu;
+const isGoAheadText = (text: string): boolean => {
+  const trimmed = text.replace(/^\[[^\]]*\]\s*/u, "").trim();
+  if (trimmed.length === 0 || trimmed.length > 120) return false;
+  const clauses = trimmed
+    .split(/[.!?;,\n]+/u)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length > 0);
+  return clauses.length > 0 && clauses.length <= 4 && clauses.every((c) => GO_AHEAD_CLAUSE.test(c));
+};
 
 /**
  * Classifies each historical item relative to the latest substantive user instruction so a
@@ -173,9 +189,19 @@ function classifyHistoricalEpochs(
   messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
 ): ReadonlyArray<string | undefined> {
   const latestHuman = messages.findLastIndex(isHumanMessage);
+  // Only a message that says something new retires earlier plans. A bare approval keeps them.
+  const substantiveHuman = messages.findLastIndex(
+    (message) => isHumanMessage(message) && !isGoAheadText(message.text),
+  );
   const latestUserIndex =
-    latestHuman >= 0 ? latestHuman : messages.findLastIndex(isInstructionMessage);
-  if (latestUserIndex === -1) return messages.map(() => undefined);
+    substantiveHuman >= 0
+      ? substantiveHuman
+      : latestHuman >= 0
+        ? -1
+        : messages.findLastIndex(isInstructionMessage);
+  if (latestUserIndex === -1) {
+    return messages.map((_, index) => (index === latestHuman ? GO_AHEAD_TAG : undefined));
+  }
 
   const latestUserRunId = messages[latestUserIndex]!.runId;
   const firstSeenIndexByRun = new Map<string, number>();
@@ -190,6 +216,7 @@ function classifyHistoricalEpochs(
     if (index === latestUserIndex) {
       return "latest-user-instruction; authoritative";
     }
+    if (index === latestHuman && latestHuman > latestUserIndex) return GO_AHEAD_TAG;
     if (message.role !== "assistant") return undefined;
     const isPlan = message.kind === "todo_list" || message.kind === "proposed_plan";
     const isDelayedEarlierRun =
@@ -349,6 +376,7 @@ export function historyCost(
 }
 
 const MAX_LISTED_OMITTED_ITEMS = 20;
+const MIN_EXCERPT_CHARS = 1_200;
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "proposed_plan", "error"]);
 // These carry only a name and an item ID, so they never stand in for the newest outcome.
 const REFERENCE_KINDS = new Set(["dynamic_tool", "web_search"]);
@@ -394,25 +422,73 @@ export function selectHistory(input: {
   // Each checklist replaces the previous snapshot, including an empty or completed one.
   // Never fall back to stale work if the latest snapshot is too big for either pass.
   const plan = messages.findLastIndex((message) => message.kind === "todo_list");
-  const tryAdd = (index: number) => {
-    if (messages[index]?.kind === "todo_list" && index !== plan) return;
-    const message = messages[index];
-    if (message === undefined || selected.has(index) || message.text.length > remaining) return;
-    // Selection visits items out of order. Reserve full IDs and the widest epoch tag
-    // until we know which items are adjacent and what tags survive selection.
-    const worstCaseText = renderHistoricalMessage(message, undefined, MAX_EPOCH_TAG);
+  // Selection visits items out of order. Reserve full IDs and the widest epoch tag
+  // until we know which items are adjacent and what tags survive selection.
+  const costOf = (message: OrchestrationV2HistoricalMessage) => {
+    const worstCaseText = renderHistoricalMessage(
+      message,
+      undefined,
+      MAX_EPOCH_TAG.length >= GO_AHEAD_TAG.length ? MAX_EPOCH_TAG : GO_AHEAD_TAG,
+    );
     const worstCaseResponseItem = {
       type: "message" as const,
       role: "user" as const,
       content: [{ type: "input_text" as const, text: worstCaseText }],
     };
-    const cost = Math.max(
+    return Math.max(
       Buffer.byteLength(JSON.stringify(worstCaseResponseItem)) + 1,
       Buffer.byteLength(JSON.stringify(worstCaseText)) + 4,
     );
+  };
+  const tryAdd = (index: number) => {
+    if (messages[index]?.kind === "todo_list" && index !== plan) return;
+    const message = messages[index];
+    if (message === undefined || selected.has(index) || message.text.length > remaining) return;
+    const cost = costOf(message);
     if (cost > remaining) return;
     selected.add(index);
     remaining -= cost;
+  };
+  // An assistant report that is too big for what is left still carries the outcome. Hand over its
+  // head and tail, say how to read the middle, and keep counting it as omitted so the counters
+  // and the listed item IDs stay true.
+  const excerpts = new Map<number, OrchestrationV2HistoricalMessage>();
+  const tryAddExcerpt = (index: number) => {
+    const message = messages[index];
+    if (
+      message === undefined ||
+      message.kind !== "assistant_message" ||
+      selected.has(index) ||
+      excerpts.has(index)
+    )
+      return;
+    tryAdd(index);
+    if (selected.has(index)) return;
+    const build = (keep: number): OrchestrationV2HistoricalMessage => {
+      const head = Math.ceil(keep * 0.7);
+      const tail = keep - head;
+      const cut = (text: string, end: number, fromEnd: boolean) => {
+        const part = fromEnd ? text.slice(text.length - end) : text.slice(0, end);
+        return fromEnd
+          ? part.replace(/^[\uDC00-\uDFFF]/u, "")
+          : part.replace(/[\uD800-\uDBFF]$/u, "");
+      };
+      const note = `[Excerpt: ${message.text.length - keep} of ${message.text.length} characters omitted for the handoff budget. Read the full item with t3_thread_read({threadId:"${message.threadId}",view:"activity",itemId:"${message.itemId}",maxCharsPerItem:4000}) and continue with textOffset=nextTextOffset.]`;
+      return {
+        ...message,
+        text: `${cut(message.text, head, false)}\n${note}\n${tail > 0 ? cut(message.text, tail, true) : ""}`,
+      };
+    };
+    let keep = Math.min(message.text.length - 1, Math.floor(remaining * 0.8));
+    while (keep >= MIN_EXCERPT_CHARS) {
+      const candidate = build(keep);
+      if (candidate.text.length <= remaining && costOf(candidate) <= remaining) {
+        excerpts.set(index, candidate);
+        remaining -= costOf(candidate);
+        return;
+      }
+      keep = Math.floor(keep * 0.85);
+    }
   };
   // Tool items also carry role "assistant", so priority goes by kind. Conversation fills before
   // tool activity, except the latest activity item (the newest outcome) and the latest file change.
@@ -433,9 +509,9 @@ export function selectHistory(input: {
   const missingRecentHumanInput =
     (latest >= 0 && !selected.has(latest)) || (previous >= 0 && !selected.has(previous));
   tryAdd(messages.findIndex(isHuman));
-  tryAdd(messages.findLastIndex((message) => message.phase === "final_answer"));
+  tryAddExcerpt(messages.findLastIndex((message) => message.phase === "final_answer"));
   tryAdd(messages.findLastIndex(isInstruction));
-  tryAdd(messages.findLastIndex((message) => message.kind === "assistant_message"));
+  tryAddExcerpt(messages.findLastIndex((message) => message.kind === "assistant_message"));
   tryAdd(messages.findIndex(isInstruction));
   const reserveHumanHistory = () => {
     for (let index = messages.length - 1; index >= 0; index--) {
@@ -472,7 +548,9 @@ export function selectHistory(input: {
   const omittedItems = maxOmitted - selected.size;
   return {
     missingRecentHumanInput,
-    messages: messages.filter((_, index) => selected.has(index)),
+    messages: messages.flatMap((message, index) =>
+      selected.has(index) ? [message] : excerpts.has(index) ? [excerpts.get(index)!] : [],
+    ),
     omittedItemIds,
     context: contextFor(selected.size, omittedItems, [...priorOmittedIds, ...omittedItemIds]),
     omittedItems,
