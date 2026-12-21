@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
@@ -1448,9 +1449,46 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }).pipe(Effect.as(false)),
     ),
   );
+  // Recheck at the last local boundary, including when invoked via --yes
+  // or from a detached update helper. Staging with start=false stays available.
+  const requireIdle = Effect.gen(function* () {
+    const dir = path.join(input.baseDir, "userdata");
+    if (!(yield* fs.exists(path.join(dir, "server-runtime.json")))) return;
+    const busy = yield* Effect.try({
+      try: () => {
+        const db = new NodeSqlite.DatabaseSync(path.join(dir, "statev2.sqlite"), {
+          readOnly: true,
+        });
+        try {
+          return !!db
+            .prepare(`
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE status IN ('queued','preparing','starting','running','waiting')
+            UNION ALL SELECT 1 FROM orchestration_v2_effect_outbox
+            WHERE status IN ('pending','running') AND effect_type='provider-runtime.continue'
+            UNION ALL SELECT 1 FROM workflow_runs
+            WHERE status IN ('queued','preparing','starting','running','waiting','pending')
+            LIMIT 1`)
+            .get();
+        } finally {
+          db.close();
+        }
+      },
+      catch: (cause) =>
+        new BootServiceCommandError({ step: "checking for work before restart", cause }),
+    });
+    if (busy)
+      return yield* new BootServiceCommandError({
+        step: "waiting for active T3 work to finish before restart",
+      });
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause._tag === "PlatformError" ? new BootServiceInstallError({ cause }) : cause,
+    ),
+  );
   const stopForRestart = (steps: ReadonlyArray<BootServiceStep>, queued = false) =>
     Effect.acquireUseRelease(
-      markRestart,
+      requireIdle.pipe(Effect.andThen(markRestart)),
       () => runSteps(steps),
       (marked, exit) =>
         // When a restart is queued, the outgoing server still needs to read the marker.
@@ -1589,6 +1627,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
     // Stop outside the selection lock: the launcher may be waiting to acquire it.
     const start = options?.start !== false;
+    if (installed && start) yield* requireIdle;
     if (installed && start && runningInsideService && manager.kind === "systemd") {
       // Stopping the unit from inside it kills this process before the start.
       // A transient unit runs the same install from outside, stop first, so it

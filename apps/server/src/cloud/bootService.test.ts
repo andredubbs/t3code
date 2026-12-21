@@ -828,6 +828,34 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
+  it.effect("does not stop a busy service for an install or restart", () =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, commands } = yield* makeHarness();
+      const path = yield* Path.Path;
+      yield* service.install();
+      const dir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(dir, { recursive: true });
+      yield* fs.writeFileString(path.join(dir, "server-runtime.json"), "{}");
+      commands.length = 0;
+      const db = new NodeSqlite.DatabaseSync(path.join(dir, "statev2.sqlite"));
+      try {
+        db.exec(`CREATE TABLE orchestration_v2_projection_runs(status);
+          CREATE TABLE orchestration_v2_effect_outbox(status,effect_type);
+          CREATE TABLE workflow_runs(status);
+          INSERT INTO orchestration_v2_projection_runs VALUES('running');`);
+        expect((yield* service.restart.pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
+        expect((yield* service.install().pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
+        expect(
+          commands.some((command) => command.includes(" stop ") || command.includes(" restart ")),
+        ).toBe(false);
+        db.exec("UPDATE orchestration_v2_projection_runs SET status='completed'");
+        expect(yield* service.restart).toBe("restarted");
+      } finally {
+        db.close();
+      }
+    }),
+  );
+
   it.effect("restart and install leave a service that serves another T3 home alone", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, commands, makeService } = yield* makeHarness();
