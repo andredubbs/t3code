@@ -74,6 +74,12 @@ import {
 import { openApp } from "../../test/openApp";
 import { act, stubGlobal } from "../../test/render";
 
+const desktopSuggestionSettings = {
+  promptSuggestionsEnabled: true,
+  textGenerationModelSelection: { instanceId: "opencode", model: "test" },
+  providerInstances: { opencode: { driver: "opencode", enabled: true, usageAccess: "allowed" } },
+};
+
 const PNG = Uint8Array.from(
   atob(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -220,7 +226,7 @@ it.each([false, true])(
 );
 
 it("offers a prompt upgrade on a new draft without sending it", async () => {
-  using _environment = installFakeEnvironment([], { settings: { promptSuggestionsEnabled: true } });
+  using _environment = installFakeEnvironment([], { settings: desktopSuggestionSettings });
   using fetchSpy = vi.spyOn(globalThis, "fetch");
   const draftId = DraftId.make("draft-upgrade");
   const threadId = ThreadId.make("thread-upgrade");
@@ -458,7 +464,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
   ];
   using _environment = installFakeEnvironment(
     [{ ...thread, runs: [{ ...original, status: "cancelled" }, resumed], messages }, other],
-    { settings: { promptSuggestionsEnabled: true } },
+    { settings: desktopSuggestionSettings },
   );
   promptSuggester.mockResolvedValueOnce(
     JSON.stringify({
@@ -530,7 +536,7 @@ it("keeps the original human prompt across a server restart, then dismisses the 
 it("upgrades a follow-up or an existing draft without sending or losing edits", async () => {
   const thread = threadWithHistory("prompt-upgrade-existing", 1);
   using _environment = installFakeEnvironment([thread], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -629,7 +635,7 @@ it("rewrites inline for a follow-up or an existing draft without sending or losi
     },
   ];
   using _environment = installFakeEnvironment([{ ...thread, messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -726,7 +732,7 @@ it("carries a post-success suggestion from preview through Tab, Upgrade, Undo, a
     "Build a reusable orchard stress-banding tool using actuarial reserve thresholds from this rainfall table. Verify that clustered dry spells trigger preventive pruning without waiting for manual inspection, and fail the design if scheduled checks stay green while canopy wilt still occurs.";
   promptSuggester.mockResolvedValueOnce(cycle1Suggestion);
   using _environment = installFakeEnvironment([{ ...firstBase, messages: turn1Messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make(null).pipe(Stream.concat(Stream.never)),
@@ -833,7 +839,7 @@ it("carries a post-success suggestion from preview through Tab, Upgrade, Undo, a
     "Feed actual post-pruning soil-moisture recovery back into the orchard stress-banding tool so next season's reserve thresholds recalibrate automatically. Even if alerts look active, treat it as a failure if pruning dates stay unchanged after a wet spring.";
   promptSuggester.mockResolvedValueOnce(cycle2Suggestion);
   using _reopenedEnv = installFakeEnvironment([{ ...secondBase, messages: turn2Messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   const reopenedRouter = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${secondBase.id}`] }),
@@ -1316,6 +1322,7 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   await using _viewport = {
     [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
   };
+  promptSuggester.mockClear();
   const base = threadWithHistory("thread-desktop-suggestion", 1);
   const run = base.runs[0]!;
   const messages: FakeThread["messages"] = [
@@ -1351,7 +1358,7 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   const suggestionText =
     "Compare the installed desktop composer against the iPhone build on a reopened thread and treat it as a failure if automated checks pass while the iPhone composer still drops the suggestion.";
   using _environment = installFakeEnvironment([{ ...base, messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make({
@@ -1371,6 +1378,7 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toHaveFocus();
   await expect.element(editor).toHaveTextContent(suggestionText);
+  expect(promptSuggester).not.toHaveBeenCalled();
 });
 
 it.each([true, false, "authored"] as const)(
@@ -1433,7 +1441,7 @@ it.each([true, false, "authored"] as const)(
     const detail =
       native === "authored" ? "how often the winner changes" : "first trustworthy match";
     using _environment = installFakeEnvironment([{ ...thread, messages }], {
-      settings: { promptSuggestionsEnabled: true },
+      settings: desktopSuggestionSettings,
     });
     using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
       native === "authored"
@@ -1870,7 +1878,7 @@ it("retries an unavailable preload when the composer becomes visible again", asy
     .mockRejectedValueOnce(Object.assign(new Error("No capacity"), { code: "quota_exhausted" }))
     .mockResolvedValueOnce(JSON.stringify({ text, options: [] }));
   using _environment = installFakeEnvironment([{ ...base, messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make(null).pipe(Stream.concat(Stream.never)),
@@ -1887,6 +1895,11 @@ it("retries an unavailable preload when the composer becomes visible again", asy
   const hint = page.getByRole("button", { name: "Use suggested prompt" });
   await vi.waitFor(() => expect(promptSuggester).toHaveBeenCalledTimes(1));
   await expect.element(hint).not.toBeInTheDocument();
+  // An edit and erase must not start a second attempt for the same opening.
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("a{Backspace}");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  expect(promptSuggester).toHaveBeenCalledTimes(1);
   await act(async () => {
     visibility = "hidden";
     document.dispatchEvent(new Event("visibilitychange"));
@@ -1946,7 +1959,7 @@ it("loads a multi-move /suggest set into Tab and Compare without aborting on com
     return deferred.promise;
   });
   using _environment = installFakeEnvironment([{ ...base, messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make(null).pipe(Stream.concat(Stream.never)),
@@ -2067,7 +2080,7 @@ it("drops to an empty composer and logs quality_rejected when /suggest returns l
     }),
   );
   using _environment = installFakeEnvironment([{ ...base, messages }], {
-    settings: { promptSuggestionsEnabled: true },
+    settings: desktopSuggestionSettings,
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
     Stream.make(null).pipe(Stream.concat(Stream.never)),
@@ -2127,7 +2140,7 @@ it("never falls back to hard-coded canned templates like 'still get into the cab
   promptSuggester.mockImplementation(() => Promise.reject(new Error("Editor unavailable")));
   try {
     using _environment = installFakeEnvironment([{ ...base, messages }], {
-      settings: { promptSuggestionsEnabled: true },
+      settings: desktopSuggestionSettings,
     });
     using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
       Stream.make(null).pipe(Stream.concat(Stream.never)),
@@ -2203,7 +2216,7 @@ it("falls through to /suggest when a server-authored suggestion fails the qualit
   );
   try {
     using _environment = installFakeEnvironment([{ ...base, messages }], {
-      settings: { promptSuggestionsEnabled: true },
+      settings: desktopSuggestionSettings,
     });
     using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
       Stream.make({

@@ -3335,6 +3335,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadRuns,
     activeThreadMessages,
     canRequestPromptSuggestion,
+    primaryEnvironmentId === environmentId,
+    hasMessageToSend || prompt.length > 0,
   );
   const offeredPromptSuggestion =
     canRequestPromptSuggestion && !hasMessageToSend ? promptSuggestion : null;

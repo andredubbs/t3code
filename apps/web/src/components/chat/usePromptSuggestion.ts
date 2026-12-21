@@ -6,6 +6,7 @@ import {
   assignmentsForTurn,
   buildSuggestionPayload,
   opportunityContext,
+  priorSuggestionResults,
   threadOpportunity,
   type Assignment,
   type SuggestionMove,
@@ -14,7 +15,7 @@ import {
   evaluateSuggestionQuality,
   type SuggestionQualityContext,
 } from "@t3tools/shared/suggestionQualityGate";
-import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
@@ -246,6 +247,57 @@ export function promptSuggestionToAccept(suggestion: string | null, draft: strin
   return draft.length === 0 ? suggestion : null;
 }
 
+function rankPromptSuggestions(input: {
+  active: boolean;
+  authored: string | null;
+  desktopEntry: DesktopSuggestionEntry | undefined;
+  localFallback: string | null;
+  localOptions: readonly Assignment[];
+  qualityCtx: SuggestionQualityContext | null;
+}) {
+  const { active, authored, desktopEntry, localFallback, localOptions, qualityCtx } = input;
+  let firstRejectedRule: string | null = null;
+  const checkQuality = (candidate: string | null | undefined): string | null => {
+    if (!candidate) return null;
+    if (!qualityCtx) {
+      firstRejectedRule ??= "no_opportunity_context";
+      return null;
+    }
+    const verdict = evaluateSuggestionQuality(candidate, qualityCtx);
+    if (!verdict.ok) {
+      firstRejectedRule ??= verdict.reasons[0] ?? null;
+      return null;
+    }
+    return candidate;
+  };
+
+  // Weak server suggestions must not prevent desktop from requesting a fresh set.
+  const gatedAuthored = checkQuality(authored);
+  const desktopOptions = (desktopEntry?.options ?? []).filter((item) => checkQuality(item.text));
+  const desktopIdea = checkQuality(desktopEntry?.text) ?? desktopOptions[0]?.text ?? null;
+  const localChoices = localOptions.filter((item) => checkQuality(item.text));
+  const mergedOptions = [...desktopOptions];
+  for (const fallback of localChoices) {
+    if (mergedOptions.length >= 3) break;
+    if (
+      mergedOptions.some(
+        (existing) =>
+          (existing.move && fallback.move && existing.move === fallback.move) ||
+          echoes(fallback.text, [existing.text]),
+      )
+    )
+      continue;
+    mergedOptions.push(fallback);
+  }
+  const fallbackSuggestion = checkQuality(localFallback);
+  const suggestion = active ? (gatedAuthored ?? desktopIdea ?? fallbackSuggestion) : null;
+  const suggestionOption =
+    suggestion === null
+      ? null
+      : (mergedOptions.find((option) => option.text === suggestion) ?? null);
+  return { gatedAuthored, suggestion, suggestionOption, mergedOptions, firstRejectedRule };
+}
+
 /**
  * A locally composed follow-up, while the run that produced it is the thread's latest
  * completed run and Escape has not dismissed it.
@@ -256,115 +308,136 @@ export function usePromptSuggestion(
   runs: ReadonlyArray<OrchestrationV2Run>,
   messages: ReadonlyArray<OrchestrationV2ConversationMessage> | undefined,
   visibleComposer: boolean,
+  localEnvironment: boolean,
+  hasDraft: boolean,
 ) {
   const documentVisible = useSyncExternalStore(subscribeDocumentVisibility, readDocumentVisible);
-  const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
+  const settings = useServerConfigs().get(environmentId)?.settings;
+  const enabled = settings?.promptSuggestionsEnabled === true;
+  // Suggestions are served on demand: only a visible composer in a visible window asks for one.
   const canRequest = enabled && visibleComposer && documentVisible;
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
   const cachedDesktop = useSyncExternalStore(subscribeDesktopSuggestions, readDesktopSuggestions);
-  const runId = thread ? completedRunId(thread.latestRun, runs, messages) : null;
+  const latestRun = thread?.latestRun;
+  const threadId = thread?.id;
+  const threadTitle = thread?.title;
+  const runId = useMemo(
+    () => (canRequest ? completedRunId(latestRun, runs, messages) : null),
+    [canRequest, latestRun, runs, messages],
+  );
   const key = runId ? dismissKey(environmentId, runId) : null;
-  const tKey = thread ? threadCacheKey(environmentId, thread.id) : null;
-  // The curated Compare list never selects the automatic hint. Provider suggestions are untrusted
-  // prose and can contain the generator instructions. Never insert them verbatim.
-
+  const tKey = threadId ? threadCacheKey(environmentId, threadId) : null;
+  const active = enabled && key !== null && !dismissed.has(key);
   const run = runs.findLast(
     (candidate) =>
       candidate.id === runId &&
-      candidate.threadId === thread?.id &&
+      candidate.threadId === threadId &&
       (candidate.status === "completed" || candidate.status === "failed"),
   );
-  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
-  const title = thread?.title;
-  const localOptions =
-    !desktopActive && run && title && messages
-      ? assignmentsForTurn(title, run, messages, runs)
-      : [];
 
-  const { data } = useEnvironmentQuery(
-    canRequest && run && thread && key && !dismissed.has(key)
+  const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
+  // Only the admitted local OpenCode helper can generate desktop suggestions.
+  // Other configurations retain their configured server generation path.
+  const selected = settings?.textGenerationModelSelection?.instanceId;
+  const provider = selected ? settings?.providerInstances?.[selected] : undefined;
+  const localEditor =
+    desktopActive &&
+    localEnvironment &&
+    selected === "opencode" &&
+    provider?.driver === "opencode" &&
+    provider.enabled === true &&
+    provider.usageAccess === "allowed";
+  const { data, isSuccess, error } = useEnvironmentQuery(
+    canRequest && active && run && threadId
       ? orchestrationEnvironment.v2.promptSuggestion({
           environmentId,
-          input: { threadId: thread.id },
+          input: localEditor ? { threadId, cacheOnly: true } : { threadId },
         })
       : null,
   );
   // Older servers can return arbitrary native generator prose. Only the
   // guarded run-bound proposal can replace the immediate on-device choice.
-  const authored =
-    data &&
-    "authored" in data &&
-    data.authored === true &&
-    data.runId === runId &&
-    validProposal(data.text)
-      ? data.text.trim()
+  const proposal = data?.authored === true && data.runId === runId ? data.text : null;
+  const authored = useMemo(
+    () => (proposal && validProposal(proposal) ? proposal.trim() : null),
+    [proposal],
+  );
+
+  const desktopEntry = key ? cachedDesktop.get(key) : undefined;
+  // Memoize explicitly: React Compiler leaves these calls unmemoized around the
+  // module-level desktop flag/cache reads, causing full-history tokenization on
+  // every keystroke when ChatComposer re-renders.
+  const {
+    gatedAuthored,
+    suggestion,
+    suggestionOption,
+    mergedOptions,
+    firstRejectedRule,
+  } = useMemo(() => {
+    const needsValidation = active && (!desktopActive || authored !== null || !!desktopEntry);
+    const priorOffered = needsValidation && tKey && runId ? priorOfferedForThread(tKey, runId) : [];
+    const oppCtx = needsValidation && run && messages ? opportunityContext(run, messages, runs) : null;
+    const qualityCtx: SuggestionQualityContext | null = oppCtx
+      ? {
+          goal: oppCtx.request,
+          originalGoal: oppCtx.history.find((t) => t.length >= 24),
+          reply: oppCtx.reply,
+          turnKind: oppCtx.turnKind,
+          unfinished: oppCtx.unfinished,
+          advisory: oppCtx.advisory,
+          produced: oppCtx.produced,
+          priorProduced: priorSuggestionResults(oppCtx),
+          priorSuggestions: priorOffered,
+          sentUserMessages: oppCtx.history,
+        }
       : null;
 
-  const oppCtx = run && messages ? opportunityContext(run, messages, runs) : null;
-  const priorOffered = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
-  const preliminaryPayload =
-    canRequest && run && messages
-      ? buildSuggestionPayload(run, messages, runs, priorOffered)
+    // Desktop never offers the browser's local templates. Don't rank them against its history.
+    const localOptions =
+      !desktopActive && active && run && threadTitle !== undefined && messages
+        ? assignmentsForTurn(threadTitle, run, messages, runs)
+        : [];
+    const localFallback =
+      !desktopActive && active && run && messages ? threadOpportunity(run, messages, runs) : null;
+    return rankPromptSuggestions({
+      active,
+      authored,
+      desktopEntry,
+      localFallback,
+      localOptions,
+      qualityCtx,
+    });
+  }, [
+    active,
+    authored,
+    desktopActive,
+    desktopEntry,
+    messages,
+    run,
+    runId,
+    runs,
+    tKey,
+    threadTitle,
+  ]);
+
+  // The server checks the shared offer before the local editor can start. Only
+  // a miss needs a generation payload. Remote threads stay on their own server.
+  const fallbackKey =
+    active && localEditor && !gatedAuthored && !desktopEntry && (isSuccess || error)
+      ? key
       : null;
-  const qualityCtx: SuggestionQualityContext | null = oppCtx
-    ? {
-        goal: oppCtx.request,
-        originalGoal: oppCtx.history.find((t) => t.length >= 24),
-        reply: oppCtx.reply,
-        turnKind: oppCtx.turnKind,
-        unfinished: oppCtx.unfinished,
-        advisory: oppCtx.advisory,
-        produced: oppCtx.produced,
-        priorProduced: preliminaryPayload?.priorProduced,
-        priorSuggestions: priorOffered,
-        sentUserMessages: oppCtx.history,
-      }
-    : null;
-
-  const rejectedRules: string[] = [];
-  const checkQuality = (candidate: string | null | undefined): string | null => {
-    if (!candidate) return null;
-    if (!qualityCtx) {
-      rejectedRules.push("no_opportunity_context");
-      return null;
-    }
-    const verdict = evaluateSuggestionQuality(candidate, qualityCtx);
-    if (!verdict.ok) {
-      if (verdict.reasons[0]) rejectedRules.push(verdict.reasons[0]);
-      return null;
-    }
-    return candidate;
-  };
-
-  // Gate the server-authored suggestion BEFORE deciding whether to call /suggest.
-  // If an older server returns a stale or weak suggestion that fails the quality gate,
-  // desktop must still request a fresh /suggest set rather than dropping to nothing.
-  const gatedAuthored = checkQuality(authored);
-
-  const payload =
-    canRequest &&
-    desktopActive &&
-    typeof requestSuggestion === "function" &&
-    !gatedAuthored &&
-    key &&
-    !dismissed.has(key)
-      ? preliminaryPayload
-      : null;
-
-  const requestKey = key && payload ? JSON.stringify(payload) : null;
-  const hasCached = key ? cachedDesktop.has(key) : false;
-  const threadId = thread?.id;
-  const readPayload = useEffectEvent(() => payload);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the cancellable desktop request while its completed turn is visible.
-  useEffect(() => {
-    const payload = readPayload();
-    if (!key || !requestKey || !payload || !threadId || hasCached || desktopInFlight.has(key))
-      return;
-    const controller = new AbortController();
+  const request = useRef<{ controller: AbortController; attempted: boolean } | null>(null);
+  const startFallback = useEffectEvent((controller: AbortController) => {
+    if (!key || !threadId || !run || !messages || hasDraft || desktopInFlight.has(key)) return;
+    if (request.current?.attempted) return;
+    const prior = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
+    const activePayload = buildSuggestionPayload(run, messages, runs, prior);
+    if (!activePayload || controller.signal.aborted) return;
+    if (request.current?.controller !== controller) return;
+    request.current.attempted = true;
     desktopInFlight.set(key, controller);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]);
-    void requestSuggestion({ ...payload, threadId }, signal)
+    void requestSuggestion({ ...activePayload, threadId }, signal)
       .then((raw) => {
         if (controller.signal.aborted) return;
         const parsed = parseDesktopResponse(raw);
@@ -384,49 +457,33 @@ export function usePromptSuggestion(
       .finally(() => {
         if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
       });
+  });
+
+  // Keep an already dispatched request across edits. Typing before the quiet
+  // period expires cancels the launch, and leaving the turn cancels either.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own a single cancellable request for this visible turn.
+  useEffect(() => {
+    if (!fallbackKey) return;
+    const controller = new AbortController();
+    request.current = { controller, attempted: false };
     return () => {
-      if (desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
+      request.current = null;
+      if (desktopInFlight.get(fallbackKey) === controller) desktopInFlight.delete(fallbackKey);
       controller.abort();
     };
-  }, [key, requestKey, hasCached, tKey, runId, threadId]);
+  }, [fallbackKey]);
+  const ready = !!run && !!messages?.length;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the launch as soon as a draft, a newer answer or a cache hit arrives.
+  useEffect(() => {
+    if (!fallbackKey || hasDraft || !ready || request.current?.attempted) return;
+    const timer = setTimeout(() => {
+      const controller = request.current?.controller;
+      if (controller && !controller.signal.aborted) startFallback(controller);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [fallbackKey, hasDraft, ready, messages]);
 
-  const desktopEntry = key ? cachedDesktop.get(key) : undefined;
-  const desktopOptions = (desktopEntry?.options ?? []).filter(
-    (item) => checkQuality(item.text) !== null,
-  );
-  const desktopIdea = checkQuality(desktopEntry?.text) ?? desktopOptions[0]?.text ?? null;
-
-  // On desktop (t3code://app), NEVER fall back to static keyword-triggered templates from
-  // assignmentSelection.ts—not while /suggest is in-flight, not after abstention, and not on
-  // transient /suggest errors or aborts. An empty composer beats a canned or off-topic prompt.
-  const allowLocalFallback = !desktopActive;
-  const gatedLocalOptions = allowLocalFallback
-    ? localOptions.filter((item) => checkQuality(item.text) !== null)
-    : [];
-  const mergedOptions: Assignment[] = [...desktopOptions];
-  for (const fallback of gatedLocalOptions) {
-    if (mergedOptions.length >= 3) break;
-    if (
-      mergedOptions.some(
-        (existing) =>
-          (existing.move && fallback.move && existing.move === fallback.move) ||
-          echoes(fallback.text, [existing.text]),
-      )
-    )
-      continue;
-    mergedOptions.push(fallback);
-  }
-  const fallbackSuggestion =
-    allowLocalFallback && run && messages
-      ? checkQuality(threadOpportunity(run, messages, runs))
-      : null;
-  const suggestion =
-    enabled && key && !dismissed.has(key)
-      ? (gatedAuthored ?? desktopIdea ?? fallbackSuggestion)
-      : null;
-
-  const firstRejectedRule = rejectedRules[0] ?? null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Record the filter outcome once in the external editor log.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- emit the quality-gate receipt once per rejected run.
   useEffect(() => {
     if (!key || !firstRejectedRule || suggestion !== null) return;
     const dedupeKey = `${key}\u0000${firstRejectedRule}`;
@@ -436,10 +493,7 @@ export function usePromptSuggestion(
     reportUpgradeEvent({ outcome: "quality_rejected", rule: firstRejectedRule });
   }, [key, firstRejectedRule, suggestion]);
 
-  const suggestionOption =
-    suggestion !== null ? (mergedOptions.find((o) => o.text === suggestion) ?? null) : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Attribute the actual visible offer in the existing external telemetry registry.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- record the actual visible run offer for telemetry and future non-repetition.
   useEffect(() => {
     if (tKey && runId && suggestion) {
       recordOfferedForRun(tKey, runId, [suggestion, ...mergedOptions.map((o) => o.text)]);
@@ -455,7 +509,9 @@ export function usePromptSuggestion(
   return {
     suggestion,
     suggestionOption,
-    previewRunKey: desktopActive && suggestion ? preliminaryPayload?.runKey : undefined,
+    previewRunKey: desktopActive && suggestion && run
+      ? `${run.threadId}:${run.id}:${run.ordinal}`
+      : undefined,
     options: mergedOptions,
     accept: (
       acceptedText: string,

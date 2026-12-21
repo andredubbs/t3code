@@ -237,6 +237,7 @@ export function phoneSuggestion({
 
 type Runtime = {
   stateDir: string;
+  cacheOnly?: boolean;
   providerInstances: Pick<ProviderInstanceRegistry["Service"], "getInstance"> &
     Partial<Pick<ProviderInstanceRegistry["Service"], "listInstances">>;
 };
@@ -693,30 +694,24 @@ const pending = new Map<
   { until: number; read: Effect.Effect<OrchestrationV2PromptSuggestion> }
 >();
 const suggestions = (records: Records | null, runtime?: Runtime, routing?: SuggestionRouting) => {
-  const immediate = records && phoneSuggestion(records);
+  // Desktop, web and phone all read the same run-bound offer first. Never synthesize
+  // local templates for a live subscription just to discard them on a cache hit.
   if (!records || !runtime || !routing || !canSuggestInThread(records.thread))
-    return Stream.succeed(immediate);
+    return Stream.succeed(null);
   const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
-  if (!run || !opportunityContext(run, records.messages, records.runs))
-    return Stream.succeed(immediate);
+  if (!run) return Stream.succeed(null);
   return Stream.unwrap(
     Effect.gen(function* () {
-      const {
-        current: stored,
-        priorSuggestions,
-        fresh,
-      } = yield* Effect.promise(() => loadOpportunity(runtime.stateDir, run));
-      const saved =
-        stored && authoredFor(run, records.messages, records.runs, stored, priorSuggestions);
+      const { current, priorSuggestions, fresh } = yield* Effect.promise(() =>
+        loadOpportunity(runtime.stateDir, run),
+      );
+      const saved = current && authoredFor(run, records.messages, records.runs, current, priorSuggestions);
       if (fresh && saved) return Stream.succeed(saved);
-      if (immediate?.authored) {
-        const checked = authoredFor(
-          run,
-          records.messages,
-          records.runs,
-          immediate.text,
-          priorSuggestions,
-        );
+      // An agent offer is normally already persisted by the tool handler. Avoid
+      // rechecking and rewriting the same text on every foreground subscription.
+      const entry = authored.get(keyFor(run));
+      if (entry && entry.text !== current) {
+        const checked = authoredFor(run, records.messages, records.runs, undefined, priorSuggestions);
         if (checked) {
           yield* Effect.promise(() =>
             persistOpportunity(runtime.stateDir, run, checked.text).catch(() => {}),
@@ -725,6 +720,8 @@ const suggestions = (records: Records | null, runtime?: Runtime, routing?: Sugge
         }
       }
       if (saved) return Stream.succeed(saved);
+      if (runtime.cacheOnly || !opportunityContext(run, records.messages, records.runs))
+        return Stream.succeed(null);
       const id = JSON.stringify([
         runtime.stateDir,
         keyFor(run),
@@ -743,7 +740,7 @@ const suggestions = (records: Records | null, runtime?: Runtime, routing?: Sugge
       // LLM abstains / fails the quality gate rather than flashing a weak fallback.
       return read
         ? Stream.concat(Stream.succeed(null), Stream.fromEffect(read))
-        : Stream.succeed(immediate);
+        : Stream.succeed(null);
     }),
   );
 };

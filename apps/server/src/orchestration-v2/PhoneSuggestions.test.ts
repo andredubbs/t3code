@@ -424,8 +424,8 @@ it.effect(
                 },
               }),
           },
-        } as unknown as Params[4];
-        const open = () =>
+        } as unknown as NonNullable<Params[4]>;
+        const open = (cacheOnly = false) =>
           Stream.runCollect(
             subscribePhoneSuggestions(
               thread.id,
@@ -441,13 +441,16 @@ it.effect(
                 }),
                 subscribeChanges: Effect.succeed(Stream.empty),
               },
-              runtime,
+              { ...runtime, cacheOnly },
             ),
           );
+        expect(Array.from(yield* open(true))).toEqual([null]);
+        expect(calls).toBe(0);
         const first = Array.from(yield* open());
         expect(first.at(-1)).toMatchObject({ text: proposal, authored: true });
         expect(input).toContain("tidal pools");
         expect(input).not.toContain(thread.title);
+        expect(Array.from(yield* open(true))).toEqual([first.at(-1)]);
         expect(Array.from(yield* open())).toEqual([first.at(-1)]);
         const old = yield* Effect.promise(() => loadOpportunity(stateDir, run));
         expect(old.fresh).toBe(false);

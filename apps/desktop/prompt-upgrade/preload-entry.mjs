@@ -76,7 +76,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       !messages.some(m => m.runId === runId && m.role === "assistant" && !m.streaming)) return "skip";
   const stored = await loadOpportunity(root, run);
   const accept = text => text && authoredFor(run, messages, runs, text, stored.priorSuggestions);
-  const input = buildSuggestionPayload(run, messages, runs);
+  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions);
   if (!input) return "skip";
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";

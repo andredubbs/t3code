@@ -1840,6 +1840,43 @@ export type SuggestionPayload = {
   readonly priorSuggestions: readonly string[];
 };
 
+type Opportunity = NonNullable<ReturnType<typeof opportunityContext>>;
+
+function completedAssistants(past: Opportunity["recent"]) {
+  const lastAssistantByRun = new Map(
+    past.filter((m) => m.role === "assistant" && m.runId).map((m) => [m.runId, m]),
+  );
+  return past.filter(
+    (m) =>
+      m.role === "assistant" &&
+      m.createdBy === "agent" &&
+      (!m.runId || lastAssistantByRun.get(m.runId) === m),
+  );
+}
+
+function priorResults(pastAssistants: Opportunity["recent"]) {
+  const priorProducedSet = new Set<string>();
+  for (const prev of pastAssistants.slice(-4)) {
+    const prevProd = extractProducedResult(prev.text);
+    for (const entry of [
+      ...prevProd.artifacts,
+      ...prevProd.routes,
+      ...prevProd.workflows,
+      ...prevProd.verifiedClaims,
+    ]) {
+      const cleaned = entry.slice(0, 220).trim();
+      if (cleaned) priorProducedSet.add(cleaned);
+      if (priorProducedSet.size >= 10) break;
+    }
+    if (priorProducedSet.size >= 10) break;
+  }
+  return [...priorProducedSet];
+}
+
+export function priorSuggestionResults(ctx: Opportunity) {
+  return priorResults(completedAssistants(ctx.recent.slice(0, -2)));
+}
+
 export function buildSuggestionPayload(
   run: Parameters<typeof turnContext>[0],
   messages: Parameters<typeof turnContext>[1],
@@ -1877,15 +1914,7 @@ export function buildSuggestionPayload(
   const result = clean(ctx.reply);
   if (!goal || !result) return null;
   const past = ctx.recent.slice(0, -2);
-  const lastAssistantByRun = new Map(
-    past.filter((m) => m.role === "assistant" && m.runId).map((m) => [m.runId, m]),
-  );
-  const pastAssistants = past.filter(
-    (m) =>
-      m.role === "assistant" &&
-      m.createdBy === "agent" &&
-      (!m.runId || lastAssistantByRun.get(m.runId) === m),
-  );
+  const pastAssistants = completedAssistants(past);
   const rawArc = past
     .filter(
       (m) =>
@@ -1915,26 +1944,12 @@ export function buildSuggestionPayload(
     .filter((item) => item.role === "assistant")
     .slice(-4)
     .map((item) => item.text.slice(0, 260));
-  const priorProducedSet = new Set<string>();
-  for (const prev of pastAssistants.slice(-4)) {
-    const prevProd = extractProducedResult(prev.text);
-    for (const entry of [
-      ...prevProd.artifacts,
-      ...prevProd.routes,
-      ...prevProd.workflows,
-      ...prevProd.verifiedClaims,
-    ]) {
-      const cleaned = entry.slice(0, 220).trim();
-      if (cleaned) priorProducedSet.add(cleaned);
-      if (priorProducedSet.size >= 10) break;
-    }
-    if (priorProducedSet.size >= 10) break;
-  }
-  const priorProduced = [...priorProducedSet];
-  const localPrior = collectPriorLocalOffers([run, messages, runs]).texts;
+  const priorProduced = priorResults(pastAssistants);
+  // Use observed offers, never reconstruct hypothetical choices by re-ranking
+  // six earlier runs. The desktop helper also has the persisted offer history.
   const seenPrior = new Set<string>();
   const priorSuggestions: string[] = [];
-  for (const raw of [...extraPriorSuggestions, ...localPrior]) {
+  for (const raw of extraPriorSuggestions) {
     const cleaned = clean(raw).slice(0, 420);
     if (!cleaned || seenPrior.has(cleaned)) continue;
     seenPrior.add(cleaned);

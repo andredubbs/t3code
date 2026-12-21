@@ -214,7 +214,7 @@ export async function requestSuggestion(input: SuggestInput, signal: AbortSignal
   return callLocalEditor(
     "/suggest",
     "suggest:",
-    { ...input, fullBrief: true, format: input.format ?? "set" },
+    { ...input, fullBrief: true, format: input.format ?? "set", lookupComplete: true },
     signal,
   );
 }

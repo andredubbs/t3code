@@ -239,6 +239,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         background = false,
         backfill = false,
         cacheOnly = false,
+        lookupComplete = false,
         time,
       } = JSON.parse(body);
       const validTurnKinds = new Set([
@@ -431,15 +432,16 @@ async function edit(endpoint, body, proof, controller, reply) {
         const signal = pending.controller.signal;
         let t0;
         pending.result = (async () => {
-          // This client already subscribes to the same feed as the phone.
-          await delay(SERVER_SUGGESTION_HEAD_START_MS, undefined, { signal });
-          const saved = await opportunities.lookup(scopedPayload).catch(() => undefined);
-          if (saved && validSuggestion(saved, advisory, qualityContext)) return { saved };
-          if (upgradeInFlight) return {};
-          // The renderer can be viewing a peer. Release only context
-          // re-derived from this host's current and eligible run.
-          const current = await opportunities.localPayload(scopedPayload);
-          if (!current || signal.aborted) return {};
+          // Legacy clients race the server. The on-demand desktop already
+          // waited for a cache-only answer and owns this miss exclusively.
+          let current = localPayload;
+          if (!once || lookupComplete !== true) {
+            await delay(SERVER_SUGGESTION_HEAD_START_MS, undefined, { signal });
+            const saved = await opportunities.lookup(scopedPayload).catch(() => undefined);
+            if (saved && validSuggestion(saved, advisory, qualityContext)) return { saved };
+            current = await opportunities.localPayload(scopedPayload);
+          }
+          if (!current || signal.aborted || upgradeInFlight) return {};
           t0 = Date.now();
           return {
             generated: await generateDetailed(

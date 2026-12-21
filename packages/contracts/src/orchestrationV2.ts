@@ -4628,6 +4628,8 @@ export class OrchestrationV2CommandOutputError extends Schema.TaggedError<Orches
 
 export const OrchestrationV2SubscribePromptSuggestionInput = Schema.Struct({
   threadId: ThreadId,
+  // The local desktop owns generation on a miss. Other clients use the server.
+  cacheOnly: Schema.optionalKey(Schema.Boolean),
 });
 
 /** Unpersisted predicted next prompt for the run that produced it; null when there is none. */
