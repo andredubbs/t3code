@@ -847,9 +847,11 @@ it("carries a post-success suggestion from preview through Tab, Upgrade, Undo, a
   await reopenedRouter.load();
   await using _reopenedApp = await render(<AppRoot router={reopenedRouter} />, { router: false });
   await expect.element(page.getByText(/post-pruning soil-moisture recovery/)).toBeVisible();
-  expect(promptSuggester.mock.calls.at(-1)?.[0].priorCapabilities).toEqual(
-    expect.arrayContaining([expect.stringContaining("three orchard blocks")]),
-  );
+  expect(promptSuggester.mock.calls.at(-1)?.[0]).toEqual({
+    byRun: true,
+    runKey: `${secondBase.id}:${sRun2.id}:${sRun2.ordinal}`,
+    threadId: secondBase.id,
+  });
 });
 
 it("a file picked after the phone composer collapses still attaches", async () => {
@@ -1357,16 +1359,10 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   ];
   const suggestionText =
     "Compare the installed desktop composer against the iPhone build on a reopened thread and treat it as a failure if automated checks pass while the iPhone composer still drops the suggestion.";
+  promptSuggester.mockResolvedValueOnce(suggestionText);
   using _environment = installFakeEnvironment([{ ...base, messages }], {
     settings: desktopSuggestionSettings,
   });
-  using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
-    Stream.make({
-      runId: run.id,
-      text: suggestionText,
-      authored: true as const,
-    }).pipe(Stream.concat(Stream.never)),
-  );
   await page.viewport(1280, 800);
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${base.id}`);
   await expect.poll(() => upgradeEvents.mock.calls.some(([event]) =>
@@ -1378,7 +1374,14 @@ it("accepts a suggested prompt when clicking the Tab hint", async () => {
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toHaveFocus();
   await expect.element(editor).toHaveTextContent(suggestionText);
-  expect(promptSuggester).not.toHaveBeenCalled();
+  expect(promptSuggester).toHaveBeenCalledWith(
+    {
+      byRun: true,
+      runKey: `${base.id}:${run.id}:${run.ordinal}`,
+      threadId: base.id,
+    },
+    expect.any(AbortSignal),
+  );
 });
 
 it.each([true, false, "authored"] as const)(

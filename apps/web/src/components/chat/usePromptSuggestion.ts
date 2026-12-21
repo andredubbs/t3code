@@ -487,10 +487,10 @@ export function usePromptSuggestion(
     request.current = { controller, attempted: false, refreshCount: 0 };
     return () => {
       request.current = null;
-      if (desktopInFlight.get(fallbackKey) === controller) desktopInFlight.delete(fallbackKey);
+      if (key && desktopInFlight.get(key) === controller) desktopInFlight.delete(key);
       controller.abort();
     };
-  }, [fallbackKey]);
+  }, [fallbackKey, key]);
   const ready = !!run && !!messages?.length;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the launch as soon as a draft, a newer answer or a cache hit arrives.
   useEffect(() => {
