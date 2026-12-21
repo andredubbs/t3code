@@ -1,4 +1,4 @@
-import { assignmentDepth } from "./client-guard.mjs";
+import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
 import { directoryDigest } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
@@ -178,12 +178,16 @@ async function residentBrief(threadId, runKey, controller) {
   const probe = await post(challenge, {}, AbortSignal.any([controller.signal, AbortSignal.timeout(350)]));
   if (!probe.ok || await probe.text() !== mac("server:" + challenge)) return null;
   const body = JSON.stringify({ byRun: true, fullBrief: true, threadId, runKey, time: Date.now() });
-  const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
-    AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]));
-  if (!response.ok) return null;
-  const raw = await response.text();
-  if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return null;
-  return raw;
+  // After a signed dispatch the resident may already be writing. A transport
+  // failure must not launch a second model in the short-lived process.
+  try {
+    const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
+      AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]));
+    if (!response.ok) return false;
+    const raw = await response.text();
+    if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return false;
+    return raw;
+  } catch { return false; }
 }
 
 let lastClick = 0;
@@ -262,10 +266,12 @@ async function edit(endpoint, body, proof, controller, reply) {
             typeof threadId !== "string" || !threadId || threadId.length > 256 ||
             typeof runKey !== "string" || !runKey.startsWith(threadId + ":") || runKey.length > 1024)
           return endError(400, "invalid_payload");
+        let localOnly = false;
         if (once) {
           const raw = await residentBrief(threadId, runKey, controller).catch(() => null);
           if (controller.signal.aborted) return;
-          if (raw !== null) {
+          localOnly = raw === false;
+          if (typeof raw === "string") {
             contentType = "application/json; charset=utf-8";
             return end(200, raw);
           }
@@ -278,6 +284,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         // A single visible composer can spend inference. Cache hits never queue behind it.
         const { state, text, report, options = [] } = await cache.brief({ threadId, runKey }, async input => {
           const empty = { text: "", options: [] };
+          if (localOnly) return empty;
           if (briefJob?.key === runKey) return briefJob.promise;
           // An explicit click takes priority. A visible composer awaiting it
           // should not lose its only chance to populate the draft.
@@ -727,6 +734,20 @@ async function edit(endpoint, body, proof, controller, reply) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
     }
+    if (!draft.trim() && !repair) {
+      const local = await import("./preload.mjs").then(m => m.emptyUpgrade(history)).catch(() => null);
+      if (local && developed(local.text, local.ctx) &&
+          validSuggestion(local.text, local.ctx.advisory, local.ctx) &&
+          !evaluateClientAcceptance(local.text, "", userWords(history)) &&
+          !withinScopeReason("", local.text, userWords(history), { reviewed: true }) &&
+          filterPivotedSuggestions([{ text: local.text }], detectPivot(local.ctx.sentUserMessages)).length) {
+        recordEvent({ endpoint, method, outcome: "rewritten", backend: "local-evidence",
+          httpStatus: 200, ms: Date.now() - t0, draftChars, historyCount, historyChars, outputChars: local.text.length });
+        return end(200, local.text);
+      }
+    }
+    if (controller.signal.aborted) return;
+    if (upgradeInFlight) return endError(429, "busy", "Another prompt upgrade is still running.");
     upgradeDone = Promise.withResolvers();
     upgradeInFlight += 1;
     owns = true;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { emptyUpgrade } from "./preload-entry.mjs";
 import { connection } from "./connection.mjs";
 import { evidenceBrief } from "./evidenceBrief.mjs";
 
@@ -71,4 +72,19 @@ test("local advisory drafts keep the actual evidence in the question", () => {
   assert.match(proposal,/^How .*shows three suggestions/);
   assert.match(proposal,/Keep this as a proposal/);
   assert.equal(evidenceBrief({...input, goal:"No research"}),"");
+});
+
+test("empty Upgrade works from the submitted pair only, with boundaries intact", () => {
+  const request = {role:"user", text:input.goal};
+  const report = {role:"assistant", text:input.result};
+  const local = emptyUpgrade([request,report]);
+  assert.match(local.text,/shows three suggestions/);
+  assert.match(local.text,/Research Loop/);
+  assert.equal(emptyUpgrade([request,report,request]),undefined);
+  assert.equal(emptyUpgrade([report]),undefined);
+  for (const text of ["Stop.", "No external research.", "Just rename the list."]) {
+    assert.equal(emptyUpgrade([{role:"user", text}, report]), undefined);
+  }
+  const advisory = emptyUpgrade([{role:"user",text:"How should we improve the composer suggestions?"},report]);
+  assert.match(advisory.text,/Keep this as a proposal/);
 });
