@@ -24,7 +24,7 @@ const REFUSALS = [
   },
   {
     name: "spent window with a named reset",
-    reason: "exact_target_ineligible",
+    reason: "quota_exhausted",
     message:
       "No eligible capacity for this turn — antigravity-stunkcandy:3p: quota exhausted; antigravity-stunkcandy:gemini: interactive reserve.",
     resetAt: inOneHour,
@@ -49,7 +49,7 @@ describe("classifyPoolDenialFailure", () => {
       const verdict = classifyPoolDenialFailure(refusal);
       expect({ name: refusal.name, class: verdict.class }).toEqual({
         name: refusal.name,
-        class: "provider_error",
+        class: refusal.reason === "quota_exhausted" ? "usage_limit" : "provider_error",
       });
       expect(verdict.retryable).toBe(refusal.reason !== "exact_target_not_configured");
     }
@@ -83,9 +83,48 @@ describe("classifyPoolDenialFailure", () => {
     });
   });
 
-  it("does not promise a window when the reset time cannot be read", () => {
-    const verdict = classifyPoolDenialFailure({ ...REFUSALS[2], resetAt: malformed });
+  it("never derives a usage limit from a reset timestamp alone", () => {
+    const resetCarryingNonQuotaReasons = [
+      "exact_target_ineligible",
+      "seat_cooldown",
+      "shared_cooldown",
+      "model_cooldown",
+      "quota_unverified",
+      "stale",
+      "concurrency_saturated",
+      "exact_target_mismatch",
+      "pool_unavailable",
+      "no_eligible_bucket",
+      "a_future_gate_we_have_not_named_yet",
+    ];
+    for (const reason of resetCarryingNonQuotaReasons) {
+      const verdict = classifyPoolDenialFailure({
+        reason,
+        message: `No eligible capacity for this turn — codex-cornell: ${reason}.`,
+        resetAt: "2027-01-01T23:55:25.363Z",
+      });
+      expect({ reason, class: verdict.class, retryable: verdict.retryable }).toEqual({
+        reason,
+        class: "provider_error",
+        retryable: true,
+      });
+    }
+  });
+
+  it("keeps an explicit quota exhaustion a usage limit without a usable reset time", () => {
+    for (const resetAt of [null, malformed]) {
+      const verdict = classifyPoolDenialFailure({ ...REFUSALS[2], resetAt });
+      expect(verdict.class).toBe("usage_limit");
+      expect(verdict.retryable).toBe(true);
+    }
+  });
+
+  it("does not parse prose to decide that a quota was spent", () => {
+    const verdict = classifyPoolDenialFailure({
+      reason: "pool_unavailable",
+      message: "No eligible capacity for this turn — gemini: quota exhausted.",
+      resetAt: inOneHour,
+    });
     expect(verdict.class).toBe("provider_error");
-    expect(verdict.retryable).toBe(true);
   });
 });

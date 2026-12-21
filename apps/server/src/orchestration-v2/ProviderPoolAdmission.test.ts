@@ -64,7 +64,12 @@ const acquired = (attemptId: unknown, target: string = instanceId): Reply => ({
 });
 const denied: Reply = {
   status: 503,
-  body: { reason: "exact_target_ineligible", message: "Account limited", resetAt },
+  body: {
+    reason: "exact_target_ineligible",
+    message: "No eligible capacity for this turn — model: quota exhausted.",
+    resetAt,
+    rejectedAlternatives: [{ gate: "G8", reason: "exhausted", evidence: { resetAt } }],
+  },
 };
 
 async function fakeBridge(
@@ -470,12 +475,15 @@ it.each(["user", "agent"] as const)(
     );
     expect(starts).toEqual([]);
     expect(bridge.releases).toEqual([]);
-    expect(bridge.acquisitions).toEqual([
-      expect.objectContaining({
-        exactTarget: instanceId,
-        lane: createdBy === "agent" ? "batch" : "interactive",
-      }),
-    ]);
+    expect(bridge.acquisitions.length).toBeGreaterThan(0);
+    expect(bridge.acquisitions).toEqual(
+      bridge.acquisitions.map(() =>
+        expect.objectContaining({
+          exactTarget: instanceId,
+          lane: createdBy === "agent" ? "batch" : "interactive",
+        }),
+      ),
+    );
     expect(projection.attempts[0]?.status).toBe("failed");
     expect(projection.turnItems).toContainEqual(
       expect.objectContaining({

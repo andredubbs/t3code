@@ -528,7 +528,9 @@ const make = Effect.gen(function* () {
       const quotaExhausted = rejections.some(
         (entry) =>
           entry.gate === "G8" &&
-          (entry.evidence?.remainingPct ?? entry.evidence?.remainingPercent) === 0,
+          (entry.reason === "exhausted" ||
+            entry.evidence?.remainingPct === 0 ||
+            entry.evidence?.remainingPercent === 0),
       );
       const cooldownRejection = rejections.find(
         (entry) =>
