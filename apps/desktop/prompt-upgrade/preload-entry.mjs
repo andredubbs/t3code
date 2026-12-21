@@ -299,8 +299,11 @@ export function openOpportunityCache(root) {
     if (byRun.size > 8) byRun.delete(byRun.keys().next().value);
   };
   return {
+    close: () => db.close(),
     isCurrent(payload) {
-      if (!enabled(root)) return false;
+      return enabled(root) && this.isCurrentRun(payload);
+    },
+    isCurrentRun(payload) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];
       const run = readRun(db, threadId, payload.byRun === true);
       return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
@@ -475,9 +478,9 @@ export function openOpportunityCache(root) {
       }
     },
     // Resolve the exact run here. The client supplies neither history nor draft text.
-    async brief(payload, request, qualifies, backgroundWriter = true) {
+    async brief(payload, request, qualifies, backgroundWriter = true, isCurrent = () => this.isCurrent(payload)) {
       payload = { ...payload, byRun: true };
-      if (!this.isCurrent(payload)) return { state: "stale", text: "" };
+      if (!isCurrent()) return { state: "stale", text: "" };
       const { threadId } = payload;
       const run = readRun(db, threadId, payload.byRun === true);
       if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal)
@@ -518,7 +521,7 @@ export function openOpportunityCache(root) {
             ...await choices(first.input, first.text, first.accept),
           }
         : { state: first.state, text: "" };
-      return this.isCurrent(payload) ? result : { state: "stale", text: "" };
+      return isCurrent() ? result : { state: "stale", text: "" };
     },
     async localPayload(payload) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];

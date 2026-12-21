@@ -424,7 +424,7 @@ it.effect(
                 },
               }),
           },
-        } as unknown as NonNullable<Params[4]>;
+        } as unknown as Extract<NonNullable<Params[4]>, { providerInstances: unknown }>;
         const open = (cacheOnly = false) =>
           Stream.runCollect(
             subscribePhoneSuggestions(

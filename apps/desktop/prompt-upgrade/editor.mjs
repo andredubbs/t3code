@@ -1,4 +1,5 @@
 import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
+import { refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
 import { directoryDigest } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
@@ -10,7 +11,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developed, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -166,36 +167,11 @@ function editorConfigured() {
 // Electron returns a one-shot response only after its process exits. Let
 // the resident editor finish the full draft while the one-shot exits with
 // the local proposal. Authenticate first and send only exact turn IDs.
-function qualifiesLocalOffer(text, input) {
-  if (!developed(text, input)) return false;
-  const state = detectPivot([
-    ...(input.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text),
-    ...(input.quotedFeedback ?? []), input.goal,
-  ]);
-  return filterPivotedSuggestions([{ text }], state).length > 0;
-}
-
-function refuseLocalOffer(reason) {
-  return { outcome: "refused", reason, backend: "local-evidence", text: "" };
-}
-
 async function resolveLocalOffer(threadId, runKey, history, existingCache) {
   const preload = await import("./preload.mjs").catch(() => null);
   if (!preload) return refuseLocalOffer("operation_unavailable");
   const cache = threadId ? existingCache ?? await sharedOpportunities() : null;
-  const resolved = await cache?.resolveEmptyUpgrade(threadId, runKey, qualifiesLocalOffer).catch(() => null);
-  if (resolved?.kind === "refuse") return refuseLocalOffer(resolved.reason);
-  if ((resolved?.kind === "stored" || resolved?.kind === "local_preview") && resolved.text) {
-    if (!preload.activeResearch()?.size) return refuseLocalOffer("directory_unavailable");
-    return resolved.kind === "stored"
-      ? { outcome: "stored_offer", reason: null, backend: "stored-offer", text: resolved.text }
-      : { outcome: "local_preview", reason: null, backend: "local-preview", text: resolved.text };
-  }
-  const local = preload.prepareLocalBrief(resolved?.history?.length ? resolved.history : history);
-  if (local.state === "refuse") return refuseLocalOffer(local.reason);
-  if (!developed(local.text, local.ctx) || !filterPivotedSuggestions([{ text: local.text }],
-    detectPivot(local.ctx.sentUserMessages)).length) return refuseLocalOffer("quality_rejected");
-  return { outcome: local.state, reason: null, backend: "local-evidence", text: local.text };
+  return resolveLocalEvidenceOffer(preload, cache, threadId, runKey, history);
 }
 
 let lastClick = 0;
@@ -277,22 +253,11 @@ async function edit(endpoint, body, proof, controller, reply) {
         const cache = await sharedOpportunities();
         if (!cache) return endError(503, "cache_unavailable");
         const identity = { threadId, runKey, byRun: true };
-        const local = cache.isCurrent(identity)
-          ? await resolveLocalOffer(threadId, runKey, [], cache)
-          : refuseLocalOffer("stale");
-        // Completed worker reports can have a grounded local preview even
-        // when the composer has no submitted human goal for this run.
-        const canPrepareReport = local.reason === "missing_goal" ||
-          local.reason === "invalid_history" || local.reason === "missing_evidence";
-        const reportOffer = canPrepareReport &&
-          await import("./preload.mjs").then(m => m.activeResearch()?.size > 0).catch(() => false)
-          ? await cache.brief(identity, async () => ({ text: "", options: [] }), qualifiesLocalOffer, false)
-          : null;
-        const current = cache.isCurrent(identity);
-        const text = current ? local.text || (reportOffer?.report ? reportOffer.text : "") : "";
-        const report = !!text && !local.text;
-        const outcome = !current ? "stale" : text ? report ? "local_report" : local.outcome : "refused";
-        recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : local.reason,
+        const preload = await import("./preload.mjs");
+        const { text, outcome, reason, report } = await resolveLocalPreload(
+          preload, cache, identity, () => cache.isCurrent(identity),
+        );
+        recordEvent({ endpoint, method: "brief", outcome: reason === "stale" ? "stale" : outcome, rule: reason,
           backend: "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
         return end(200, JSON.stringify({ text, options: [], report }));

@@ -1,3 +1,6 @@
+import { detectPivot, developed, filterPivotedSuggestions, isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
+export { detectPivot, developed, filterPivotedSuggestions, isConvergenceContext };
+
 import { decode, editByPart, propose, check } from "./meaning.mjs";
 import { assignmentDepth, needsDevelopedBrief, cleanAssignment, evaluateClientAcceptance, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import {
@@ -137,48 +140,6 @@ const ANALOGY_RE = /\b(?:similar to|like (?:the|we did|our|what)|borrow|mechanis
 
 // Mid-thread course-reversal / pivot detector (mirrored in estate_work/commissioning.py).
 // Immediately invalidates stale cached surface pitches after the owner reverses direction.
-const PIVOT_TRIGGER_RE = /\b(?:why did you add (?:this|that) to (?:the )?(?:\w+\s+){0,2}(?:website|dashboard|ui|panel)|don['’]t run (?:the )?(?:\w+\s+){0,2}(?:iphone|phone)\s+tap|leave (?:the )?(?:\w+\s+){0,2}(?:iphone|phone)\s+tap alone|keep (?:the )?(?:\w+\s+){0,2}experiment closed|drop (?:that|it|the)|forget (?:that|it)|wrong approach|change direction|no longer want|stop doing (?:this|that)|stop using|pivot|instead of (?:a |the )?(?:\w+\s+){0,2}(?:dashboard|website|panel|widget|phone tap|iphone tap|browser automation))\b/i;
-const SURFACE_RULES = [
-  ["dashboard", /\b(?:website|dashboard|panel|widget|ui card|activity tab|show .* in estate work)\b/i, /\b(?:website|dashboard|panel|widget|ui card|activity tab)\b/i],
-  ["phone_tap", /\b(?:iphone|phone)\s+tap|touching the phone would teach|phone adds nothing|leave .* phone .* alone/i, /\b(?:tap (?:on|the) (?:iphone|phone)|run (?:the )?(?:iphone|phone) tap|use (?:the )?phone to tap)\b/i],
-  ["browser_automation", /\bbrowser automation.*(?:obnoxious|annoying|stop|avoid|don['’]t)|stop using browser automation/i, /\bbrowser automation\b|\bautomate (?:the )?browser\b/i],
-];
-
-export function detectPivot(messages) {
-  let pivoted = false;
-  const dropSurfaces = new Set();
-  let matchedTurn = "";
-  for (const raw of Array.isArray(messages) ? messages : []) {
-    const sample = String(raw || "");
-    if (!sample) continue;
-    const isPivot = PIVOT_TRIGGER_RE.test(sample);
-    if (isPivot) {
-      pivoted = true;
-      matchedTurn = sample.slice(0, 160);
-    }
-    for (const [surface, triggerRe] of SURFACE_RULES) {
-      if ((isPivot && triggerRe.test(sample)) || (surface === "browser_automation" && triggerRe.test(sample))) {
-        pivoted = true;
-        dropSurfaces.add(surface);
-        if (!matchedTurn) matchedTurn = sample.slice(0, 160);
-      }
-    }
-  }
-  return { pivoted, dropSurfaces: [...dropSurfaces].sort(), matchedTurn };
-}
-
-export function filterPivotedSuggestions(options, pivotState) {
-  const dropped = new Set(pivotState?.dropSurfaces || []);
-  if (!dropped.size || !Array.isArray(options)) return Array.isArray(options) ? options : [];
-  return options.filter((item) => {
-    const text = String(item?.text || "");
-    for (const [surface, , pitchRe] of SURFACE_RULES) {
-      if (dropped.has(surface) && pitchRe.test(text)) return false;
-    }
-    return true;
-  });
-}
-
 export function classifyRedirect(text) {
   const sample = String(text || "");
   if (!sample) return [];
@@ -1609,30 +1570,6 @@ export function stopWarm() {
   warm.clear();
 }
 
-// Convergence lock: active bugfix, outage, blocked-release, or frustrated
-// delivery threads must converge on shipping the fix rather than detouring
-// into multi-hour external academic research loops.
-const CONVERGENCE_SIGNAL =
-  /\b(?:still (?:broken|not live|failing|doesn['’]t work|don['’]t work|stuck|blocked|pinned)|what (?:are you|is) waiting|taking (?:so|too) long|need (?:them|this|it) live|make (?:it|them) live|ship (?:it|now|today)|unblock|outage|timed? out|503|aborted|crash(?:ed|ing)?|broken|bugfix|hotfix|not working|doesn['’]t work|can['’]t even type|latency bug|rollback|frozen)\b/i;
-const EXPLICIT_RESEARCH_ASK =
-  /\b(?:research loop|superloop|external research|literature|papers?|studies|investigate .{1,40}\b(?:work|library|method|paper)|compare competing|borrow a mechanism)\b/i;
-
-export function isConvergenceContext(input) {
-  if (!input || input.advisory) return false;
-  const text = [input.draft, input.goal, input.originalGoal, ...(input.quotedFeedback ?? [])]
-    .filter(Boolean)
-    .join(" ");
-  if (EXPLICIT_RESEARCH_ASK.test(text)) return false;
-  if (input.turnKind === "failed_run" || input.turnKind === "frustrated_correction") return true;
-  if (CONVERGENCE_SIGNAL.test(text)) return true;
-  const recentUsers = (input.threadArc ?? input.history ?? [])
-    .filter((m) => m?.role === "user")
-    .slice(-2)
-    .map((m) => m.text || "")
-    .join(" ");
-  return CONVERGENCE_SIGNAL.test(recentUsers) && !EXPLICIT_RESEARCH_ASK.test(recentUsers);
-}
-
 const convergenceDirection = `This conversation is in active repair or delivery mode. Focus strictly on eliminating the verified root cause, unblocking live adoption at the real destination, and preventing recurrence on the next cycle. Do NOT detour into external Research Loops, academic papers, Voyager/Nosek-style literature studies, or synthetic mock experiments unless the user explicitly asked for research. Name the exact broken boundary, the structural fix that removes the recurring failure class, and the real-world destination check that proves it works live.`;
 
 // This is a proposed next message, never permission to perform the work.
@@ -1641,25 +1578,6 @@ Use earlier user feedback on quoted answers to avoid repeating rejected ideas. T
 Write as the person asking. Never quote or recap a report, say "you wrote", or introduce a finding. Start inside the actual situation with the specific thing I want to do next. Put evidence to work in the design. Every paragraph must say something that could only belong to this project. Drop generic paragraphs about research, comparisons or testing and work those choices into the idea itself. Find a causal insight beyond the last list of fixes. Use specific terms from my request and at least two distinct details of the result. Let the idea determine length and structure. Vary the opening and conclusion from prior suggestions. Keep the original outcome and live workload in scope. Finish the actual work within the existing permission boundaries.
 Explicitly require an external Research Loop using primary sources and real implementations in named relevant fields. Say what evidence would overturn the current plan. Name materially different ways of achieving the outcome, including a way to eliminate a manual step without dropping the work. Compare them fairly using the same hard cases. Hill-climb on failures, then test the winner on a genuinely unseen case. Describe the human experience and measures that decide which wins. Carry the result into a repeatable capability across the affected estate, showing exactly how the next case gets better without more of my time. End on a concrete vision of success.
 Keep all holds, constraints, corrections, privacy and no-send boundaries. Never resolve cases by discarding them or asking me to resubmit them. Never grant new permissions, claim research already happened, send private material outside, invent facts, or restart paused work. Never repeat a prior proposal. If advisory, ask for analysis and a recommendation only, opening with a question. For explicitly short, exact, or offline requests obey those limits instead.`;
-
-function limitedBrief(input) {
-  return /\b(?:one sentence|briefly|keep (?:it|this) short|typo|only change|no (?:external )?research|offline only|do not browse|no web|just rename)\b/i.test(input.goal ?? "");
-}
-
-export function developed(text, input) {
-  if (limitedBrief(input)) return true;
-  const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim());
-  if (isConvergenceContext(input)) {
-    return paragraphs.length >= 2 &&
-      text.trim().length >= 220 &&
-      /\b(?:root cause|eliminat\w*|remov\w*|decoupl\w*|unblock\w*|fix|repair|replace|consolidat\w*|prevent\w*|durab\w*|contract|parity|fast-?path|timeout|live)\b/i.test(text) &&
-      /\b(?:verif\w*|live|destination|end-?to-?end|real|measur\w*|confirm\w*|next cycle|recur\w*|replay)\b/i.test(text);
-  }
-  return paragraphs.length >= 4 &&
-    /\b(?:research|superloop|primary sources|literature|studies|papers)\b/i.test(text) &&
-    /\b(?:compare\w*|competing|alternatives?|against|versus|outperform\w*|tradeoffs?)\b/i.test(text) &&
-    /\b(?:hill[- ]?climb\w*|iterat\w*|experiment\w*|unseen|held[- ]out|refine\w*)\b/i.test(text);
-}
 
 export async function developBrief(input, signal, upgrade = false, { lowPriority = !upgrade } = {}) {
   const empty = { text: "", options: [] };

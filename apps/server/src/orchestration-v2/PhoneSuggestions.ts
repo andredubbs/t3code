@@ -236,12 +236,33 @@ export function phoneSuggestion({
   return choice ? { runId: run.id, text: choice } : null;
 }
 
-type Runtime = {
-  stateDir: string;
-  cacheOnly?: boolean;
+type GenerationRuntime = {
+  readonly stateDir: string;
+  readonly cacheOnly?: boolean;
+  readonly localOnly?: false;
   providerInstances: Pick<ProviderInstanceRegistry["Service"], "getInstance"> &
     Partial<Pick<ProviderInstanceRegistry["Service"], "listInstances">>;
 };
+type Runtime = GenerationRuntime | { readonly stateDir: string; readonly localOnly: true };
+
+async function resolveRunBrief(stateDir: string, run: OrchestrationV2Run) {
+  const [preload, { resolveLocalPreload }] = await Promise.all([
+    import("../../../desktop/prompt-upgrade/preload-entry.mjs"),
+    import("../../../desktop/prompt-upgrade/local-offer.mjs"),
+  ]);
+  const threadId = run.threadId;
+  const runKey = `${threadId}:${run.id}:${run.ordinal}`;
+  const identity = { threadId, runKey, byRun: true };
+  const cache = preload.openOpportunityCache(stateDir);
+  try {
+    const result = await resolveLocalPreload(preload, cache, identity, () => cache.isCurrentRun(identity));
+    return result.text && validText(result.text)
+      ? { runId: run.id, text: result.text }
+      : null;
+  } finally {
+    cache.close();
+  }
+}
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const cachePath = (root: string, run: OrchestrationV2Run) =>
   join(root, "composer-opportunities", digest(String(run.threadId)));
@@ -433,7 +454,7 @@ type SuggestionRouting = {
 function generation(
   run: OrchestrationV2Run,
   records: Records,
-  runtime: Runtime,
+  runtime: GenerationRuntime,
   routing: SuggestionRouting,
   priorSuggestions: readonly string[] = [],
 ) {
@@ -695,12 +716,15 @@ const pending = new Map<
   { until: number; read: Effect.Effect<OrchestrationV2PromptSuggestion> }
 >();
 const suggestions = (records: Records | null, runtime?: Runtime, routing?: SuggestionRouting) => {
-  // Desktop, web and phone all read the same run-bound offer first. Never synthesize
-  // local templates for a live subscription just to discard them on a cache hit.
-  if (!records || !runtime || !routing || !canSuggestInThread(records.thread))
+  if (!records || !runtime || !canSuggestInThread(records.thread))
     return Stream.succeed(null);
   const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
   if (!run) return Stream.succeed(null);
+  if (runtime.localOnly) {
+    if (run.status !== "completed") return Stream.succeed(null);
+    return Stream.fromEffect(Effect.promise(() => resolveRunBrief(runtime.stateDir, run).catch(() => null)));
+  }
+  if (!routing) return Stream.succeed(null);
   return Stream.unwrap(
     Effect.gen(function* () {
       const { current, priorSuggestions, fresh } = yield* Effect.promise(() =>
@@ -759,6 +783,10 @@ export function subscribePhoneSuggestions(
   const read = Effect.gen(function* () {
     const currentSettings = yield* settings.getSettings;
     if (!currentSettings.promptSuggestionsEnabled) return null;
+    if (runtime?.localOnly) {
+      const records = yield* threads.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 });
+      return records.thread.id === threadId ? { records: { ...records, messages: [] } } : null;
+    }
     const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
       latestRunLimit: 128,
       recentMessageLimit: 384,
