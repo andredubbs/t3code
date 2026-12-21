@@ -80,7 +80,7 @@ it.layer(layerTest)("Restart continuation claims", (it) => {
         INSERT INTO orchestration_v2_projection_runs
           (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
         VALUES ('run:resumed', ${claimed[0]!.threadId}, 1, 'codex', 'running',
-                '2026-01-01T00:00:00Z', '{"restartContinuationOfRunId":"run:original"}')
+                ${DateTime.formatIso(yield* DateTime.now)}, '{"restartContinuationOfRunId":"run:original"}')
       `;
       yield* outbox.succeed({ workerId, effectId: claimed[0]!.id });
       assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
@@ -127,8 +127,11 @@ it.layer(layerTest)("Restart continuation claims", (it) => {
       }
       assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
       yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}`;
-      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'
-                 WHERE run_id = 'run:resumed'`;
+      // A long-running first turn cannot monopolize the slot after its launch window.
+      yield* TestClock.adjust(14_999);
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+      yield* TestClock.adjust(1);
+      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt()));
       const next = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
       assert.equal(next.request.type, "provider-runtime.continue");
       for (const effect of [...claimed.slice(1), next]) {

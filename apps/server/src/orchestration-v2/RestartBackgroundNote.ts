@@ -711,10 +711,11 @@ export function restartContinuationBlockReason(
     (request) =>
       request.kind !== "dynamic_tool_call" &&
       request.kind !== "auth_refresh" &&
-      request.responseCapability.type !== "message" &&
+      // A question that can be answered by message still needs a human.
       (request.status === "pending" ||
         ((request.status === "expired" || request.status === "cancelled") &&
-          request.responseCapability.type === "not_resumable" &&
+          (request.responseCapability.type === "not_resumable" ||
+            request.responseCapability.type === "message") &&
           turn !== undefined &&
           turn.id === request.providerTurnId)),
   );

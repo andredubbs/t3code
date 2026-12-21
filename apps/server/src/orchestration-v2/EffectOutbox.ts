@@ -462,17 +462,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.asVoid,
       );
     };
-    // Claims are atomic, but a continuation worker finishes as soon as it dispatches
-    // the run. Count both leases and the work they started, not just worker slots.
-    // Keep user input and child results runnable even when all recovery slots are full.
-    const restartCapacity = sql`(
+    // Bound restart launches, not the lifetime of the work they start. Include
+    // delegated threads so a restart cannot release a whole child tree at once.
+    // A held provider or a long-lived resumed job must not starve later claims.
+    const restartCapacity = (now: DateTime.Utc) => sql`(
       candidate.effect_type != 'provider-runtime.continue'
       OR json_extract(candidate.payload_json, '$.cause') = 'provider_exit'
-      OR EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs AS source
-        WHERE source.run_id = json_extract(candidate.payload_json, '$.sourceRunId')
-          AND json_extract(source.payload_json, '$.delegatedTaskId') IS NOT NULL
-      )
       -- A newer start in this thread supersedes the cancelled run. Let
       -- RestartContinuation discard the stale request ("newer-run") now,
       -- or it holds the user's start behind unrelated recovery work.
@@ -490,9 +485,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         +
         (SELECT COUNT(*) FROM orchestration_v2_projection_runs
          WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-           AND status IN ('preparing', 'starting', 'running')
-           AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL
-           AND json_extract(payload_json, '$.delegatedTaskId') IS NULL)
+           AND requested_at > ${DateTime.formatIso(DateTime.subtract(now, { seconds: 15 }))}
+           AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL)
       ) < 4
     )`;
     const controls = sql`candidate.effect_type IN (
@@ -525,6 +519,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const startWasPaced = startPredicates(true).background;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
+      claimTime: DateTime.Utc,
       availableBefore?: string,
       excludeRestartContinuations = false,
       lane?: ClaimOptions["lane"],
@@ -582,7 +577,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   )}`
                 : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
         }
-        AND ${restartCapacity}
+        AND ${restartCapacity(claimTime)}
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
@@ -945,6 +940,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const nowIso = DateTime.formatIso(now);
             const settings = tuning.snapshot().settings;
             const eligible = claimableCandidatePredicate(
+              now,
               nowIso,
               excludeRestartContinuations,
               lane,
@@ -1070,7 +1066,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const rows = yield* sql<{ readonly available_at: string | null }>`
         SELECT ${availableAt} AS available_at
         FROM orchestration_v2_effect_outbox AS candidate
-        WHERE ${claimableCandidatePredicate(undefined, excludeRestartContinuations, lane, delegateFilter)}
+        WHERE ${claimableCandidatePredicate(yield* DateTime.now, undefined, excludeRestartContinuations, lane, delegateFilter)}
           AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
         ORDER BY ${availableAt}, candidate.created_at, candidate.effect_id
         LIMIT 1

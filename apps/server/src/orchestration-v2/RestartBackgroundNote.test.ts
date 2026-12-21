@@ -3,6 +3,7 @@ import {
   MessageId,
   NodeId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   TurnItemId,
@@ -29,6 +30,7 @@ import {
   pendingStoppedPullRequestWatches,
   previousTurnInterruptedOnFailure,
   restartContinuationNote,
+  restartContinuationBlockReason,
   stoppedDelegatedTasksNote,
   stoppedPullRequestWatchesNote,
 } from "./RestartBackgroundNote.ts";
@@ -508,4 +510,30 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
     }),
     { retryTaskIds: new Set([taskB, taskC]), delayMs: 30_000 },
   );
+});
+
+it("holds message questions and approvals across restart until answered", () => {
+  const source = run(1, claudeThread);
+  const id = ProviderTurnId.make("turn:held");
+  const now = DateTime.fromDateUnsafe(new Date(0));
+  for (const kind of ["user_input", "command"] as const) {
+    for (const status of ["pending", "cancelled", "expired", "resolved"] as const) {
+      const reason = restartContinuationBlockReason(
+        {
+          thread: { archivedAt: null, deletedAt: null, settledOverride: null, snoozedUntil: null },
+          runtimeRequests: [
+            { kind, status, providerTurnId: id, responseCapability: { type: "message" } },
+          ],
+          providerTurns: [
+            { id, runAttemptId: source.activeAttemptId!, ordinal: 1, status: "running" },
+          ],
+          turnItems: [],
+        },
+        source,
+        now,
+        false,
+      );
+      assert.equal(reason, status === "resolved" ? undefined : "runtime-request");
+    }
+  }
 });

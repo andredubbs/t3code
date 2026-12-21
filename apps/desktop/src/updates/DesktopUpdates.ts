@@ -33,6 +33,7 @@ import * as Stream from "effect/Stream";
 import { msg } from "gt-i18n";
 
 import * as DesktopAlwaysOn from "../backend/DesktopAlwaysOn.ts";
+import { updateIdle } from "./UpdateIdle.ts";
 import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -1100,6 +1101,12 @@ export const make = Effect.gen(function* () {
               (state.status === "error" &&
                 (state.errorContext === null || state.errorContext === "install"));
             if (!hasInstallableDownload) return "refused" as const;
+            if (!updateIdle(environment.baseDir)) {
+              yield* logUpdaterWarning("Update deferred until local work is idle", {
+                version: state.downloadedVersion,
+              });
+              return "refused" as const;
+            }
             return (yield* tryStartUpdateAction("install"))
               ? ("admitted" as const)
               : ("refused" as const);
