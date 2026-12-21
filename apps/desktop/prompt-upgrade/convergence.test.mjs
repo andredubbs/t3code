@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import test from "node:test";
 
-import { developed, isConvergenceContext, openUpgrade } from "./generate.mjs";
+import {
+  developed,
+  enableWarmOpenCode,
+  isConvergenceContext,
+  openUpgrade,
+  stopWarmOpenCode,
+} from "./generate.mjs";
 import { evidenceBrief } from "./evidenceBrief.mjs";
 
 test("openUpgrade treats systemic engineering fixes as whole upgrades instead of copyedits", () => {
@@ -76,4 +85,97 @@ test("evidenceBrief stays in repair mode without injecting Research Loop detours
   assert.ok(text.length > 100, text);
   assert.doesNotMatch(text, /external Research Loop/i);
   assert.match(text, /root cause|destination/i);
+});
+
+test("warm OpenCode resolves configured binaryPath and never crashes on missing binaries", async () => {
+  const prevHome = process.env.HOME;
+  const fakeHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-oc-path-test-"));
+  const binDir = NodePath.join(fakeHome, "custom-bin");
+  NodeFS.mkdirSync(binDir, { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(fakeHome, ".local/bin"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(fakeHome, ".local/share/opencode"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(fakeHome, ".t3/userdata"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(fakeHome, ".t3/caches"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(fakeHome, ".local/share/opencode/auth.json"), "{}");
+  const envLog = NodePath.join(fakeHome, "env.json");
+  const customOc = NodePath.join(binDir, "opencode");
+  NodeFS.writeFileSync(
+    customOc,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "serve") {
+  process.exit(1);
+}
+fs.writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({ gate: process.env.STRATA_LAUNCH_GATE, args }));
+for (const [type, part] of [
+  ["step_start", {}],
+  ["text", { text: JSON.stringify(fs.readFileSync(0, "utf8").includes("Independently check") ? [[true, false]] : [["Fix timeout", "fixed", "Fix the timeout.", ""]]) }],
+  ["step_finish", { reason: "stop" }],
+]) console.log(JSON.stringify({ type, part, sessionID: "s1" }));
+`,
+    { mode: 0o755 },
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(fakeHome, ".local/bin/route-pick"),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+const bucket = args[args.indexOf("--bucket") + 1];
+const model = args[args.indexOf("--model") + 1];
+if (bucket !== "opencode-go") {
+  console.log(JSON.stringify({
+    eligible: false,
+    verified: true,
+    reason: "exact_target_not_configured",
+    requested: { allowPaid: false },
+    selected: null,
+  }));
+} else {
+  console.log(JSON.stringify({
+    eligible: true,
+    verified: true,
+    requested: { allowPaid: false },
+    selected: { bucket, model },
+  }));
+}
+`,
+    { mode: 0o755 },
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(fakeHome, ".t3/userdata/settings.json"),
+    JSON.stringify({
+      textGenerationModelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash-fast" },
+      providerInstances: {
+        opencode: {
+          driver: "opencode",
+          enabled: true,
+          usageAccess: "allowed",
+          config: { binaryPath: customOc },
+        },
+      },
+    }),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(fakeHome, ".t3/caches/opencode.json"),
+    JSON.stringify({
+      instanceId: "opencode",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      models: [{ slug: "opencode-go/deepseek-v4.1-flash-fast" }],
+    }),
+  );
+  try {
+    process.env.HOME = fakeHome;
+    enableWarmOpenCode();
+    const { generateDetailed } = await import("./generate.mjs");
+    const res = await generateDetailed({ draft: "Fix timeout", history: [] }, "rewrite", undefined, null, true);
+    assert.equal(res.backend, "opencode:opencode-go/deepseek-v4.1-flash-fast");
+    const captured = JSON.parse(NodeFS.readFileSync(envLog, "utf8"));
+    assert.equal(captured.gate, "off");
+  } finally {
+    stopWarmOpenCode();
+    process.env.HOME = prevHome;
+    NodeFS.rmSync(fakeHome, { recursive: true, force: true });
+  }
 });

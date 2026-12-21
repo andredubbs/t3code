@@ -637,6 +637,29 @@ const profileBlockedUntil = new Map();
 const tool = name => NodePath.join(NodeOS.homedir(), ".local/bin", name);
 const workerPath = () => tool("gemini-worker");
 
+function opencodePath() {
+  const local = tool("opencode");
+  if (NodeFS.existsSync(local)) return local;
+  const home = NodeOS.homedir();
+  try {
+    const settings = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(home, ".t3/userdata/settings.json"), "utf8"),
+    );
+    const configured = settings?.providerInstances?.opencode?.config?.binaryPath;
+    if (typeof configured === "string" && configured.trim() && NodeFS.existsSync(configured.trim())) {
+      return configured.trim();
+    }
+  } catch {}
+  // Only probe system paths outside ephemeral test homes so test mocks stay isolated.
+  const tmp = NodeOS.tmpdir();
+  if (!home.startsWith(tmp) && !home.startsWith("/private" + tmp)) {
+    for (const candidate of ["/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"]) {
+      if (NodeFS.existsSync(candidate)) return candidate;
+    }
+  }
+  return local;
+}
+
 export function resolveProfileSeats() {
   const root = NodePath.join(NodeOS.homedir(), ".t3");
   const read = (path) => JSON.parse(NodeFS.readFileSync(NodePath.join(root, path), "utf8"));
@@ -699,6 +722,7 @@ export function resolveProfileSeats() {
 // capacity and estate eligibility on every click, before passing any text.
 const goModel = "opencode-go/deepseek-v4.1-flash-fast";
 const goBucket = "trial:opencode-go:deepseek-v4.1-flash-fast";
+const goFallbackBucket = "opencode-go";
 const WARM_OPENCODE_MAX_AGE_MS = 30 * 60_000;
 let warmOpenCodeEnabled = false;
 let warmOpenCode = null; // { url, password, dir, cwd, env, proc, born }
@@ -792,6 +816,7 @@ async function ensureWarmOpenCode() {
       const password = NodeCrypto.randomBytes(24).toString("hex");
       const env = {
         ...claudeEnv(),
+        STRATA_LAUNCH_GATE: "off",
         XDG_CONFIG_HOME: path("config"),
         XDG_DATA_HOME: path("data"),
         XDG_STATE_HOME: path("state"),
@@ -808,13 +833,25 @@ async function ensureWarmOpenCode() {
           compaction: { auto: false },
         }),
       };
+      const ocBin = opencodePath();
+      if (!NodeFS.existsSync(ocBin)) {
+        await NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {});
+        return null;
+      }
+      let spawnErrored = false;
+      let handle = null;
       const proc = NodeChildProcess.spawn(
-        tool("opencode"),
+        ocBin,
         ["serve", "--hostname", "127.0.0.1", "--port", String(port)],
         { cwd, env, stdio: ["ignore", "ignore", "ignore"] },
       );
+      proc.once("error", () => {
+        spawnErrored = true;
+        if (handle && warmOpenCode === handle) warmOpenCode = null;
+        NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {});
+      });
       proc.unref?.();
-      const handle = {
+      handle = {
         url: `http://127.0.0.1:${port}`,
         password,
         dir,
@@ -828,7 +865,7 @@ async function ensureWarmOpenCode() {
         NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {});
       });
       const ready = await waitPortReady(port, 3000);
-      if (!ready || proc.exitCode !== null) {
+      if (!ready || spawnErrored || proc.exitCode !== null) {
         try { proc.kill("SIGTERM"); } catch {}
         await NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {});
         return null;
@@ -846,41 +883,49 @@ async function ensureWarmOpenCode() {
 }
 
 async function verifyGoPreflight(cwd, signal) {
-  const check = await runTextTool(
-    tool("route-pick"),
-    [
-      "preflight",
-      "--role",
-      "short_extract_prose",
-      "--privacy",
-      "estate",
-      "--lane",
-      "interactive",
-      "--bucket",
-      goBucket,
-      "--surface",
-      "cli",
-      "--model",
-      goModel,
-      "--json",
-    ],
-    cwd,
-    signal,
-    2000,
-  );
-  if (check.error) return false;
-  try {
-    const info = JSON.parse(check.stdout);
-    return (
-      info.eligible === true &&
-      info.verified === true &&
-      info.requested?.allowPaid === false &&
-      info.selected?.bucket === goBucket &&
-      info.selected.model === goModel
+  const probe = async (bucket) => {
+    const check = await runTextTool(
+      tool("route-pick"),
+      [
+        "preflight",
+        "--role",
+        "short_extract_prose",
+        "--privacy",
+        "estate",
+        "--lane",
+        "interactive",
+        "--bucket",
+        bucket,
+        "--surface",
+        "cli",
+        "--model",
+        goModel,
+        "--json",
+      ],
+      cwd,
+      signal,
+      3000,
     );
-  } catch {
-    return false;
+    if (check.error) return { ok: false, unconfigured: false };
+    try {
+      const info = JSON.parse(check.stdout);
+      const ok =
+        info.eligible === true &&
+        info.verified === true &&
+        info.requested?.allowPaid === false &&
+        info.selected?.bucket === bucket &&
+        info.selected.model === goModel;
+      return { ok, unconfigured: !ok && info.reason === "exact_target_not_configured" };
+    } catch {
+      return { ok: false, unconfigured: false };
+    }
+  };
+  const primary = await probe(goBucket);
+  if (primary.ok) return true;
+  if (primary.unconfigured) {
+    return (await probe(goFallbackBucket)).ok;
   }
+  return false;
 }
 
 function goAvailable(demandOnly = false) {
@@ -916,7 +961,7 @@ async function goRewrite(prompt, payload, signal, usage, { brief = false, lowPri
     try {
       if (!(await verifyGoPreflight(warmSrv.cwd, signal))) return null;
       const { error, stdout } = await runTextTool(
-        tool("opencode"),
+        opencodePath(),
         ["run", "--server", warmSrv.url, "--archived", "--format", "json", "--model", goModel],
         warmSrv.cwd,
         signal,
@@ -966,12 +1011,13 @@ async function goRewrite(prompt, payload, signal, usage, { brief = false, lowPri
     for (const child of ["empty", "config", "data/opencode"])
       await NodeFSP.mkdir(path(child), { recursive: true, mode: 0o700 });
     await NodeFSP.symlink(NodePath.join(NodeOS.homedir(), ".local/share/opencode/auth.json"), path("data/opencode/auth.json"));
-    const env = { ...claudeEnv(), XDG_CONFIG_HOME: path("config"), XDG_DATA_HOME: path("data"),
+    const env = { ...claudeEnv(), ...(!lowPriority ? { STRATA_LAUNCH_GATE: "off" } : {}),
+      XDG_CONFIG_HOME: path("config"), XDG_DATA_HOME: path("data"),
       XDG_STATE_HOME: path("state"), OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_CLAUDE_CODE: "true",
       OPENCODE_DISABLE_PROJECT_CONFIG: "true", OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
       OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { "*": "deny" }, share: "disabled",
         tools: { "*": false }, compaction: { auto: false } }) };
-    const {error, stdout} = await runTextTool(tool("opencode"), ["run", "--format", "json", "--model", goModel],
+    const {error, stdout} = await runTextTool(opencodePath(), ["run", "--format", "json", "--model", goModel],
       cwd, signal, timeoutMs, env, stdinBody, lowPriority);
     if (signal?.aborted) throw new Error("Aborted");
     if (error) {
