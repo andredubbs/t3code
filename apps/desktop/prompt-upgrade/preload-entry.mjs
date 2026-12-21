@@ -1,4 +1,4 @@
-import { primeResearch, researchFor } from "./research.mjs";
+import { activeResearch, primeResearch, researchFor } from "./research.mjs";
 import { prepareLocalBrief } from "./localBrief.mjs";
 import { compareConnection, primeCapabilities } from "./connection.mjs";
 import { evidenceBrief, canned } from "./evidenceBrief.mjs";
@@ -14,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
 
-export { researchFor, canned };
+export { activeResearch, researchFor, canned };
 export function primeDiscovery() {
   const stopResearch = primeResearch();
   const stopCapabilities = primeCapabilities();
