@@ -126,6 +126,37 @@ describe("on-demand workflow sidebar projection", () => {
     expect(await readRecoveries(f.db, null)).toEqual([]);
   });
 
+  it("shows a question under Andrew's standing rule with the rule's own words, and nothing routine", () => {
+    using f = createFixture();
+    for (const id of ["buy", "mail", "pick", "closed", "gone"]) f.seed(id, "waiting");
+    const rule =
+      "Ask only before spending money, messaging/posting/submitting as Andrew, touching client repos, exposing secrets, or a proven human-only sign-in.";
+    const entry = (id: string, question: string, status = "open") => ({
+      id,
+      status,
+      owner: "andrew",
+      title: id,
+      question,
+      needs_from_andrew: "Decide.",
+      anchors: [{ kind: "t3_thread", ref: id }],
+      evidence: ["The agent wrote this note itself, so it is not a quote of Andrew."],
+    });
+    const shown = readDecisions(f.db, {
+      entries: {
+        buy: entry("buy", "Which desk-drawer pedestal should we buy?"),
+        mail: entry("mail", "Approve emailing the tester a fresh invite?"),
+        pick: entry("pick", "Which refactor track should run first?"),
+        closed: entry("closed", "Which pedestal should we buy?", "closed"),
+        gone: {
+          ...entry("gone", "Buy the pedestal?"),
+          anchors: [{ kind: "t3_thread", ref: "missing" }],
+        },
+      },
+    });
+    expect(shown.map((item) => item.id).sort()).toEqual(["buy", "mail"]);
+    expect(shown.every((item) => item.quote === rule)).toBe(true);
+  });
+
   it("shows a decision only when the open owner record quotes that thread's human", () => {
     using f = createFixture();
     const exact = "I will decide which beta cohort gets the first release.";

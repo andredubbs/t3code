@@ -37,6 +37,17 @@ const advisory =
   /\b(?:keep (?:this|it) advisory|advice only|read[- ]only|don['’]t (?:build|implement)|do not (?:build|implement))\b/i;
 const reservation =
   /\b(?:I(?:'ll| will) (?:decide|choose|approve)|(?:let me|I want to) (?:decide|choose)|(?:ask|check with) me before|wait for my (?:decision|approval|choice)|only (?:I|me) can|I need to (?:decide|choose|approve))\b/i;
+// Andrew's standing rule for when an agent must stop and ask. A recorded question that falls
+// under it is his to answer, and the rule's own words are the evidence he wrote.
+const standingRule =
+  "Ask only before spending money, messaging/posting/submitting as Andrew, touching client repos, exposing secrets, or a proven human-only sign-in.";
+const standingCategories: readonly RegExp[] = [
+  /\b(?:spend|pay|paying|purchase|buy|renew|renewal|subscription|credits?|billing|\$\d)/i,
+  /\b(?:email|emailing|send|sending|post|posting|submit|submitting|publish|invite|message)\b/i,
+  /\bclient\b/i,
+  /\b(?:secrets?|passwords?|credentials?|api keys?|tokens?)\b/i,
+  /\b(?:sign[- ]?in|log[- ]?in|2fa|duo|captcha)\b/i,
+];
 const quotaSignal = /\b(?:quota|cooldown|rate.limit|usage limit|no eligible capacity)\b/i;
 const timeoutSignal = /\b(?:timed?\s?out|deadline exceeded)\b/i;
 
@@ -186,7 +197,13 @@ export function readDecisions(
         value.trim().split(/\s+/).length >= 6 &&
         reservation.test(value),
     );
-    const quote = quotes.find((value) => messages.some((message) => message.text?.includes(value)));
+    const spoken = quotes.find((value) =>
+      messages.some((message) => message.text?.includes(value)),
+    );
+    const asked = `${entry.question} ${entry.needs_from_andrew}`;
+    const quote =
+      spoken ??
+      (standingCategories.some((category) => category.test(asked)) ? standingRule : undefined);
     if (!quote) continue;
     result.push({ id: entry.id, threadId, title: entry.title, question: entry.question, quote });
   }
