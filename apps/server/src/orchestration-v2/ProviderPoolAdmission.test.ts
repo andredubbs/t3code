@@ -734,6 +734,94 @@ it("does not invent quota exhaustion from a new reason or a bare percentage", as
   }
 });
 
+it("trusts the bridge's shared-contract classification over any local reinterpretation", async () => {
+  const note = "Paused by Andrew to reserve Cornell ChatGPT account";
+  const message = `No eligible capacity for this turn — codex-cornell: reserved until 2027-01-01T23:55:25.363Z (${note}).`;
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "codex-cornell",
+      message,
+      resetAt: null,
+      resumeAt: "2027-01-01T23:55:25.363Z",
+      contractVersion: 1,
+      classification: {
+        code: "seat_cooldown",
+        usageLimit: false,
+        retryable: true,
+        resetAt: null,
+        resumeAt: "2027-01-01T23:55:25.363Z",
+        note,
+      },
+      // Even a misleading raw rejection carrying a quota-shaped percentage
+      // cannot override the canonical classification.
+      rejected: [
+        {
+          bucket: "codex-cornell",
+          gate: "G8",
+          reason: "invented_future_reason",
+          evidence: { remainingPct: 0, resetAt: "2027-01-01T23:55:25.363Z" },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "seat_cooldown",
+    message,
+    resetAt: null,
+  });
+});
+
+it("consumes an explicit quota verdict with its reset time from the shared contract", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "antigravity-stunkcandy",
+      message: "No eligible capacity for this turn — antigravity-stunkcandy:gemini: quota exhausted.",
+      resetAt: "2026-12-22T00:31:00.000Z",
+      contractVersion: 1,
+      classification: {
+        code: "quota_exhausted",
+        usageLimit: true,
+        retryable: true,
+        resetAt: "2026-12-22T00:31:00.000Z",
+        resumeAt: null,
+        note: null,
+      },
+      rejected: [
+        {
+          bucket: "antigravity-stunkcandy:gemini",
+          gate: "G8",
+          reason: "quota_exhausted",
+          evidence: { remainingPercent: 0, resetAt: "2026-12-22T00:31:00.000Z" },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toMatchObject({
+    kind: "denied",
+    reason: "quota_exhausted",
+    resetAt: "2026-12-22T00:31:00.000Z",
+  });
+});
+
 it("names an unverified quota reading instead of calling it a pinned-seat failure", async () => {
   await using bridge = await fakeBridge(() => ({
     status: 503,

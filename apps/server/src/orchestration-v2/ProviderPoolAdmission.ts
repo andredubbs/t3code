@@ -75,6 +75,7 @@ const BridgeDenialRejection = Schema.Struct({
   gate: Schema.optional(Schema.NullOr(Schema.String)),
   summary: Schema.optional(Schema.NullOr(Schema.String)),
   reason: Schema.optional(Schema.NullOr(Schema.String)),
+  note: Schema.optional(Schema.NullOr(Schema.String)),
   evidence: Schema.optional(
     Schema.Struct({
       remainingPct: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -82,14 +83,32 @@ const BridgeDenialRejection = Schema.Struct({
       active: Schema.optional(Schema.NullOr(Schema.Number)),
       max: Schema.optional(Schema.NullOr(Schema.Number)),
       until: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+      holdUntil: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+      resumeAt: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+      resetAt: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+      resetsAt: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+      note: Schema.optional(Schema.NullOr(Schema.String)),
     }),
   ),
+});
+// The bridge's shared admission contract emits this canonical verdict. T3
+// consumes it instead of re-deriving refusal precedence from raw gates.
+const BridgeDenialClassification = Schema.Struct({
+  code: Schema.String,
+  usageLimit: Schema.Boolean,
+  retryable: Schema.Boolean,
+  resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+  resumeAt: Schema.optional(Schema.NullOr(Schema.String)),
+  note: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const decodeDenial = Schema.decodeUnknownOption(
   Schema.Struct({
     reason: Schema.optional(Schema.String),
     message: Schema.optional(Schema.String),
     resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+    resumeAt: Schema.optional(Schema.NullOr(Schema.String)),
+    contractVersion: Schema.optional(Schema.Number),
+    classification: Schema.optional(BridgeDenialClassification),
     rejected: Schema.optional(Schema.Array(BridgeDenialRejection)),
     rejectedAlternatives: Schema.optional(Schema.Array(BridgeDenialRejection)),
   }),
@@ -518,14 +537,28 @@ const make = Effect.gen(function* () {
         };
       }
       const denialNowMs = yield* Clock.currentTimeMillis;
-      // Only the explicit G8 exhausted gate, with an explicit exhausted reason,
-      // can produce quota_exhausted. A percentage alone, a cooldown hold, or a
-      // new reason from a future bridge version stays a provider error.
+      const message =
+        denial?.message ?? "The provider pool has no eligible capacity for this turn.";
+      // The shared admission contract in ai-usage-tracker is the single owner
+      // of refusal classification. When its canonical verdict is present, T3
+      // consumes it verbatim: a reserve carries resumeAt, never a quota reset.
+      if (denial?.classification !== undefined) {
+        return {
+          kind: "denied",
+          reason: denial.classification.code,
+          message,
+          resetAt: denial.classification.usageLimit
+            ? (denial.classification.resetAt ?? denial.resetAt ?? null)
+            : null,
+        };
+      }
+      // Compatibility fallback for an older bridge without a classification:
+      // only the explicit G8 exhausted gate with an explicit exhausted reason
+      // may produce quota_exhausted. Percentages, cooldowns and unknown reasons
+      // stay provider errors.
       const isExplicitExhaustion = (entry: (typeof rejections)[number]) =>
         entry.gate === "G8" && (entry.reason === "quota_exhausted" || entry.reason === "exhausted");
       const quotaExhausted = rejections.some(isExplicitExhaustion);
-      // Cooldowns carry `holdUntil` (or legacy `until`), never a quota reset.
-      // Preserve a reset time only for an explicitly exhausted quota gate.
       const exhaustion = rejections.find(isExplicitExhaustion);
       const exhaustionReset =
         exhaustion?.evidence?.resetAt ?? exhaustion?.evidence?.resetsAt ?? null;
@@ -552,7 +585,7 @@ const make = Effect.gen(function* () {
                 typeof quotaUnverifiedRejection.reason === "string"
               ? quotaUnverifiedRejection.reason
               : (denial?.reason ?? "pool_unavailable"),
-        message: denial?.message ?? "The provider pool has no eligible capacity for this turn.",
+        message,
         resetAt: derivedResetAt,
       };
     }
