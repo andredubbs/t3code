@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { developed, isConvergenceContext } from "./generate.mjs";
+import { developed, isConvergenceContext, openUpgrade } from "./generate.mjs";
 import { evidenceBrief } from "./evidenceBrief.mjs";
+
+test("openUpgrade treats systemic engineering fixes as whole upgrades instead of copyedits", () => {
+  assert.equal(
+    openUpgrade("the prompt upgrade button still times out at 68s, fix the root cause and make sure it works live on both Pro and Air"),
+    true,
+  );
+  assert.equal(openUpgrade("Change only 'reciept' to 'receipt'."), false);
+});
 
 test("convergence lock engages for active outage/repair asks without research requests", () => {
   assert.equal(

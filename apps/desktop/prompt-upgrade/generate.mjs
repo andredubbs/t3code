@@ -1614,7 +1614,7 @@ export function developed(text, input) {
     /\b(?:hill[- ]?climb\w*|iterat\w*|experiment\w*|unseen|held[- ]out|refine\w*)\b/i.test(text);
 }
 
-export async function developBrief(input, signal, upgrade = false) {
+export async function developBrief(input, signal, upgrade = false, { lowPriority = !upgrade } = {}) {
   const empty = { text: "", options: [] };
   if (signal.aborted || isWaitingOnHumanInput(input.result ?? "") || !canGenerateDemandSuggestion()) return empty;
   const { goal, result, originalGoal, advisory, threadArc, priorSuggestions } = input;
@@ -1636,7 +1636,7 @@ export async function developBrief(input, signal, upgrade = false) {
   const baseDir = converging
     ? briefDirection.replace(/Explicitly require an external Research Loop[^\n]+\n/, "")
     : briefDirection;
-  const answer = await goRewrite(baseDir + direction + "\n" + instruction, source, signal, {}, { brief: true, lowPriority: !upgrade });
+  const answer = await goRewrite(baseDir + direction + "\n" + instruction, source, signal, {}, { brief: true, lowPriority });
   const raw = answer?.result?.result?.trim();
   if (!raw || raw === "NO_CHANGE" || matchCloudBan(raw) || matchCredential(raw)) return empty;
   const text = cleanAssignment(raw, source);
@@ -1650,7 +1650,7 @@ export function openUpgrade(draft, accepted = false) {
   if (!draft?.trim() || limitedBrief({goal:draft}) || isBoundedExactDraft(draft) ||
       /\b(?:only (?:fix|correct|edit)|typos?|verbatim|exactly|grammar|punctuation|translate|spelling|proofread|one paragraph|no changes|do not expand|keep it concise)\b/i.test(draft)) return false;
   return accepted || needsDevelopedBrief({goal:draft}) || developed(draft,{goal:draft}) ||
-    /\b(?:reimagine|brainstorm|design|redesign|automate|scale up|build|develop|invent|i want to be able to|i want (?:us|our agents) to|make (?:it|this) possible|turn .{1,75} into)\b/i.test(draft);
+    /\b(?:reimagine|brainstorm|design|redesign|automate|scale up|build|develop|invent|i want to be able to|i want (?:us|our agents) to|make (?:it|this|them) (?:possible|work|live|durable|reliable|fast|better)|turn .{1,75} into|root cause|eliminat\w*|unblock|decoupl\w*|consolidat\w*|across (?:both|all|every)|end[- ]to[- ]end|10x|100x|1000x|10000x)\b/i.test(draft);
 }
 
 async function wholeUpgrade(input, signal, repair) {

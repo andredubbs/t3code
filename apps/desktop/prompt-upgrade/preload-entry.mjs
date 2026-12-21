@@ -367,6 +367,7 @@ export function openOpportunityCache(root) {
         return { kind: "refuse", reason: "withdrawn" };
       }
       const context = opportunityContext(run, messages, runs);
+      let briefInput = null;
       if (context) {
         const stored = await loadOpportunity(root, run);
         if (
@@ -376,12 +377,33 @@ export function openOpportunityCache(root) {
         ) {
           return { kind: "stored", text: stored.current };
         }
+        briefInput = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
+        if (briefInput) {
+          const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
+          if (feedback === null) return { kind: "refuse", reason: "restricted" };
+          if (feedback.length) briefInput.quotedFeedback = feedback;
+        }
       }
       const history = selectUpgradeHistory("continue this", human, {
         anchorLatest: true,
         emptyBrief: true,
       });
-      return history.length ? { kind: "history", history } : null;
+      return history.length || briefInput
+        ? {
+            kind: "history",
+            history,
+            briefInput,
+            save: async (text) => {
+              if (!context || !text) return;
+              const current = await loadOpportunity(root, run);
+              if (
+                authoredFor(run, messages, runs, text, current.priorSuggestions, context)
+              ) {
+                await persistOpportunity(root, run, text, briefRevision).catch(() => {});
+              }
+            },
+          }
+        : null;
     },
     // Enrich a typed-draft Upgrade request using the full unclipped thread in SQLite.
     enrichUpgradeHistory(threadId, draft, clientHistory) {

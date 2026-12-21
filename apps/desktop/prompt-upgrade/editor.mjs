@@ -750,9 +750,10 @@ async function edit(endpoint, body, proof, controller, reply) {
     // to full unclipped SQLite history before local brief construction.
     if (!draft.trim()) {
       let effectiveHistory = history;
+      let resolved = null;
       if (threadId) {
         const cache = await sharedOpportunities();
-        const resolved = await cache?.resolveEmptyUpgrade(threadId, runKey).catch(() => null);
+        resolved = await cache?.resolveEmptyUpgrade(threadId, runKey).catch(() => null);
         if (resolved?.kind === "refuse") {
           recordEvent({
             endpoint,
@@ -794,6 +795,51 @@ async function edit(endpoint, body, proof, controller, reply) {
       const reason = local.state === "refuse" ? local.reason :
         !developed(local.text,local.ctx) || !filterPivotedSuggestions([{text:local.text}],
           detectPivot(local.ctx.sentUserMessages)).length ? "quality_rejected" : null;
+      // For thread-aware thin clients, when an eligible thread simply had no
+      // regex template match (missing_evidence / no_method), generate a real
+      // brief via the warm OpenCode runner and cache it for instant reuse.
+      // Never bypass genuine refusals (restricted, withdrawn, pending_decision, directory_unavailable).
+      if (
+        reason &&
+        threadId &&
+        resolved?.briefInput &&
+        (reason === "missing_evidence" || reason === "no_method") &&
+        !upgradeInFlight &&
+        editorConfigured() &&
+        canGenerateDemandSuggestion() &&
+        !controller.signal.aborted
+      ) {
+        upgradeDone = Promise.withResolvers();
+        upgradeInFlight += 1;
+        owns = true;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(48_000)]);
+        const generated = await developBrief(resolved.briefInput, signal, false, { lowPriority: false }).catch(() => ({ text: "" }));
+        const candidate = generated?.text?.trim() || "";
+        if (
+          candidate &&
+          developed(candidate, resolved.briefInput) &&
+          filterPivotedSuggestions(
+            [{ text: candidate }],
+            detectPivot((resolved.briefInput.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text)),
+          ).length > 0
+        ) {
+          await resolved.save?.(candidate);
+          recordEvent({
+            endpoint,
+            method,
+            outcome: "generated_brief",
+            rule: null,
+            backend: generated.backend || "opencode",
+            httpStatus: 200,
+            ms: Date.now() - t0,
+            draftChars,
+            historyCount,
+            historyChars,
+            outputChars: candidate.length,
+          });
+          return end(200, candidate);
+        }
+      }
       recordEvent({endpoint,method,outcome:reason ? "refused" : local.state,rule:reason,
         backend:"local-evidence",httpStatus:reason ? 422 : 200,ms:Date.now()-t0,
         draftChars,historyCount,historyChars,outputChars:reason ? 0 : local.text.length});
