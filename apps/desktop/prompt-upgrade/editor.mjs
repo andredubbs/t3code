@@ -182,7 +182,7 @@ async function residentBrief(threadId, runKey, controller) {
   const body = JSON.stringify({ byRun: true, fullBrief: true, threadId, runKey, time: Date.now() });
   try {
     const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
-      AbortSignal.any([controller.signal, AbortSignal.timeout(28_000)]));
+      AbortSignal.any([controller.signal, AbortSignal.timeout(40_000)]));
     if (!response.ok) return false;
     const raw = await response.text();
     if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return false;
@@ -358,7 +358,7 @@ async function edit(endpoint, body, proof, controller, reply) {
                 return end(200, JSON.stringify({ text: refreshed.text, options: [], report: false }));
               }
             } else {
-              const bgSignal = AbortSignal.timeout(24_000);
+              const bgSignal = AbortSignal.timeout(40_000);
               const bgRunner = createBriefRunner(cache, identity, bgSignal);
               void cache.brief(identity, bgRunner, qualifiesLocalOffer, true).catch(() => {});
               recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
@@ -373,16 +373,23 @@ async function edit(endpoint, body, proof, controller, reply) {
           return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report }));
         }
         // Local regex synthesis missed (e.g., missing_evidence / no_method / quality_rejected):
-        // generate and persist a grounded brief via warm OpenCode (~4-8s) instead of returning empty.
+        // generate and persist a grounded brief via warm OpenCode (~4-10s) instead of returning empty.
         if (canModel) {
-          const modelSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(22_000)]);
+          const modelSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
           const runner = createBriefRunner(cache, identity, modelSignal);
-          const built = await cache.brief(identity, runner, qualifiesLocalOffer, false);
+          let built = null;
+          let timedOut = false;
+          try {
+            built = await cache.brief(identity, runner, qualifiesLocalOffer, false);
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            timedOut = err?.message === "Aborted" || err?.name === "TimeoutError";
+          }
           if (controller.signal.aborted) return;
           const text = built?.text ?? "";
           const report = built?.report === true;
           const outcome = text ? (built.state === "ready" ? "stored_offer" : "model_brief") : "refused";
-          recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : (built?.state || resolved.reason),
+          recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : (timedOut ? "timeout" : (built?.state || resolved.reason)),
             backend: text ? "warm-opencode" : "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
           contentType = "application/json; charset=utf-8";
           return end(200, JSON.stringify({ text, options: built?.options ?? [], report }));
@@ -1031,7 +1038,7 @@ function serveLegacyEditor() {
               if (upgradeInFlight || briefJob || !editorConfigured() || !canGenerateDemandSuggestion()) {
                 return Promise.resolve({ text: "", options: [] });
               }
-              return developBrief(input, AbortSignal.timeout(25_000), false, { lowPriority: false });
+              return developBrief(input, AbortSignal.timeout(45_000), false, { lowPriority: false });
             },
             (outcome) => {
               recordEvent({ endpoint: "preload", method: "observe", outcome, backend: "warm-opencode", ms: 0 });

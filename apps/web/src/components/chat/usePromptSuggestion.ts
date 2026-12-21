@@ -446,7 +446,7 @@ export function usePromptSuggestion(
     if (request.current?.controller !== controller) return;
     request.current.attempted = true;
     desktopInFlight.set(key, controller);
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(40_000)]);
     void requestSuggestion({ byRun: true, runKey, threadId }, signal)
       .then((raw) => {
         if (controller.signal.aborted) return;
