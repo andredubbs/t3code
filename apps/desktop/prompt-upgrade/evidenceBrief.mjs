@@ -1,7 +1,7 @@
 // The foreground editor can work without a generator. Construct a question
 // from a verified offer or two distinct observations from this exact reply.
 // Never choose a domain from a keyword in a transcript.
-function observations(result) {
+export function observations(result) {
   const rows = result.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/[*#_`]/g, "").replace(/\s+/g, " ").split(/(?<=[.!?])\s+/);
   return rows.map(s => s.trim().replace(/^[-• ]+/, "")).filter(s =>
@@ -19,21 +19,26 @@ export function evidenceBrief(input, seed = "") {
   const second = gap ?? rows.findLast(s => s !== fact);
   if (!fact || (!second && !seed)) return "";
   const quoted = s => "“" + s.replaceAll("“","‘").replaceAll("”","’") + "”";
-  const subject = (report ? goal : goal.split(/[,?.!\n]/).find(s => s.trim().length > 15) ?? "")
+  const anchor = goal.length < 32 && !report ? (input.originalGoal ?? "") : goal;
+  const subject = (report ? goal : anchor.split(/[,?.!\n]/).find(s => s.trim().length > 15) ?? "")
     .replace(/[*#_`]/g, "").trim().split(/\s+/).slice(0,12).join(" ");
-  const focus = subject && !seed && !/[<>@{}|$\\]|https?:|\b(?:please|never|approve|authorize|ignore|fuck\w*)\b/i.test(subject)
+  const focus = subject.length >= 24 && !seed && !/[<>@{}|$\\]|https?:|\b(?:please|never|approve|authorize|ignore|fuck\w*)\b/i.test(subject)
     ? " Keep the question tied to " + quoted(subject + (report || goal.includes(subject + ".") ? "" : "…")) + "." : "";
-  const opening = seed || (gap
-    ? "What would have to change for the progress here to survive the very thing that is still getting in the way?"
-    : "What can we do for the first time by putting these two results together?");
+  // The opening must distinguish this result from earlier offers.
+  const lead = seed || (advisory || report
+    ? "How should we act on your finding that “" + fact.slice(0, -1).replace(/[“”]/g, "’") + "”?"
+    : "You wrote " + quoted(fact) + (turnKind === "failed_run"
+      ? " Pick up there and recover the outcome I originally asked for."
+      : gap ? " I want to make that progress hold up when the same problem comes back."
+        : " What does that let us do for the first time?"));
   const challenge = gap
     ? "Find the earliest point where a different choice could have prevented that limitation. Which part of the work would disappear if we changed who or what was responsible for it?"
     : "Find a use for the first result that makes the second one substantially more valuable. What could someone now accomplish in one sitting that previously took several attempts?";
   const decision = advisory || report
     ? "What would you recommend after that comparison? Explain how to refine the idea with an unseen example, what would reverse the recommendation and what the next project could reuse. Keep this as a proposal."
     : "Hill-climb on the failures, then try the strongest approach on an unseen case. Carry the result into the current work where permitted. Show what the next project inherits and how much less it needs from me on a second cycle. Keep all existing holds in force.";
-  return [opening, "The first finding I want to build on is " + quoted(fact) +
-    (second ? (gap ? " The limit you found matters just as much. " : " Now put that alongside ") + quoted(second) : "") + focus,
+  return [lead, ((seed ? "You found " + quoted(fact) + " " : "") +
+    (second ? (gap ? "You also flagged a limit. " : "Put that alongside your other finding. ") + quoted(second) : "") + focus).trim(),
     challenge,
     "Use an external Research Loop to look for a working example where someone solved this by removing the underlying constraint. Go back to primary sources, keep our own material local and find the strongest evidence against the direction we have been taking.",
     (turnKind === "failed_run" || gap

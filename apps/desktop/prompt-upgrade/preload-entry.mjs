@@ -1,3 +1,4 @@
+import { compareConnection } from "./connection.mjs";
 import { evidenceBrief } from "./evidenceBrief.mjs";
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
@@ -168,7 +169,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     });
   };
   if ((!refresh || stored.fresh) && accept(stored.current)) {
-    onStored?.(input, stored.current);
+    onStored?.(input, stored.current, accept);
     offer(stored.current);
     return "ready";
   }
@@ -179,7 +180,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context) ? stored.current : "";
     const local = evidenceBrief(input, seed);
     if (accept(local)) {
-      if (onLocal) onLocal(input, local);
+      if (onLocal) onLocal(input, local, accept);
       else {
         onStored?.(input, local);
         return "local";
@@ -205,7 +206,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const latest = readRun(db, threadId, visible);
   if (latest?.id !== runId || latest.status !== "completed" || !enabled(root)) return "stale";
   if (accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
-    onStored?.(input, current.current);
+    onStored?.(input, current.current, accept);
     offer(current.current);
     return "ready";
   }
@@ -214,7 +215,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const superseded = current.current && authoredFor(run, messages, runs, candidate,
     [...current.priorSuggestions, current.current], context) ? current.current : undefined;
   await persistOpportunity(root, run, candidate, briefRevision, superseded);
-  onStored?.(input, candidate);
+  onStored?.(input, candidate, accept);
   offer(candidate);
   return "prepared";
 }
@@ -265,7 +266,18 @@ export function openOpportunityCache(root) {
       const run = readRun(db, threadId, payload.byRun === true);
       if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal)
         return { state: "stale", text: "" };
-      let saved = "", report = false;
+      let saved;
+      // The comparison is ephemeral. Never store a donor-dependent option as
+      // the thread's own draft, and never put it in the inference payload.
+      const choices = async (input, text, accept) => {
+        const report = input.report === true;
+        const option = await compareConnection(input, text).catch(() => undefined);
+        if (!option || !accept(option.text)) return { text, report };
+        return { text, report, options: [
+          { text, move: "carry_goal", label: "This conversation", reason: "Based on the current turn." },
+          option,
+        ] };
+      };
       // Finish one admitted request into the exact-run cache. A quick local
       // draft can be shown while that writer works, but never replace text
       // in a composer after returning the response.
@@ -274,13 +286,16 @@ export function openOpportunityCache(root) {
       let served = false;
       const writing = prepare(db, root, threadId, run.id, input =>
         served && !backgroundWriter ? { text: "", options: [] } : request(input), undefined,
-        (input, text) => { saved = text; report = input.report === true; }, undefined, false, qualifies, true,
-        (input, text) => {
+        (input, text, accept) => { saved = { input, text, accept }; }, undefined, false, qualifies, true,
+        (input, text, accept) => {
           served = true;
-          immediate({ state: "local", text, report: input.report === true });
+          immediate({ state: "local", input, text, accept });
         })
-        .then(state => ({ state, text: saved, report }));
-      const result = await Promise.race([local, writing]);
+        .then(state => ({ state, ...saved }));
+      const first = await Promise.race([local, writing]);
+      const result = first.text
+        ? { state: first.state, ...await choices(first.input, first.text, first.accept) }
+        : { state: first.state, text: "" };
       return this.isCurrent(payload) ? result : { state: "stale", text: "" };
     },
     async localPayload(payload) {

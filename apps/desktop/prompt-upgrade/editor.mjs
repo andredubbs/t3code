@@ -276,7 +276,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         // Never queue work for departed composers or start an orphan retry.
         const signal = AbortSignal.timeout(68_000);
         // A single visible composer can spend inference. Cache hits never queue behind it.
-        const { state, text, report } = await cache.brief({ threadId, runKey }, async input => {
+        const { state, text, report, options = [] } = await cache.brief({ threadId, runKey }, async input => {
           const empty = { text: "", options: [] };
           if (briefJob?.key === runKey) return briefJob.promise;
           // An explicit click takes priority. A visible composer awaiting it
@@ -298,7 +298,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         }, !once);
         recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text, options: [], report }));
+        return end(200, JSON.stringify({ text, options, report }));
       }
       const {
         runKey,
