@@ -4,7 +4,6 @@ import type {
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   assignmentsForTurn,
-  buildSuggestionPayload,
   opportunityContext,
   priorSuggestionResults,
   threadOpportunity,
@@ -346,18 +345,15 @@ export function usePromptSuggestion(
     selected === "opencode" &&
     provider?.driver === "opencode" &&
     provider.enabled === true &&
-    provider.usageAccess === "allowed";
-  const { data, isSuccess, error } = useEnvironmentQuery(
-    canRequest && active && run && threadId
-      ? orchestrationEnvironment.v2.promptSuggestion({
-          environmentId,
-          input: localEditor ? { threadId, cacheOnly: true } : { threadId },
-        })
+    provider.usageAccess === "allowed" && run?.status === "completed";
+  const { data } = useEnvironmentQuery(
+    !localEditor && canRequest && active && run && threadId
+      ? orchestrationEnvironment.v2.promptSuggestion({ environmentId, input: { threadId } })
       : null,
   );
   // Older servers can return arbitrary native generator prose. Only the
   // guarded run-bound proposal can replace the immediate on-device choice.
-  const proposal = data?.authored === true && data.runId === runId ? data.text : null;
+  const proposal = !localEditor && data?.authored === true && data.runId === runId ? data.text : null;
   const authored = useMemo(
     () => (proposal && validProposal(proposal) ? proposal.trim() : null),
     [proposal],
@@ -424,21 +420,20 @@ export function usePromptSuggestion(
   // The server checks the shared offer before the local editor can start. Only
   // a miss needs a generation payload. Remote threads stay on their own server.
   const fallbackKey =
-    active && localEditor && !gatedAuthored && !desktopEntry && (isSuccess || error)
+    active && localEditor && !gatedAuthored && !desktopEntry
       ? key
       : null;
   const request = useRef<{ controller: AbortController; attempted: boolean } | null>(null);
   const startFallback = useEffectEvent((controller: AbortController) => {
     if (!key || !threadId || !run || !messages || hasDraft || desktopInFlight.has(key)) return;
     if (request.current?.attempted) return;
-    const prior = tKey && runId ? priorOfferedForThread(tKey, runId) : [];
-    const activePayload = buildSuggestionPayload(run, messages, runs, prior);
-    if (!activePayload || controller.signal.aborted) return;
+    if (controller.signal.aborted) return;
+    const runKey = `${threadId}:${run.id}:${run.ordinal}`;
     if (request.current?.controller !== controller) return;
     request.current.attempted = true;
     desktopInFlight.set(key, controller);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]);
-    void requestSuggestion({ ...activePayload, threadId }, signal)
+    void requestSuggestion({ byRun: true, runKey, threadId }, signal)
       .then((raw) => {
         if (controller.signal.aborted) return;
         const parsed = parseDesktopResponse(raw);

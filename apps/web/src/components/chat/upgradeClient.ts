@@ -3,7 +3,7 @@ export const desktopEditor =
 export function isDesktopEditor(): boolean {
   return desktopEditor;
 }
-export type UpgradeInput = { draft: string; history: readonly { role: string; text: string }[] };
+export type UpgradeInput = { acceptedSuggestion?: boolean; draft: string; history: readonly { role: string; text: string }[] };
 export type SuggestInput = {
   runKey: string;
   threadId?: string;
@@ -210,7 +210,7 @@ export async function requestUpgrade(
   throw new UpgradeClientError("service_unreachable", "Editor unavailable");
 }
 
-export async function requestSuggestion(input: SuggestInput, signal: AbortSignal): Promise<string> {
+export async function requestSuggestion(input: SuggestInput | { byRun: true; runKey: string; threadId: string; format?: "set" }, signal: AbortSignal): Promise<string> {
   return callLocalEditor(
     "/suggest",
     "suggest:",

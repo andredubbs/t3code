@@ -10,7 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, developBrief, developed, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -80,6 +80,8 @@ const suggestCooldowns = new Map();
 const SUGGEST_RETRY_MS = 5 * 60_000;
 const SERVER_SUGGESTION_HEAD_START_MS = 15_000;
 let opportunityCache;
+let briefJob;
+let upgradeDone;
 
 function sharedOpportunities() {
   return opportunityCache ??= import("./preload.mjs")
@@ -219,6 +221,39 @@ async function edit(endpoint, body, proof, controller, reply) {
       return end(204);
     }
     if (endpoint === "/suggest") {
+      const byRunInput = JSON.parse(body);
+      if (byRunInput.byRun === true) {
+        const { threadId, runKey, time } = byRunInput;
+        if (!Number.isSafeInteger(time) || Math.abs(time - Date.now()) > 15000 ||
+            byRunInput.fullBrief !== true || byRunInput.background || byRunInput.backfill ||
+            typeof threadId !== "string" || !threadId || threadId.length > 256 ||
+            typeof runKey !== "string" || !runKey.startsWith(threadId + ":") || runKey.length > 1024)
+          return endError(400, "invalid_payload");
+        const cache = await sharedOpportunities();
+        if (!cache) return endError(503, "cache_unavailable");
+        // Let a started draft finish into its own run cache after navigation.
+        // Never queue work for departed composers or start an orphan retry.
+        const signal = AbortSignal.timeout(68_000);
+        // A single visible composer can spend inference. Cache hits never queue behind it.
+        const { state, text } = await cache.brief({ threadId, runKey }, async input => {
+          const empty = { text: "", options: [] };
+          if (briefJob?.key === runKey) return briefJob.promise;
+          // An explicit click takes priority. A visible composer awaiting it
+          // should not lose its only chance to populate the draft.
+          if (upgradeDone) await upgradeDone.promise;
+          if (briefJob) await briefJob.promise.catch(() => {});
+          if (upgradeDone) await upgradeDone.promise;
+          if (signal.aborted || controller.signal.aborted || briefJob || upgradeInFlight ||
+              !editorConfigured() || !cache.isCurrent({ threadId, runKey })) return empty;
+          const job = { key: runKey, promise: developBrief(input, signal) };
+          briefJob = job;
+          try { return await job.promise; }
+          finally { if (briefJob === job) briefJob = undefined; }
+        }, developed);
+        recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
+        contentType = "application/json; charset=utf-8";
+        return end(200, JSON.stringify({ text, options: [] }));
+      }
       const {
         runKey,
         threadId,
@@ -241,7 +276,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         cacheOnly = false,
         lookupComplete = false,
         time,
-      } = JSON.parse(body);
+      } = byRunInput;
       const validTurnKinds = new Set([
         "frustrated_correction",
         "failed_run",
@@ -578,7 +613,7 @@ async function edit(endpoint, body, proof, controller, reply) {
       }
     }
     const t0 = Date.now();
-    const { draft, history, time, repair = false } = JSON.parse(body);
+    const { draft, history, time, repair = false, acceptedSuggestion = false } = JSON.parse(body);
     const method = repair ? "repair" : "rewrite";
     const draftChars = typeof draft === "string" ? draft.length : -1;
     const historyCount = Array.isArray(history) ? history.length : -1;
@@ -619,11 +654,12 @@ async function edit(endpoint, body, proof, controller, reply) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
     }
+    upgradeDone = Promise.withResolvers();
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
-    const input = { draft, history };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(56_000)]);
+    const input = { draft, history, acceptedSuggestion: acceptedSuggestion === true };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(input.acceptedSuggestion || !draft.trim() ? 68_000 : 56_000)]);
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
       await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {
@@ -701,6 +737,8 @@ async function edit(endpoint, body, proof, controller, reply) {
   } finally {
     if (owns) {
       lastClick = Date.now();
+      upgradeDone?.resolve();
+      upgradeDone = undefined;
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
     }
   }

@@ -79,7 +79,7 @@ export function feedbackFor(messages, priorSuggestions) {
   return rows;
 }
 
-export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false) {
+export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true) {
   const run = readRun(db, threadId);
   if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
   const parse = row => JSON.parse(row.payload_json);
@@ -98,9 +98,10 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const context = opportunityContext(run, messages, runs);
   if (!context) return "skip";
   const stored = await loadOpportunity(root, run);
-  const accept = text => text && authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
   if (!input) return "skip";
+  const accept = text => text && qualifies(text, input) &&
+    authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
   if (readRun(db, threadId)?.id !== runId || !enabled(root)) return "stale";
@@ -132,6 +133,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const latest = readRun(db, threadId);
   if (latest?.id !== runId || latest.status !== "completed" || !enabled(root)) return "stale";
   if (accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
+    onStored?.(input, current.current);
     offer(current.current);
     return "ready";
   }
@@ -140,6 +142,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const superseded = current.current && authoredFor(run, messages, runs, candidate,
     [...current.priorSuggestions, current.current], context) ? current.current : undefined;
   await persistOpportunity(root, run, candidate, briefRevision, superseded);
+  onStored?.(input, candidate);
   offer(candidate);
   return "prepared";
 }
@@ -181,6 +184,18 @@ export function openOpportunityCache(root) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];
       const run = readRun(db, threadId);
       return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+    },
+    // Resolve the exact run here. The client supplies neither history nor draft text.
+    async brief(payload, request, qualifies) {
+      if (!this.isCurrent(payload)) return { state: "stale", text: "" };
+      const { threadId } = payload;
+      const run = readRun(db, threadId);
+      if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal)
+        return { state: "stale", text: "" };
+      let saved = "";
+      const state = await prepare(db, root, threadId, run.id, request, undefined,
+        (_, text) => { saved = text; }, undefined, false, qualifies);
+      return this.isCurrent(payload) ? { state, text: saved } : { state: "stale", text: "" };
     },
     async localPayload(payload) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];

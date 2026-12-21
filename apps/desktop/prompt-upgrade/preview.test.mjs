@@ -261,3 +261,25 @@ test("an expired preview can be prepared again through the normal queue", async 
   cache.enqueue(input, () => true);
   assert.ok(cache.next(seat));
 });
+
+import { developed, developBrief } from "./generate.mjs";
+
+test("a short server offer cannot satisfy a full desktop brief, including ordinary follow-ups", () => {
+  const input = { goal: "Group the open reviews by issue and recover the missing outcomes." };
+  const short = "Take the uncertain cases and check what actually reached each destination.";
+  const paragraphs = [
+    short, "Use external research to challenge our assumptions.",
+    "Compare consumer observations against producer records.",
+    "Refine the winner on an unseen case and carry the lesson into the next project.",
+  ];
+  assert.equal(developed(short, input), false);
+  assert.equal(developed(paragraphs.join(" "), input), false);
+  assert.equal(developed(paragraphs.join("\n\n"), input), true);
+  assert.equal(developed(paragraphs.join("\n\n").replace("research", "reports"), input), false);
+  assert.equal(developed(short, { goal: "Keep this to one sentence." }), true);
+});
+
+test("an aborted composer cannot start a new generation", async () => {
+  const answer = await developBrief({ goal: "Improve my workflow" }, AbortSignal.abort());
+  assert.deepEqual(answer, { text: "", options: [] });
+});
