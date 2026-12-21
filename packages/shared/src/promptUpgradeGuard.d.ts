@@ -5,6 +5,15 @@ export declare const openDirection: string;
 export declare const nextDirection: string;
 export declare const assignmentDepth: string;
 
+type BriefScope = {
+  readonly goal?: string | undefined;
+  readonly originalGoal?: string | undefined;
+  readonly advisory?: boolean | undefined;
+  readonly turnKind?: string | undefined;
+};
+export declare function needsDevelopedBrief(context: BriefScope): boolean;
+export declare function underdevelopedBrief(text: string, context: BriefScope): boolean;
+
 export interface GuardMatch {
   readonly rule: string;
   readonly matched: string;

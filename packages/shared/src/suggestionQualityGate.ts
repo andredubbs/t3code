@@ -1,6 +1,7 @@
-import { MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./promptUpgradeGuard.js";
+import { underdevelopedBrief, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./promptUpgradeGuard.js";
 
 export type SuggestionQualityFailure =
+  | "underdeveloped_brief"
   | "isolated_batch"
   | "added_restriction"
   | "switches_objective"
@@ -201,6 +202,7 @@ export function evaluateSuggestionQuality(
     return { ok: false, reasons };
   }
 
+  if (underdevelopedBrief(trimmed, context)) reasons.push("underdeveloped_brief");
   if (MAD_LIB_TEMPLATE.test(trimmed)) {
     reasons.push("mad_lib_template");
   }

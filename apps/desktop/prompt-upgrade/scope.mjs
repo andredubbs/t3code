@@ -1,4 +1,4 @@
-import { MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
+import { underdevelopedBrief, MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
 // A question can sit next to an explicit instruction. A restriction on
 // spending or launch is not a restriction on all independent delivery.
 function requestsDelivery(draft) {
@@ -388,6 +388,7 @@ function hasLiftedFillerQuote(text) {
 export function suggestionQualityFailure(text, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > MAX_SUGGESTION_CHARS) return "too_short_or_empty";
+  if (underdevelopedBrief(trimmed, context)) return "underdeveloped_brief";
   if (MAD_LIB_TEMPLATE.test(trimmed)) return "mad_lib_template";
   if (CANNED_KEYWORD_TEMPLATE.test(trimmed)) return "canned_keyword_template";
   if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";

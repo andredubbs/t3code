@@ -32,6 +32,7 @@ import {
   OrchestrationSearchThreadsInput,
   OrchestrationThreadSearchMatch,
 } from "@t3tools/contracts/threadSearch";
+import { MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as McpSchema from "effect/ai/McpSchema";
@@ -292,9 +293,9 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
 const OfferAssignment = Tool.make("t3_offer_assignment", {
   ...commandTool,
   description:
-    "Offer one optional, unsent next assignment for this turn grounded in the thread's actual state and unfinished outcome. Preserve the latest substantive human outcome and who does the work. Skip a detour into a test example or a new manual step. Never repeat an earlier turn's suggestion, restate the last request, or stop at a narrow test. Choose the strongest move across carrying the goal past the next step, eliminating a recurring step, verifying at the real destination on a second cycle, or tackling a separate bottleneck / cross-field mechanism. Write naturally in the user's voice. No private data, links, paths, approval, stock templates, generator instructions, new commitments or external actions including sending, publishing or merging.",
+    "Offer one optional, unsent next assignment for this turn grounded in the thread's actual state and unfinished outcome. Preserve the latest substantive human outcome and who does the work. Skip a detour into a test example or a new manual step. Never repeat an earlier turn's suggestion, restate the last request, or stop at a narrow test. Choose the strongest move across carrying the goal past the next step, eliminating a recurring step, verifying at the real destination on a second cycle, or tackling a separate bottleneck / cross-field mechanism. Write naturally in the user's voice. For substantial open work put the full brief in text with separate paragraphs. Develop a concrete capability, fresh external research into a decision that could overturn the design, competing approaches to try, how to hill-climb the winner in actual use and what subsequent projects inherit. Keep a bounded question or precise change focused. No private data, links, paths, approval, stock templates, generator instructions, new commitments or external actions including sending, publishing or merging.",
   parameters: Schema.Struct({
-    text: Schema.String.check(Schema.isMinLength(70), Schema.isMaxLength(1800)),
+    text: Schema.String.check(Schema.isMinLength(70), Schema.isMaxLength(MAX_SUGGESTION_CHARS)),
   }),
   success: Schema.Struct({ offered: Schema.Boolean }),
 })

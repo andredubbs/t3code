@@ -160,7 +160,7 @@ test("the active rewrite path cannot replace criticism with a project on retry",
 test("open edits and demand suggestions retain the same ambition as agent offers", async () => {
   const { demandSuggestion } = await import("./generate.mjs");
   const { openDirection, nextDirection, assignmentDepth } = await import("./client-guard.mjs");
-  assert.ok(demandSuggestion.includes(nextDirection));
+  assert.ok(demandSuggestion.includes(assignmentDepth));
   assert.ok(assignmentDepth.includes(nextDirection));
   assert.ok(propose.includes(openDirection));
   assert.match(openDirection, /reusable capability.*technique from another field/);
@@ -240,4 +240,22 @@ test("advisory demand offers open with a question the scope gate can accept", as
   const decision = "the regional eSIM and a local plan for each border crossing on the December itinerary";
   assert.equal(validSuggestionReason("Choose between " + decision, true), "advisoryOpener");
   assert.notEqual(validSuggestionReason("How would you compare " + decision + "?", true), "advisoryOpener");
+});
+
+test("open preloads carry the whole research assignment through the cache gate", async () => {
+  const { demandSuggestionFor } = await import("./generate.mjs");
+  const { underdevelopedBrief, needsDevelopedBrief } = await import("./client-guard.mjs");
+  const { validSuggestionReason } = await import("./scope.mjs");
+  const context = { goal: "go", originalGoal: "Redesign how our agents build physical objects.", turnKind: "continuation" };
+  const short = "Use a second photo to compare the rim and base of the wooden cup with the fitted geometry.";
+  assert.match(demandSuggestionFor(context), /Write the developed brief now/);
+  assert.equal(validSuggestionReason(short, false, context), "underdeveloped_brief");
+  const full = short + "\n\nUse published research on occlusion to choose two reconstructions.\n\nCompare their dimensional errors on a new part and keep the winning method in the shared design workflow.";
+  assert.equal(underdevelopedBrief(full, context), false);
+  assert.equal(underdevelopedBrief(full.replace("published research", "our notes"), context), true);
+  assert.equal(underdevelopedBrief(full.replaceAll("\n", " "), context), true);
+  for (const goal of ["Fix the typo in the design workflow.", "Give me a short redesign.", "Rename our agents.", "Which cup is larger?"]) {
+    assert.equal(needsDevelopedBrief({ ...context, goal }), false);
+  }
+  assert.equal(needsDevelopedBrief({ ...context, advisory: true }), false);
 });
