@@ -24,12 +24,20 @@ For a recurring problem, trace what creates the work, change that mechanism acro
 
 // An agent offer, a persisted answer and an on-demand suggestion must meet
 // the same standard. Scope comes from the human, never the assistant report.
+const CONVERGENCE_REPAIR_RE =
+  /\b(?:still (?:broken|not live|not showing|failing|doesn['’]t work|don['’]t work|stuck|blocked|pinned)|not showing|nothing here|what (?:are you|is) waiting|taking (?:so|too) long|need (?:them|this|it) live|make (?:it|them) live|ship (?:it|now|today)|unblock|outage|timed? out|503|aborted|crash(?:ed|ing)?|broken|bugfix|hotfix|not working|doesn['’]t work|can['’]t even type|latency bug|rollback|frozen)\b/i;
+const EXPLICIT_RESEARCH_RE =
+  /\b(?:research loop|superloop|external research|literature|papers?|studies|compare competing|borrow a mechanism)\b/i;
+
 export function needsDevelopedBrief(context) {
   if (!context || context.advisory || context.turnKind === "question_advice") return false;
   const goal = (context.goal || "").trim();
   const subject = resumeRequest.test(goal) || /^(?:go|so do it|do it|why did you stop)[?!. ]*$/i.test(goal)
     ? context.originalGoal || goal : goal;
   if (/\b(?:short|briefly|concise|one sentence|typo|rename|only change|no (?:external )?research|offline only)\b/i.test(subject)) return false;
+  if (!EXPLICIT_RESEARCH_RE.test(subject) && (context.turnKind === "failed_run" || CONVERGENCE_REPAIR_RE.test(subject))) {
+    return false;
+  }
   return /\b(?:superloop|research loop|hill[- ]?climb\w*|industrial design|generative cad|blind comparison|systematic threads|redesign|rethink|reimagine|estate[- ]wide|across (?:the|our) estate|scalable|repeatable process)\b/i.test(subject) ||
     (/\b(?:build|design|create|improve|automate|develop|invent|rebuild|make better|more durable|better at)\b/i.test(subject) &&
      /\b(?:agents?|workflows?|systems?|platform|automation|pipeline|library|capabilit\w+|process|every|at scale)\b/i.test(subject));

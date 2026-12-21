@@ -274,3 +274,129 @@ test("resolveEmptyUpgrade returns exact local /suggest preview and still refuses
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("underdevelopedBrief exempts convergence repairs while keeping open strategic estate scaling developed", async () => {
+  const { underdevelopedBrief } = await import("../../../packages/shared/src/promptUpgradeGuard.js");
+  const repairCtx = {
+    goal: "Fix the broken upgrade prompt process and make these two features live across the estate now",
+    turnKind: "frustrated_correction",
+  };
+  const crispFix = [
+    "Eliminate the 68s cold CLI bottleneck by running interactive upgrades on the warm OpenCode server and persisting completed turns into composer-opportunities.",
+    "Verify live on Pro Desktop, iPhone, and Air that preloaded prompts appear in under 50ms once cached and within 6s on cold misses.",
+  ].join("\n\n");
+  assert.equal(underdevelopedBrief(crispFix, repairCtx), false);
+
+  const scaleCtx = {
+    goal: "Let's fucking scale this to the moon across the estate!!!!!",
+    turnKind: "frustrated_correction",
+  };
+  assert.equal(isConvergenceContext(scaleCtx), false);
+  assert.equal(underdevelopedBrief(crispFix, scaleCtx), true);
+});
+
+test("observeLiveCompletions persists validated briefs into composer-opportunities and yields while busy", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { observeLiveCompletions } = await import("./preload-entry.mjs");
+  const { loadOpportunity, authoredFor } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-live-observer-"));
+  const dbPath = NodePath.join(root, "statev2.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
+  `);
+  NodeFS.writeFileSync(
+    NodePath.join(root, "settings.json"),
+    JSON.stringify({
+      promptSuggestionsEnabled: true,
+      textGenerationModelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash-fast" },
+    }),
+  );
+  const tid = "thread-observer-live";
+  const runId = `run:${tid}:1`;
+  const completedAt = new Date().toISOString();
+  const run = {
+    id: runId,
+    threadId: tid,
+    ordinal: 1,
+    providerInstanceId: "antigravity-stunkcandy",
+    status: "completed",
+    userMessageId: "m1",
+    completedAt,
+  };
+  const userMsg = {
+    id: "m1",
+    threadId: tid,
+    runId,
+    role: "user",
+    createdBy: "user",
+    creationSource: "mobile",
+    text: "The preloaded prompts are still not showing on my iPhone or Pro Desktop!",
+    createdAt: completedAt,
+  };
+  const assistantMsg = {
+    id: "m2",
+    threadId: tid,
+    runId,
+    role: "assistant",
+    text: "The daemon was not writing completed Gemini runs into composer-opportunities, so iPhone subscriptions returned empty on 14 of 15 open threads while Pro Desktop refused missing_evidence.",
+    createdAt: completedAt,
+  };
+  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?)").run(
+    tid,
+    JSON.stringify({ id: tid, title: "Preloaded Prompts", createdBy: "user" }),
+  );
+  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed', ?, ?)").run(
+    tid,
+    runId,
+    completedAt,
+    JSON.stringify(run),
+  );
+  db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?, ?)").run(
+    tid,
+    completedAt,
+    JSON.stringify(userMsg),
+  );
+  db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'assistant', ?, ?)").run(
+    tid,
+    completedAt,
+    JSON.stringify(assistantMsg),
+  );
+  let busy = true;
+  let calls = 0;
+  const generatedBrief = [
+    "Verify that every newly completed Gemini, Claude, and Codex conversation automatically persists its validated preloaded prompt into composer-opportunities within six seconds so iPhone subscriptions and Pro Desktop both populate without restarting the server.",
+    "Run a live end-to-end check across the newest open threads on Pro Desktop, iPhone, and Air confirming cache hits return in under 50 milliseconds and zero threads fall back to blank missing_evidence responses on the next cycle.",
+  ].join("\n\n");
+  const outcomes = [];
+  const observer = observeLiveCompletions(
+    root,
+    async () => {
+      calls += 1;
+      return { text: generatedBrief, options: [] };
+    },
+    (outcome) => outcomes.push(outcome),
+    (text, input) => developed(text, input),
+    () => !busy,
+  );
+  try {
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(calls, 0, "observer must yield while busy");
+    busy = false;
+    const deadline = Date.now() + 5000;
+    while (!outcomes.includes("prepared") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(calls, 1);
+    assert.ok(outcomes.includes("prepared"), `expected prepared outcome, got ${JSON.stringify(outcomes)}`);
+    const stored = await loadOpportunity(root, run);
+    assert.equal(stored.current, generatedBrief);
+    assert.ok(authoredFor(run, [userMsg, assistantMsg], [run], stored.current));
+  } finally {
+    observer.stop();
+    db.close();
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -44,9 +44,11 @@ export function filterPivotedSuggestions(options, pivotState) {
 // delivery threads must converge on shipping the fix rather than detouring
 // into multi-hour external academic research loops.
 const CONVERGENCE_SIGNAL =
-  /\b(?:still (?:broken|not live|failing|doesn['’]t work|don['’]t work|stuck|blocked|pinned)|what (?:are you|is) waiting|taking (?:so|too) long|need (?:them|this|it) live|make (?:it|them) live|ship (?:it|now|today)|unblock|outage|timed? out|503|aborted|crash(?:ed|ing)?|broken|bugfix|hotfix|not working|doesn['’]t work|can['’]t even type|latency bug|rollback|frozen)\b/i;
+  /\b(?:still (?:broken|not live|not showing|failing|doesn['’]t work|don['’]t work|stuck|blocked|pinned)|not showing|nothing here|finish it|what (?:are you|is) waiting|taking (?:so|too) long|need (?:them|this|it) live|make (?:it|them) live|ship (?:it|now|today)|unblock|outage|timed? out|503|aborted|crash(?:ed|ing)?|broken|bugfix|hotfix|not working|doesn['’]t work|can['’]t even type|latency bug|rollback|frozen)\b/i;
 const EXPLICIT_RESEARCH_ASK =
   /\b(?:research loop|superloop|external research|literature|papers?|studies|investigate .{1,40}\b(?:work|library|method|paper)|compare competing|borrow a mechanism)\b/i;
+const OPEN_STRATEGIC_SIGNAL =
+  /\b(?:scale|across (?:the|our) estate|estate[- ]wide|reimagine|redesign|rethink|invent|new (?:feature|capability|workflow|system))\b/i;
 
 export function isConvergenceContext(input) {
   if (!input || input.advisory) return false;
@@ -54,8 +56,9 @@ export function isConvergenceContext(input) {
     .filter(Boolean)
     .join(" ");
   if (EXPLICIT_RESEARCH_ASK.test(text)) return false;
-  if (input.turnKind === "failed_run" || input.turnKind === "frustrated_correction") return true;
+  if (input.turnKind === "failed_run") return true;
   if (CONVERGENCE_SIGNAL.test(text)) return true;
+  if (input.turnKind === "frustrated_correction" && !OPEN_STRATEGIC_SIGNAL.test(text)) return true;
   const recentUsers = (input.threadArc ?? input.history ?? [])
     .filter((m) => m?.role === "user")
     .slice(-2)

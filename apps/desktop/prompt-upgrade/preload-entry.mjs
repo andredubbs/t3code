@@ -690,3 +690,160 @@ export function observeCompletions(root, request, report, onReady, canBackfill =
     },
   };
 }
+
+// Lightweight live-completions observer for the warm resident daemon.
+// Populates ~/.t3/userdata/composer-opportunities/<sha256(threadId)> within
+// seconds of every completed human turn (plus up to 16 recent open threads from
+// the last 48h on startup — zero archive backfill, strictly 1 job at a time,
+// yielding immediately to interactive /upgrade or /suggest requests).
+export function observeLiveCompletions(
+  root,
+  request,
+  report = () => {},
+  qualifies = () => true,
+  canRun = () => true,
+  { maxStartupOpen = 16, recentWindowMs = 48 * 3600_000 } = {},
+) {
+  const file = "statev2.sqlite";
+  const db = new DatabaseSync(join(root, file), { readOnly: true });
+  const active = db.prepare(`SELECT thread_id,run_id FROM orchestration_v2_projection_runs
+    WHERE status IN ('queued','preparing','starting','running','waiting')`);
+  let previous = new Map();
+  const liveQueue = new Map();
+  const recentQueue = new Map();
+  const running = new Set();
+  const attempted = new Map();
+  let timer;
+  let yieldTimer;
+  let stopped = false;
+
+  function scheduleDrain(ms = 1000) {
+    if (stopped || yieldTimer) return;
+    yieldTimer = setTimeout(() => {
+      yieldTimer = undefined;
+      drain();
+    }, ms);
+    yieldTimer.unref?.();
+  }
+
+  function drain() {
+    if (stopped || running.size >= 1) return;
+    if (!liveQueue.size && !recentQueue.size) return;
+    if (!enabled(root)) {
+      liveQueue.clear();
+      recentQueue.clear();
+      return;
+    }
+    if (!canRun()) {
+      scheduleDrain(1000);
+      return;
+    }
+    const jobs = liveQueue.size ? liveQueue : recentQueue;
+    const [threadId, runId] = jobs.entries().next().value;
+    jobs.delete(threadId);
+    if (running.has(runId)) {
+      setImmediate(drain);
+      return;
+    }
+    running.add(runId);
+    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, false)
+      .catch(() => "deferred")
+      .then((outcome) => {
+        const attempts = (attempted.get(runId)?.count ?? 0) + 1;
+        const ready = outcome === "prepared" || outcome === "ready";
+        const retry = outcome === "deferred" || (outcome === "abstained" && attempts < 2);
+        const after = ready
+          ? Infinity
+          : retry
+            ? Date.now() + Math.min(300_000, 30_000 * 2 ** Math.min(attempts, 4))
+            : Infinity;
+        attempted.set(runId, { count: ready ? 0 : attempts, after, ready, at: Date.now() });
+        if (outcome === "prepared" || outcome === "deferred" || outcome === "abstained") {
+          report(outcome, threadId, runId);
+        }
+      })
+      .finally(() => {
+        running.delete(runId);
+        if (!stopped) setImmediate(drain);
+      });
+  }
+
+  function reconcile() {
+    if (stopped) return;
+    try {
+      if (!enabled(root)) {
+        liveQueue.clear();
+        recentQueue.clear();
+        attempted.clear();
+        return;
+      }
+      const now = Date.now();
+      const since = new Date(now - recentWindowMs).toISOString();
+      const rows = recentCompletions(db, since)
+        .filter((row) => !row.settled && row.completed_at >= since)
+        .slice(0, maxStartupOpen);
+      const current = new Set(rows.map((row) => row.run_id));
+      for (const key of attempted.keys()) {
+        if (!current.has(key) && !running.has(key) && attempted.size > 64) attempted.delete(key);
+      }
+      recentQueue.clear();
+      for (const row of rows) {
+        const last = attempted.get(row.run_id);
+        if (running.has(row.run_id) || liveQueue.has(row.thread_id) || (last?.after ?? 0) > now) {
+          continue;
+        }
+        recentQueue.set(row.thread_id, row.run_id);
+      }
+      drain();
+    } catch {
+      report("recovery_failed");
+    }
+  }
+
+  function refresh() {
+    timer = undefined;
+    if (stopped) return;
+    try {
+      const now = new Map(active.all().map((row) => [row.run_id, row.thread_id]));
+      for (const [runId, threadId] of previous) {
+        if (now.has(runId)) continue;
+        const latest = readRun(db, threadId);
+        if (latest?.id !== runId || latest.status !== "completed") continue;
+        recentQueue.delete(threadId);
+        liveQueue.set(threadId, runId);
+      }
+      previous = now;
+      drain();
+    } catch {
+      report("read_failed");
+    }
+  }
+
+  let watcher;
+  try {
+    watcher = watch(root, (_, name) => {
+      if (!stopped && !timer && (name === file + "-wal" || name === file)) {
+        timer = setTimeout(refresh, 350);
+      }
+    });
+    watcher.on("error", () => report("watch_failed"));
+  } catch {
+    report("watch_failed");
+  }
+  refresh();
+  reconcile();
+  const sweep = setInterval(reconcile, 15_000);
+  sweep.unref?.();
+  return {
+    stop() {
+      stopped = true;
+      watcher?.close();
+      clearTimeout(timer);
+      clearTimeout(yieldTimer);
+      clearInterval(sweep);
+      liveQueue.clear();
+      recentQueue.clear();
+      db.close();
+    },
+  };
+}

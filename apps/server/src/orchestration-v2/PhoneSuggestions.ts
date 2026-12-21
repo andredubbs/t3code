@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, watch } from "node:fs";
 import { mkdir, readFile, rename, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -37,6 +38,7 @@ import {
 } from "@t3tools/shared/strategicBrief";
 import { assignmentDepth, cleanAssignment, MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
 import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import type { OrchestrationEventStore } from "../persistence/OrchestrationEventStore.ts";
 import type { ServerSettingsService } from "../serverSettings.ts";
@@ -257,11 +259,51 @@ async function resolveRunBrief(stateDir: string, run: OrchestrationV2Run) {
   try {
     const result = await resolveLocalPreload(preload, cache, identity, () => cache.isCurrentRun(identity));
     return result.text && validText(result.text)
-      ? { runId: run.id, text: result.text }
+      ? { runId: run.id, text: result.text, authored: true as const }
       : null;
   } finally {
     cache.close();
   }
+}
+
+function watchOpportunityFile(stateDir: string, threadId: ThreadId): Stream.Stream<null> {
+  const dir = join(stateDir, "composer-opportunities");
+  const target = digest(String(threadId));
+  return Stream.callback<null>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          try {
+            if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+          } catch {
+            return null;
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const watcher = watch(dir, { persistent: false }, (_event, filename) => {
+              if (filename && String(filename) !== target) return;
+              if (timer) clearTimeout(timer);
+              timer = setTimeout(() => {
+                timer = undefined;
+                Queue.offerUnsafe(queue, null);
+              }, 150);
+              timer.unref?.();
+            });
+            watcher.on("error", () => {});
+            return {
+              close() {
+                if (timer) clearTimeout(timer);
+                watcher.close();
+              },
+            };
+          } catch {
+            return null;
+          }
+        }),
+        (handle) => Effect.sync(() => handle?.close()),
+      ).pipe(Effect.asVoid),
+    { bufferSize: 1, strategy: "sliding" },
+  );
 }
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const cachePath = (root: string, run: OrchestrationV2Run) =>
@@ -830,7 +872,13 @@ export function subscribePhoneSuggestions(
           );
         },
       });
-      const snapshots = Stream.concat(Stream.succeed(null), Stream.merge(updates, changes)).pipe(
+      const baseTriggers = Stream.merge(updates, changes);
+      const triggers = runtime?.localOnly
+        ? Stream.merge(baseTriggers, watchOpportunityFile(runtime.stateDir, threadId), {
+            haltStrategy: "left",
+          })
+        : baseTriggers;
+      const snapshots = Stream.concat(Stream.succeed(null), triggers).pipe(
         Stream.mapEffect(() => read),
       );
       const results = runtime

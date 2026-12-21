@@ -1,5 +1,5 @@
 import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
-import { refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
+import { qualifiesLocalOffer, refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
 import { directoryDigest } from "./directory.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
@@ -11,7 +11,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -81,6 +81,9 @@ const suggestCooldowns = new Map();
 const SUGGEST_RETRY_MS = 5 * 60_000;
 const SERVER_SUGGESTION_HEAD_START_MS = 15_000;
 let opportunityCache;
+let briefJob;
+let upgradeDone;
+let liveObserver;
 
 function sharedOpportunities() {
   return opportunityCache ??= import("./preload.mjs")
@@ -167,6 +170,66 @@ function editorConfigured() {
 // Electron returns a one-shot response only after its process exits. Let
 // the resident editor finish the full draft while the one-shot exits with
 // the local proposal. Authenticate first and send only exact turn IDs.
+async function residentBrief(threadId, runKey, controller) {
+  const url = "http://" + host + ":" + port + "/suggest";
+  const post = (body, headers, signal) => fetch(url, {
+    method: "POST", body, redirect: "error", signal,
+    headers: { Origin: "t3code://app", "Content-Type": "application/json", ...headers },
+  });
+  const challenge = NodeCrypto.randomUUID();
+  const probe = await post(challenge, {}, AbortSignal.any([controller.signal, AbortSignal.timeout(350)]));
+  if (!probe.ok || await probe.text() !== mac("server:" + challenge)) return null;
+  const body = JSON.stringify({ byRun: true, fullBrief: true, threadId, runKey, time: Date.now() });
+  try {
+    const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
+      AbortSignal.any([controller.signal, AbortSignal.timeout(28_000)]));
+    if (!response.ok) return false;
+    const raw = await response.text();
+    if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return false;
+    return raw;
+  } catch { return false; }
+}
+
+const HARD_PRELOAD_REFUSALS = new Set([
+  "stale",
+  "restricted",
+  "withdrawn",
+  "pending_decision",
+  "directory_unavailable",
+  "operation_unavailable",
+]);
+
+function createBriefRunner(cache, identity, signal) {
+  const { threadId, runKey } = identity;
+  return async (input) => {
+    const empty = { text: "", options: [] };
+    if (briefJob?.key === runKey) return briefJob.promise;
+    if (upgradeDone) await upgradeDone.promise;
+    if (briefJob) await briefJob.promise.catch(() => {});
+    if (upgradeDone) await upgradeDone.promise;
+    if (
+      signal.aborted ||
+      briefJob ||
+      upgradeInFlight ||
+      !editorConfigured() ||
+      !canGenerateDemandSuggestion() ||
+      !cache.isCurrent({ threadId, runKey, byRun: true })
+    ) {
+      return empty;
+    }
+    const job = {
+      key: runKey,
+      promise: developBrief(input, signal, false, { lowPriority: false }),
+    };
+    briefJob = job;
+    try {
+      return await job.promise;
+    } finally {
+      if (briefJob === job) briefJob = undefined;
+    }
+  };
+}
+
 async function resolveLocalOffer(threadId, runKey, history, existingCache) {
   const preload = await import("./preload.mjs").catch(() => null);
   if (!preload) return refuseLocalOffer("operation_unavailable");
@@ -250,17 +313,84 @@ async function edit(endpoint, body, proof, controller, reply) {
             typeof threadId !== "string" || !threadId || threadId.length > 256 ||
             typeof runKey !== "string" || !runKey.startsWith(threadId + ":") || runKey.length > 1024)
           return endError(400, "invalid_payload");
+        if (once) {
+          const raw = await residentBrief(threadId, runKey, controller).catch(() => null);
+          if (controller.signal.aborted) return;
+          if (typeof raw === "string") {
+            contentType = "application/json; charset=utf-8";
+            return end(200, raw);
+          }
+        }
         const cache = await sharedOpportunities();
         if (!cache) return endError(503, "cache_unavailable");
         const identity = { threadId, runKey, byRun: true };
         const preload = await import("./preload.mjs");
-        const { text, outcome, reason, report } = await resolveLocalPreload(
+        let resolved = await resolveLocalPreload(
           preload, cache, identity, () => cache.isCurrent(identity),
         );
-        recordEvent({ endpoint, method: "brief", outcome: reason === "stale" ? "stale" : outcome, rule: reason,
-          backend: "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
+        // Fast path: stored offer or hard guard refusal returns immediately.
+        if (resolved.outcome === "stored_offer" || (resolved.reason && HARD_PRELOAD_REFUSALS.has(resolved.reason))) {
+          recordEvent({ endpoint, method: "brief", outcome: resolved.reason === "stale" ? "stale" : resolved.outcome,
+            rule: resolved.reason, backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
+          contentType = "application/json; charset=utf-8";
+          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report }));
+        }
+        const canModel = !once && editorConfigured() && canGenerateDemandSuggestion() && !controller.signal.aborted;
+        // If a quick local preview is ready, serve it immediately while one background
+        // warm OpenCode writer upgrades and persists it to composer-opportunities/.
+        // On a refresh call while that same run's writer is already finishing, wait
+        // briefly for it so the client receives the persisted full brief.
+        if (resolved.text) {
+          if (canModel && resolved.outcome === "local_preview") {
+            if (briefJob?.key === runKey) {
+              await Promise.race([
+                briefJob.promise.catch(() => {}),
+                delay(15_000, undefined, { signal: controller.signal }).catch(() => {}),
+              ]);
+              if (controller.signal.aborted) return;
+              const refreshed = await resolveLocalPreload(
+                preload, cache, identity, () => cache.isCurrent(identity),
+              );
+              if (refreshed.outcome === "stored_offer" && refreshed.text) {
+                recordEvent({ endpoint, method: "brief", outcome: "stored_offer", rule: null,
+                  backend: "stored-offer", outputChars: refreshed.text.length, ms: Date.now() - receivedAt });
+                contentType = "application/json; charset=utf-8";
+                return end(200, JSON.stringify({ text: refreshed.text, options: [], report: false }));
+              }
+            } else {
+              const bgSignal = AbortSignal.timeout(24_000);
+              const bgRunner = createBriefRunner(cache, identity, bgSignal);
+              void cache.brief(identity, bgRunner, qualifiesLocalOffer, true).catch(() => {});
+              recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
+                backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
+              contentType = "application/json; charset=utf-8";
+              return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, pending: true }));
+            }
+          }
+          recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
+            backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
+          contentType = "application/json; charset=utf-8";
+          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report }));
+        }
+        // Local regex synthesis missed (e.g., missing_evidence / no_method / quality_rejected):
+        // generate and persist a grounded brief via warm OpenCode (~4-8s) instead of returning empty.
+        if (canModel) {
+          const modelSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(22_000)]);
+          const runner = createBriefRunner(cache, identity, modelSignal);
+          const built = await cache.brief(identity, runner, qualifiesLocalOffer, false);
+          if (controller.signal.aborted) return;
+          const text = built?.text ?? "";
+          const report = built?.report === true;
+          const outcome = text ? (built.state === "ready" ? "stored_offer" : "model_brief") : "refused";
+          recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : (built?.state || resolved.reason),
+            backend: text ? "warm-opencode" : "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
+          contentType = "application/json; charset=utf-8";
+          return end(200, JSON.stringify({ text, options: built?.options ?? [], report }));
+        }
+        recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: resolved.reason,
+          backend: resolved.backend, outputChars: 0, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text, options: [], report }));
+        return end(200, JSON.stringify({ text: "", options: [], report: false }));
       }
       const {
         runKey,
@@ -712,6 +842,7 @@ async function edit(endpoint, body, proof, controller, reply) {
     }
     if (controller.signal.aborted) return;
     if (upgradeInFlight) return endError(429, "busy", "Another prompt upgrade is still running.");
+    upgradeDone = Promise.withResolvers();
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
@@ -801,6 +932,8 @@ async function edit(endpoint, body, proof, controller, reply) {
   } finally {
     if (owns) {
       lastClick = Date.now();
+      upgradeDone?.resolve();
+      upgradeDone = undefined;
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
     }
   }
@@ -888,7 +1021,27 @@ function serveLegacyEditor() {
   server.listen(port, host, () => {
     // Warm public methods, verified capabilities, and persistent OpenCode server.
     enableWarmOpenCode();
-    void import("./preload.mjs").then(m => m.primeDiscovery()).catch(() => {});
+    void import("./preload.mjs")
+      .then((m) => {
+        m.primeDiscovery();
+        if (typeof m.observeLiveCompletions === "function") {
+          liveObserver = m.observeLiveCompletions(
+            NodePath.join(NodeOS.homedir(), ".t3/userdata"),
+            (input) => {
+              if (upgradeInFlight || briefJob || !editorConfigured() || !canGenerateDemandSuggestion()) {
+                return Promise.resolve({ text: "", options: [] });
+              }
+              return developBrief(input, AbortSignal.timeout(25_000), false, { lowPriority: false });
+            },
+            (outcome) => {
+              recordEvent({ endpoint: "preload", method: "observe", outcome, backend: "warm-opencode", ms: 0 });
+            },
+            qualifiesLocalOffer,
+            () => !upgradeInFlight && !briefJob && editorConfigured() && canGenerateDemandSuggestion(),
+          );
+        }
+      })
+      .catch(() => {});
     followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
     recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
   });
@@ -899,11 +1052,13 @@ function serveLegacyEditor() {
       setTimeout(drainEditor, 150);
       return;
     }
+    liveObserver?.stop?.();
     stopWarm();
     process.exit(0);
   }
   process.once("SIGTERM", drainEditor);
   process.once("SIGINT", () => {
+    liveObserver?.stop?.();
     stopWarm();
     process.exit(0);
   });
