@@ -9,6 +9,9 @@ import * as NodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { needsDevelopedBrief } from "./client-guard.mjs";
 import { isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
+import { openOutcomes, SCORE_VERSION, scoreSend } from "./outcome.mjs";
+
+export const ADVISORY_RE = /\b(?:advice only|read[- ]only|recommend|should i|which option)\b/i;
 
 export const BANDIT_STATE_FILE = NodePath.join(
   NodeOS.homedir(),
@@ -95,12 +98,12 @@ export function loadOfferMetaMap(metaPath = OFFER_META_FILE) {
 }
 
 export function summarizeAttribution(records, { priorStrength = 6 } = {}) {
-  const tally = () => ({ n: 0, accepted: 0, exact: 0, erSum: 0, rewardSum: 0 });
+  const tally = () => ({ n: 0, won: 0, exact: 0, erSum: 0, rewardSum: 0 });
   const bump = (map, key, r) => {
     if (!key) return;
     const slot = map.get(key) || tally();
     slot.n += 1;
-    if (r.accepted) slot.accepted += 1;
+    if (r.won) slot.won += 1;
     if (r.exact) slot.exact += 1;
     slot.erSum += r.editRatio;
     slot.rewardSum += r.reward;
@@ -112,13 +115,13 @@ export function summarizeAttribution(records, { priorStrength = 6 } = {}) {
   const byProviderAngle = new Map();
   const byProviderModel = new Map();
   let attributedCount = 0;
-  let globalAccepted = 0;
+  let globalWins = 0;
   let globalRewardSum = 0;
   for (const r of records) {
     const m = r.meta;
     if (!m) continue;
     attributedCount += 1;
-    if (r.accepted) globalAccepted += 1;
+    if (r.won) globalWins += 1;
     globalRewardSum += r.reward;
     const prov = r.provider || "other";
     if (m.angle && m.angle !== "unknown") {
@@ -134,7 +137,7 @@ export function summarizeAttribution(records, { priorStrength = 6 } = {}) {
       bump(byRubricId, rid, r);
     }
   }
-  const globalPriorAccept = attributedCount ? globalAccepted / attributedCount : 0.65;
+  const globalPriorWinRate = attributedCount ? globalWins / attributedCount : 0.65;
   const globalPriorReward = attributedCount ? globalRewardSum / attributedCount : 0.65;
 
   // Hierarchical empirical-Bayes partial pooling: shrinks low-traffic provider slices
@@ -145,25 +148,25 @@ export function summarizeAttribution(records, { priorStrength = 6 } = {}) {
       const alpha = Number((1 + s.rewardSum).toFixed(4));
       const beta = Number((1 + (s.n - s.rewardSum)).toFixed(4));
       const parent = parentLookup ? parentLookup(k) : null;
-      const pPriorAcc = parent?.shrunkAcceptRate ?? globalPriorAccept;
+      const pPriorAcc = parent?.shrunkWinRate ?? globalPriorWinRate;
       const pPriorRew = parent?.shrunkMeanReward ?? globalPriorReward;
-      const shrunkAcceptRate = Number(
-        ((s.accepted + priorStrength * pPriorAcc) / (s.n + priorStrength)).toFixed(4),
+      const shrunkWinRate = Number(
+        ((s.won + priorStrength * pPriorAcc) / (s.n + priorStrength)).toFixed(4),
       );
       const shrunkMeanReward = Number(
         ((s.rewardSum + priorStrength * pPriorRew) / (s.n + priorStrength)).toFixed(4),
       );
       out[k] = {
         n: s.n,
-        accepted: s.accepted,
+        won: s.won,
         exact: s.exact,
-        acceptRate: s.n ? Number((s.accepted / s.n).toFixed(4)) : null,
+        winRate: s.n ? Number((s.won / s.n).toFixed(4)) : null,
         exactRate: s.n ? Number((s.exact / s.n).toFixed(4)) : null,
         avgEditRatio: s.n ? Number((s.erSum / s.n).toFixed(4)) : null,
         alpha,
         beta,
         meanReward: Number((alpha / (alpha + beta)).toFixed(4)),
-        shrunkAcceptRate,
+        shrunkWinRate,
         shrunkMeanReward,
       };
     }
@@ -308,7 +311,7 @@ export function summarizeLatencyEvents(eventsFile, windowLines = 500) {
     }
     if (e.endpoint === "/suggest" && typeof e.ms === "number" && e.ms >= 0) {
       suggestAll.push(e.ms);
-      if (e.outcome === "stored_offer" || e.outcome === "local_preview" || e.outcome === "proceed") {
+      if (e.outcome === "stored_offer") {
         suggestCached.push(e.ms);
       } else if (e.outcome === "model_brief") {
         suggestModel.push(e.ms);
@@ -370,7 +373,8 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
   try {
     const threads = db
       .prepare(
-        `SELECT thread_id FROM orchestration_v2_projection_threads
+        `SELECT thread_id, json_extract(payload_json,'$.settledAt') AS settled_at
+         FROM orchestration_v2_projection_threads
          WHERE deleted_at IS NULL AND archived_at IS NULL`,
       )
       .all();
@@ -382,6 +386,7 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
       `SELECT payload_json FROM orchestration_v2_projection_messages
        WHERE thread_id=? AND role='user' ORDER BY created_at ASC`,
     );
+    const delivered = openOutcomes(db);
     const records = [];
     for (const row of threads) {
       const oppFile = NodePath.join(
@@ -422,6 +427,7 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
             !m.workflowScript,
         );
       const msgById = new Map(userMsgs.map((m) => [m.id, m]));
+      const isOffer = (text) => hist.some((o) => o.text && computeEditRatio(o.text, text) <= 0.55);
       for (const item of hist) {
         const run = runByDigest.get(item.key);
         if (!run || typeof item.text !== "string" || !item.text.trim()) continue;
@@ -436,8 +442,11 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
 
         const er = computeEditRatio(item.text, nextMsg.text);
         const exact = er === 0;
-        const accepted = exact || er <= 0.55;
-        const reward = exact ? 1.0 : accepted ? Number(Math.max(0.25, 1 - er).toFixed(3)) : 0;
+        const outcome = scoreSend({
+          editRatio: er, nextRun, humanMessages: userMsgs, runs, settledAt: row.settled_at, delivered,
+          advisory: ADVISORY_RE.test(nextMsg.text), isOffer,
+        });
+        if (!outcome) continue;
         const style = classifyBriefStyle(item.text);
         const provider = classifyProviderFamily(run.providerInstanceId);
         const surface = nextMsg.creationSource === "mobile" ? "mobile" : "web";
@@ -445,7 +454,7 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
         const turnClass = askMsg?.text
           ? classifyTurnClass({
               goal: askMsg.text,
-              advisory: /\b(?:advice only|read[- ]only|recommend|should i|which option)\b/i.test(askMsg.text),
+              advisory: ADVISORY_RE.test(askMsg.text),
               turnKind: run.status === "failed" ? "failed_run" : "post_success",
             })
           : "open_strategic";
@@ -462,8 +471,7 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
           paras: item.text.trim().split(/\n\s*\n/).filter((p) => p.trim()).length,
           editRatio: er,
           exact,
-          accepted,
-          reward,
+          ...outcome,
         });
       }
     }
@@ -475,17 +483,16 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
 }
 
 function emptyArm() {
-  return { alpha: 1, beta: 1, n: 0, accepted: 0, exact: 0, rewardSum: 0, erSum: 0 };
+  return { alpha: 1, beta: 1, n: 0, won: 0, exact: 0, rewardSum: 0, erSum: 0 };
 }
 
 function updateArm(arm, rec) {
   arm.n += 1;
-  if (rec.accepted) arm.accepted += 1;
+  if (rec.won) arm.won += 1;
   if (rec.exact) arm.exact += 1;
   arm.rewardSum = Number((arm.rewardSum + rec.reward).toFixed(4));
   arm.erSum = Number((arm.erSum + rec.editRatio).toFixed(4));
-  // Fractional Beta update using continuous reward in [0, 1] preserves exact Tab=1.0
-  // while rewarding lightly-edited sends over ignored ones.
+  // Fractional Beta update: 1 for a delivered result nobody had to correct.
   arm.alpha = Number((arm.alpha + rec.reward).toFixed(4));
   arm.beta = Number((arm.beta + (1 - rec.reward)).toFixed(4));
 }
@@ -497,7 +504,7 @@ function finalizeBucket(bucket) {
     out[style] = {
       ...a,
       meanReward: Number((a.alpha / (a.alpha + a.beta)).toFixed(4)),
-      acceptRate: a.n ? Number((a.accepted / a.n).toFixed(4)) : null,
+      winRate: a.n ? Number((a.won / a.n).toFixed(4)) : null,
       exactRate: a.n ? Number((a.exact / a.n).toFixed(4)) : null,
       avgEditRatio: a.n ? Number((a.erSum / a.n).toFixed(4)) : null,
     };
@@ -533,6 +540,7 @@ export function fitContextualBandit(records) {
   for (const [k, b] of buckets) serialized[k] = finalizeBucket(b);
   return {
     version: 1,
+    scoreVersion: SCORE_VERSION,
     updatedAt: new Date().toISOString(),
     totalOutcomes: records.length,
     buckets: serialized,
@@ -635,12 +643,12 @@ export function evaluatePoliciesOffline(records, { trainFraction = 0.7 } = {}) {
 
   const scorePolicy = (name, chooseFn) => {
     let matchedN = 0;
-    let matchedAccept = 0;
+    let matchedWins = 0;
     let matchedExact = 0;
     let matchedRewardSum = 0;
     let matchedErSum = 0;
     let expectedRewardSum = 0;
-    let expectedAcceptSum = 0;
+    let expectedWinSum = 0;
     const pickedCounts = { concise_convergence: 0, developed_brief: 0 };
 
     for (const rec of test) {
@@ -655,7 +663,7 @@ export function evaluatePoliciesOffline(records, { trainFraction = 0.7 } = {}) {
       pickedCounts[picked] = (pickedCounts[picked] || 0) + 1;
       if (picked === rec.style) {
         matchedN += 1;
-        if (rec.accepted) matchedAccept += 1;
+        if (rec.won) matchedWins += 1;
         if (rec.exact) matchedExact += 1;
         matchedRewardSum += rec.reward;
         matchedErSum += rec.editRatio;
@@ -667,18 +675,18 @@ export function evaluatePoliciesOffline(records, { trainFraction = 0.7 } = {}) {
         testOracle.buckets.global;
       const oArm = oBucket?.[picked];
       expectedRewardSum += oArm ? oArm.meanReward : 0.5;
-      expectedAcceptSum += oArm?.acceptRate ?? (oArm ? oArm.meanReward : 0.5);
+      expectedWinSum += oArm?.winRate ?? (oArm ? oArm.meanReward : 0.5);
     }
 
     return {
       policy: name,
       testSize: test.length,
       matchedN,
-      matchedAcceptRate: matchedN ? Number((matchedAccept / matchedN).toFixed(4)) : null,
+      matchedWinRate: matchedN ? Number((matchedWins / matchedN).toFixed(4)) : null,
       matchedExactRate: matchedN ? Number((matchedExact / matchedN).toFixed(4)) : null,
       matchedAvgReward: matchedN ? Number((matchedRewardSum / matchedN).toFixed(4)) : null,
       matchedAvgEditRatio: matchedN ? Number((matchedErSum / matchedN).toFixed(4)) : null,
-      stratifiedExpectedAccept: test.length ? Number((expectedAcceptSum / test.length).toFixed(4)) : null,
+      stratifiedExpectedWinRate: test.length ? Number((expectedWinSum / test.length).toFixed(4)) : null,
       stratifiedExpectedReward: test.length ? Number((expectedRewardSum / test.length).toFixed(4)) : null,
       pickedCounts,
     };
@@ -702,7 +710,7 @@ export function loadBanditState(statePath = BANDIT_STATE_FILE, maxAgeMs = 60_000
   }
   try {
     const parsed = JSON.parse(NodeFS.readFileSync(statePath, "utf8"));
-    if (parsed && parsed.buckets) {
+    if (parsed?.buckets && parsed.scoreVersion === SCORE_VERSION) {
       cachedState = { at: now, path: statePath, state: parsed };
       return parsed;
     }

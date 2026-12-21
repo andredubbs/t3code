@@ -242,18 +242,14 @@ test("advisory demand offers open with a question the scope gate can accept", as
   assert.notEqual(validSuggestionReason("How would you compare " + decision + "?", true), "advisoryOpener");
 });
 
-test("open preloads carry the whole research assignment through the cache gate", async () => {
+test("open work asks for a developed brief without rejecting a short one", async () => {
   const { demandSuggestionFor } = await import("./generate.mjs");
-  const { underdevelopedBrief, needsDevelopedBrief } = await import("./client-guard.mjs");
+  const { needsDevelopedBrief } = await import("./client-guard.mjs");
   const { validSuggestionReason } = await import("./scope.mjs");
   const context = { goal: "go", originalGoal: "Redesign how our agents build physical objects.", turnKind: "continuation" };
   const short = "Use a second photo to compare the rim and base of the wooden cup with the fitted geometry.";
   assert.match(demandSuggestionFor(context), /Write the developed brief now/);
-  assert.equal(validSuggestionReason(short, false, context), "underdeveloped_brief");
-  const full = short + "\n\nUse published research on occlusion to choose two reconstructions.\n\nCompare their dimensional errors on a new part and keep the winning method in the shared design workflow.";
-  assert.equal(underdevelopedBrief(full, context), false);
-  assert.equal(underdevelopedBrief(full.replace("published research", "our notes"), context), true);
-  assert.equal(underdevelopedBrief(full.replaceAll("\n", " "), context), true);
+  assert.equal(validSuggestionReason("Have our agents build the wooden cup from two photos, then redesign the rim where the objects disagree.", false, context), null);
   for (const goal of ["Fix the typo in the design workflow.", "Give me a short redesign.", "Rename our agents.", "Which cup is larger?"]) {
     assert.equal(needsDevelopedBrief({ ...context, goal }), false);
   }

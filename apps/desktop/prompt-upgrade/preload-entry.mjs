@@ -1,7 +1,6 @@
 import { activeResearch, primeResearch, researchFor } from "./research.mjs";
-import { prepareLocalBrief } from "./localBrief.mjs";
 import { compareConnection, primeCapabilities } from "./connection.mjs";
-import { evidenceBrief, canned } from "./evidenceBrief.mjs";
+import { canned } from "./observations.mjs";
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
@@ -9,7 +8,7 @@ import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText,
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
-import { classifyFollowup } from "../../web/src/components/chat/suggestionTelemetry.ts";
+import { isCorrection } from "./outcome.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
@@ -58,12 +57,6 @@ function readRun(db, threadId, visible = false) {
   if (row) return JSON.parse(row.payload_json);
 }
 
-export { prepareLocalBrief };
-export function emptyUpgrade(history) {
-  const result = prepareLocalBrief(history);
-  if (result.state !== "refuse") return result;
-}
-
 export function previewInput(draft, messages) {
   // Match PromptUpgradeButton's history and privacy check. Only already
   // submitted messages and a validated, generated suggestion are eligible.
@@ -88,8 +81,7 @@ export function feedbackFor(messages, priorSuggestions) {
     const prompt = turns[i-1].text?.trim();
     const next = turns[i].text?.trim();
     if (!prompt || !next || !priorSuggestions.includes(prompt) || !turns[i].createdAt) continue;
-    const corrected = classifyFollowup(next) === "suggestion_followup_corrected" ||
-      /\b(?:missing the point|too narrow|lazy|not ambitious|not what I|still doesn['’]t)\b/i.test(next);
+    const corrected = !priorSuggestions.includes(next) && isCorrection(next);
     if (corrected || (next !== prompt && priorSuggestions.includes(next)) || /^(?:yes|great|perfect|nice|that worked|much better|continue|keep going|let['’]s continue)\b/i.test(next)) {
       rows.push({ prompt, corrected, at: turns[i].createdAt });
     }
@@ -127,7 +119,7 @@ export function quotedFeedback(past, threadId) {
   return chosen;
 }
 
-export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, onLocal, extraPrior = []) {
+export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false) {
   const run = readRun(db, threadId, visible);
   if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
   const parse = row => JSON.parse(row.payload_json);
@@ -167,16 +159,13 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   if (!context || (!visible && !messages.some(m => m.role === "user" &&
       m.createdBy === "user" && ["web","mobile"].includes(m.creationSource)))) return "skip";
   const stored = await loadOpportunity(root, run);
-  const mergedPrior = extraPrior.length
-    ? [...new Set([...stored.priorSuggestions, ...extraPrior])]
-    : stored.priorSuggestions;
-  const input = buildSuggestionPayload(run, messages, runs, mergedPrior, context);
+  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
   if (!input) return "skip";
   input.surface = ask.creationSource === "mobile" ? "mobile" : "web";
   if (run.providerInstanceId) input.provider = run.providerInstanceId;
   if (report) input.report = true;
   const accept = text => text && !canned(text) && qualifies(text, input) &&
-    authoredFor(run, messages, runs, text, mergedPrior, context);
+    authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
   if (readRun(db, threadId, visible)?.id !== runId || !enabled(root)) return "stale";
@@ -189,8 +178,11 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       return latest?.id === runId && latest.status === "completed" && enabled(root);
     });
   };
-  if ((!refresh || stored.fresh) && accept(stored.current)) {
-    onStored?.(input, stored.current, accept);
+  const kept = stored.agentWritten
+    ? authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, true)
+    : (!refresh || stored.fresh) && accept(stored.current);
+  if (kept) {
+    onStored?.(input, stored.current, accept, stored.agentWritten);
     offer(stored.current);
     return "ready";
   }
@@ -198,24 +190,6 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
     if (feedback === null) return "private";
     if (feedback.length) input.quotedFeedback = feedback;
-  }
-  // Serve a grounded draft immediately, including on a cold open while the
-  // generation lane is occupied. Never start an inference on each keystroke.
-  if (visible && !refresh) {
-    const seed = stored.current && !canned(stored.current) && stored.current.length < 900 &&
-      authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context) ? stored.current : "";
-    let local;
-    for (const idea of [...researchFor(input), undefined]) {
-      const text = evidenceBrief(input, seed, idea);
-      if (accept(text)) { local = text; break; }
-    }
-    if (local) {
-      if (onLocal) onLocal(input, local, accept);
-      else {
-        onStored?.(input, local);
-        return "local";
-      }
-    }
   }
   let winningAnswer = await request(input);
   const choose = set => [set.text, ...(set.options ?? []).map(o => o.text)].find(accept);
@@ -235,8 +209,8 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const current = await loadOpportunity(root, run);
   const latest = readRun(db, threadId, visible);
   if (latest?.id !== runId || latest.status !== "completed" || !enabled(root)) return "stale";
-  if (accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
-    onStored?.(input, current.current, accept);
+  if (current.agentWritten || accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
+    onStored?.(input, current.current, accept, current.agentWritten);
     offer(current.current);
     return "ready";
   }
@@ -305,31 +279,6 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 // server cache without watching the DB, scanning threads or starting work.
 export function openOpportunityCache(root) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
-  // Track recently served ephemeral local briefs per thread so consecutive
-  // turns never repeat identical template text and trip repeated_across_turns.
-  const servedLocalByThread = new Map();
-  const recentLocalFor = (threadId, runId) => {
-    const byRun = servedLocalByThread.get(threadId);
-    if (!byRun) return [];
-    const out = [];
-    for (const [rId, text] of byRun) {
-      if (rId !== runId && text) out.push(text);
-    }
-    return out.slice(-6);
-  };
-  const noteLocalServed = (threadId, runId, text) => {
-    if (!threadId || !runId || !text) return;
-    let byRun = servedLocalByThread.get(threadId);
-    if (!byRun) {
-      if (servedLocalByThread.size >= 64) {
-        servedLocalByThread.delete(servedLocalByThread.keys().next().value);
-      }
-      byRun = new Map();
-      servedLocalByThread.set(threadId, byRun);
-    }
-    byRun.set(runId, text);
-    if (byRun.size > 8) byRun.delete(byRun.keys().next().value);
-  };
   return {
     close: () => db.close(),
     isCurrent(payload) {
@@ -340,9 +289,17 @@ export function openOpportunityCache(root) {
       const run = readRun(db, threadId, payload.byRun === true);
       return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
     },
-    // Thin-client contract: resolve an empty Upgrade click directly from
-    // statev2.sqlite + stored offers so preview == insert and history never clips.
-    async resolveEmptyUpgrade(threadId, runKey, qualifies = null) {
+    // The Upgrade button names its run by id, the composer by the full key.
+    identify(threadId, runKey) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
+      const run = readRun(db, threadId, true);
+      const full = run && `${threadId}:${run.id}:${run.ordinal}`;
+      return run && (!runKey || runKey === run.id || runKey === full)
+        ? { threadId, runKey: full, byRun: true } : null;
+    },
+    // Thin-client contract: resolve the visible preview and an empty Upgrade
+    // click from the same saved offer, so preview == insert.
+    async resolveStoredOffer(threadId, runKey) {
       if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
       const run = readRun(db, threadId, true);
       if (!run || run.status !== "completed" || run.delegatedTaskId) return null;
@@ -410,66 +367,12 @@ export function openOpportunityCache(root) {
         return { kind: "refuse", reason: "withdrawn" };
       }
       const context = opportunityContext(run, messages, runs);
-      let briefInput = null;
-      if (context) {
-        const stored = await loadOpportunity(root, run);
-        if (
-          stored.current &&
-          !canned(stored.current) &&
-          authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context)
-        ) {
-          return { kind: "stored", text: stored.current };
-        }
-        briefInput = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
-        if (briefInput) {
-          briefInput.surface = latestUser?.creationSource === "mobile" ? "mobile" : "web";
-          if (run.providerInstanceId) briefInput.provider = run.providerInstanceId;
-          const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
-          if (feedback === null) return { kind: "refuse", reason: "restricted" };
-          if (feedback.length) briefInput.quotedFeedback = feedback;
-          const acceptLocal = (text) =>
-            Boolean(
-              text &&
-                !canned(text) &&
-                authoredFor(run, messages, runs, text, stored.priorSuggestions, context) &&
-                (!qualifies || qualifies(text, briefInput)),
-            );
-          // Preview == insert parity: if /suggest already served a local brief
-          // for this run (or evidenceBrief constructs one right now that clears
-          // the exact same qualifies + authoredFor gate), return it immediately
-          // so empty Upgrade never contradicts visible ghost text.
-          const servedLocal = servedLocalByThread.get(threadId)?.get(run.id);
-          if (acceptLocal(servedLocal)) {
-            return { kind: "local_preview", text: servedLocal };
-          }
-          for (const idea of [...researchFor(briefInput), undefined]) {
-            const candidate = evidenceBrief(briefInput, "", idea);
-            if (acceptLocal(candidate)) {
-              noteLocalServed(threadId, run.id, candidate);
-              return { kind: "local_preview", text: candidate };
-            }
-          }
-        }
-      }
-      const history = selectUpgradeHistory("continue this", human, {
-        anchorLatest: true,
-        emptyBrief: true,
-      });
-      return history.length || briefInput
-        ? {
-            kind: "history",
-            history,
-            briefInput,
-            save: async (text) => {
-              if (!context || !text) return;
-              const current = await loadOpportunity(root, run);
-              if (
-                authoredFor(run, messages, runs, text, current.priorSuggestions, context)
-              ) {
-                await persistOpportunity(root, run, text, briefRevision).catch(() => {});
-              }
-            },
-          }
+      if (!context) return null;
+      const stored = await loadOpportunity(root, run);
+      return stored.current &&
+        !canned(stored.current) &&
+        authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, stored.agentWritten)
+        ? { kind: "stored", text: stored.current, ...(stored.agentWritten ? { agentWritten: true } : {}) }
         : null;
     },
     // Enrich a typed-draft Upgrade request using the full unclipped thread in SQLite.
@@ -512,7 +415,7 @@ export function openOpportunityCache(root) {
       }
     },
     // Resolve the exact run here. The client supplies neither history nor draft text.
-    async brief(payload, request, qualifies, backgroundWriter = true, isCurrent = () => this.isCurrent(payload)) {
+    async brief(payload, request, qualifies, isCurrent = () => this.isCurrent(payload)) {
       payload = { ...payload, byRun: true };
       if (!isCurrent()) return { state: "stale", text: "" };
       const { threadId } = payload;
@@ -531,30 +434,12 @@ export function openOpportunityCache(root) {
           option,
         ] };
       };
-      // Finish one admitted request into the exact-run cache. A quick local
-      // draft can be shown while that writer works, but never replace text
-      // in a composer after returning the response.
-      let immediate;
-      const local = new Promise(resolve => { immediate = resolve; });
-      let served = false;
-      const extraPrior = recentLocalFor(threadId, run.id);
-      const writing = prepare(db, root, threadId, run.id, input =>
-        served && !backgroundWriter ? { text: "", options: [] } : request(input), undefined,
-        (input, text, accept) => { saved = { input, text, accept }; }, undefined, false, qualifies, true,
-        (input, text, accept) => {
-          served = true;
-          noteLocalServed(threadId, run.id, text);
-          immediate({ state: "local", input, text, accept, pending: backgroundWriter });
-        }, extraPrior)
-        .then(state => ({ state, ...saved }));
-      const first = await Promise.race([local, writing]);
-      const result = first.text
-        ? {
-            state: first.state,
-            ...(first.pending ? { pending: true } : {}),
-            ...await choices(first.input, first.text, first.accept),
-          }
-        : { state: first.state, text: "" };
+      const state = await prepare(db, root, threadId, run.id, request, undefined,
+        (input, text, accept, agentWritten) => { saved = { input, text, accept, agentWritten }; }, undefined, false, qualifies, true);
+      const result = saved
+        ? { state, ...(saved.agentWritten ? { text: saved.text, agentWritten: true }
+            : await choices(saved.input, saved.text, saved.accept)) }
+        : { state, text: "" };
       return isCurrent() ? result : { state: "stale", text: "" };
     },
     async localPayload(payload) {

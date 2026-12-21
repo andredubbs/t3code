@@ -1,4 +1,4 @@
-import { underdevelopedBrief, MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
+import { MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
 // A question can sit next to an explicit instruction. A restriction on
 // spending or launch is not a restriction on all independent delivery.
 function requestsDelivery(draft) {
@@ -458,7 +458,6 @@ export function suggestionQualityFailure(text, context = null) {
       return "ignores_new_result";
     }
   }
-  if (underdevelopedBrief(trimmed, context)) return "underdeveloped_brief";
   if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
   const substantiveAnchored = wordCount >= 45 && sharedDomain >= 3;
   if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever)

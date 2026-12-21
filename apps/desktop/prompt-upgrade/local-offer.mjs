@@ -1,7 +1,9 @@
-import { detectPivot, developed, filterPivotedSuggestions } from "./offer-quality.mjs";
+import { detectPivot, filterPivotedSuggestions } from "./offer-quality.mjs";
 
+// Safety, grounding and repetition are checked where the offer meets its thread
+// (authoredFor). The only extra rule here is to respect a change of direction.
+// Never score an offer on its vocabulary, length or paragraph count.
 export function qualifiesLocalOffer(text, input) {
-  if (!developed(text, input)) return false;
   const state = detectPivot([
     ...(input.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text),
     ...(input.quotedFeedback ?? []), input.goal,
@@ -10,39 +12,23 @@ export function qualifiesLocalOffer(text, input) {
 }
 
 export function refuseLocalOffer(reason) {
-  return { outcome: "refused", reason, backend: "local-evidence", text: "" };
+  return { outcome: "refused", reason, backend: "stored-offer", text: "" };
 }
 
-export async function resolveLocalEvidenceOffer(preload, cache, threadId, runKey, history) {
-  const resolved = await cache?.resolveEmptyUpgrade(threadId, runKey, qualifiesLocalOffer).catch(() => null);
+// Return the saved offer for this exact run, or say there is none. An empty
+// composer is better than text assembled without anyone thinking about it.
+export async function resolveStoredOffer(cache, threadId, runKey) {
+  const resolved = await cache?.resolveStoredOffer(threadId, runKey).catch(() => null);
   if (resolved?.kind === "refuse") return refuseLocalOffer(resolved.reason);
-  if ((resolved?.kind === "stored" || resolved?.kind === "local_preview") && resolved.text) {
-    if (!preload.activeResearch()?.size) return refuseLocalOffer("directory_unavailable");
-    return resolved.kind === "stored"
-      ? { outcome: "stored_offer", reason: null, backend: "stored-offer", text: resolved.text }
-      : { outcome: "local_preview", reason: null, backend: "local-preview", text: resolved.text };
-  }
-  const local = preload.prepareLocalBrief(resolved?.history?.length ? resolved.history : history);
-  if (local.state === "refuse") return refuseLocalOffer(local.reason);
-  if (!developed(local.text, local.ctx) || !filterPivotedSuggestions([{ text: local.text }],
-    detectPivot(local.ctx.sentUserMessages)).length) return refuseLocalOffer("quality_rejected");
-  return { outcome: local.state, reason: null, backend: "local-evidence", text: local.text };
+  if (resolved?.kind !== "stored" || !resolved.text) return refuseLocalOffer("no_offer");
+  return { outcome: "stored_offer", reason: null, backend: "stored-offer", text: resolved.text,
+    agentWritten: resolved.agentWritten === true };
 }
 
-export async function resolveLocalPreload(preload, cache, identity, isCurrent) {
-  if (!isCurrent()) return { ...refuseLocalOffer("stale"), report: false };
-  const { threadId, runKey } = identity;
-  const local = await resolveLocalEvidenceOffer(preload, cache, threadId, runKey, []);
-  // A completed worker report may provide enough evidence without a submitted human goal.
-  const canPrepareReport = ["missing_goal", "invalid_history", "missing_evidence"].includes(local.reason);
-  const reportOffer = canPrepareReport && preload.activeResearch()?.size
-    ? await cache.brief(identity, async () => ({ text: "", options: [] }), qualifiesLocalOffer, false, isCurrent)
-    : null;
-  if (!isCurrent()) return { ...refuseLocalOffer("stale"), report: false };
-  if (!local.text && reportOffer?.report && reportOffer.text) {
-    return { ...local, reason: null, outcome: "local_report", text: reportOffer.text, report: true };
-  }
-  return { ...local, report: false };
+export async function resolveLocalPreload(cache, identity, isCurrent) {
+  if (!isCurrent()) return refuseLocalOffer("stale");
+  const offer = await resolveStoredOffer(cache, identity.threadId, identity.runKey);
+  return isCurrent() ? offer : refuseLocalOffer("stale");
 }
 
 // Reference-counted shared in-flight brief job decoupled from any single caller's

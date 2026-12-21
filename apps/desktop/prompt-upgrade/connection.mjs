@@ -3,7 +3,7 @@
 import { projection } from "./research.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { observations } from "./evidenceBrief.mjs";
+import { observations } from "./observations.mjs";
 
 const methods = [
   {

@@ -18,6 +18,7 @@ import {
   summarizeAttribution,
   summarizeLatencyEvents,
 } from "./evaluator.mjs";
+import { SCORE_VERSION } from "./outcome.mjs";
 import {
   OPTIMIZER_POLICY_FILE,
   POLICY_DIGEST_FILE,
@@ -71,7 +72,7 @@ export function loadPolicyDigest(
       return cachedDigest.doc;
     }
     const parsed = JSON.parse(NodeFS.readFileSync(digestPath, "utf8"));
-    if (parsed && typeof parsed.policyDigest === "string") {
+    if (parsed?.scoreVersion === SCORE_VERSION && typeof parsed.policyDigest === "string") {
       cachedDigest = { at: now, path: digestPath, mtimeMs: stat.mtimeMs, doc: parsed };
       return parsed;
     }
@@ -341,7 +342,7 @@ export function mutateCandidateDirectives(records, baseRubric) {
     const direct = attr.byProviderAngle[`${prov}|direct_execution`];
     const research = attr.byProviderAngle[`${prov}|strategic_research`];
     if (direct && research && direct.n >= 5 && research.n >= 5) {
-      const delta = direct.acceptRate - research.acceptRate;
+      const delta = direct.winRate - research.winRate;
       if (delta >= 0.12) {
         candidates.push({
           id: `mut_${prov}_prefer_direct_angle`,
@@ -368,12 +369,12 @@ export function mutateCandidateDirectives(records, baseRubric) {
 
 function evalSliceTopHalf(records, scorer) {
   if (records.length < 2) return { n: records.length, topAcc: null, auc: null };
-  const scored = records.map((r) => ({ accepted: r.accepted, score: scorer(r) }));
+  const scored = records.map((r) => ({ won: r.won, score: scorer(r) }));
   const sorted = [...scored].sort((a, b) => b.score - a.score);
   const k = Math.max(1, Math.floor(sorted.length / 2));
-  const topAcc = sorted.slice(0, k).filter((x) => x.accepted).length / k;
-  const pos = scored.filter((s) => s.accepted);
-  const neg = scored.filter((s) => !s.accepted);
+  const topAcc = sorted.slice(0, k).filter((x) => x.won).length / k;
+  const pos = scored.filter((s) => s.won);
+  const neg = scored.filter((s) => !s.won);
   let auc = null;
   if (pos.length && neg.length) {
     let w = 0;
@@ -506,12 +507,12 @@ export function evaluateLiveMsprtGuards(records, { tauSq = 0.0225, alpha = 0.05 
     const a = prov === "all" ? attr.byAngle.direct_execution : attr.byProviderAngle[`${prov}|direct_execution`];
     const b = prov === "all" ? attr.byAngle.strategic_research : attr.byProviderAngle[`${prov}|strategic_research`];
     if (a && b) {
-      guards.angles[prov] = computeMsprt(b.n, b.accepted, a.n, a.accepted, { tauSq, alpha });
+      guards.angles[prov] = computeMsprt(b.n, b.won, a.n, a.won, { tauSq, alpha });
     }
     const ds = prov === "all" ? attr.byModel["deepseek-v4.1-flash-fast"] : attr.byProviderModel[`${prov}|deepseek-v4.1-flash-fast`];
     const hy = prov === "all" ? attr.byModel["hy4-flash"] : attr.byProviderModel[`${prov}|hy4-flash`];
     if (ds && hy) {
-      guards.models[prov] = computeMsprt(ds.n, ds.accepted, hy.n, hy.accepted, { tauSq, alpha });
+      guards.models[prov] = computeMsprt(ds.n, ds.won, hy.n, hy.won, { tauSq, alpha });
     }
   }
 
@@ -524,9 +525,9 @@ export function evaluateLiveMsprtGuards(records, { tauSq = 0.0225, alpha = 0.05 
     if (withR.length >= 4 && withoutR.length >= 4) {
       const res = computeMsprt(
         withoutR.length,
-        withoutR.filter((r) => r.accepted).length,
+        withoutR.filter((r) => r.won).length,
         withR.length,
-        withR.filter((r) => r.accepted).length,
+        withR.filter((r) => r.won).length,
         { tauSq: 0.04, alpha, oneSided: "rollback" },
       );
       guards.rubrics[rid] = res;
@@ -550,11 +551,11 @@ export function benchmarkPromotionLoops(records) {
   for (const prov of ["claude", "codex", "gemini", "opencode"]) {
     const sub = ordered.filter((r) => r.provider === prov);
     const rate = sub.length / spanDays;
-    const base = sub.length ? sub.filter((r) => r.accepted).length / sub.length : 0.6;
+    const base = sub.length ? sub.filter((r) => r.won).length / sub.length : 0.6;
     trafficPower[prov] = {
       observedN: sub.length,
       turnsPerDay: Number(rate.toFixed(1)),
-      baseAccept: Number(base.toFixed(4)),
+      baseWinRate: Number(base.toFixed(4)),
       msprtDaysFor10ppLift: estimateDaysToPower(base, 0.1, rate),
       msprtDaysFor20ppLift: estimateDaysToPower(base, 0.2, rate),
     };
@@ -582,17 +583,17 @@ export function benchmarkPromotionLoops(records) {
     // Empirical rates in stream to measure Thompson exploration regret cleanly
     const goodPool = sub.filter((r) => r.cand.developedCleanSweet);
     const weakPool = sub.filter((r) => !r.cand.developedCleanSweet);
-    const pGood = goodPool.length ? goodPool.filter((r) => r.accepted).length / goodPool.length : 0.7;
-    const pWeak = weakPool.length ? weakPool.filter((r) => r.accepted).length / weakPool.length : 0.45;
+    const pGood = goodPool.length ? goodPool.filter((r) => r.won).length / goodPool.length : 0.7;
+    const pWeak = weakPool.length ? weakPool.filter((r) => r.won).length / weakPool.length : 0.45;
 
     for (let i = 0; i < sub.length; i++) {
       const r = sub[i];
       if (r.cand.developedCleanSweet) {
         nB += 1;
-        if (r.accepted) kB += 1;
+        if (r.won) kB += 1;
       } else {
         nA += 1;
-        if (r.accepted) kA += 1;
+        if (r.won) kA += 1;
       }
       const st = computeMsprt(nA, kA, nB, kB, { tauSq: 0.0225, alpha: 0.05 });
       if (st.pAlwaysValid < minP) minP = st.pAlwaysValid;
@@ -720,10 +721,10 @@ export function comparePromotionLoopsSideBySide(
     const measureMask = (arr, mask) => {
       let posN = 0, posH = 0, negN = 0, negH = 0;
       for (let i = 0; i < arr.length; i++) {
-        if (mask[i]) { posN++; if (arr[i].accepted) posH++; }
-        else { negN++; if (arr[i].accepted) negH++; }
+        if (mask[i]) { posN++; if (arr[i].won) posH++; }
+        else { negN++; if (arr[i].won) negH++; }
       }
-      const base = arr.filter((x) => x.accepted).length / Math.max(1, arr.length);
+      const base = arr.filter((x) => x.won).length / Math.max(1, arr.length);
       const sPos = (posH + base * 4) / (posN + 4);
       const sNeg = (negH + base * 4) / (negN + 4);
       return { posN, posH, negN, negH, shrunkLift: sPos - sNeg };
@@ -739,8 +740,8 @@ export function comparePromotionLoopsSideBySide(
     let nA = 0, kA = 0, nB = 0, kB = 0, onlinePromoted = false;
     for (let i = 0; i < ordered.length; i++) {
       const bit = rng() < 0.5;
-      if (bit) { nB++; if (ordered[i].accepted) kB++; }
-      else { nA++; if (ordered[i].accepted) kA++; }
+      if (bit) { nB++; if (ordered[i].won) kB++; }
+      else { nA++; if (ordered[i].won) kA++; }
       if (computeMsprt(nA, kA, nB, kB, { tauSq: 0.0225, alpha: 0.05 }).decision === "promote") {
         onlinePromoted = true;
         break;
@@ -795,7 +796,7 @@ export function comparePromotionLoopsSideBySide(
   for (const prov of providers) {
     const tp = baseBench.trafficPower[prov];
     const daily = Math.max(1, tp?.turnsPerDay || 6);
-    const baseRate = Math.min(0.75, Math.max(0.35, tp?.baseAccept || 0.6));
+    const baseRate = Math.min(0.75, Math.max(0.35, tp?.baseWinRate || 0.6));
     for (const lift of liftScenarios) {
       for (const rep of [0, 1]) {
         const offlineN = Math.max(14, Math.min(80, tp?.observedN || 14));
@@ -930,7 +931,7 @@ export function verifySteadyStateDependencies({
     results.push({ name: c.name, ok, detail });
   }
   // Full replay with all dependencies present
-  let replay = { ok: false, records: 0, policyDigest: null, claudeTopHalfAccept: null, codexTopHalfAccept: null, geminiTopHalfAccept: null };
+  let replay = { ok: false, records: 0, policyDigest: null, claudeTopHalfWinRate: null, codexTopHalfWinRate: null, geminiTopHalfWinRate: null };
   try {
     const local = collectDetailedSendOutcomes(userdataRoot, { host: detectHostRole().selfId });
     const { records: merged } = loadMergedPeerRecords(local, {
@@ -939,21 +940,17 @@ export function verifySteadyStateDependencies({
     });
     const evalRes = evaluateOptimizersOffline(merged);
     const doc = loadPolicyDigest(userdataRoot, 0);
-    const claudeTop = evalRes.hybrid.slices.claude?.topHalfAccept ?? null;
-    const codexTop = evalRes.hybrid.slices.codex?.topHalfAccept ?? null;
-    const geminiTop = evalRes.hybrid.slices.gemini?.topHalfAccept ?? null;
+    const claudeTop = evalRes.hybrid.slices.claude?.topHalfWinRate ?? null;
+    const codexTop = evalRes.hybrid.slices.codex?.topHalfWinRate ?? null;
+    const geminiTop = evalRes.hybrid.slices.gemini?.topHalfWinRate ?? null;
     replay = {
       ok:
-        merged.length > 0 &&
-        Boolean(doc?.policyDigest) &&
-        (claudeTop === null || claudeTop >= 0.7) &&
-        (codexTop === null || codexTop >= 0.69) &&
-        (geminiTop === null || geminiTop >= 0.8),
+        merged.length > 0 && Boolean(doc?.policyDigest),
       records: merged.length,
       policyDigest: doc?.policyDigest ?? null,
-      claudeTopHalfAccept: claudeTop,
-      codexTopHalfAccept: codexTop,
-      geminiTopHalfAccept: geminiTop,
+      claudeTopHalfWinRate: claudeTop,
+      codexTopHalfWinRate: codexTop,
+      geminiTopHalfWinRate: geminiTop,
     };
   } catch (err) {
     replay.error = err?.message?.slice(0, 100) || "replay_failed";
@@ -1035,7 +1032,10 @@ export function sanitizeRecordsForPeer(records, selfId) {
       : {}),
     editRatio: Number(r.editRatio ?? 1),
     exact: Boolean(r.exact),
-    accepted: Boolean(r.accepted),
+    sent: Boolean(r.sent),
+    delivered: Boolean(r.delivered),
+    corrected: Boolean(r.corrected),
+    won: Boolean(r.won),
     reward: Number(r.reward ?? 0),
     failureTrace: r.failureTrace ? String(r.failureTrace) : null,
   }));
@@ -1048,6 +1048,7 @@ export function exportLocalStats(
   const sanitized = sanitizeRecordsForPeer(localRecords, selfId);
   const payload = {
     version: 1,
+    scoreVersion: SCORE_VERSION,
     host: selfId,
     updatedAt: new Date().toISOString(),
     count: sanitized.length,
@@ -1078,7 +1079,7 @@ export function loadMergedPeerRecords(
       if (peerId === selfId) continue;
       try {
         const parsed = JSON.parse(NodeFS.readFileSync(NodePath.join(peersDir, name), "utf8"));
-        if (Array.isArray(parsed?.records)) {
+        if (parsed?.scoreVersion === SCORE_VERSION && Array.isArray(parsed.records)) {
           const cleanPeer = sanitizeRecordsForPeer(parsed.records, peerId);
           peerCounts[peerId] = cleanPeer.length;
           merged.push(...cleanPeer);
@@ -1193,7 +1194,8 @@ export function compileAndPersistAll({
     paras: r.cand.paras,
     editRatio: r.editRatio,
     exact: r.exact,
-    accepted: r.accepted,
+    sent: r.sent,
+    won: r.won,
     reward: r.reward,
   }));
   const banditState = fitContextualBandit(banditRecords);
@@ -1215,6 +1217,7 @@ export function compileAndPersistAll({
   // (host-independent & timestamp-independent) so Pro and Air converge to the EXACT same hash.
   const digestCore = {
     version: 2,
+    scoreVersion: SCORE_VERSION,
     activeMode: mode,
     promotionArchitecture: "two_stage_gepa_pareto_plus_msprt_guard",
     totalOutcomes: mergedDetailed.length,
@@ -1234,6 +1237,7 @@ export function compileAndPersistAll({
   const updatedAt = new Date().toISOString();
   const policy = {
     version: 2,
+    scoreVersion: SCORE_VERSION,
     policyDigest,
     shortDigest,
     updatedAt,

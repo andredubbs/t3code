@@ -262,7 +262,7 @@ describe("optional assignment from the working agent", () => {
     expect(rememberAssignment(active, text)).toBe(true);
     expect(rememberAssignment(active, text)).toBe(false);
     expect(phoneSuggestion({ ...data, runs: [active] })).toBeNull();
-    expect(phoneSuggestion(data)).toEqual({ runId: run.id, authored: true, text });
+    expect(phoneSuggestion(data)).toEqual({ runId: run.id, authored: true, agentWritten: true, text });
     expect(phoneSuggestion({ ...data })).toEqual(phoneSuggestion(data));
     expect(phoneSuggestion({ ...data, runs: [{ ...run, status: "interrupted" }] })).toBeNull();
     for (const other of [
@@ -270,16 +270,16 @@ describe("optional assignment from the working agent", () => {
       "Please confirm before I proceed.",
       "All done.",
     ]) {
-      expect(
-        phoneSuggestion({ ...data, messages: [ask, message(run, "assistant", other)] })?.authored,
-      ).toBeUndefined();
+      const messages = [ask, message(run, "assistant", other)];
+      expect(authoredFor(run, messages, [run], text)).toBeNull();
+      // A pending decision comes first. Otherwise the agent's own words stand.
+      expect(phoneSuggestion({ ...data, messages })?.agentWritten).toBe(
+        other.startsWith("Please confirm") ? undefined : true,
+      );
     }
     expect(
-      phoneSuggestion({
-        ...data,
-        messages: [{ ...ask, text: "How should we improve composer suggestions?" }, answer],
-      })?.authored,
-    ).toBeUndefined();
+      authoredFor(run, [{ ...ask, text: "How should we improve composer suggestions?" }, answer], [run], text),
+    ).toBeNull();
     expect(
       phoneSuggestion({
         ...data,
@@ -287,10 +287,10 @@ describe("optional assignment from the working agent", () => {
       })?.authored,
     ).toBeUndefined();
   });
-  it("keeps advisory follow-ups advisory throughout and respects exact requests", () => {
+  it("grades a generated follow-up against the request but shows the agent's own as written", () => {
     const proposal =
       "Compare the composer suggestions against the corrections people made on mobile. Evaluate whether citations help them find the right evidence without repeating a search.";
-    for (const [index, request, draft, offered] of [
+    for (const [index, request, draft, generated] of [
       [113, "How useful are composer suggestions?", proposal, true],
       [
         114,
@@ -314,7 +314,14 @@ describe("optional assignment from the working agent", () => {
         { ...ask, text: request },
         { ...answer, text: "On mobile the citations in composer suggestions remain unverified." },
       ];
-      expect(!!phoneSuggestion({ thread, runs: [run], messages })?.authored).toBe(offered);
+      expect(!!authoredFor(run, messages, [run], draft)).toBe(generated);
+      const shown = phoneSuggestion({ thread, runs: [run], messages });
+      // Only a message that was already sent, or a thread with no usable request, stays empty.
+      if (request === draft || !opportunityContext(run, messages, [run])) {
+        expect(shown?.agentWritten).toBeUndefined();
+      } else {
+        expect(shown).toMatchObject({ text: draft, agentWritten: true });
+      }
     }
   });
   it("rejects unsafe text, generator echoes, approval and finished turns", () => {
@@ -353,10 +360,10 @@ it("retains a specific original idea when a terse follow-up omits the subject", 
     ],
   };
   expect(phoneSuggestion(data)?.authored).toBe(true);
-  expect(phoneSuggestion({ ...data, messages: data.messages.slice(2) })?.authored).toBeUndefined();
+  expect(authoredFor(run, data.messages.slice(2), data.runs, text)).toBeNull();
   expect(
-    phoneSuggestion({ ...data, runs: [older.run, { ...run, freshContext: true }] })?.authored,
-  ).toBeUndefined();
+    authoredFor({ ...run, freshContext: true }, data.messages, [older.run, { ...run, freshContext: true }], text),
+  ).toBeNull();
 });
 
 it("uses named choices and a changed boundary from an unseen subject, never a title or a web destination", () => {
@@ -453,7 +460,7 @@ it.effect(
         expect(Array.from(yield* open(true))).toEqual([first.at(-1)]);
         expect(Array.from(yield* open())).toEqual([first.at(-1)]);
         const old = yield* Effect.promise(() => loadOpportunity(stateDir, run));
-        expect(old.fresh).toBe(false);
+        expect(old).toMatchObject({ fresh: true, agentWritten: false });
         const developed =
           "Use the calendar to flag winter evenings when low tide coincides with sunset. Compare tide heights across all dates, then show which evenings give the longest window for photography.";
         yield* Effect.promise(() => persistOpportunity(stateDir, run, developed, briefRevision, proposal));
@@ -1123,9 +1130,7 @@ it("keeps automatic work with the agent across a short resume and a recovered fa
   expect(authoredFor(run, messages, runs, detour)).toBeNull();
   expect(authoredFor(run, messages, runs, next)?.text).toBe(next);
   expect(rememberAssignment({ ...run, status: "running" }, detour)).toBe(true);
-  const fallback = phoneSuggestion({ thread, messages, runs })?.text;
-  expect(fallback).not.toBe(detour);
-  expect(fallback ?? "").not.toMatch(/GPU capacity|expiry rules/);
+  expect(phoneSuggestion({ thread, messages, runs })).toMatchObject({ text: detour, agentWritten: true });
   const current = [...messages.slice(0, -1), { ...answer, text: messages.at(-1)!.text + " The latest export job failed." }];
   expect(opportunityContext(run, current, runs)?.turnKind).toBe("failed_run");
   const fresh = { ...run, freshContext: true };

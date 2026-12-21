@@ -1,5 +1,5 @@
 import { qualifiesLocalOffer } from "./local-offer.mjs";
-import { detectPivot, developed, filterPivotedSuggestions, isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
+import { detectPivot, filterPivotedSuggestions, isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
 import { loadBanditState, selectBanditStyle } from "./evaluator.mjs";
 import {
   activeRubricRulesForContext,
@@ -11,7 +11,7 @@ import {
   scoreCandidateBradleyTerry,
   scoreCandidateWithRubric,
 } from "./optimizer.mjs";
-export { detectPivot, developed, filterPivotedSuggestions, isConvergenceContext };
+export { detectPivot, filterPivotedSuggestions, isConvergenceContext };
 
 import { decode, editByPart, propose, check } from "./meaning.mjs";
 import { assignmentDepth, needsDevelopedBrief, cleanAssignment, evaluateClientAcceptance, matchCloudBan, matchCredential } from "./client-guard.mjs";
@@ -2008,7 +2008,7 @@ export async function developBrief(
 export function openUpgrade(draft, accepted = false) {
   if (!draft?.trim() || limitedBrief({goal:draft}) || isBoundedExactDraft(draft) ||
       /\b(?:only (?:fix|correct|edit)|typos?|verbatim|exactly|grammar|punctuation|translate|spelling|proofread|one paragraph|no changes|do not expand|keep it concise)\b/i.test(draft)) return false;
-  return accepted || needsDevelopedBrief({goal:draft}) || developed(draft,{goal:draft}) ||
+  return accepted || needsDevelopedBrief({goal:draft}) ||
     /\b(?:reimagine|brainstorm|design|redesign|automate|scale up|build|develop|invent|i want to be able to|i want (?:us|our agents) to|make (?:it|this|them) (?:possible|work|live|durable|reliable|fast|better)|turn .{1,75} into|root cause|eliminat\w*|unblock|decoupl\w*|consolidat\w*|across (?:both|all|every)|end[- ]to[- ]end|10x|100x|1000x|10000x)\b/i.test(draft);
 }
 
@@ -2065,7 +2065,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
     options: [], warmUsed: false, fallbackCold: false, modelNoChange: true,
   };
   if (demandOnly && (method === "rewrite" || method === "repair") && !input.draft.trim()) {
-    throw new Error("Empty upgrades require prepareLocalBrief");
+    throw new Error("Empty upgrades use the saved offer");
   }
   if (demandOnly && (method === "rewrite" || method === "repair") &&
       openUpgrade(input.draft, input.acceptedSuggestion) && canGenerateDemandSuggestion()) {

@@ -22,7 +22,9 @@ import {
   isSlashHousekeepingCommand,
   loadOfferMetaMap,
   summarizeAttribution,
+  ADVISORY_RE,
 } from "./evaluator.mjs";
+import { openOutcomes, SCORE_VERSION, scoreSend } from "./outcome.mjs";
 
 export const OPTIMIZER_POLICY_FILE = NodePath.join(
   NodeOS.homedir(),
@@ -149,7 +151,8 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
   try {
     const threads = db
       .prepare(
-        `SELECT thread_id FROM orchestration_v2_projection_threads
+        `SELECT thread_id, json_extract(payload_json,'$.settledAt') AS settled_at
+         FROM orchestration_v2_projection_threads
          WHERE deleted_at IS NULL AND archived_at IS NULL`,
       )
       .all();
@@ -161,6 +164,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
       `SELECT payload_json FROM orchestration_v2_projection_messages
        WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at ASC`,
     );
+    const delivered = openOutcomes(db);
     const records = [];
     for (const row of threads) {
       const oppFile = NodePath.join(
@@ -200,6 +204,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
           !m.workflowScript,
       );
       const msgById = new Map(userMsgs.map((m) => [m.id, m]));
+      const isOffer = (text) => hist.some((o) => o.text && computeEditRatio(o.text, text) <= 0.55);
       for (const item of hist) {
         const run = runByDigest.get(item.key);
         if (!run || typeof item.text !== "string" || !item.text.trim()) continue;
@@ -213,7 +218,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
           .reverse()
           .find((m) => m.role === "assistant" && m.runId === run.id && !m.streaming && m.text?.trim());
         const advisory = askMsg?.text
-          ? /\b(?:advice only|read[- ]only|recommend|should i|which option)\b/i.test(askMsg.text)
+          ? ADVISORY_RE.test(askMsg.text)
           : false;
         const ctx = extractContextFeatures({
           provider: run.providerInstanceId,
@@ -226,9 +231,15 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
         const cand = extractCandidateFeatures(item.text, ctx);
         const er = computeEditRatio(item.text, nextMsg.text);
         const exact = er === 0;
-        const accepted = exact || er <= 0.55;
-        const reward = exact ? 1.0 : accepted ? Number(Math.max(0.25, 1 - er).toFixed(3)) : 0;
-        const failureTrace = accepted ? null : classifyFailureTrace(ctx, cand, nextMsg.text);
+        const outcome = scoreSend({
+          editRatio: er, nextRun, humanMessages: userMsgs, runs, settledAt: row.settled_at, delivered,
+          advisory: ADVISORY_RE.test(nextMsg.text), isOffer,
+        });
+        if (!outcome) continue;
+        const failureTrace = outcome.won ? null
+          : outcome.corrected ? "corrected_after_send"
+          : outcome.sent ? "sent_without_result"
+          : classifyFailureTrace(ctx, cand, nextMsg.text);
 
         // Read side-by-side privacy-safe offerMeta directly next to the offer digest first,
         // falling back to offer-meta.json so attribution works across Pro, Air, and iPhone.
@@ -249,8 +260,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
           ...(metaEntry ? { meta: metaEntry } : {}),
           editRatio: er,
           exact,
-          accepted,
-          reward,
+          ...outcome,
           failureTrace,
         });
       }
@@ -347,9 +357,9 @@ export function measureRuleLift(records, feature, desired) {
   if (!pos.length || !neg.length) {
     return { posN: pos.length, negN: neg.length, rawLift: 0, shrunkLift: 0, posRate: null, negRate: null };
   }
-  const posHits = pos.filter((r) => r.accepted).length;
-  const negHits = neg.filter((r) => r.accepted).length;
-  const baseMean = records.filter((r) => r.accepted).length / Math.max(1, records.length);
+  const posHits = pos.filter((r) => r.won).length;
+  const negHits = neg.filter((r) => r.won).length;
+  const baseMean = records.filter((r) => r.won).length / Math.max(1, records.length);
   const posRate = posHits / pos.length;
   const negRate = negHits / neg.length;
   const shrunkPos = shrunkRate(posHits, pos.length, baseMean, 4);
@@ -580,7 +590,7 @@ function sigmoid(z) {
 }
 
 // Trains an L2-regularized Bradley-Terry / pairwise logistic preference model over
-// all within-provider chronological pairs (winner: accepted > loser: ignored),
+// all within-provider chronological pairs (winner: won > loser: ignored),
 // combining pointwise calibration with pairwise margin loss.
 export function fitBradleyTerryReranker(
   trainRecords,
@@ -596,7 +606,7 @@ export function fitBradleyTerryReranker(
   const points = [];
   for (const r of trainRecords) {
     const x = btFeatureVector(r.ctx, r.cand);
-    const y = r.accepted ? 1 : 0;
+    const y = r.won ? 1 : 0;
     points.push({ x, y, w: r.provider === "claude" ? 1.5 : 1.0 });
     const list = byProv.get(r.provider) || [];
     list.push({ x, y });
@@ -703,7 +713,7 @@ export function selectBestCandidateBT(candidates, input, btModel) {
 export function buildPairwiseJudgePrompt(goal, result, candA, candB) {
   return {
     prompt:
-      "You are evaluating two candidate follow-up prompts (A and B) that a user could press Tab to send next in a coding/work thread. Pick whichever prompt the user is MORE LIKELY to actually send verbatim without rewriting: it must honor the user's goal, resolve any unfinished step or open question from the assistant's last reply rather than wandering into an abstract detour, stay concrete with specifics from the reply, and match the right scope without bloat. Output ONLY strict JSON: {\"winner\":\"A\"|\"B\",\"reason\":\"short 10-word reason\"}.",
+      "You are evaluating two candidate follow-up prompts (A and B) that a user could press Tab to send next in a coding/work thread. Pick whichever prompt is MORE LIKELY to end in a finished result the user does not have to correct: it must honor the user's goal, resolve any unfinished step or open question from the assistant's last reply rather than wandering into an abstract detour, stay concrete with specifics from the reply, and match the right scope without bloat. Output ONLY strict JSON: {\"winner\":\"A\"|\"B\",\"reason\":\"short 10-word reason\"}.",
     payload: JSON.stringify({
       userGoal: String(goal || "").slice(0, 800),
       assistantLastReply: String(result || "").slice(-1400),
@@ -718,8 +728,8 @@ export function buildPairwiseJudgePrompt(goal, result, candA, candB) {
 // ---------------------------------------------------------------------------
 
 function computePairwiseAUC(scored) {
-  const pos = scored.filter((s) => s.accepted);
-  const neg = scored.filter((s) => !s.accepted);
+  const pos = scored.filter((s) => s.won);
+  const neg = scored.filter((s) => !s.won);
   if (!pos.length || !neg.length) return { auc: null, pairs: 0, posN: pos.length, negN: neg.length };
   let wins = 0;
   let total = 0;
@@ -739,17 +749,17 @@ function computePairwiseAUC(scored) {
 }
 
 function topHalfMetrics(scored) {
-  if (!scored.length) return { topHalfAccept: null, bottomHalfAccept: null, lift: null, topHalfER: null };
+  if (!scored.length) return { topHalfWinRate: null, bottomHalfWinRate: null, lift: null, topHalfER: null };
   const sorted = [...scored].sort((a, b) => b.score - a.score);
   const k = Math.max(1, Math.floor(sorted.length / 2));
   const top = sorted.slice(0, k);
   const bot = sorted.slice(k);
-  const topAcc = top.filter((x) => x.accepted).length / top.length;
-  const botAcc = bot.length ? bot.filter((x) => x.accepted).length / bot.length : topAcc;
+  const topAcc = top.filter((x) => x.won).length / top.length;
+  const botAcc = bot.length ? bot.filter((x) => x.won).length / bot.length : topAcc;
   const topER = top.reduce((s, x) => s + x.editRatio, 0) / top.length;
   return {
-    topHalfAccept: Number(topAcc.toFixed(4)),
-    bottomHalfAccept: Number(botAcc.toFixed(4)),
+    topHalfWinRate: Number(topAcc.toFixed(4)),
+    bottomHalfWinRate: Number(botAcc.toFixed(4)),
     lift: Number((topAcc - botAcc).toFixed(4)),
     topHalfER: Number(topER.toFixed(4)),
   };
@@ -767,7 +777,7 @@ export function evaluateOptimizersOffline(records, { trainFraction = 0.7 } = {})
   const evalScorer = (name, scoreFn) => {
     const allScored = test.map((r) => ({
       provider: r.provider,
-      accepted: r.accepted,
+      won: r.won,
       editRatio: r.editRatio,
       score: scoreFn(r),
     }));
@@ -776,8 +786,8 @@ export function evaluateOptimizersOffline(records, { trainFraction = 0.7 } = {})
       const sub = key === "all" ? allScored : allScored.filter((s) => s.provider === key);
       slices[key] = {
         n: sub.length,
-        baseAccept: sub.length
-          ? Number((sub.filter((s) => s.accepted).length / sub.length).toFixed(4))
+        baseWinRate: sub.length
+          ? Number((sub.filter((s) => s.won).length / sub.length).toFixed(4))
           : null,
         ...computePairwiseAUC(sub),
         ...topHalfMetrics(sub),
@@ -838,7 +848,7 @@ export function loadOptimizerPolicy(policyPath = OPTIMIZER_POLICY_FILE, maxAgeMs
         return cachedPolicy.policy;
       }
       const parsed = JSON.parse(NodeFS.readFileSync(candidate, "utf8"));
-      if (parsed && (parsed.rubric || parsed.bt)) {
+      if (parsed?.scoreVersion === SCORE_VERSION && (parsed.rubric || parsed.bt)) {
         cachedPolicy = { at: now, path: candidate, mtimeMs: stat.mtimeMs, policy: parsed };
         return parsed;
       }
@@ -862,6 +872,7 @@ export function refreshOptimizerPolicy(
   const offline = evaluateOptimizersOffline(allRecords);
   const policy = {
     version: 1,
+    scoreVersion: SCORE_VERSION,
     updatedAt: new Date().toISOString(),
     activeMode: mode,
     totalOutcomes: allRecords.length,

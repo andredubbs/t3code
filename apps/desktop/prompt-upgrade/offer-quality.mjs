@@ -70,23 +70,3 @@ export function isConvergenceContext(input) {
 export function limitedBrief(input) {
   return /\b(?:one sentence|briefly|keep (?:it|this) short|typo|only change|no (?:external )?research|offline only|do not browse|no web|just rename)\b/i.test(input.goal ?? "");
 }
-
-export function developed(text, input) {
-  if (limitedBrief(input)) return true;
-  const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim());
-  if (input?.advisory || input?.turnKind === "question_advice") {
-    return text.trim().length >= 140 &&
-      paragraphs.length >= 1 &&
-      text.includes("?");
-  }
-  if (isConvergenceContext(input)) {
-    return paragraphs.length >= 2 &&
-      text.trim().length >= 220 &&
-      /\b(?:root cause|eliminat\w*|remov\w*|decoupl\w*|unblock\w*|fix|repair|replace|consolidat\w*|prevent\w*|durab\w*|contract|parity|fast-?path|timeout|live)\b/i.test(text) &&
-      /\b(?:verif\w*|live|destination|end-?to-?end|real|measur\w*|confirm\w*|next cycle|recur\w*|replay)\b/i.test(text);
-  }
-  return paragraphs.length >= 4 &&
-    /\b(?:research|superloop|primary sources|literature|studies|papers)\b/i.test(text) &&
-    /\b(?:compare\w*|competing|alternatives?|against|versus|outperform\w*|tradeoffs?)\b/i.test(text) &&
-    /\b(?:hill[- ]?climb\w*|iterat\w*|experiment\w*|unseen|held[- ]out|refine\w*)\b/i.test(text);
-}

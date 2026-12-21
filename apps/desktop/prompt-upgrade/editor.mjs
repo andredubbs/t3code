@@ -1,5 +1,5 @@
 import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
-import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
+import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLocalPreload } from "./local-offer.mjs";
 import { directoryDigest } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
@@ -198,7 +198,6 @@ const HARD_PRELOAD_REFUSALS = new Set([
   "restricted",
   "withdrawn",
   "pending_decision",
-  "directory_unavailable",
   "operation_unavailable",
 ]);
 
@@ -252,11 +251,23 @@ function createBriefRunner(cache, identity, signal) {
   };
 }
 
-async function resolveLocalOffer(threadId, runKey, history, existingCache) {
-  const preload = await import("./preload.mjs").catch(() => null);
-  if (!preload) return refuseLocalOffer("operation_unavailable");
-  const cache = threadId ? existingCache ?? await sharedOpportunities() : null;
-  return resolveLocalEvidenceOffer(preload, cache, threadId, runKey, history);
+// The composer preview and an empty Upgrade click share this path: the saved
+// offer for the run, otherwise one written by the model, otherwise nothing.
+async function resolveOffer(cache, identity, controller) {
+  const saved = await resolveLocalPreload(cache, identity, () => cache.isCurrent(identity));
+  if (saved.text || HARD_PRELOAD_REFUSALS.has(saved.reason) || once || !editorConfigured() ||
+      !canGenerateDemandSuggestion() || controller.signal.aborted) return saved;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
+  let built = null;
+  let reason = null;
+  try {
+    built = await cache.brief(identity, createBriefRunner(cache, identity, signal), qualifiesLocalOffer);
+  } catch (err) {
+    if (err?.message === "Aborted" || err?.name === "TimeoutError") reason = "timeout";
+  }
+  if (!built?.text) return { ...refuseLocalOffer(reason ?? built?.state ?? saved.reason), backend: "warm-opencode" };
+  return { outcome: built.state === "ready" ? "stored_offer" : "model_brief", reason: null,
+    backend: "warm-opencode", text: built.text, options: built.options, report: built.report, agentWritten: built.agentWritten };
 }
 
 let lastClick = 0;
@@ -346,79 +357,14 @@ async function edit(endpoint, body, proof, controller, reply) {
         const cache = await sharedOpportunities();
         if (!cache) return endError(503, "cache_unavailable");
         const identity = { threadId, runKey, byRun: true };
-        const preload = await import("./preload.mjs");
-        let resolved = await resolveLocalPreload(
-          preload, cache, identity, () => cache.isCurrent(identity),
-        );
-        const currentPolicyDigest = loadPolicyDigest()?.policyDigest ?? null;
-        // Fast path: stored offer or hard guard refusal returns immediately.
-        if (resolved.outcome === "stored_offer" || (resolved.reason && HARD_PRELOAD_REFUSALS.has(resolved.reason))) {
-          recordEvent({ endpoint, method: "brief", outcome: resolved.reason === "stale" ? "stale" : resolved.outcome,
-            rule: resolved.reason, backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
-          contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
-        }
-        const canModel = !once && editorConfigured() && canGenerateDemandSuggestion() && !controller.signal.aborted;
-        // If a quick local preview is ready, serve it immediately while one background
-        // warm OpenCode writer upgrades and persists it to composer-opportunities/.
-        // On a refresh call while that same run's writer is already finishing, wait
-        // briefly for it so the client receives the persisted full brief.
-        if (resolved.text) {
-          if (canModel && resolved.outcome === "local_preview") {
-            if (briefJob?.key === runKey) {
-              const refreshSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
-              await briefJob.attach(refreshSignal).catch(() => {});
-              if (controller.signal.aborted) return;
-              const refreshed = await resolveLocalPreload(
-                preload, cache, identity, () => cache.isCurrent(identity),
-              );
-              if (refreshed.outcome === "stored_offer" && refreshed.text) {
-                recordEvent({ endpoint, method: "brief", outcome: "stored_offer", rule: null,
-                  backend: "stored-offer", outputChars: refreshed.text.length, ms: Date.now() - receivedAt });
-                contentType = "application/json; charset=utf-8";
-                return end(200, JSON.stringify({ text: refreshed.text, options: [], report: false, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
-              }
-            } else {
-              const bgSignal = AbortSignal.timeout(40_000);
-              const bgRunner = createBriefRunner(cache, identity, bgSignal);
-              void cache.brief(identity, bgRunner, qualifiesLocalOffer, true).catch(() => {});
-              recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
-                backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
-              contentType = "application/json; charset=utf-8";
-              return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, pending: true, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
-            }
-          }
-          recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
-            backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
-          contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
-        }
-        // Local regex synthesis missed (e.g., missing_evidence / no_method / quality_rejected):
-        // generate and persist a grounded brief via warm OpenCode (~4-10s) instead of returning empty.
-        if (canModel) {
-          const modelSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
-          const runner = createBriefRunner(cache, identity, modelSignal);
-          let built = null;
-          let timedOut = false;
-          try {
-            built = await cache.brief(identity, runner, qualifiesLocalOffer, false);
-          } catch (err) {
-            if (controller.signal.aborted) return;
-            timedOut = err?.message === "Aborted" || err?.name === "TimeoutError";
-          }
-          if (controller.signal.aborted) return;
-          const text = built?.text ?? "";
-          const report = built?.report === true;
-          const outcome = text ? (built.state === "ready" ? "stored_offer" : "model_brief") : "refused";
-          recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : (timedOut ? "timeout" : (built?.state || resolved.reason)),
-            backend: text ? "warm-opencode" : "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
-          contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text, options: built?.options ?? [], report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
-        }
-        recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: resolved.reason,
-          backend: resolved.backend, outputChars: 0, ms: Date.now() - receivedAt });
+        const offer = await resolveOffer(cache, identity, controller);
+        if (controller.signal.aborted) return;
+        const policyDigest = loadPolicyDigest()?.policyDigest;
+        recordEvent({ endpoint, method: "brief", outcome: offer.reason === "stale" ? "stale" : offer.outcome,
+          rule: offer.reason, backend: offer.backend, outputChars: offer.text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text: "", options: [], report: false, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
+        return end(200, JSON.stringify({ text: offer.text, options: offer.options ?? [],
+          report: offer.report === true, ...(offer.agentWritten ? { agentWritten: true } : {}), ...(policyDigest ? { policyDigest } : {}) }));
       }
       const {
         runKey,
@@ -853,7 +799,16 @@ async function edit(endpoint, body, proof, controller, reply) {
     }
     // The visible preview and an empty click resolve the same current-run offer.
     if (!draft.trim()) {
-      const local = await resolveLocalOffer(threadId, runKey, history);
+      const cache = threadId ? await sharedOpportunities() : null;
+      const identity = cache?.identify(threadId, runKey);
+      let local = refuseLocalOffer(threadId && !cache ? "operation_unavailable" : "no_offer");
+      if (identity) {
+        const raw = once ? await residentBrief(threadId, identity.runKey, controller).catch(() => null) : null;
+        const text = typeof raw === "string" ? JSON.parse(raw).text : "";
+        local = text ? { outcome: "stored_offer", reason: null, backend: "resident", text }
+          : await resolveOffer(cache, identity, controller);
+        if (controller.signal.aborted) return;
+      }
       recordEvent({ endpoint, method, outcome: local.outcome, rule: local.reason,
         backend: local.backend, httpStatus: local.reason ? 422 : 200, ms: Date.now() - t0,
         draftChars, historyCount, historyChars, outputChars: local.text.length });

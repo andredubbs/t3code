@@ -12,7 +12,6 @@ type BriefScope = {
   readonly turnKind?: string | undefined;
 };
 export declare function needsDevelopedBrief(context: BriefScope): boolean;
-export declare function underdevelopedBrief(text: string, context: BriefScope): boolean;
 
 export interface GuardMatch {
   readonly rule: string;

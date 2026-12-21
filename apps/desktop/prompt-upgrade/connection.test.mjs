@@ -5,9 +5,8 @@ import { join } from "node:path";
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { emptyUpgrade } from "./preload-entry.mjs";
+import { } from "./preload-entry.mjs";
 import { connection } from "./connection.mjs";
-import { evidenceBrief } from "./evidenceBrief.mjs";
 
 const now = Date.parse("2026-12-20T12:00:00Z");
 const observed_at = new Date(now - 1000).toISOString();
@@ -72,28 +71,6 @@ test("different constraints require different evidence", () => {
   const retrieval = {...row, id:"idle-compute:receipt", evidence:"unseen-task replay"};
   assert.equal(suggest(search,{...catalog,items:[...catalog.items,retrieval]}).label,"Skip a repeated search");
 });
-test("local advisory drafts keep the actual evidence in the question", () => {
-  const proposal = evidenceBrief({...input, report:true, advisory:true});
-  assert.match(proposal,/^How .*shows three suggestions/);
-  assert.match(proposal,/Keep this as a proposal/);
-  assert.equal(evidenceBrief({...input, goal:"No research"}),"");
-});
-
-test("empty Upgrade works from the submitted pair only, with boundaries intact", () => {
-  const request = {role:"user", text:input.goal};
-  const report = {role:"assistant", text:input.result};
-  const local = emptyUpgrade([request,report]);
-  assert.match(local.text,/shows three suggestions/);
-  assert.match(local.text,/Research Loop/);
-  assert.equal(emptyUpgrade([request,report,request]),undefined);
-  assert.equal(emptyUpgrade([report]),undefined);
-  for (const text of ["Stop.", "No external research.", "Just rename the list."]) {
-    assert.equal(emptyUpgrade([{role:"user", text}, report]), undefined);
-  }
-  const advisory = emptyUpgrade([{role:"user",text:"How should we improve the composer suggestions?"},report]);
-  assert.match(advisory.text,/Keep this as a proposal/);
-});
-
 test("research needs a purpose and evidence, respects corrections and suppresses repetition", () => {
   const ids = new Set(["outside:hofmann-online-interleaving","outside:kittur-purpose-mechanism"]);
   const focused = {...input, quotedFeedback:["We need to discover overlooked ideas."]};
@@ -104,10 +81,6 @@ test("research needs a purpose and evidence, respects corrections and suppresses
   assert.deepEqual(researchPlan({...input,priorSuggestions:[first.question]},ids),[]);
   assert.deepEqual(researchPlan({...input,originalGoal:"No external research."},ids),[]);
   assert.deepEqual(researchPlan(focused,new Set()),[]);
-  const draft = evidenceBrief(input,"",first);
-  assert.match(draft,/actual|choice/);
-  assert.ok(draft.includes(first.question) && draft.includes(first.trial));
-  assert.equal(evidenceBrief({...input,quotedFeedback:["No web."]}),"");
 });
 
 test("a competitive conversation draft wins a tie and a tracking request does not become deployment", () => {
@@ -143,17 +116,6 @@ test("warming reads no private directory fields into a prompt and invalidates on
   assert.equal(feed.read(),undefined);
 });
 
-test("a clipped report can support an upgrade when its one observation matches the request", () => {
-  const result = "The composer suggestions now reflect corrections made to earlier drafts.";
-  const idea = researchPlan({...input,result}, new Set(["outside:hofmann-online-interleaving"]))[0];
-  assert.ok(idea);
-  const brief = evidenceBrief({...input,result},"",idea);
-  assert.ok(brief.startsWith(result));
-  assert.equal(brief.split(result).length,2);
-  assert.equal(evidenceBrief({...input,result}),"");
-  assert.equal(evidenceBrief({...input,result:"The foreign material arrived at the regional depot."},"",idea),"");
-});
-
 test("old quoted recaps cannot come back through a comparison or upgrade", async () => {
   const {canned} = await import("./preload-entry.mjs");
   for (const s of ["How should we act on your finding that the job failed?", "You wrote a report", "You said it was working"]) assert.ok(canned(s));
@@ -168,7 +130,7 @@ test("open draft upgrades preserve exact and narrow requests", async () => {
 });
 
 test("notification settings are evidence but automated notifications are not", async () => {
-  const {observations} = await import("./evidenceBrief.mjs");
+  const {observations} = await import("./observations.mjs");
   const fact = "Notification Center and Banners are tracked separately for each app.";
   assert.deepEqual(observations(fact),[fact]);
   assert.deepEqual(observations("That notification is the previous job finishing after a timeout."),[]);

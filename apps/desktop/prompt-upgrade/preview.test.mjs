@@ -262,42 +262,13 @@ test("an expired preview can be prepared again through the normal queue", async 
   assert.ok(cache.next(seat));
 });
 
-import { developed, developBrief } from "./generate.mjs";
-
-test("a short server offer cannot satisfy a full desktop brief, including ordinary follow-ups", () => {
-  const input = { goal: "Group the open reviews by issue and recover the missing outcomes." };
-  const short = "Take the uncertain cases and check what actually reached each destination.";
-  const paragraphs = [
-    short, "Use external research to challenge our assumptions.",
-    "Compare consumer observations against producer records.",
-    "Refine the winner on an unseen case and carry the lesson into the next project.",
-  ];
-  assert.equal(developed(short, input), false);
-  assert.equal(developed(paragraphs.join(" "), input), false);
-  assert.equal(developed(paragraphs.join("\n\n"), input), true);
-  assert.equal(developed(paragraphs.join("\n\n").replace("research", "reports"), input), false);
-  assert.equal(developed(short, { goal: "Keep this to one sentence." }), true);
-});
+import { developBrief } from "./generate.mjs";
 
 test("an aborted composer cannot start a new generation", async () => {
   const answer = await developBrief({ goal: "Improve my workflow" }, AbortSignal.abort());
   assert.deepEqual(answer, { text: "", options: [] });
 });
 
-import { evidenceBrief } from "./evidenceBrief.mjs";
-
-test("cold report uses the actual effects, without guessing a topic or borrowing a peer's authority", () => {
-  const input = {
-    goal: "Trip sheet automation", advisory: true, report: true,
-    result: "The edit triggered a recalculation on the Mac. The API write changed the same cell but did not recalculate the total.",
-  };
-  const brief = evidenceBrief(input);
-  assert.match(brief, /recalculation on the Mac/);
-  assert.match(brief, /did not recalculate the total/);
-  assert.doesNotMatch(brief, /itinerary|flights|bookings|authorized/i);
-  assert.equal(developed(brief, input), true);
-  assert.equal(evidenceBrief({ ...input, result: "No evidence." }), "");
-});
 
 import { isWaitingOnHumanInput as awaitingChoice } from "./scope.mjs";
 test("optional advice is different from a pending choice", () => {

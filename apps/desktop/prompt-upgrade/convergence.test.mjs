@@ -5,13 +5,12 @@ import * as NodePath from "node:path";
 import test from "node:test";
 
 import {
-  developed,
   enableWarmOpenCode,
   isConvergenceContext,
   openUpgrade,
   stopWarmOpenCode,
 } from "./generate.mjs";
-import { evidenceBrief } from "./evidenceBrief.mjs";
+import { qualifiesLocalOffer } from "./local-offer.mjs";
 
 test("openUpgrade treats systemic engineering fixes as whole upgrades instead of copyedits", () => {
   assert.equal(
@@ -52,39 +51,6 @@ test("convergence lock engages for active outage/repair asks without research re
     }),
     false,
   );
-});
-
-test("developed() accepts concise engineering convergence briefs without academic research buzzwords", () => {
-  const convergenceInput = {
-    goal: "Fix the 68s 503 timeout on the prompt upgrade button and make it live on Pro and Air",
-    turnKind: "frustrated_correction",
-  };
-  const crispFix = [
-    "Eliminate the cold CLI startup bottleneck by routing interactive upgrade requests through a warm local OpenCode server and a direct loopback proxy from Electron instead of spawning per-click Node processes.",
-    "Verify the fix live against real Gemini, Claude, and Codex threads on both Pro and Air, confirming end-to-end latency drops under 8 seconds with zero 503 Aborted events on the next cycle.",
-  ].join("\n\n");
-  assert.equal(developed(crispFix, convergenceInput), true);
-  // Open exploratory work still requires research + comparison + hill-climbing.
-  assert.equal(
-    developed(crispFix, {
-      goal: "Design a reusable spatial planning workflow for organizing my workshop",
-      turnKind: "post_success",
-    }),
-    false,
-  );
-});
-
-test("evidenceBrief stays in repair mode without injecting Research Loop detours on failed/frustrated turns", () => {
-  const text = evidenceBrief({
-    goal: "Fix the broken upgrade prompt service that keeps timing out and make it live now",
-    result:
-      "The local daemon was restarted on Pro with the updated handler. The Air daemon remains stopped and the frozen desktop app still clips history.",
-    advisory: false,
-    turnKind: "frustrated_correction",
-  });
-  assert.ok(text.length > 100, text);
-  assert.doesNotMatch(text, /external Research Loop/i);
-  assert.match(text, /root cause|destination/i);
 });
 
 test("warm OpenCode resolves configured binaryPath and never crashes on missing binaries", async () => {
@@ -181,7 +147,7 @@ if (bucket !== "opencode-go") {
   }
 });
 
-test("resolveEmptyUpgrade returns exact local /suggest preview and still refuses pending decisions", async () => {
+test("a run without a saved offer stays empty, a saved one is returned as written, and pending decisions refuse", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { openOpportunityCache } = await import("./preload-entry.mjs");
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-empty-parity-"));
@@ -256,43 +222,31 @@ test("resolveEmptyUpgrade returns exact local /suggest preview and still refuses
       "Waiting for your confirmation before pushing.",
     );
     const cache = openOpportunityCache(root);
-    const qualifies = (text, input) => developed(text, input);
-    const suggested = await cache.brief(
-      { threadId: "thread-repair", runKey: repairRk },
-      async () => ({ text: "", options: [] }),
-      qualifies,
-      false,
-    );
-    assert.ok(suggested.text.length > 100, "expected local preview from /suggest");
-    const emptyRes = await cache.resolveEmptyUpgrade("thread-repair", repairRk, qualifies);
-    assert.equal(emptyRes?.kind, "local_preview");
-    assert.equal(emptyRes?.text, suggested.text);
-    const pendingRes = await cache.resolveEmptyUpgrade("thread-pending", pendingRk, qualifies);
-    assert.deepEqual(pendingRes, { kind: "refuse", reason: "pending_decision" });
+    // Nothing is stitched together when no one has written an offer.
+    const none = { text: "", options: [] };
+    assert.equal(await cache.resolveStoredOffer("thread-repair", repairRk), null);
+    assert.equal((await cache.brief({ threadId: "thread-repair", runKey: repairRk }, async () => none, qualifiesLocalOffer)).text, "");
+
+    // The working agent's own offer: one plain paragraph, no research vocabulary.
+    const offer = "Get the Air host reading the same preview cache as the Pro, then open the same thread on both and show me the upgrade button answering in a few seconds on each.";
+    const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+    await persistOpportunity(root, { id: "run:thread-repair:1", threadId: "thread-repair" }, offer);
+    let calls = 0;
+    const kept = await cache.brief({ threadId: "thread-repair", runKey: repairRk }, async () => { calls += 1; return none; }, qualifiesLocalOffer);
+    assert.equal(kept.text, offer);
+    assert.equal(kept.agentWritten, true);
+    assert.equal(calls, 0, "a saved offer must not be rewritten by the generator");
+
+    // The button names the run by id. The composer uses the full key.
+    assert.equal(cache.identify("thread-repair", "run:thread-repair:1").runKey, repairRk);
+    assert.equal(cache.identify("thread-repair", repairRk).runKey, repairRk);
+    assert.equal(cache.identify("thread-repair", "run:thread-repair:0"), null);
+    assert.deepEqual(await cache.resolveStoredOffer("thread-repair", repairRk), { kind: "stored", text: offer, agentWritten: true });
+    assert.deepEqual(await cache.resolveStoredOffer("thread-pending", pendingRk), { kind: "refuse", reason: "pending_decision" });
   } finally {
     db.close();
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("underdevelopedBrief exempts convergence repairs while keeping open strategic estate scaling developed", async () => {
-  const { underdevelopedBrief } = await import("../../../packages/shared/src/promptUpgradeGuard.js");
-  const repairCtx = {
-    goal: "Fix the broken upgrade prompt process and make these two features live across the estate now",
-    turnKind: "frustrated_correction",
-  };
-  const crispFix = [
-    "Eliminate the 68s cold CLI bottleneck by running interactive upgrades on the warm OpenCode server and persisting completed turns into composer-opportunities.",
-    "Verify live on Pro Desktop, iPhone, and Air that preloaded prompts appear in under 50ms once cached and within 6s on cold misses.",
-  ].join("\n\n");
-  assert.equal(underdevelopedBrief(crispFix, repairCtx), false);
-
-  const scaleCtx = {
-    goal: "Let's fucking scale this to the moon across the estate!!!!!",
-    turnKind: "frustrated_correction",
-  };
-  assert.equal(isConvergenceContext(scaleCtx), false);
-  assert.equal(underdevelopedBrief(crispFix, scaleCtx), true);
 });
 
 test("observeLiveCompletions persists validated briefs into composer-opportunities and yields while busy", async () => {
@@ -378,7 +332,7 @@ test("observeLiveCompletions persists validated briefs into composer-opportuniti
       return { text: generatedBrief, options: [] };
     },
     (outcome) => outcomes.push(outcome),
-    (text, input) => developed(text, input),
+    qualifiesLocalOffer,
     () => !busy,
   );
   try {
@@ -449,20 +403,20 @@ test("contextual bandit learns surface-aware style rewards and respects hard gua
     // On desktop web, developed_brief wins strongly; on mobile, concise_convergence wins strongly.
     synthetic.push({
       at, provider: "gemini", surface: "web", askSurface: "web", turnClass: "open_strategic",
-      style: "developed_brief", editRatio: i % 5 === 0 ? 0.9 : 0, exact: i % 5 !== 0, accepted: i % 5 !== 0, reward: i % 5 === 0 ? 0 : 1,
+      style: "developed_brief", editRatio: i % 5 === 0 ? 0.9 : 0, exact: i % 5 !== 0, won: i % 5 !== 0, reward: i % 5 === 0 ? 0 : 1,
     });
     synthetic.push({
       at, provider: "gemini", surface: "web", askSurface: "web", turnClass: "open_strategic",
-      style: "concise_convergence", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, accepted: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
+      style: "concise_convergence", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, won: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
     });
     if (i < 16) {
       synthetic.push({
         at, provider: "codex", surface: "mobile", askSurface: "mobile", turnClass: "open_strategic",
-        style: "concise_convergence", editRatio: i % 8 === 0 ? 0.9 : 0, exact: i % 8 !== 0, accepted: i % 8 !== 0, reward: i % 8 === 0 ? 0 : 1,
+        style: "concise_convergence", editRatio: i % 8 === 0 ? 0.9 : 0, exact: i % 8 !== 0, won: i % 8 !== 0, reward: i % 8 === 0 ? 0 : 1,
       });
       synthetic.push({
         at, provider: "codex", surface: "mobile", askSurface: "mobile", turnClass: "open_strategic",
-        style: "developed_brief", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, accepted: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
+        style: "developed_brief", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, won: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
       });
     }
   }
@@ -478,7 +432,7 @@ test("contextual bandit learns surface-aware style rewards and respects hard gua
   assert.equal(guardPick.source, "guard");
 
   const cmp = evaluatePoliciesOffline(synthetic);
-  assert.ok(cmp.banditPolicy.matchedAcceptRate >= cmp.staticPolicy.matchedAcceptRate);
+  assert.ok(cmp.banditPolicy.matchedWinRate >= cmp.staticPolicy.matchedWinRate);
 });
 
 test("createSharedBriefJob decouples joined callers from an early caller disconnect and aborts only when all callers leave", async () => {
@@ -572,12 +526,12 @@ test("reflective rubric enforces Pareto non-regression and Bradley-Terry prefers
     records.push({
       at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
       ctx, cand: extractCandidateFeatures(goodBrief, ctx),
-      editRatio: 0, exact: true, accepted: true, reward: 1, failureTrace: null,
+      editRatio: 0, exact: true, won: true, reward: 1, failureTrace: null,
     });
     records.push({
       at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
       ctx, cand: extractCandidateFeatures(i % 2 === 0 ? questionBrief : manualBrief, ctx),
-      editRatio: 0.95, exact: false, accepted: false, reward: 0, failureTrace: i % 2 === 0 ? "question_opener_on_action" : "manual_human_handoff",
+      editRatio: 0.95, exact: false, won: false, reward: 0, failureTrace: i % 2 === 0 ? "question_opener_on_action" : "manual_human_handoff",
     });
   }
 
@@ -613,16 +567,7 @@ test("readGoEdit rejects leaked DSML and tool_call XML markup so failover trigge
   assert.equal(readGoEdit(mkOut("Close the remaining rollout gap cleanly.")), "Close the remaining rollout gap cleanly.");
 });
 
-test("developed() accepts grounded advisory questions without demanding 4-paragraph execution loops", async () => {
-  const advisoryCtx = { goal: "Should we change the prompt rubric or keep static gates? Advice only.", advisory: true, turnKind: "question_advice" };
-  const advisoryQ =
-    "Which of the two prompt-scoring options gives us cleaner Claude acceptance without regressing Codex or Gemini on our recent threads?\n\n" +
-    "Compare the maintenance cost and overfitting risk of reflective failure-trace rules against Bradley-Terry reranking, and recommend which one we should trial first.";
-  assert.equal(developed(advisoryQ, advisoryCtx), true);
-  assert.equal(developed("Fix it now.", advisoryCtx), false);
-});
-
-test("offer metadata attribution records privacy-safe angle/model/rubric fields and Tab+Upgrade containment is recognized as accepted", async () => {
+test("offer metadata attribution records privacy-safe angle/model/rubric fields and Tab+Upgrade containment is recognized as won", async () => {
   const { computeEditRatio, offerKeyDigest, recordOfferMeta, loadOfferMetaMap, summarizeAttribution } = await import("./evaluator.mjs");
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-meta-attr-"));
   const metaPath = NodePath.join(root, "offer-meta.json");
@@ -630,7 +575,7 @@ test("offer metadata attribution records privacy-safe angle/model/rubric fields 
     // Tab + Upgrade expansion: user keeps >=72% of offered tokens and expands the prompt
     const offered = "What would it take for me to trust that I can ignore T3 entirely until something actually needs me? You reopened 32 threads that still needed my attention and left the carryover queue unverified.";
     const expanded = "What would it take for me to trust that I can ignore T3 entirely until something actually needs me? You said you reopened 32 threads that still needed my attention and left the carryover queue unverified. Build the full reconciliation audit across Pro and Air, compare deterministic replay against shadow gating, and prove zero false reopens on an unseen second cycle.";
-    assert.ok(computeEditRatio(offered, expanded) <= 0.3, "expected Tab+Upgrade expansion to score as accepted");
+    assert.ok(computeEditRatio(offered, expanded) <= 0.3, "expected Tab+Upgrade expansion to score as won");
 
     const d1 = offerKeyDigest("thread-1", "run-1", "claudeAgent");
     const d2 = offerKeyDigest("thread-2", "run-2", "codex-freed");
@@ -660,13 +605,13 @@ test("offer metadata attribution records privacy-safe angle/model/rubric fields 
     assert.equal(loaded.get(d2).modelRoute, "hy4-flash");
 
     const attr = summarizeAttribution([
-      { provider: "claude", accepted: true, exact: true, editRatio: 0, reward: 1, meta: loaded.get(d1) },
-      { provider: "codex", accepted: false, exact: false, editRatio: 0.9, reward: 0, meta: loaded.get(d2) },
+      { provider: "claude", won: true, exact: true, editRatio: 0, reward: 1, meta: loaded.get(d1) },
+      { provider: "codex", won: false, exact: false, editRatio: 0.9, reward: 0, meta: loaded.get(d2) },
     ]);
     assert.equal(attr.attributedCount, 2);
-    assert.equal(attr.byAngle.direct_execution.acceptRate, 1);
-    assert.equal(attr.byModel["deepseek-v4.1-flash-fast"].acceptRate, 1);
-    assert.equal(attr.byModel["hy4-flash"].acceptRate, 0);
+    assert.equal(attr.byAngle.direct_execution.winRate, 1);
+    assert.equal(attr.byModel["deepseek-v4.1-flash-fast"].winRate, 1);
+    assert.equal(attr.byModel["hy4-flash"].winRate, 0);
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
@@ -712,11 +657,11 @@ test("compiler mSPRT rollback guard, GEPA dynamic mutation, and federated peer s
     const at = `2026-12-20T12:${String(i).padStart(2, "0")}:00Z`;
     synth.push({
       host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
-      ctx, cand: extractCandidateFeatures(goodText, ctx), editRatio: 0, exact: true, accepted: true, reward: 1, failureTrace: null,
+      ctx, cand: extractCandidateFeatures(goodText, ctx), editRatio: 0, exact: true, won: true, reward: 1, failureTrace: null,
     });
     synth.push({
       host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
-      ctx, cand: extractCandidateFeatures(metaQText, ctx), editRatio: 0.95, exact: false, accepted: false, reward: 0, failureTrace: "rhetorical_meta_question",
+      ctx, cand: extractCandidateFeatures(metaQText, ctx), editRatio: 0.95, exact: false, won: false, reward: 0, failureTrace: "rhetorical_meta_question",
     });
   }
   const gepa = runOfflineGepaPareto(synth);
@@ -737,6 +682,12 @@ test("compiler mSPRT rollback guard, GEPA dynamic mutation, and federated peer s
     assert.equal(merged.records.length, 30);
     assert.equal(merged.peerCounts.air, 10);
     assert.equal(merged.peerCounts.pro, 20);
+
+    // Numbers learned from clicks by a Mac on the old score are never mixed in.
+    const { scoreVersion, ...oldScore } = proPayload;
+    assert.ok(scoreVersion);
+    NodeFS.writeFileSync(NodePath.join(peersDir, "pro.json"), JSON.stringify(oldScore));
+    assert.equal(loadMergedPeerRecords(synth.slice(0, 10), { selfId: "air", peersDir }).records.length, 10);
   } finally {
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -761,17 +712,17 @@ test("canonical server-side policyDigest is identical across Pro and Air, hierar
   // Hierarchical empirical-Bayes partial pooling shrinks sparse 1-sample Claude slice toward parent global arm
   const attr = summarizeAttribution([
     ...Array.from({ length: 12 }, () => ({
-      provider: "gemini", accepted: true, exact: true, editRatio: 0, reward: 1,
+      provider: "gemini", won: true, exact: true, editRatio: 0, reward: 1,
       meta: { angle: "direct_execution", modelRoute: "deepseek-v4.1-flash-fast", activeRubricIds: [] },
     })),
     {
-      provider: "claude", accepted: false, exact: false, editRatio: 0.9, reward: 0,
+      provider: "claude", won: false, exact: false, editRatio: 0.9, reward: 0,
       meta: { angle: "direct_execution", modelRoute: "deepseek-v4.1-flash-fast", activeRubricIds: [] },
     },
   ], { priorStrength: 6 });
   const claudeDirect = attr.byProviderAngle["claude|direct_execution"];
-  assert.equal(claudeDirect.acceptRate, 0);
-  assert.ok(claudeDirect.shrunkAcceptRate > 0.5, `expected empirical-Bayes shrinkage > 0.5, got ${claudeDirect.shrunkAcceptRate}`);
+  assert.equal(claudeDirect.winRate, 0);
+  assert.ok(claudeDirect.shrunkWinRate > 0.5, `expected empirical-Bayes shrinkage > 0.5, got ${claudeDirect.shrunkWinRate}`);
 
   // Side-by-side false successes (Type I) & missed improvements (Type II) comparison
   const goodText = "Close the remaining timeout gap across the 14 workers and verify under 6s.\n\nCompare shared pooling against isolated retries; pooling wins unless state leaks.\n\nRun an external Research Loop across primary implementations of singleflight.\n\nBenchmark on 20 unseen runs, hill-climb failures, and roll out across Pro and Air.";
@@ -784,7 +735,7 @@ test("canonical server-side policyDigest is identical across Pro and Air, hierar
     synth.push({
       host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
       ctx, cand: extractCandidateFeatures(i % 3 === 0 ? badText : goodText, ctx),
-      editRatio: i % 3 === 0 ? 0.95 : 0, exact: i % 3 !== 0, accepted: i % 3 !== 0, reward: i % 3 === 0 ? 0 : 1,
+      editRatio: i % 3 === 0 ? 0.95 : 0, exact: i % 3 !== 0, won: i % 3 !== 0, reward: i % 3 === 0 ? 0 : 1,
       failureTrace: i % 3 === 0 ? "rhetorical_meta_question" : null,
     });
   }

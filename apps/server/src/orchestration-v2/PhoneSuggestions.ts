@@ -108,10 +108,22 @@ export function authoredFor(
   candidate?: string,
   priorSuggestions: readonly string[] = [],
   preparedContext?: NonNullable<ReturnType<typeof opportunityContext>>,
+  agentWritten = candidate === undefined,
 ) {
   const entry = candidate ? { text: candidate, expires: Infinity } : authored.get(keyFor(run));
   if (!entry || entry.expires <= Date.now() || !validText(entry.text)) return null;
   const ctx = preparedContext ?? opportunityContext(run, messages, runs);
+  // The agent that did the work offers its own next step as written. Safety and
+  // privacy were checked above, and a stopped thread has no context. Its wording
+  // is not ours to grade. Only skip what was already sent, offered or is waiting.
+  if (agentWritten) {
+    return !ctx ||
+      ctx.recent.some((m) => m.text.includes(entry.text)) ||
+      priorSuggestions.includes(entry.text) ||
+      isWaitingOnHumanInput(ctx.reply)
+      ? null
+      : { runId: run.id, text: entry.text, authored: true as const, agentWritten: true as const };
+  }
   const opening = entry.text.split(/(?<=[.!?])\s/)[0]!;
   if (
     !ctx ||
@@ -257,9 +269,14 @@ async function resolveRunBrief(stateDir: string, run: OrchestrationV2Run) {
   const identity = { threadId, runKey, byRun: true };
   const cache = preload.openOpportunityCache(stateDir);
   try {
-    const result = await resolveLocalPreload(preload, cache, identity, () => cache.isCurrentRun(identity));
+    const result = await resolveLocalPreload(cache, identity, () => cache.isCurrentRun(identity));
     return result.text && validText(result.text)
-      ? { runId: run.id, text: result.text, authored: true as const }
+      ? {
+          runId: run.id,
+          text: result.text,
+          authored: true as const,
+          ...(result.agentWritten ? { agentWritten: true as const } : {}),
+        }
       : null;
   } finally {
     cache.close();
@@ -441,7 +458,7 @@ export async function persistOpportunity(
 export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => {
   const record = await readOpportunityRecord(root, run);
   const runDigest = digest(keyFor(run));
-  if (!record) return { current: "", fresh: false, priorSuggestions: [] as string[], offerMeta: null as OfferMetaRecord | null };
+  if (!record) return { current: "", fresh: false, agentWritten: false, priorSuggestions: [] as string[], offerMeta: null as OfferMetaRecord | null };
   const history = Array.isArray(record.history)
     ? record.history
     : record.text
@@ -454,6 +471,8 @@ export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => 
   return {
     current: record.key === runDigest ? record.text : "",
     fresh: record.key === runDigest && record.revision === briefRevision,
+    // Every generated offer is saved with the brief revision that produced it.
+    agentWritten: record.key === runDigest && !record.revision && !record.offerMeta?.[runDigest],
     priorSuggestions,
     offerMeta: record.offerMeta?.[runDigest] ?? null,
   };
@@ -809,7 +828,7 @@ function generation(
     }
     if (idea)
       yield* Effect.promise(() =>
-        persistOpportunity(runtime.stateDir, run, idea.text).catch(() => {}),
+        persistOpportunity(runtime.stateDir, run, idea.text, briefRevision).catch(() => {}),
       );
     return idea;
   }).pipe(Effect.orElseSucceed(() => null));
@@ -831,10 +850,11 @@ const suggestions = (records: Records | null, runtime?: Runtime, routing?: Sugge
   if (!routing) return Stream.succeed(null);
   return Stream.unwrap(
     Effect.gen(function* () {
-      const { current, priorSuggestions, fresh } = yield* Effect.promise(() =>
+      const { current, priorSuggestions, fresh, agentWritten } = yield* Effect.promise(() =>
         loadOpportunity(runtime.stateDir, run),
       );
-      const saved = current && authoredFor(run, records.messages, records.runs, current, priorSuggestions);
+      const saved = current && authoredFor(run, records.messages, records.runs, current, priorSuggestions, undefined, agentWritten);
+      if (agentWritten && saved) return Stream.succeed(saved);
       if (fresh && saved) return Stream.succeed(saved);
       // An agent offer is normally already persisted by the tool handler. Avoid
       // rechecking and rewriting the same text on every foreground subscription.

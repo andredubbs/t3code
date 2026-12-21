@@ -53,6 +53,7 @@ const threadCacheKey = (environmentId: EnvironmentId, threadId: string) =>
 
 type DesktopSuggestionEntry = {
   readonly report?: boolean;
+  readonly agentWritten?: boolean;
   readonly pending?: boolean;
   readonly text: string | null;
   readonly options: readonly Assignment[];
@@ -148,6 +149,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
     try {
       const parsed = JSON.parse(trimmed) as {
         report?: boolean;
+        agentWritten?: boolean;
         pending?: boolean;
         text?: unknown;
         options?: readonly {
@@ -195,6 +197,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
         text: primary,
         options,
         report: parsed.report === true,
+        agentWritten: parsed.agentWritten === true,
         pending: parsed.pending === true,
       };
     } catch {
@@ -255,15 +258,16 @@ export function promptSuggestionToAccept(suggestion: string | null, draft: strin
   return draft.length === 0 ? suggestion : null;
 }
 
-function rankPromptSuggestions(input: {
+export function rankPromptSuggestions(input: {
   active: boolean;
   authored: string | null;
+  agentWritten: boolean;
   desktopEntry: DesktopSuggestionEntry | undefined;
   localFallback: string | null;
   localOptions: readonly Assignment[];
   qualityCtx: SuggestionQualityContext | null;
 }) {
-  const { active, authored, desktopEntry, localFallback, localOptions, qualityCtx } = input;
+  const { active, authored, agentWritten, desktopEntry, localFallback, localOptions, qualityCtx } = input;
   let firstRejectedRule: string | null = null;
   const checkQuality = (candidate: string | null | undefined): string | null => {
     if (!candidate) return null;
@@ -280,9 +284,10 @@ function rankPromptSuggestions(input: {
   };
 
   // Weak server suggestions must not prevent desktop from requesting a fresh set.
-  const gatedAuthored = checkQuality(authored);
+  // The working agent's own offer passed the safety checks. Show it as written.
+  const gatedAuthored = agentWritten ? authored : checkQuality(authored);
   const desktopOptions = (desktopEntry?.options ?? []).filter((item) => checkQuality(item.text));
-  const desktopIdea = checkQuality(desktopEntry?.text) ?? desktopOptions[0]?.text ?? null;
+  const desktopIdea = (desktopEntry?.agentWritten ? desktopEntry.text : checkQuality(desktopEntry?.text)) ?? desktopOptions[0]?.text ?? null;
   const localChoices = localOptions.filter((item) => checkQuality(item.text));
   const mergedOptions = [...desktopOptions];
   for (const fallback of localChoices) {
@@ -409,6 +414,7 @@ export function usePromptSuggestion(
     return rankPromptSuggestions({
       active,
       authored,
+      agentWritten: data?.agentWritten === true,
       desktopEntry,
       localFallback,
       localOptions,
@@ -418,6 +424,7 @@ export function usePromptSuggestion(
     active,
     authored,
     canRequest,
+    data?.agentWritten,
     desktopActive,
     desktopEntry,
     messages,

@@ -43,14 +43,6 @@ export function needsDevelopedBrief(context) {
      /\b(?:agents?|workflows?|systems?|platform|automation|pipeline|library|capabilit\w+|process|every|at scale)\b/i.test(subject));
 }
 
-export function underdevelopedBrief(text, context) {
-  if (!needsDevelopedBrief(context)) return false;
-  const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim());
-  return paragraphs.length < 3 ||
-    !/\b(?:research|superloop|primary sources|literature|papers|practitioners|published|case studies)\b/i.test(text) ||
-    !/\b(?:compar\w+|compete|competing|alternatives?|against|versus|outperform\w*|tradeoffs?)\b/i.test(text);
-}
-
 const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const KNOWN_TOKEN_RE =
   /\b(?:sk-(?:proj-|live-|ant-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\b/;
