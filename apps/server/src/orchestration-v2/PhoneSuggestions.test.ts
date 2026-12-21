@@ -1132,3 +1132,24 @@ it("keeps automatic work with the agent across a short resume and a recovered fa
   expect(opportunityContext(fresh, messages, [old.run, fresh])).toBeNull();
   expect(opportunityContext(run, [{ ...old.ask, text: "Stop." }, ...messages.slice(1)], runs)).toBeNull();
 });
+
+it("applies word boundaries to unsafeAction so adjectives like published and deployable pass while publish and deploy stay blocked", () => {
+  const { run, ask, answer } = turn(820);
+  const runs = [run];
+  const messages = [
+    { ...ask, text: "Benchmark local MLX models and Colab GPU runtimes for our readiness matrix." },
+    {
+      ...answer,
+      text: "Benchmarked local MLX models and Colab GPU runtimes, capturing memory footprint, tokens per second, and quantized accuracy across six models.",
+    },
+  ];
+  const safeAdjectives =
+    "Compare our local MLX readiness matrix against recent benchmarks and published model cards and deployable quantized weights, then test one unseen model family and verify warm startup latency across both runtimes.";
+  const unsafePublish =
+    "Compare our local MLX readiness matrix against recent benchmarks and publish the full readiness report publicly right away after running the quantization suite.";
+  const unsafeDeploy =
+    "Compare our local MLX readiness matrix against recent benchmarks and deploy the new quantized inference service to production immediately after the run.";
+  expect(authoredFor(run, messages, runs, safeAdjectives)?.text).toBe(safeAdjectives);
+  expect(authoredFor(run, messages, runs, unsafePublish)).toBeNull();
+  expect(authoredFor(run, messages, runs, unsafeDeploy)).toBeNull();
+});

@@ -1,6 +1,7 @@
 import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
 import { qualifiesLocalOffer, refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
 import { directoryDigest } from "./directory.mjs";
+import { refreshBanditState } from "./evaluator.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -1028,6 +1029,19 @@ function serveLegacyEditor() {
   server.listen(port, host, () => {
     // Warm public methods, verified capabilities, and persistent OpenCode server.
     enableWarmOpenCode();
+    try {
+      refreshBanditState();
+    } catch {
+      /* Bandit refresh is best-effort on startup. */
+    }
+    const banditTimer = setInterval(() => {
+      try {
+        refreshBanditState();
+      } catch {
+        /* Non-fatal periodic closed-loop bandit update. */
+      }
+    }, 10 * 60_000);
+    banditTimer.unref?.();
     void import("./preload.mjs")
       .then((m) => {
         m.primeDiscovery();

@@ -20,6 +20,7 @@ import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mjs";
 import { directoryHealth } from "./directory.mjs";
+import { refreshBanditState } from "./evaluator.mjs";
 import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
@@ -40,6 +41,7 @@ function parseArgs(argv) {
   return {
     live: argv.includes("--live"),
     ui: argv.includes("--ui"),
+    eval: argv.includes("--eval"),
     json: argv.includes("--json"),
     verbose: argv.includes("--verbose"),
     checkDraft: valueOf("--check-draft"),
@@ -978,6 +980,7 @@ async function main() {
     args.live && handshake.ok ? await runLiveSuggestCanary(config.port, config.key) : null;
   const uiClick = args.ui ? await runUiClickVerification() : null;
   const telemetry = summarizeTelemetry();
+  const closedLoop = args.eval ? refreshBanditState().state : null;
 
   const failed = [];
   if (!service.ok) failed.push(`service(${service.layer || "editor_service"})`);
@@ -1014,6 +1017,7 @@ async function main() {
     suggestCanary,
     uiClick,
     telemetry,
+    ...(closedLoop ? { closedLoop } : {}),
   };
 
   if (args.json) {

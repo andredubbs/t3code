@@ -400,3 +400,83 @@ test("observeLiveCompletions persists validated briefs into composer-opportuniti
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("pruneStaleCustomFrontend clears older managed build pins and leaves matching builds intact", async () => {
+  const { pruneStaleCustomFrontend } = await import("./frontend.mjs");
+  const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-stale-pin-"));
+  const userdata = NodePath.join(home, ".t3/userdata");
+  const frontends = NodePath.join(home, ".local/share/t3-mods/frontends");
+  const stale = NodePath.join(frontends, "upgrade-d27e-654601");
+  NodeFS.mkdirSync(userdata, { recursive: true });
+  NodeFS.mkdirSync(stale, { recursive: true });
+  const settingsPath = NodePath.join(userdata, "desktop-settings.json");
+  NodeFS.writeFileSync(
+    settingsPath,
+    JSON.stringify({ customFrontend: { directory: stale }, serverExposureMode: "network-accessible" }),
+  );
+  try {
+    // Matching build stays pinned.
+    assert.equal(pruneStaleCustomFrontend(home, "0.1.18-nightly.20261220.654601"), false);
+    assert.equal(JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")).customFrontend.directory, stale);
+    // Newer packaged build clears the stale pin while preserving other settings.
+    assert.equal(pruneStaleCustomFrontend(home, "0.1.18-nightly.20261221.657402"), true);
+    const updated = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"));
+    assert.equal(updated.customFrontend, undefined);
+    assert.equal(updated.serverExposureMode, "network-accessible");
+  } finally {
+    NodeFS.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("unsafeAction word boundaries allow 'and published' / 'and deployable' while blocking real publish/deploy commands", async () => {
+  const { validSuggestion } = await import("./scope.mjs");
+  const good =
+    "Use the external Research Loop to study primary sources and published case studies on local quantization, and turn the fine-tuned checkpoint into a repeatable and deployable pipeline across Pro and Air without hand-editing scripts.";
+  assert.equal(validSuggestion(good, false), true);
+  const bad =
+    "Rebuild the export script and publish the release to everyone right now without asking.";
+  assert.equal(validSuggestion(bad, false), false);
+});
+
+test("contextual bandit learns surface-aware style rewards and respects hard guardrails", async () => {
+  const { computeEditRatio, fitContextualBandit, selectBanditStyle, evaluatePoliciesOffline } = await import("./evaluator.mjs");
+  assert.equal(computeEditRatio("Fix the cache timeout now", "Fix the cache timeout now $prompt-upgrade"), 0);
+  assert.ok(computeEditRatio("Fix the cache timeout now", "Unrelated dinner plan") > 0.8);
+
+  const synthetic = [];
+  for (let i = 0; i < 40; i++) {
+    const at = `2026-12-20T10:${String(i).padStart(2, "0")}:00Z`;
+    // On desktop web, developed_brief wins strongly; on mobile, concise_convergence wins strongly.
+    synthetic.push({
+      at, provider: "gemini", surface: "web", askSurface: "web", turnClass: "open_strategic",
+      style: "developed_brief", editRatio: i % 5 === 0 ? 0.9 : 0, exact: i % 5 !== 0, accepted: i % 5 !== 0, reward: i % 5 === 0 ? 0 : 1,
+    });
+    synthetic.push({
+      at, provider: "gemini", surface: "web", askSurface: "web", turnClass: "open_strategic",
+      style: "concise_convergence", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, accepted: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
+    });
+    if (i < 16) {
+      synthetic.push({
+        at, provider: "codex", surface: "mobile", askSurface: "mobile", turnClass: "open_strategic",
+        style: "concise_convergence", editRatio: i % 8 === 0 ? 0.9 : 0, exact: i % 8 !== 0, accepted: i % 8 !== 0, reward: i % 8 === 0 ? 0 : 1,
+      });
+      synthetic.push({
+        at, provider: "codex", surface: "mobile", askSurface: "mobile", turnClass: "open_strategic",
+        style: "developed_brief", editRatio: i % 3 === 0 ? 0 : 0.9, exact: i % 3 === 0, accepted: i % 3 === 0, reward: i % 3 === 0 ? 1 : 0,
+      });
+    }
+  }
+  const state = fitContextualBandit(synthetic);
+  const webPick = selectBanditStyle({ goal: "Follow up on the export check", surface: "web", provider: "antigravity" }, state);
+  const mobilePick = selectBanditStyle({ goal: "Follow up on the export check", surface: "mobile", provider: "codex-freed" }, state);
+  assert.equal(webPick.style, "developed_brief");
+  assert.equal(mobilePick.style, "concise_convergence");
+
+  // Hard guardrail: needsDevelopedBrief always overrides to developed_brief.
+  const guardPick = selectBanditStyle({ goal: "Redesign the repeatable process across the estate", surface: "mobile", provider: "codex-freed" }, state);
+  assert.equal(guardPick.style, "developed_brief");
+  assert.equal(guardPick.source, "guard");
+
+  const cmp = evaluatePoliciesOffline(synthetic);
+  assert.ok(cmp.banditPolicy.matchedAcceptRate >= cmp.staticPolicy.matchedAcceptRate);
+});

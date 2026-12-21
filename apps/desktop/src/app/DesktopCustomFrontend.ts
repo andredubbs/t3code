@@ -10,6 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { msg } from "gt-i18n";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import { openDevFrontend, type ProxySource } from "../electron/FrontendServer.ts";
 import { m } from "../i18n/messages.ts";
@@ -34,10 +35,44 @@ export class DesktopCustomFrontend extends Context.Service<
   }
 >()("@t3tools/desktop/app/DesktopCustomFrontend") {}
 
+const MANAGED_FRONTENDS_TAIL = [".local", "share", "t3-mods", "frontends"];
+
+function extractNightlyBuild(value: string): number | null {
+  const match = value.match(/(?:^|[-._])(\d{6})(?:$|[-._])/);
+  return match ? Number(match[1]) : null;
+}
+
+export function isManagedFrontendDirectory(directory: string, pathApi: Path.Path): boolean {
+  const tail = pathApi.join(...MANAGED_FRONTENDS_TAIL);
+  const parent = pathApi.dirname(directory);
+  return parent.endsWith(pathApi.sep + tail) || parent === tail;
+}
+
+export function isStaleManagedFrontend(
+  directory: string,
+  packagedVersion: string | undefined,
+  pathApi: Path.Path,
+): boolean {
+  if (!packagedVersion || !isManagedFrontendDirectory(directory, pathApi)) return false;
+  const packagedBuild = extractNightlyBuild(packagedVersion);
+  const managedBuild = extractNightlyBuild(pathApi.basename(directory));
+  if (packagedBuild === null || managedBuild === null) return false;
+  return managedBuild < packagedBuild;
+}
+
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const settings = yield* DesktopAppSettings.DesktopAppSettings;
+  const electronApp = yield* Effect.serviceOption(ElectronApp.ElectronApp);
+  const readPackagedVersion = Option.match(electronApp, {
+    onNone: () => Effect.succeed<string | undefined>(undefined),
+    onSome: (app) =>
+      app.metadata.pipe(
+        Effect.map((meta) => meta.appVersion),
+        Effect.orElseSucceed(() => undefined),
+      ),
+  });
   const dialog = yield* ElectronDialog.ElectronDialog;
   const window = yield* DesktopWindow.DesktopWindow;
   const reload = window.runMainContentsCommand("forceReload");
@@ -157,8 +192,20 @@ const make = Effect.gen(function* () {
   const start = Effect.gen(function* () {
     const saved = (yield* settings.get).customFrontend;
     if (!saved) return;
+    const packagedVersion = yield* readPackagedVersion;
+    if ("directory" in saved && isStaleManagedFrontend(saved.directory, packagedVersion, path)) {
+      yield* settings.setCustomFrontend(null).pipe(Effect.ignore);
+      yield* notify;
+      return;
+    }
     const next = yield* open(saved);
-    if (!next) return;
+    if (!next) {
+      if ("directory" in saved && isManagedFrontendDirectory(saved.directory, path)) {
+        yield* settings.setCustomFrontend(null).pipe(Effect.ignore);
+        yield* notify;
+      }
+      return;
+    }
     // A saved directory must still resolve to the path approved by the user.
     if (
       "directory" in saved &&

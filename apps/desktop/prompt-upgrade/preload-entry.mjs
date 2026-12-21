@@ -171,6 +171,8 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     : stored.priorSuggestions;
   const input = buildSuggestionPayload(run, messages, runs, mergedPrior, context);
   if (!input) return "skip";
+  input.surface = ask.creationSource === "mobile" ? "mobile" : "web";
+  if (run.providerInstanceId) input.provider = run.providerInstanceId;
   if (report) input.report = true;
   const accept = text => text && !canned(text) && qualifies(text, input) &&
     authoredFor(run, messages, runs, text, mergedPrior, context);
@@ -370,7 +372,7 @@ export function openOpportunityCache(root) {
         return { kind: "refuse", reason: "pending_decision" };
       }
       const withdrawnRe =
-        /\b(?:retract\w*|withdrawn|superseded|no longer valid|invalidated|disregard|earlier (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect)|disproved|untrue|contradicted)\b/i;
+        /\b(?:retract\w*|withdrawn|no longer valid|disregard (?:my |the )?(?:earlier|previous|prior) (?:result|claim|report|finding|answer)|(?:earlier|previous|prior|the) (?:result|claim|report|finding|evidence|conclusion) (?:was|is|has been) (?:false|wrong|incorrect|invalidated|superseded|disproved|untrue|contradicted)|(?:my|our) (?:earlier|previous) (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect))\b/i;
       if (
         (latestAssistant && withdrawnRe.test(latestAssistant.text)) ||
         (latestUser && withdrawnRe.test(latestUser.text))
@@ -390,6 +392,8 @@ export function openOpportunityCache(root) {
         }
         briefInput = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
         if (briefInput) {
+          briefInput.surface = latestUser?.creationSource === "mobile" ? "mobile" : "web";
+          if (run.providerInstanceId) briefInput.provider = run.providerInstanceId;
           const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
           if (feedback === null) return { kind: "refuse", reason: "restricted" };
           if (feedback.length) briefInput.quotedFeedback = feedback;
@@ -702,7 +706,7 @@ export function observeLiveCompletions(
   report = () => {},
   qualifies = () => true,
   canRun = () => true,
-  { maxStartupOpen = 16, recentWindowMs = 48 * 3600_000 } = {},
+  { maxStartupOpen = 30, recentWindowMs = 72 * 3600_000 } = {},
 ) {
   const file = "statev2.sqlite";
   const db = new DatabaseSync(join(root, file), { readOnly: true });
