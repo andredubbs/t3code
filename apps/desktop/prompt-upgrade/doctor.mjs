@@ -22,7 +22,7 @@ import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mj
 import { directoryHealth } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
-import { refreshCompilerAndSync } from "./compiler.mjs";
+import { loadPolicyDigest, refreshCompilerAndSync, verifySteadyStateDependencies } from "./compiler.mjs";
 import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
@@ -985,6 +985,8 @@ async function main() {
   const compiled = args.eval ? await refreshCompilerAndSync().catch(() => null) : null;
   const closedLoop = args.eval ? compiled?.banditState ?? refreshBanditState().state : null;
   const optimizer = args.eval ? compiled?.policy ?? refreshOptimizerPolicy().policy : null;
+  const policyDigest = args.eval ? compiled?.policyDigest ?? loadPolicyDigest()?.policyDigest ?? null : null;
+  const steadyState = args.eval ? verifySteadyStateDependencies() : null;
 
   const failed = [];
   if (!service.ok) failed.push(`service(${service.layer || "editor_service"})`);
@@ -1023,6 +1025,8 @@ async function main() {
     telemetry,
     ...(closedLoop ? { closedLoop } : {}),
     ...(optimizer ? { optimizer } : {}),
+    ...(policyDigest ? { policyDigest } : {}),
+    ...(steadyState ? { steadyState } : {}),
   };
 
   if (args.json) {
@@ -1089,7 +1093,7 @@ async function main() {
       console.error(`  - [${uiClick.layer}] ui_click: ${uiClick.error}`);
     }
   }
-  process.exit(report.ok ? 0 : 1);
+  process.exitCode = report.ok ? 0 : 1;
 }
 
 main();

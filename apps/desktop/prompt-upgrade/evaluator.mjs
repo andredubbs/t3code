@@ -26,7 +26,7 @@ export function offerKeyDigest(threadId, runId, providerInstanceId) {
     .digest("hex");
 }
 
-function normalizeModelRoute(backend) {
+export function normalizeModelRoute(backend) {
   const s = String(backend || "").toLowerCase();
   if (s.includes("deepseek")) return "deepseek-v4.1-flash-fast";
   if (s.includes("hy4")) return "hy4-flash";
@@ -52,6 +52,10 @@ export function recordOfferMeta(digest, meta, metaPath = OFFER_META_FILE, maxEnt
     const cleanRubricIds = Array.isArray(meta.activeRubricIds)
       ? meta.activeRubricIds.filter((id) => typeof id === "string" && /^[a-z0-9_:-]{2,64}$/i.test(id)).slice(0, 8)
       : [];
+    const cleanPolicyDigest =
+      typeof meta.policyDigest === "string" && /^[a-f0-9]{12,64}$/i.test(meta.policyDigest)
+        ? meta.policyDigest
+        : null;
     store.entries[digest] = {
       at: new Date().toISOString(),
       angle: typeof meta.selectedAngle === "string" ? meta.selectedAngle : typeof meta.winnerAngle === "string" ? meta.winnerAngle : "unknown",
@@ -63,6 +67,7 @@ export function recordOfferMeta(digest, meta, metaPath = OFFER_META_FILE, maxEnt
       optimizerMode: typeof meta.optimizerMode === "string" ? meta.optimizerMode : "hybrid_selective",
       style: typeof meta.style === "string" ? meta.style : null,
       provider: classifyProviderFamily(meta.provider),
+      policyDigest: cleanPolicyDigest,
     };
     const keys = Object.keys(store.entries);
     if (keys.length > maxEntries) {
@@ -89,7 +94,7 @@ export function loadOfferMetaMap(metaPath = OFFER_META_FILE) {
   }
 }
 
-export function summarizeAttribution(records) {
+export function summarizeAttribution(records, { priorStrength = 6 } = {}) {
   const tally = () => ({ n: 0, accepted: 0, exact: 0, erSum: 0, rewardSum: 0 });
   const bump = (map, key, r) => {
     if (!key) return;
@@ -101,11 +106,53 @@ export function summarizeAttribution(records) {
     slot.rewardSum += r.reward;
     map.set(key, slot);
   };
-  const finish = (map) => {
+  const byAngle = new Map();
+  const byModel = new Map();
+  const byRubricId = new Map();
+  const byProviderAngle = new Map();
+  const byProviderModel = new Map();
+  let attributedCount = 0;
+  let globalAccepted = 0;
+  let globalRewardSum = 0;
+  for (const r of records) {
+    const m = r.meta;
+    if (!m) continue;
+    attributedCount += 1;
+    if (r.accepted) globalAccepted += 1;
+    globalRewardSum += r.reward;
+    const prov = r.provider || "other";
+    if (m.angle && m.angle !== "unknown") {
+      bump(byAngle, m.angle, r);
+      bump(byProviderAngle, `${prov}|${m.angle}`, r);
+    }
+    const route = normalizeModelRoute(m.modelRoute);
+    if (route && route !== "unknown") {
+      bump(byModel, route, r);
+      bump(byProviderModel, `${prov}|${route}`, r);
+    }
+    for (const rid of m.activeRubricIds || []) {
+      bump(byRubricId, rid, r);
+    }
+  }
+  const globalPriorAccept = attributedCount ? globalAccepted / attributedCount : 0.65;
+  const globalPriorReward = attributedCount ? globalRewardSum / attributedCount : 0.65;
+
+  // Hierarchical empirical-Bayes partial pooling: shrinks low-traffic provider slices
+  // (e.g., Claude, OpenCode) toward their parent global arm rate with strength m=6.
+  const finish = (map, parentLookup = null) => {
     const out = {};
     for (const [k, s] of map) {
       const alpha = Number((1 + s.rewardSum).toFixed(4));
       const beta = Number((1 + (s.n - s.rewardSum)).toFixed(4));
+      const parent = parentLookup ? parentLookup(k) : null;
+      const pPriorAcc = parent?.shrunkAcceptRate ?? globalPriorAccept;
+      const pPriorRew = parent?.shrunkMeanReward ?? globalPriorReward;
+      const shrunkAcceptRate = Number(
+        ((s.accepted + priorStrength * pPriorAcc) / (s.n + priorStrength)).toFixed(4),
+      );
+      const shrunkMeanReward = Number(
+        ((s.rewardSum + priorStrength * pPriorRew) / (s.n + priorStrength)).toFixed(4),
+      );
       out[k] = {
         n: s.n,
         accepted: s.accepted,
@@ -116,41 +163,23 @@ export function summarizeAttribution(records) {
         alpha,
         beta,
         meanReward: Number((alpha / (alpha + beta)).toFixed(4)),
+        shrunkAcceptRate,
+        shrunkMeanReward,
       };
     }
     return out;
   };
-  const byAngle = new Map();
-  const byModel = new Map();
-  const byRubricId = new Map();
-  const byProviderAngle = new Map();
-  const byProviderModel = new Map();
-  let attributedCount = 0;
-  for (const r of records) {
-    const m = r.meta;
-    if (!m) continue;
-    attributedCount += 1;
-    const prov = r.provider || "other";
-    if (m.angle && m.angle !== "unknown") {
-      bump(byAngle, m.angle, r);
-      bump(byProviderAngle, `${prov}|${m.angle}`, r);
-    }
-    if (m.modelRoute && m.modelRoute !== "unknown") {
-      bump(byModel, m.modelRoute, r);
-      bump(byProviderModel, `${prov}|${m.modelRoute}`, r);
-    }
-    for (const rid of m.activeRubricIds || []) {
-      bump(byRubricId, rid, r);
-    }
-  }
+  const finishedAngles = finish(byAngle);
+  const finishedModels = finish(byModel);
   return {
     attributedCount,
     totalCount: records.length,
-    byAngle: finish(byAngle),
-    byModel: finish(byModel),
+    partialPoolingPriorStrength: priorStrength,
+    byAngle: finishedAngles,
+    byModel: finishedModels,
     byRubricId: finish(byRubricId),
-    byProviderAngle: finish(byProviderAngle),
-    byProviderModel: finish(byProviderModel),
+    byProviderAngle: finish(byProviderAngle, (k) => finishedAngles[k.split("|")[1]]),
+    byProviderModel: finish(byProviderModel, (k) => finishedModels[k.split("|")[1]]),
   };
 }
 

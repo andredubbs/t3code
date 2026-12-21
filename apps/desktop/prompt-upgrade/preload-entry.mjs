@@ -13,7 +13,7 @@ import { classifyFollowup } from "../../web/src/components/chat/suggestionTeleme
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
-import { offerKeyDigest, recordOfferMeta } from "./evaluator.mjs";
+import { classifyProviderFamily, normalizeModelRoute, offerKeyDigest, recordOfferMeta } from "./evaluator.mjs";
 
 export { activeResearch, researchFor, canned };
 export function primeDiscovery() {
@@ -244,20 +244,29 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   // replacement still passes the server's repeat check with it present.
   const superseded = current.current && authoredFor(run, messages, runs, candidate,
     [...current.priorSuggestions, current.current], context) ? current.current : undefined;
-  await persistOpportunity(root, run, candidate, briefRevision, superseded);
-  // Record privacy-safe generation metadata keyed by offerKeyDigest (zero text)
-  // so closed-loop evaluation measures true per-angle, per-model, and per-rubric win rates.
-  if (winningAnswer && (winningAnswer.selectedAngle || winningAnswer.winnerAngle || winningAnswer.backend)) {
+  const offerMeta =
+    winningAnswer && (winningAnswer.selectedAngle || winningAnswer.winnerAngle || winningAnswer.backend)
+      ? {
+          at: new Date().toISOString(),
+          angle: winningAnswer.selectedAngle || winningAnswer.winnerAngle || "unknown",
+          candidateCount: winningAnswer.candidateCount ?? 1,
+          activeRubricIds: winningAnswer.activeRubricIds ?? [],
+          modelRoute: normalizeModelRoute(winningAnswer.modelRoute || winningAnswer.backend),
+          btScore: winningAnswer.btScore ?? null,
+          rubricScore: winningAnswer.rubricScore ?? null,
+          optimizerMode: winningAnswer.optimizerMode || "hybrid_selective",
+          style: winningAnswer.style || null,
+          provider: classifyProviderFamily(run.providerInstanceId || input.provider || "other"),
+          policyDigest: winningAnswer.policyDigest || null,
+        }
+      : null;
+  // Persist privacy-safe generation metadata right next to the offer digest inside
+  // composer-opportunities/<threadHash> (zero text) AND in offer-meta.json.
+  await persistOpportunity(root, run, candidate, briefRevision, superseded, offerMeta);
+  if (offerMeta) {
     recordOfferMeta(offerKeyDigest(threadId, run.id, run.providerInstanceId), {
-      selectedAngle: winningAnswer.selectedAngle || winningAnswer.winnerAngle || "unknown",
-      candidateCount: winningAnswer.candidateCount ?? 1,
-      activeRubricIds: winningAnswer.activeRubricIds ?? [],
-      modelRoute: winningAnswer.modelRoute || winningAnswer.backend || "unknown",
-      btScore: winningAnswer.btScore ?? null,
-      rubricScore: winningAnswer.rubricScore ?? null,
-      optimizerMode: winningAnswer.optimizerMode || "hybrid_selective",
-      style: winningAnswer.style || null,
-      provider: run.providerInstanceId || input.provider || "other",
+      ...offerMeta,
+      selectedAngle: offerMeta.angle,
     });
   }
   onStored?.(input, candidate, accept);

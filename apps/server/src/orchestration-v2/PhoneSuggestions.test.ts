@@ -1153,3 +1153,38 @@ it("applies word boundaries to unsafeAction so adjectives like published and dep
   expect(authoredFor(run, messages, runs, unsafePublish)).toBeNull();
   expect(authoredFor(run, messages, runs, unsafeDeploy)).toBeNull();
 });
+
+it("persists and preserves sanitized side-by-side offerMeta next to the offer digest", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "offer-meta-side-by-side-"));
+  try {
+    const { run } = turn(821, { providerInstanceId: ProviderInstanceId.make("claudeAgent") });
+    const text = "Close the remaining timeout gap across our composer threads and verify live delivery on Pro and Air.";
+    const digestHex = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff";
+    await persistOpportunity(stateDir, run, text, briefRevision, undefined, {
+      angle: "direct_execution",
+      candidateCount: 2,
+      activeRubricIds: ["no_question_opener", "mut_claude_sweet_spot_bounded"],
+      modelRoute: "deepseek-v4.1-flash-fast",
+      btScore: 0.9123,
+      rubricScore: 1,
+      optimizerMode: "hybrid_selective",
+      style: "developed_brief",
+      provider: "claude",
+      policyDigest: digestHex,
+    });
+    const first = await loadOpportunity(stateDir, run);
+    expect(first.current).toBe(text);
+    expect(first.offerMeta?.angle).toBe("direct_execution");
+    expect(first.offerMeta?.modelRoute).toBe("deepseek-v4.1-flash-fast");
+    expect(first.offerMeta?.policyDigest).toBe(digestHex);
+    expect(first.offerMeta?.activeRubricIds).toEqual(["no_question_opener", "mut_claude_sweet_spot_bounded"]);
+
+    // Subsequent server rewrite without meta must preserve existing side-by-side offerMeta for this run!
+    await persistOpportunity(stateDir, run, text, briefRevision);
+    const second = await loadOpportunity(stateDir, run);
+    expect(second.offerMeta?.angle).toBe("direct_execution");
+    expect(second.offerMeta?.policyDigest).toBe(digestHex);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

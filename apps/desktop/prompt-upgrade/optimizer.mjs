@@ -28,6 +28,10 @@ export const OPTIMIZER_POLICY_FILE = NodePath.join(
   NodeOS.homedir(),
   ".local/state/t3-prompt-upgrade/optimizer-policy.json",
 );
+export const POLICY_DIGEST_FILE = NodePath.join(
+  NodeOS.homedir(),
+  ".t3/userdata/composer-opportunities/policy-digest.json",
+);
 
 const ASST_UNFINISHED_RE =
   /\b(?:didn['’]?t (?:change|run|install|land|fix|schedule|establish|update)|haven['’]?t (?:changed|scheduled|installed|run|fixed)|waiting (?:for|on)|left alone|still open|won['’]?t stop|not (?:yet )?fixed|nothing is scheduled|none of the findings|blocked on|pending|deferred|remaining)\b/i;
@@ -226,7 +230,13 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local", meta
         const reward = exact ? 1.0 : accepted ? Number(Math.max(0.25, 1 - er).toFixed(3)) : 0;
         const failureTrace = accepted ? null : classifyFailureTrace(ctx, cand, nextMsg.text);
 
-        const metaEntry = metaMap.get(item.key) || null;
+        // Read side-by-side privacy-safe offerMeta directly next to the offer digest first,
+        // falling back to offer-meta.json so attribution works across Pro, Air, and iPhone.
+        const inlineMeta =
+          opp.offerMeta && typeof opp.offerMeta === "object" && opp.offerMeta[item.key]
+            ? opp.offerMeta[item.key]
+            : null;
+        const metaEntry = inlineMeta || metaMap.get(item.key) || null;
         records.push({
           host,
           at: nextMsg.createdAt || run.completedAt || "",
@@ -808,21 +818,33 @@ export function evaluateOptimizersOffline(records, { trainFraction = 0.7 } = {})
   };
 }
 
-let cachedPolicy = { at: 0, path: "", policy: null };
+let cachedPolicy = { at: 0, path: "", mtimeMs: 0, policy: null };
 
-export function loadOptimizerPolicy(policyPath = OPTIMIZER_POLICY_FILE, maxAgeMs = 60_000) {
+export function loadOptimizerPolicy(policyPath = OPTIMIZER_POLICY_FILE, maxAgeMs = 5_000) {
   const now = Date.now();
-  if (cachedPolicy.policy && cachedPolicy.path === policyPath && now - cachedPolicy.at < maxAgeMs) {
-    return cachedPolicy.policy;
-  }
-  try {
-    const parsed = JSON.parse(NodeFS.readFileSync(policyPath, "utf8"));
-    if (parsed && (parsed.rubric || parsed.bt)) {
-      cachedPolicy = { at: now, path: policyPath, policy: parsed };
-      return parsed;
+  // Prefer the canonical server-side reusable policy digest inside composer-opportunities/
+  // when reading the default policy path so desktop, server, and Air never drift.
+  const candidates =
+    policyPath === OPTIMIZER_POLICY_FILE ? [POLICY_DIGEST_FILE, OPTIMIZER_POLICY_FILE] : [policyPath];
+  for (const candidate of candidates) {
+    try {
+      const stat = NodeFS.statSync(candidate);
+      if (
+        cachedPolicy.policy &&
+        cachedPolicy.path === candidate &&
+        cachedPolicy.mtimeMs === stat.mtimeMs &&
+        now - cachedPolicy.at < maxAgeMs
+      ) {
+        return cachedPolicy.policy;
+      }
+      const parsed = JSON.parse(NodeFS.readFileSync(candidate, "utf8"));
+      if (parsed && (parsed.rubric || parsed.bt)) {
+        cachedPolicy = { at: now, path: candidate, mtimeMs: stat.mtimeMs, policy: parsed };
+        return parsed;
+      }
+    } catch {
+      /* Try next fallback candidate. */
     }
-  } catch {
-    /* First run or missing policy file. */
   }
   return null;
 }

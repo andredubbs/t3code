@@ -311,12 +311,54 @@ const cachePath = (root: string, run: OrchestrationV2Run) =>
 // A previously valid assignment stays available during a background
 // refresh. Only a proposal authored under the current brief is a cache hit.
 export const briefRevision = digest(assignmentDepth);
+export type OfferMetaRecord = {
+  readonly at?: string;
+  readonly angle?: string;
+  readonly candidateCount?: number;
+  readonly activeRubricIds?: readonly string[];
+  readonly modelRoute?: string;
+  readonly btScore?: number | null;
+  readonly rubricScore?: number | null;
+  readonly optimizerMode?: string;
+  readonly style?: string | null;
+  readonly provider?: string;
+  readonly policyDigest?: string | null;
+};
 type StoredOpportunity = {
   readonly revision?: string;
   readonly key: string;
   readonly text: string;
   readonly history?: readonly { readonly key: string; readonly text: string }[];
+  readonly offerMeta?: Readonly<Record<string, OfferMetaRecord>>;
 };
+
+function sanitizeOfferMeta(meta?: OfferMetaRecord | null): OfferMetaRecord | null {
+  if (!meta || typeof meta !== "object") return null;
+  const cleanId = (v: unknown, max = 64) =>
+    typeof v === "string" && /^[a-z0-9_.:/-]{1,64}$/i.test(v.trim()) ? v.trim().slice(0, max) : undefined;
+  const cleanRubricIds = Array.isArray(meta.activeRubricIds)
+    ? meta.activeRubricIds
+        .filter((id): id is string => typeof id === "string" && /^[a-z0-9_:-]{2,64}$/i.test(id))
+        .slice(0, 8)
+    : undefined;
+  const cleanDigest =
+    typeof meta.policyDigest === "string" && /^[a-f0-9]{12,64}$/i.test(meta.policyDigest)
+      ? meta.policyDigest
+      : null;
+  return {
+    at: typeof meta.at === "string" && /^\d{4}-\d{2}-\d{2}T/.test(meta.at) ? meta.at.slice(0, 40) : new Date().toISOString(),
+    angle: cleanId(meta.angle) ?? "unknown",
+    candidateCount: typeof meta.candidateCount === "number" && Number.isFinite(meta.candidateCount) ? meta.candidateCount : 1,
+    activeRubricIds: cleanRubricIds ?? [],
+    modelRoute: cleanId(meta.modelRoute) ?? "unknown",
+    btScore: typeof meta.btScore === "number" && Number.isFinite(meta.btScore) ? Number(meta.btScore.toFixed(4)) : null,
+    rubricScore: typeof meta.rubricScore === "number" && Number.isFinite(meta.rubricScore) ? Number(meta.rubricScore.toFixed(4)) : null,
+    optimizerMode: cleanId(meta.optimizerMode) ?? "hybrid_selective",
+    style: cleanId(meta.style) ?? null,
+    provider: cleanId(meta.provider) ?? "other",
+    policyDigest: cleanDigest,
+  };
+}
 
 const readOpportunityRecord = async (
   root: string,
@@ -337,6 +379,7 @@ export async function persistOpportunity(
   text: string,
   revision?: string,
   superseded?: string,
+  meta?: OfferMetaRecord | null,
 ) {
   const file = cachePath(root, run);
   const runDigest = digest(keyFor(run));
@@ -360,12 +403,30 @@ export async function persistOpportunity(
     ...replaced,
     { key: runDigest, text },
   ].slice(-8);
+  const retainedKeys = new Set(nextHistory.map((item) => item.key));
+  const nextOfferMeta: Record<string, OfferMetaRecord> = {};
+  if (existing?.offerMeta && typeof existing.offerMeta === "object") {
+    for (const [k, v] of Object.entries(existing.offerMeta)) {
+      if (retainedKeys.has(k) && v && typeof v === "object") {
+        const clean = sanitizeOfferMeta(v);
+        if (clean) nextOfferMeta[k] = clean;
+      }
+    }
+  }
+  const cleanMeta = sanitizeOfferMeta(meta);
+  if (cleanMeta) nextOfferMeta[runDigest] = cleanMeta;
   const tmp = file + "." + randomUUID();
   await mkdir(join(root, "composer-opportunities"), { mode: 0o700, recursive: true });
   try {
     await writeFile(
       tmp,
-      JSON.stringify({ key: runDigest, text, history: nextHistory, revision }),
+      JSON.stringify({
+        key: runDigest,
+        text,
+        history: nextHistory,
+        revision,
+        ...(Object.keys(nextOfferMeta).length ? { offerMeta: nextOfferMeta } : {}),
+      }),
       {
         mode: 0o600,
         flag: "wx",
@@ -380,7 +441,7 @@ export async function persistOpportunity(
 export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => {
   const record = await readOpportunityRecord(root, run);
   const runDigest = digest(keyFor(run));
-  if (!record) return { current: "", fresh: false, priorSuggestions: [] as string[] };
+  if (!record) return { current: "", fresh: false, priorSuggestions: [] as string[], offerMeta: null as OfferMetaRecord | null };
   const history = Array.isArray(record.history)
     ? record.history
     : record.text
@@ -394,6 +455,7 @@ export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => 
     current: record.key === runDigest ? record.text : "",
     fresh: record.key === runDigest && record.revision === briefRevision,
     priorSuggestions,
+    offerMeta: record.offerMeta?.[runDigest] ?? null,
   };
 };
 

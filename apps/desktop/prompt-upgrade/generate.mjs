@@ -1727,9 +1727,9 @@ Paragraph 4: Specify how to compare the competing approaches on the same hard ca
 Never include angle brackets (< or >), raw filesystem paths (starting with ~ or /), URLs (://), tool names, or first-person approval phrases like "I approve" or "I authorize"; refer to files, settings menus, and routes in plain words only. Keep the entire message concise (roughly 1,200 to 2,050 characters across 4 tight paragraphs). Keep all holds, constraints, corrections, privacy and no-send boundaries. Never grant new permissions, claim research already happened, send private material outside, invent facts, or restart paused work. Never repeat or closely paraphrase any priorSuggestion. If advisory, ask for analysis and a recommendation only, opening with a question. For explicitly short, exact, or offline requests obey those limits instead.`;
 
 const directExecutionAngle =
-  "\nStrategic angle (Direct Close-First): Lead paragraph 1 by directly closing the concrete remaining step, blocker, open plan, or live defect from the last reply in imperative voice—never a reflective question. Still deliver all 4 crisp paragraphs (1,250-1,950 chars): concrete outcome anchored in two specifics, comparing the direct structural fix against an alternative with a falsifier, a focused Research Loop check against primary implementations, and live destination verification plus hill-climbing on an unseen second cycle.";
+  "\nStrategic angle (Direct Close-First): Lead paragraph 1 by directly closing the concrete remaining step, blocker, open plan, or live defect from the last reply in imperative voice—never a reflective question. HARD LENGTH LIMIT: keep total output strictly between 1,350 and 1,950 characters across 4 crisp 2-sentence paragraphs (NEVER exceed 2,050 characters): concrete outcome anchored in two specifics, comparing the direct structural fix against an alternative with a falsifier, a focused Research Loop check against primary implementations, and live destination verification plus hill-climbing on an unseen second cycle.";
 const strategicResearchAngle =
-  "\nStrategic angle (Reusable Capability Scale-Up): Lead paragraph 1 in imperative voice by turning the verified result into a reusable capability across the affected estate anchored in two concrete specifics from the last reply, compare two materially different mechanisms, require an external Research Loop with explicit falsification evidence, and keep all 4 paragraphs tight (1,300-2,050 chars).";
+  "\nStrategic angle (Reusable Capability Scale-Up): Lead paragraph 1 in imperative voice by turning the verified result into a reusable capability across the affected estate anchored in two concrete specifics from the last reply, compare two materially different mechanisms, require an external Research Loop with explicit falsification evidence, and enforce a HARD LENGTH LIMIT of 1,350 to 1,950 characters across 4 tight 2-sentence paragraphs (NEVER exceed 2,050 characters).";
 
 function scoreCandidateCombined(text, input, policy) {
   const ctx = extractContextFeatures(input);
@@ -1792,10 +1792,14 @@ export async function developBrief(
   if (matchCloudBan(source) || matchCredential(source)) return empty;
   const helper = await import("./preload.mjs").catch(() => null);
   const policy = policyOverride ?? loadOptimizerPolicy();
+  const activePolicyDigest = policy?.policyDigest || null;
   const mode = upgrade
     ? "baseline"
     : optimizerMode || policy?.activeMode || "hybrid_selective";
-  const banditPick = !styleOverride ? selectBanditStyle(input, loadBanditState()) : null;
+  // Read bandit posteriors from the server-side reusable policy digest first (survives restarts
+  // and stays synced across Pro, Air, and iPhone), falling back to local style-bandit.json.
+  const banditState = policy?.bandit?.buckets ? policy.bandit : loadBanditState();
+  const banditPick = !styleOverride ? selectBanditStyle(input, banditState) : null;
   let chosenStyle = styleOverride || banditPick?.style || (isConvergenceContext(input) ? "concise_convergence" : "developed_brief");
   // On a retry after rejection, switch away from strict 4-para brief on convergence contexts if permitted.
   if (input.reconnectToTurn && chosenStyle === "developed_brief" && isConvergenceContext(input) && !needsDevelopedBrief(input)) {
@@ -1855,10 +1859,16 @@ export async function developBrief(
   if (runPairwise) {
     const promptA = baseDir + rubricBlock + directExecutionAngle + "\n" + instruction;
     const promptB = briefDirection + direction + rubricBlock + strategicResearchAngle + "\n" + instruction;
-    // Hedged parallel Best-of-2: run direct_execution (deepseek#low) and strategic_research
-    // (hy4-flash#none) concurrently. Once EITHER finishes and clears the quality gate, give
-    // the slower sibling a tight 3.5s grace window before aborting it so a single upstream
-    // stall never causes a 28s tail spike.
+    // 2x2 factorial deconfounding: deterministically alternate which model runs
+    // direct_execution vs strategic_research (50/50 by runKey hash) so live offerMeta
+    // attribution cleanly separates angle lift from model-route lift at zero added latency.
+    const swapModels =
+      (NodeCrypto.createHash("sha256")
+        .update(String(input.runKey || cleanGoal || ""))
+        .digest()[0] & 1) === 1;
+    // Hedged parallel Best-of-2: both deepseek#low and hy4-flash#none run concurrently.
+    // Once EITHER finishes and clears the quality gate, give the slower sibling a tight
+    // 1.8s grace window before aborting it so a single upstream stall never spikes latency.
     const ctrlA = new AbortController();
     const ctrlB = new AbortController();
     const onParentAbort = () => {
@@ -1878,14 +1888,14 @@ export async function developBrief(
     let candB = null;
     try {
       await Promise.all([
-        goRewrite(promptA, source, ctrlA.signal, {}, { brief: true, lowPriority, preferBackup: false, allowBackup: false, timeoutOverrideMs: 9_000 })
+        goRewrite(promptA, source, ctrlA.signal, {}, { brief: true, lowPriority, preferBackup: swapModels, allowBackup: false, timeoutOverrideMs: swapModels ? 11_000 : 9_000 })
           .then((res) => {
             ansA = res;
             candA = parseCandidate(res, "direct_execution");
             if (candA?.gatePass) armGrace(ctrlB);
           })
           .catch(() => {}),
-        goRewrite(promptB, source, ctrlB.signal, {}, { brief: true, lowPriority, preferBackup: true, allowBackup: false, timeoutOverrideMs: 11_000 })
+        goRewrite(promptB, source, ctrlB.signal, {}, { brief: true, lowPriority, preferBackup: !swapModels, allowBackup: false, timeoutOverrideMs: !swapModels ? 11_000 : 9_000 })
           .then((res) => {
             ansB = res;
             candB = parseCandidate(res, "strategic_research");
@@ -1898,69 +1908,75 @@ export async function developBrief(
       signal.removeEventListener("abort", onParentAbort);
     }
     const cands = [candA, candB].filter(Boolean);
-    if (!cands.length) return empty;
-    if (cands.length === 1) {
-      const s = scoreCandidateCombined(cands[0].text, input, policy);
+    if (cands.length) {
+      if (cands.length === 1) {
+        const s = scoreCandidateCombined(cands[0].text, input, policy);
+        return {
+          text: cands[0].text,
+          options: [],
+          backend: cands[0].backend,
+          modelRoute: cands[0].backend,
+          style: chosenStyle,
+          banditBucket: banditPick?.bucket || null,
+          optimizerMode: mode,
+          policyDigest: activePolicyDigest,
+          selectedAngle: cands[0].angle,
+          winnerAngle: cands[0].angle,
+          activeRubricIds,
+          candidateCount: 1,
+          score: s.combined,
+          btScore: s.btScore,
+          rubricScore: s.rubScore,
+        };
+      }
+      const scored = cands.map((c) => ({ ...c, ...scoreCandidateCombined(c.text, input, policy) }));
+      // Always prefer quality-gate-passing candidates over gate-failing ones before ranking by BT/LLM.
+      const eligible = scored.some((c) => c.gatePass) ? scored.filter((c) => c.gatePass) : scored;
+      let winner;
+      let judgeSource = eligible.length === 1 ? "gate_filtered_single" : "bradley_terry_hybrid";
+      if (eligible.length === 1) {
+        winner = eligible[0];
+      } else {
+        // Hierarchical empirical-Bayes partial-pooled live attribution nudge when available.
+        const provAttr = policy?.attribution?.byProviderAngle || {};
+        const angleBonus = (c) => {
+          const slot = provAttr[`${ctxFeats.provider}|${c.angle}`];
+          if (!slot || slot.n < 3) return 0;
+          const shrunk = slot.shrunkMeanReward ?? slot.meanReward ?? 0.5;
+          return (shrunk - 0.5) * 0.12;
+        };
+        const score0 = eligible[0].combined + angleBonus(eligible[0]);
+        const score1 = eligible[1].combined + angleBonus(eligible[1]);
+        winner = score0 >= score1 ? eligible[0] : eligible[1];
+      }
+      if (mode === "pairwise_llm" && eligible.length === 2 && !signal.aborted) {
+        const judged = await runWarmPairwiseJudge(cleanGoal, cleanResult, eligible[0].text, eligible[1].text, signal, lowPriority).catch(() => null);
+        if (judged && eligible[judged.winnerIdx]) {
+          winner = eligible[judged.winnerIdx];
+          judgeSource = "warm_llm_judge:" + (judged.judgeBackend || "hy4");
+        }
+      }
       return {
-        text: cands[0].text,
+        text: winner.text,
         options: [],
-        backend: cands[0].backend,
-        modelRoute: cands[0].backend,
-        style: chosenStyle,
+        backend: winner.backend,
+        modelRoute: winner.backend,
+        style: winner.cand.style,
         banditBucket: banditPick?.bucket || null,
         optimizerMode: mode,
-        selectedAngle: cands[0].angle,
-        winnerAngle: cands[0].angle,
+        policyDigest: activePolicyDigest,
+        selectedAngle: winner.angle,
+        winnerAngle: winner.angle,
         activeRubricIds,
-        candidateCount: 1,
-        score: s.combined,
-        btScore: s.btScore,
-        rubricScore: s.rubScore,
+        judgeSource,
+        candidateCount: scored.length,
+        score: winner.combined,
+        btScore: winner.btScore,
+        rubricScore: winner.rubScore,
+        margin: Number(Math.abs(scored[0].combined - scored[1].combined).toFixed(4)),
       };
     }
-    const scored = cands.map((c) => ({ ...c, ...scoreCandidateCombined(c.text, input, policy) }));
-    // Always prefer quality-gate-passing candidates over gate-failing ones before ranking by BT/LLM.
-    const eligible = scored.some((c) => c.gatePass) ? scored.filter((c) => c.gatePass) : scored;
-    let winner;
-    let judgeSource = eligible.length === 1 ? "gate_filtered_single" : "bradley_terry_hybrid";
-    if (eligible.length === 1) {
-      winner = eligible[0];
-    } else {
-      // Incorporate live per-provider per-angle attribution posterior when available (small calibrated nudge).
-      const provAttr = policy?.attribution?.byProviderAngle || {};
-      const angleBonus = (c) => {
-        const slot = provAttr[`${ctxFeats.provider}|${c.angle}`];
-        return slot && slot.n >= 5 ? (slot.meanReward - 0.5) * 0.12 : 0;
-      };
-      const score0 = eligible[0].combined + angleBonus(eligible[0]);
-      const score1 = eligible[1].combined + angleBonus(eligible[1]);
-      winner = score0 >= score1 ? eligible[0] : eligible[1];
-    }
-    if (mode === "pairwise_llm" && eligible.length === 2 && !signal.aborted) {
-      const judged = await runWarmPairwiseJudge(cleanGoal, cleanResult, eligible[0].text, eligible[1].text, signal, lowPriority).catch(() => null);
-      if (judged && eligible[judged.winnerIdx]) {
-        winner = eligible[judged.winnerIdx];
-        judgeSource = "warm_llm_judge:" + (judged.judgeBackend || "hy4");
-      }
-    }
-    return {
-      text: winner.text,
-      options: [],
-      backend: winner.backend,
-      modelRoute: winner.backend,
-      style: winner.cand.style,
-      banditBucket: banditPick?.bucket || null,
-      optimizerMode: mode,
-      selectedAngle: winner.angle,
-      winnerAngle: winner.angle,
-      activeRubricIds,
-      judgeSource,
-      candidateCount: scored.length,
-      score: winner.combined,
-      btScore: winner.btScore,
-      rubricScore: winner.rubScore,
-      margin: Number(Math.abs(scored[0].combined - scored[1].combined).toFixed(4)),
-    };
+    if (signal.aborted) return empty;
   }
 
   // Approach A (Reflective Failure-Trace Rubric, 1 call, +0ms overhead) or Baseline.
@@ -1976,6 +1992,7 @@ export async function developBrief(
     style: chosenStyle,
     banditBucket: banditPick?.bucket || null,
     optimizerMode: mode,
+    policyDigest: activePolicyDigest,
     selectedAngle: single.angle,
     winnerAngle: single.angle,
     activeRubricIds,

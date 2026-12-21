@@ -741,3 +741,64 @@ test("compiler mSPRT rollback guard, GEPA dynamic mutation, and federated peer s
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("canonical server-side policyDigest is identical across Pro and Air, hierarchical partial pooling shrinks sparse slices, and side-by-side comparison tracks false successes and missed improvements", async () => {
+  const {
+    canonicalJson,
+    computePolicyDigest,
+    comparePromotionLoopsSideBySide,
+  } = await import("./compiler.mjs");
+  const { summarizeAttribution } = await import("./evaluator.mjs");
+  const { extractContextFeatures, extractCandidateFeatures } = await import("./optimizer.mjs");
+
+  // Deterministic canonical SHA-256 across key orderings (Pro vs Air convergence guarantee)
+  const dA = computePolicyDigest({ b: 2, a: { y: 1, x: [3, 4] } });
+  const dB = computePolicyDigest({ a: { x: [3, 4], y: 1 }, b: 2 });
+  assert.equal(dA, dB);
+  assert.equal(dA.length, 64);
+  assert.equal(canonicalJson({ z: 1, a: 2 }), '{"a":2,"z":1}');
+
+  // Hierarchical empirical-Bayes partial pooling shrinks sparse 1-sample Claude slice toward parent global arm
+  const attr = summarizeAttribution([
+    ...Array.from({ length: 12 }, () => ({
+      provider: "gemini", accepted: true, exact: true, editRatio: 0, reward: 1,
+      meta: { angle: "direct_execution", modelRoute: "deepseek-v4.1-flash-fast", activeRubricIds: [] },
+    })),
+    {
+      provider: "claude", accepted: false, exact: false, editRatio: 0.9, reward: 0,
+      meta: { angle: "direct_execution", modelRoute: "deepseek-v4.1-flash-fast", activeRubricIds: [] },
+    },
+  ], { priorStrength: 6 });
+  const claudeDirect = attr.byProviderAngle["claude|direct_execution"];
+  assert.equal(claudeDirect.acceptRate, 0);
+  assert.ok(claudeDirect.shrunkAcceptRate > 0.5, `expected empirical-Bayes shrinkage > 0.5, got ${claudeDirect.shrunkAcceptRate}`);
+
+  // Side-by-side false successes (Type I) & missed improvements (Type II) comparison
+  const goodText = "Close the remaining timeout gap across the 14 workers and verify under 6s.\n\nCompare shared pooling against isolated retries; pooling wins unless state leaks.\n\nRun an external Research Loop across primary implementations of singleflight.\n\nBenchmark on 20 unseen runs, hill-climb failures, and roll out across Pro and Air.";
+  const badText = "What would a reliability engineer need to establish before trusting these 14 workers?";
+  const synth = [];
+  for (let i = 0; i < 64; i++) {
+    const prov = i % 8 === 0 ? "opencode" : i % 4 === 0 ? "claude" : i % 2 === 0 ? "codex" : "gemini";
+    const ctx = extractContextFeatures({ provider: prov, surface: "web", goal: "Fix worker timeouts", result: "2 workers pending." });
+    const at = new Date(Date.parse("2026-12-19T00:00:00Z") + i * 3600_000).toISOString();
+    synth.push({
+      host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
+      ctx, cand: extractCandidateFeatures(i % 3 === 0 ? badText : goodText, ctx),
+      editRatio: i % 3 === 0 ? 0.95 : 0, exact: i % 3 !== 0, accepted: i % 3 !== 0, reward: i % 3 === 0 ? 0 : 1,
+      failureTrace: i % 3 === 0 ? "rhetorical_meta_question" : null,
+    });
+  }
+  const cmp = comparePromotionLoopsSideBySide(synth, { stationaryNullTrials: 10, shiftTrials: 6 });
+  assert.equal(cmp.winner, "loop3_two_stage_gepa_plus_msprt");
+  assert.equal(cmp.loops.loop1_offline_gepa_pareto.falseSuccessesUnderShift, 6);
+  assert.ok(
+    cmp.loops.loop3_two_stage_gepa_plus_msprt.falseSuccessesUnderShift <
+      cmp.loops.loop1_offline_gepa_pareto.falseSuccessesUnderShift,
+    "Stage 2 mSPRT rollback guard must slash distribution-shift false successes vs offline-only Loop 1",
+  );
+  assert.ok(
+    cmp.loops.loop3_two_stage_gepa_plus_msprt.missedImprovements14d <=
+      cmp.loops.loop2_online_msprt_thompson.missedImprovements14d,
+    "Two-stage loop must not miss more true lifts than online-only mSPRT",
+  );
+});

@@ -3,7 +3,7 @@ import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLoc
 import { directoryDigest } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
-import { compileAndPersistAll, refreshCompilerAndSync } from "./compiler.mjs";
+import { compileAndPersistAll, loadPolicyDigest, refreshCompilerAndSync } from "./compiler.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -350,12 +350,13 @@ async function edit(endpoint, body, proof, controller, reply) {
         let resolved = await resolveLocalPreload(
           preload, cache, identity, () => cache.isCurrent(identity),
         );
+        const currentPolicyDigest = loadPolicyDigest()?.policyDigest ?? null;
         // Fast path: stored offer or hard guard refusal returns immediately.
         if (resolved.outcome === "stored_offer" || (resolved.reason && HARD_PRELOAD_REFUSALS.has(resolved.reason))) {
           recordEvent({ endpoint, method: "brief", outcome: resolved.reason === "stale" ? "stale" : resolved.outcome,
             rule: resolved.reason, backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
           contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report }));
+          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
         }
         const canModel = !once && editorConfigured() && canGenerateDemandSuggestion() && !controller.signal.aborted;
         // If a quick local preview is ready, serve it immediately while one background
@@ -375,7 +376,7 @@ async function edit(endpoint, body, proof, controller, reply) {
                 recordEvent({ endpoint, method: "brief", outcome: "stored_offer", rule: null,
                   backend: "stored-offer", outputChars: refreshed.text.length, ms: Date.now() - receivedAt });
                 contentType = "application/json; charset=utf-8";
-                return end(200, JSON.stringify({ text: refreshed.text, options: [], report: false }));
+                return end(200, JSON.stringify({ text: refreshed.text, options: [], report: false, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
               }
             } else {
               const bgSignal = AbortSignal.timeout(40_000);
@@ -384,13 +385,13 @@ async function edit(endpoint, body, proof, controller, reply) {
               recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
                 backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
               contentType = "application/json; charset=utf-8";
-              return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, pending: true }));
+              return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, pending: true, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
             }
           }
           recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: null,
             backend: resolved.backend, outputChars: resolved.text.length, ms: Date.now() - receivedAt });
           contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report }));
+          return end(200, JSON.stringify({ text: resolved.text, options: [], report: resolved.report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
         }
         // Local regex synthesis missed (e.g., missing_evidence / no_method / quality_rejected):
         // generate and persist a grounded brief via warm OpenCode (~4-10s) instead of returning empty.
@@ -412,12 +413,12 @@ async function edit(endpoint, body, proof, controller, reply) {
           recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : (timedOut ? "timeout" : (built?.state || resolved.reason)),
             backend: text ? "warm-opencode" : "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
           contentType = "application/json; charset=utf-8";
-          return end(200, JSON.stringify({ text, options: built?.options ?? [], report }));
+          return end(200, JSON.stringify({ text, options: built?.options ?? [], report, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
         }
         recordEvent({ endpoint, method: "brief", outcome: resolved.outcome, rule: resolved.reason,
           backend: resolved.backend, outputChars: 0, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text: "", options: [], report: false }));
+        return end(200, JSON.stringify({ text: "", options: [], report: false, ...(currentPolicyDigest ? { policyDigest: currentPolicyDigest } : {}) }));
       }
       const {
         runKey,
@@ -1004,7 +1005,10 @@ function serveLegacyEditor() {
     };
     if (
       req.headers.host !== host + ":" + port ||
-      (req.url !== "/upgrade" && req.url !== "/suggest" && req.url !== "/client-event") ||
+      (req.url !== "/upgrade" &&
+        req.url !== "/suggest" &&
+        req.url !== "/client-event" &&
+        req.url !== "/policy-digest") ||
       (req.headers.origin && req.headers.origin !== "t3code://app")
     ) {
       recordEvent({ endpoint: String(req.url || "").slice(0, 32), method: "guard", httpStatus: 403, outcome: "http_403", rule: "hostOrOrigin", ms: 0 });
@@ -1013,6 +1017,26 @@ function serveLegacyEditor() {
     res.setHeader("Access-Control-Allow-Origin", "t3code://app");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    if (req.url === "/policy-digest" && req.method === "GET") {
+      const doc = loadPolicyDigest();
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      if (!doc) return end(404, JSON.stringify({ error: "policy_digest_missing" }));
+      return end(
+        200,
+        JSON.stringify({
+          policyDigest: doc.policyDigest,
+          shortDigest: doc.shortDigest || doc.policyDigest.slice(0, 12),
+          host: doc.host,
+          updatedAt: doc.updatedAt,
+          totalOutcomes: doc.totalOutcomes,
+          peerCounts: doc.peerCounts,
+          activeMode: doc.activeMode,
+          promotionArchitecture: doc.promotionArchitecture,
+          promotedDirectiveIds: (doc.compiler?.promotedDirectives || []).map((d) => d.id),
+          attributedCount: doc.attribution?.attributedCount ?? 0,
+        }),
+      );
+    }
     if (req.method === "OPTIONS") {
       res.setHeader("Access-Control-Allow-Methods", "POST");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Edit");
