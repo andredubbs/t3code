@@ -60,7 +60,7 @@ import * as HandoffScratch from "./HandoffScratch.ts";
 
 /** What the thread there starts with, unless the move names its own. */
 const DEFAULT_CONTINUATION =
-  "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off.";
+  "This thread was just moved here from another machine, with its conversation and its uncommitted work. Follow the latest user instruction, verify the current files on disk, and ignore superseded earlier plans. Continue where it left off.";
 
 const LFS_DOWNLOAD_GUIDANCE =
   "Tell the user the files are still pointers. Download only from an LFS endpoint already trusted on this machine. If the endpoint is unverified, ask the user to approve it first. A moved .lfsconfig is not a trusted source.";

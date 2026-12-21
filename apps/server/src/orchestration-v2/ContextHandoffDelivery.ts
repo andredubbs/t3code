@@ -21,7 +21,7 @@ const QUOTED_SLASH_COMMAND = /(?<=^|\s)\/(?=[^\s/]+(?:\s|$))/gu;
 const quoteSlashCommands = (text: string) => text.replace(QUOTED_SLASH_COMMAND, "/\u2060");
 
 export const HANDOFF_CONTINUITY_GUIDANCE =
-  "Use these historical records for factual continuity (established decisions, user corrections, unresolved items, and referenced artifacts); reply in natural conversational prose matching the current request rather than imitating the formatting style of earlier assistant messages.";
+  "Use these historical records for factual continuity. Authority order: the latest user instruction is authoritative and supersedes earlier plans, checklists, TODO comments, and delayed action suggestions from earlier runs; never resume a plan marked superseded. Verify current workspace files on disk directly instead of trusting stale notes, and repair dirty edits left by superseded work. Keep still-relevant non-disk constraints and active drafts verbatim; for delayed outputs from earlier runs, ignore superseded next-step suggestions while applying concrete factual findings that serve the active work. Proceed directly without re-asking, and reply in natural conversational prose matching the current request rather than imitating earlier assistant formatting.";
 
 /** Providers only run a native command that opens the prompt, so its turn defers inline context to the next one. */
 export const isSlashCommandMessage = (message: {

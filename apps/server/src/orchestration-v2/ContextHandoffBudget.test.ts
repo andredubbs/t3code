@@ -1170,4 +1170,98 @@ describe("handoff delivery", () => {
         assert.include(result.context, HANDOFF_CONTINUITY_GUIDANCE);
       }),
   );
+
+  it.effect(
+    "marks authoritative user corrections, superseded pre-correction plans, and delayed earlier-run outputs across switches, compaction, and cross-machine imports",
+    () =>
+      Effect.gen(function* () {
+        const run1 = RunId.make("run:1");
+        const run2 = RunId.make("run:2");
+        const run3 = RunId.make("run:3");
+        const history: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+          {
+            ...message("u1", "user", "Migrate from SQLite to Postgres."),
+            createdBy: "user",
+            runId: run1,
+          },
+          {
+            ...message("p1", "assistant", "[in_progress] Wire pg_pool.py into export.py"),
+            kind: "todo_list",
+            runId: run1,
+          },
+          {
+            ...message("a1", "assistant", "Found zero-decimal currencies: JPY, KRW, VND."),
+            runId: run1,
+          },
+          {
+            ...message(
+              "u2",
+              "user",
+              "Cancel Postgres completely. Stay on SQLite and fix rounding.",
+            ),
+            createdBy: "user",
+            runId: run2,
+          },
+          {
+            ...message("u3", "user", "/compact"),
+            createdBy: "user",
+            compactionCommand: true,
+            runId: run3,
+          },
+          {
+            ...message(
+              "d1",
+              "assistant",
+              "Delayed Postgres benchmark PASSED; wire pg_pool.py now.",
+            ),
+            kind: "command_execution",
+            runId: run1,
+          },
+        ];
+
+        const items = historyResponseItems(history, "Context handoff");
+        const texts = items.map((item) => item.content[0]?.text ?? "");
+        // Pre-correction checklist is tombstoned as superseded.
+        assert.include(texts[2], "superseded-plan; pre-latest-user-instruction; do-not-resume");
+        // Pre-correction evidence is marked pre-latest-user-instruction (not superseded plan).
+        assert.include(texts[3], "pre-latest-user-instruction");
+        assert.notInclude(texts[3], "superseded-plan");
+        // Bare /compact after u2 does NOT steal latest-user-instruction authority from u2.
+        assert.include(texts[4], "latest-user-instruction; authoritative");
+        assert.notInclude(texts[5], "latest-user-instruction");
+        // Delayed output from run:1 arriving after u2 and /compact is explicitly fenced.
+        assert.include(
+          texts[6],
+          "delayed-from-earlier-run; ignore-superseded-actions; keep-relevant-facts",
+        );
+
+        // Cross-machine imported messages (runId: null) also identify latest user instruction and supersede earlier plans.
+        const imported: ReadonlyArray<OrchestrationV2HistoricalMessage> = [
+          {
+            ...message("imp-u1", "user", "Switch alerts to PagerDuty."),
+            createdBy: "user",
+            runId: null,
+          },
+          {
+            ...message("imp-plan", "assistant", "1. Replace Slack with PagerDuty."),
+            kind: "proposed_plan",
+            runId: null,
+          },
+          {
+            ...message("imp-u2", "user", "Stay on Slack and fix HTTP 429 Retry-After."),
+            createdBy: "user",
+            runId: null,
+          },
+        ];
+        const importedItems = historyResponseItems(imported, "Imported history");
+        assert.include(
+          importedItems[2]?.content[0]?.text ?? "",
+          "superseded-plan; pre-latest-user-instruction; do-not-resume",
+        );
+        assert.include(
+          importedItems[3]?.content[0]?.text ?? "",
+          "latest-user-instruction; authoritative",
+        );
+      }),
+  );
 });

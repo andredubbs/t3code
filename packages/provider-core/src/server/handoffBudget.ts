@@ -155,6 +155,60 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
 const isCompactionCommand = (message: OrchestrationV2HistoricalMessage): boolean =>
   message.compactionCommand ?? isCompactionCommandMessage(message);
 
+// A usage-limit resume or a bare /compact is still history, but it carries no new user instruction.
+const isInstructionMessage = (message: OrchestrationV2HistoricalMessage): boolean =>
+  message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
+
+const isHumanMessage = (message: OrchestrationV2HistoricalMessage): boolean =>
+  isInstructionMessage(message) && message.createdBy === "user";
+
+const MAX_EPOCH_TAG = "delayed-from-earlier-run; ignore-superseded-actions; keep-relevant-facts";
+
+/**
+ * Classifies each historical item relative to the latest substantive user instruction so a
+ * receiving provider can separate authoritative corrections from superseded plans and delayed
+ * outputs originating in earlier runs.
+ */
+function classifyHistoricalEpochs(
+  messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
+): ReadonlyArray<string | undefined> {
+  const latestHuman = messages.findLastIndex(isHumanMessage);
+  const latestUserIndex =
+    latestHuman >= 0 ? latestHuman : messages.findLastIndex(isInstructionMessage);
+  if (latestUserIndex === -1) return messages.map(() => undefined);
+
+  const latestUserRunId = messages[latestUserIndex]!.runId;
+  const firstSeenIndexByRun = new Map<string, number>();
+  for (let index = 0; index < messages.length; index++) {
+    const runId = messages[index]!.runId;
+    if (runId !== null && !firstSeenIndexByRun.has(runId)) {
+      firstSeenIndexByRun.set(runId, index);
+    }
+  }
+
+  return messages.map((message, index) => {
+    if (index === latestUserIndex) {
+      return "latest-user-instruction; authoritative";
+    }
+    if (message.role !== "assistant") return undefined;
+    const isPlan = message.kind === "todo_list" || message.kind === "proposed_plan";
+    const isDelayedEarlierRun =
+      index > latestUserIndex &&
+      message.runId !== null &&
+      message.runId !== latestUserRunId &&
+      (firstSeenIndexByRun.get(message.runId) ?? index) < latestUserIndex;
+    if (isDelayedEarlierRun) {
+      return isPlan ? "superseded-plan; delayed-from-earlier-run; do-not-resume" : MAX_EPOCH_TAG;
+    }
+    if (index < latestUserIndex) {
+      return isPlan
+        ? "superseded-plan; pre-latest-user-instruction; do-not-resume"
+        : "pre-latest-user-instruction";
+    }
+    return undefined;
+  });
+}
+
 export function historicalMessage(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2HistoricalMessage | null {
@@ -232,6 +286,7 @@ export function historicalMessage(
 function renderHistoricalMessage(
   message: OrchestrationV2HistoricalMessage,
   previous?: OrchestrationV2HistoricalMessage,
+  epochTag?: string,
 ): string {
   const sameRun =
     message.runId !== null &&
@@ -241,13 +296,14 @@ function renderHistoricalMessage(
   const source = sameRun
     ? "same thread and run"
     : `thread=${message.threadId}; run=${message.runId ?? "imported"}; provider-thread=${message.providerThreadId ?? "none"}`;
-  return `[Historical ${message.role}; ${message.kind}; ${source}; item=${message.itemId}; status=${message.status}${message.runStatus === undefined ? "" : `; run-status=${message.runStatus}`}]\n${message.text}`;
+  return `[Historical ${message.role}; ${message.kind}; ${source}; item=${message.itemId}; status=${message.status}${message.runStatus === undefined ? "" : `; run-status=${message.runStatus}`}${epochTag === undefined ? "" : `; ${epochTag}`}]\n${message.text}`;
 }
 
 export function historyResponseItems(
   messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
   context: string,
 ) {
+  const epochTags = classifyHistoricalEpochs(messages);
   // Deliver historical turns as user-role reference records so prior assistant
   // formatting does not act as an assistant-role style demonstration.
   return [
@@ -258,7 +314,7 @@ export function historyResponseItems(
       content: [
         {
           type: "input_text" as const,
-          text: renderHistoricalMessage(message, messages[index - 1]),
+          text: renderHistoricalMessage(message, messages[index - 1], epochTags[index]),
         },
       ],
     })),
@@ -269,9 +325,12 @@ export function renderHistory(
   messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
   context: string,
 ): string {
+  const epochTags = classifyHistoricalEpochs(messages);
   return [
     context,
-    ...messages.map((message, index) => renderHistoricalMessage(message, messages[index - 1])),
+    ...messages.map((message, index) =>
+      renderHistoricalMessage(message, messages[index - 1], epochTags[index]),
+    ),
   ].join("\n\n");
 }
 
@@ -339,10 +398,17 @@ export function selectHistory(input: {
     if (messages[index]?.kind === "todo_list" && index !== plan) return;
     const message = messages[index];
     if (message === undefined || selected.has(index) || message.text.length > remaining) return;
-    // Selection visits items out of order. Reserve full IDs until we know which items are adjacent.
+    // Selection visits items out of order. Reserve full IDs and the widest epoch tag
+    // until we know which items are adjacent and what tags survive selection.
+    const worstCaseText = renderHistoricalMessage(message, undefined, MAX_EPOCH_TAG);
+    const worstCaseResponseItem = {
+      type: "message" as const,
+      role: "user" as const,
+      content: [{ type: "input_text" as const, text: worstCaseText }],
+    };
     const cost = Math.max(
-      Buffer.byteLength(JSON.stringify(historyResponseItems([message], "")[1])) + 1,
-      Buffer.byteLength(JSON.stringify(renderHistoricalMessage(message))) + 4,
+      Buffer.byteLength(JSON.stringify(worstCaseResponseItem)) + 1,
+      Buffer.byteLength(JSON.stringify(worstCaseText)) + 4,
     );
     if (cost > remaining) return;
     selected.add(index);
@@ -352,14 +418,11 @@ export function selectHistory(input: {
   // tool activity, except the latest activity item (the newest outcome) and the latest file change.
   const isTurn = (message: OrchestrationV2HistoricalMessage) =>
     CONVERSATION_KINDS.has(message.kind);
-  // A usage-limit resume or a bare /compact is still history, but it carries no new user instruction.
-  const isInstruction = (message: OrchestrationV2HistoricalMessage) =>
-    message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
+  const isInstruction = isInstructionMessage;
   // The user role also carries worker prompts. Reserve the original goal, recent
   // steering and the last explicit answer before filling up on progress reports.
   // Older handoffs lack provenance, so keep their existing fallback below.
-  const isHuman = (message: OrchestrationV2HistoricalMessage) =>
-    isInstruction(message) && message.createdBy === "user";
+  const isHuman = isHumanMessage;
   // A brief stop or "go ahead" can depend on the preceding correction. Reserve
   // this pair before older goals, answers, worker prompts or tool output. Both
   // selection passes must explicitly refuse a transfer if the pair cannot fit.
