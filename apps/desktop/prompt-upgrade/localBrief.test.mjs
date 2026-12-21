@@ -73,11 +73,25 @@ test("source changes on the same request", () => {
   verify(history(ask, report), "proceed", report);
 });
 
+test("retain an observed local result with its field-use limitation", () => {
+  const result = verify(
+    history(
+      ask,
+      "I tested the seed bank scanner on the second tray and it preserved the accession number.\nNot verified in the real world.",
+    ),
+    "proceed",
+    "second tray",
+  );
+  assert.match(result.text, /Field use is still unverified/);
+});
+
 test("same subject is insufficient without an observed result", () => {
   for (const text of [
     "The seed bank scanner would preserve the accession number if tested.",
     "The parcel scanner was installed and tested on the courier route.",
     "I plan to verify that the seed bank scanner works tomorrow.",
+    "The seed bank scanner was never tested on the second tray.",
+    "The seed bank catalogue was tested on the second tray.",
     "Done.",
   ])
     verify(history(ask, text), "refuse", "missing_evidence");

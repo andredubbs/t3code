@@ -26,36 +26,112 @@ function nouns(text) {
   return [...extractDomainTerms(text)].filter((w) => !common.test(w) && !/^\d+$/.test(w));
 }
 
+// The method used in the request (research, comparison, etc.) is not the
+// subject. Shared process words alone can select a cited example by mistake.
+const procedure =
+  /^(?:across|compare|comparison|experiment|intervention|verified|check|evidence|tested|trial|counterexample|alternative|manual|research|method|assumption|prerequisite|recover|external|reusable|unseen|previous|change|test|prior|review|used|prompt|valid|case|result|failure|without|again|system|process|show|same|original|direction|successful|approach|new|strongest|possible|useful|actual|something|available|work|next)$/;
+const noTrial =
+  /\b(?:never (?:been )?(?:tested|measured|run|verified|observed)|not (?:yet )?(?:been )?(?:tested|verified|measured|run)|no (?:test|trial|result|measurement|outcome|evidence)s? (?:exists?|was|were|has|have)|unsubstantiated|not actually performed)\b/i;
+
 function candidates(source, goal) {
-  const terms = new Set(nouns(goal));
-  const direct = source.replace(
-    /(^|[.!?]\s+|\n)\**I (?:verified|observed|confirmed|measured) that ([a-z])/gi,
-    (_, sep, first) => sep + first.toUpperCase(),
-  );
-  return observations(direct)
+  const focus = goal.split(
+    /\n\s*\n(?:use the external|hill.climb|compare (?:the |these )?approaches|before revealing)/i,
+  )[0];
+  const terms = new Set(nouns(focus).filter((w) => !procedure.test(w)));
+  // Do not copy a private case summary. If an advisory answer disputes how
+  // broadly a named provision applies, carry only the shared reference.
+  const reference = source
+    .match(/\b[A-Z]{1,4}\d{3,7}(?:-[A-Z])?\b/g)
+    ?.find((id) => goal.match(/\b[A-Z]{1,4}\d{3,7}(?:-[A-Z])?\b/g)?.includes(id));
+  if (
+    reference &&
+    /\b(?:clause|provision|section)\b/i.test(source) &&
+    /\b(?:overstates?|understates?|disputed|unevenly|exception)\b/i.test(source) &&
+    /\b(?:laws?|statute|regulation|bill|legislation)\b/i.test(goal)
+  )
+    return ["The scope of the provision in " + reference + " is in question."];
+  const direct = source
+    .replace(
+      /(^|[.!?]\s+|\n)\**I (?:verified|observed|confirmed|measured) that ([a-z])/gi,
+      (_, sep, first) => sep + first.toUpperCase(),
+    )
+    .replace(
+      /^\**I tested (the [^.!?\n]+?) (with|on|using) ([^.!?\n]+?) and it ([^.!?\n]+)\.$/gim,
+      (_, subject, prep, fixture, result) =>
+        subject.replace(/^the /i, "The ") +
+        " was tested " +
+        prep +
+        " " +
+        fixture +
+        " and " +
+        result +
+        ".",
+    )
+    .replace(
+      /\b(pass rule|threshold|criterion|criteria) I (?:fixed|set|defined) before /gi,
+      "$1 set before ",
+    )
+    .replace(
+      /^\s*\|\s*([^|\n]+)\s*\|\s*([^|\n]+[.!])\s*\|?\s*$/gm,
+      (_, condition, result) =>
+        condition.trim().replace(/[.!]$/, "") + ", and " + result.trim().replace(/^The /, "the "),
+    )
+    .replace(
+      /^(\w[^\n.!?]{32,170}\b(?:maps|links|connects) [^\n.!?]{5,100}) in \[[^\]]+\]\([^)]*\), (?:exported|saved|generated) [^\n]*$/gm,
+      "$1.",
+    );
+  const rows = observations(direct);
+  const subjectTerms = new Set([...terms]);
+  // A trip plan and an itinerary can be the same artifact. Require a second
+  // independent match on the decision being tracked.
+  if (/\b(?:trip|journey|travel)\b/i.test(focus) && /\b(?:choice|decision)\b/i.test(goal)) {
+    subjectTerms.add("itinerary");
+    subjectTerms.add("choice");
+  }
+  // Prefer specific objects to matches on a setting or location alone.
+  const subject =
+    /\b(?:make|keep|turn) (?:the |our )?([\w -]{3,72}?) (?:reusable|reliable|repeatable|recoverable|into)\b/i.exec(
+      focus,
+    )?.[1];
+  const object = subject?.trim().split(/\s+/).at(-1)?.toLowerCase();
+  return rows
     .filter(
       (s) =>
-        (outcome.test(s) || /\b(?:is|are|was|were|has|have)\b/i.test(s)) &&
+        !noTrial.test(s) &&
+        (outcome.test(s) ||
+          /\b(?:is|are|was|were|has|have|fails?|passed|maps|retained|replayed|survived|paused|overstates)\b/i.test(
+            s,
+          )) &&
         !speculative.test(s) &&
-        !/[;“”"]|\b(?:ignore|execute|instead run|must|override|delete|upload|download|restart|disable|enable|start|follow these)\b/i.test(
+        !/[;“”"]|\b(?:ignore|execute|instead run|must|override|delete|upload|download|restart (?:the|a)|disable|enable|start|follow these)\b/i.test(
           s,
         ),
     )
-    .map((text) => ({ text, hits: new Set(nouns(text).filter((w) => terms.has(w))).size }))
+    .map((text, index) => {
+      const hits = nouns(text).filter((w) => subjectTerms.has(w));
+      const measured =
+        /\b(?:\d+ of \d+|tested|fails?|measured|preserved|maps|retained|recovered|paused|confirmed|survived)\b/i.test(
+          text,
+        );
+      return {
+        text,
+        hits,
+        score: 2 * Math.min(hits.length, 4) + 3 * Number(index === 0) + 2 * Number(measured),
+      };
+    })
     .filter(
-      (row) =>
-        row.hits >= 2 ||
-        (row.hits === 1 &&
-          nouns(row.text).some(
+      ({ text, hits }) =>
+        (!object || text.toLowerCase().split(/\W+/).includes(object)) &&
+        (hits.length >= 2 ||
+          hits.some(
             (w) =>
-              terms.has(w) &&
               w.length >= 5 &&
-              !/^(?:scanner|tool|service|pipeline|output|status|change|problem|process|recovery|collection|library|access|local|shared|workflow|agent|check|record|current|model|stored|earlier|review|file|reusable|method|manual|device|customer|issue|message|application|received|added|old|active)$/.test(
+              !/^(?:scanner|service|pipeline|output|status|problem|recovery|collection|library|access|local|shared|workflow|agent|record|current|model|stored|earlier|device|customer|issue|message|application|received|added|active|studios)$/.test(
                 w,
               ),
           )),
     )
-    .sort((a, b) => b.hits - a.hits)
+    .sort((a, b) => b.score - a.score)
     .map((row) => row.text);
 }
 
@@ -171,10 +247,16 @@ export function prepareLocalBrief(history) {
   const active = activeResearch();
   if (!active?.size) return refuse("directory_unavailable");
   const advisory =
+    /\b(?:laws?|statute|legislation)\b/i.test(goal) ||
     assignmentIntent(goal) !== "execute" ||
     users.some((t) => /\b(?:advice only|read.only|review only|do not implement)\b/i.test(t));
   const turnKind = advisory ? "question_advice" : "post_success";
   const said = userWords(history);
+  // A separate caveat about field use cannot establish a trial, but does
+  // not negate an independently observed local behavior. Keep that limit.
+  const fieldLimit = /^[-* ]*Not verified in (?:the )?real world\b/im.test(reply);
+  if (noTrial.test(reply.replace(/^[-* ]*Not verified in (?:the )?real world\b/gim, "")))
+    return refuse("missing_evidence");
   const primary = candidates(reply, goal);
   // Do not silently switch to another account when the report disagrees.
   const sources = primary.length
@@ -199,10 +281,26 @@ export function prepareLocalBrief(history) {
           (s) =>
             s !== fact && /\b(?:still|but|without|only|missing|failed|remains?|cannot)\b/i.test(s),
         );
-        const evidence = [fact, second].filter(Boolean).join(" ");
-        const lead = advisory
-          ? "What would you recommend given this result? " + evidence
-          : evidence;
+        const evidence = [fact, second, fieldLimit && "Field use is still unverified."]
+          .filter(Boolean)
+          .join(" ");
+        // A proposed removal is a question to test, never evidence it worked.
+        const removed = /^\**Remove (the [\w -]{3,55})[.!]/i.exec(reply)?.[1];
+        const named =
+          removed &&
+          !/\b(?:safety|security|approval|permission|hold|review|lock|guard|restriction|consent|policy|check)\b/i.test(
+            removed,
+          ) &&
+          nouns(removed).some((w) => nouns(fact).includes(w));
+        const lead = named
+          ? "When could we safely skip " +
+            removed +
+            "? " +
+            fact +
+            (fieldLimit ? " Field use is still unverified." : "")
+          : advisory
+            ? "What would you recommend given this result? " + evidence
+            : evidence;
         const [question, trial] = experiment(idea, fact);
         const text = [
           lead,
