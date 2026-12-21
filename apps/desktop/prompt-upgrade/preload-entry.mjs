@@ -307,7 +307,7 @@ export function openOpportunityCache(root) {
     },
     // Thin-client contract: resolve an empty Upgrade click directly from
     // statev2.sqlite + stored offers so preview == insert and history never clips.
-    async resolveEmptyUpgrade(threadId, runKey) {
+    async resolveEmptyUpgrade(threadId, runKey, qualifies = null) {
       if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
       const run = readRun(db, threadId, true);
       if (!run || run.status !== "completed" || run.delegatedTaskId) return null;
@@ -358,6 +358,14 @@ export function openOpportunityCache(root) {
       if (latestUser && stop.test(latestUser.text)) {
         return { kind: "refuse", reason: "restricted" };
       }
+      if (
+        latestUser &&
+        /^(?:may i |can i |authorize |approve |permission to |coordinator policy requires approval)/i.test(
+          latestUser.text.trim(),
+        )
+      ) {
+        return { kind: "refuse", reason: "pending_decision" };
+      }
       const withdrawnRe =
         /\b(?:retract\w*|withdrawn|superseded|no longer valid|invalidated|disregard|earlier (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect)|disproved|untrue|contradicted)\b/i;
       if (
@@ -382,6 +390,28 @@ export function openOpportunityCache(root) {
           const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
           if (feedback === null) return { kind: "refuse", reason: "restricted" };
           if (feedback.length) briefInput.quotedFeedback = feedback;
+          const acceptLocal = (text) =>
+            Boolean(
+              text &&
+                !canned(text) &&
+                authoredFor(run, messages, runs, text, stored.priorSuggestions, context) &&
+                (!qualifies || qualifies(text, briefInput)),
+            );
+          // Preview == insert parity: if /suggest already served a local brief
+          // for this run (or evidenceBrief constructs one right now that clears
+          // the exact same qualifies + authoredFor gate), return it immediately
+          // so empty Upgrade never contradicts visible ghost text.
+          const servedLocal = servedLocalByThread.get(threadId)?.get(run.id);
+          if (acceptLocal(servedLocal)) {
+            return { kind: "local_preview", text: servedLocal };
+          }
+          for (const idea of [...researchFor(briefInput), undefined]) {
+            const candidate = evidenceBrief(briefInput, "", idea);
+            if (acceptLocal(candidate)) {
+              noteLocalServed(threadId, run.id, candidate);
+              return { kind: "local_preview", text: candidate };
+            }
+          }
         }
       }
       const history = selectUpgradeHistory("continue this", human, {

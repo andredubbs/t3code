@@ -753,7 +753,16 @@ async function edit(endpoint, body, proof, controller, reply) {
       let resolved = null;
       if (threadId) {
         const cache = await sharedOpportunities();
-        resolved = await cache?.resolveEmptyUpgrade(threadId, runKey).catch(() => null);
+        const qualifiesEmpty = (text, input) => {
+          if (!developed(text, input)) return false;
+          const state = detectPivot([
+            ...(input.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text),
+            ...(input.quotedFeedback ?? []),
+            input.goal,
+          ]);
+          return filterPivotedSuggestions([{ text }], state).length > 0;
+        };
+        resolved = await cache?.resolveEmptyUpgrade(threadId, runKey, qualifiesEmpty).catch(() => null);
         if (resolved?.kind === "refuse") {
           recordEvent({
             endpoint,
@@ -770,8 +779,8 @@ async function edit(endpoint, body, proof, controller, reply) {
           });
           return endError(422, "brief_refused", resolved.reason);
         }
-        if (resolved?.kind === "stored" && resolved.text) {
-          // A cached offer cannot keep a removed prerequisite alive.
+        if ((resolved?.kind === "stored" || resolved?.kind === "local_preview") && resolved.text) {
+          // A cached or local-preview offer cannot keep a removed prerequisite alive.
           const researchAvailable = await import("./preload.mjs").then(m => m.activeResearch()?.size > 0).catch(() => false);
           if (!researchAvailable) {
             recordEvent({
@@ -781,12 +790,13 @@ async function edit(endpoint, body, proof, controller, reply) {
             });
             return endError(422, "brief_refused", "directory_unavailable");
           }
+          const isStored = resolved.kind === "stored";
           recordEvent({
             endpoint,
             method,
-            outcome: "stored_offer",
+            outcome: isStored ? "stored_offer" : "local_preview",
             rule: null,
-            backend: "stored-offer",
+            backend: isStored ? "stored-offer" : "local-preview",
             httpStatus: 200,
             ms: Date.now() - t0,
             draftChars,
