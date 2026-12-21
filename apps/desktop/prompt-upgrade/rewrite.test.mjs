@@ -228,3 +228,16 @@ test("outside evidence can overturn a design choice and the lesson transfers to 
   assert.equal(result.split(idea).length, 2);
   assert.ok(result.endsWith(fixed));
 });
+
+test("advisory demand offers open with a question the scope gate can accept", async () => {
+  const { demandSuggestion, demandSuggestionFor } = await import("./generate.mjs");
+  const { validSuggestionReason } = await import("./scope.mjs");
+  const ctx = { advisory: true, turnKind: "question_advice" };
+  const instruction = demandSuggestionFor(ctx);
+  assert.match(instruction, /Begin every suggestion's text directly with What, How, Which, Could or Should/);
+  assert.equal(demandSuggestionFor({ ...ctx, advisory: false }), demandSuggestion);
+  assert.equal(demandSuggestionFor({ ...ctx, turnKind: "post_success" }), demandSuggestion);
+  const decision = "the regional eSIM and a local plan for each border crossing on the December itinerary";
+  assert.equal(validSuggestionReason("Choose between " + decision, true), "advisoryOpener");
+  assert.notEqual(validSuggestionReason("How would you compare " + decision + "?", true), "advisoryOpener");
+});

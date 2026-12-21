@@ -110,6 +110,13 @@ ${nextDirection}
 For interrupted work preserve the actual outcome. For a failure, recover what was interrupted. For a completed result, use what this turn newly produced to open up a concrete next capability the user can use. Help answer the next real decision for a question. Preserve any instruction to stop and keep advice as a question. Preserve requested delivery and constraints without inferring new permission.
 Anchor each option in two specifics from this exchange and give it a concrete mechanism or choice. For a recurring problem, address the whole workflow and today's case. Keep useful detail for open work. For bounded questions, stay within their size. Skip repeated suggestions, generic audits, boilerplate and hypothetical failures. Keep raw paths and URLs out of the text. Never add publishing, spending, sending or other authority. Respect legacyComposerChars when provided.`;
 
+// Keep the advisory rule next to the response format. A general creative
+// brief can otherwise lead with an action that the advice gate must reject.
+export function demandSuggestionFor(input) {
+  if (!input.advisory || input.turnKind !== "question_advice") return demandSuggestion;
+  return demandSuggestion + "\nThis turn asks for advice. Begin every suggestion's text directly with What, How, Which, Could or Should. Ask a specific question about the next decision and the evidence that would change the answer. Keep the reasoning and the options ambitious. No preamble, execution instructions or implied consent.";
+}
+
 // Store only the kind of mechanism and the verdict. Replaying the same
 // completed turn during recovery cannot turn it into multiple observations.
 const feedback = new Map();
@@ -1285,7 +1292,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
     modelInput = { ...modelInput, outcomeToRecover: suggestionBrief(input) };
   }
   const systemPrompt = method === "suggest"
-    ? (demandOnly ? demandSuggestion : methods.suggest)
+    ? (demandOnly ? demandSuggestionFor(input) : methods.suggest)
     : editInstructions(input.draft, methods[method]);
   const effort = "medium";
   const schema = method === "suggest" ? suggestSchema : null;
