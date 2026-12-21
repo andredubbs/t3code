@@ -3,7 +3,11 @@ export const desktopEditor =
 export function isDesktopEditor(): boolean {
   return desktopEditor;
 }
-export type UpgradeInput = { acceptedSuggestion?: boolean; draft: string; history: readonly { role: string; text: string }[] };
+export type UpgradeInput = {
+  acceptedSuggestion?: boolean;
+  draft: string;
+  history: readonly { role: string; text: string }[];
+};
 export type SuggestInput = {
   runKey: string;
   threadId?: string;
@@ -29,6 +33,7 @@ export type SuggestInput = {
 };
 
 export type UpgradeClientErrorCode =
+  | "brief_refused"
   | "busy"
   | "quota_exhausted"
   | "unconfigured"
@@ -82,6 +87,9 @@ function classifyHttpError(
   body: { code?: string; detail?: string } | null,
 ): UpgradeClientError {
   const detail = body?.detail;
+  if (status === 422 && body?.code === "brief_refused") {
+    return new UpgradeClientError("brief_refused", "Local brief refused", { status, detail });
+  }
   if (body?.code === "quota_exhausted") {
     return new UpgradeClientError("quota_exhausted", "Upgrade quota exhausted", { status, detail });
   }
@@ -210,7 +218,10 @@ export async function requestUpgrade(
   throw new UpgradeClientError("service_unreachable", "Editor unavailable");
 }
 
-export async function requestSuggestion(input: SuggestInput | { byRun: true; runKey: string; threadId: string; format?: "set" }, signal: AbortSignal): Promise<string> {
+export async function requestSuggestion(
+  input: SuggestInput | { byRun: true; runKey: string; threadId: string; format?: "set" },
+  signal: AbortSignal,
+): Promise<string> {
   return callLocalEditor(
     "/suggest",
     "suggest:",

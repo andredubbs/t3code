@@ -9,21 +9,14 @@ import {
   RotateCcwIcon,
   Undo2Icon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
-import {
-  evaluateClientAcceptance,
-  evaluateClientGuard,
-} from "@t3tools/shared/promptUpgradeGuard";
+import { evaluateClientAcceptance, evaluateClientGuard } from "@t3tools/shared/promptUpgradeGuard";
 import { recoverUpgrade, selectUpgradeHistory } from "./upgradeAssignment";
-import {
-  reportUpgradeEvent,
-  requestUpgrade,
-  type UpgradeClientErrorCode,
-} from "./upgradeClient";
+import { reportUpgradeEvent, requestUpgrade, type UpgradeClientErrorCode } from "./upgradeClient";
 
 type Revision = { original: string; upgraded: string; restored?: string };
 type HoldUp = {
@@ -84,14 +77,6 @@ export function PromptUpgradeButton({
     },
     [prompt],
   );
-  useEffect(() => {
-    if (!pending) {
-      setSlowPending(false);
-      return;
-    }
-    const timer = setTimeout(() => setSlowPending(true), SLOW_UPGRADE_NOTICE_MS);
-    return () => clearTimeout(timer);
-  }, [pending]);
   if (
     revision &&
     ((!prompt && revision.restored !== "") ||
@@ -153,6 +138,29 @@ export function PromptUpgradeButton({
   function describeFailureHoldUp(error: unknown): Omit<HoldUp, "source"> {
     const code = readErrorCode(error) ?? "backend_error";
     switch (code) {
+      case "brief_refused": {
+        const reason = (error as { detail?: string }).detail;
+        const title =
+          reason === "pending_decision"
+            ? gt`This turn is waiting for a decision.`
+            : reason === "withdrawn"
+              ? gt`The result was withdrawn.`
+              : reason === "restricted"
+                ? gt`The thread’s limits rule out a research brief.`
+                : reason === "no_method"
+                  ? gt`No active research method fits this result.`
+                  : reason === "directory_unavailable" || reason === "operation_unavailable"
+                    ? gt`The local research library is unavailable.`
+                    : reason === "quality_rejected"
+                      ? gt`The brief did not preserve the request.`
+                      : gt`I couldn’t verify an outcome for this request.`;
+        return {
+          code,
+          title,
+          recovery: gt`The composer is unchanged. No model was called.`,
+          retryable: false,
+        };
+      }
       case "timeout":
         return {
           code,
@@ -220,20 +228,6 @@ export function PromptUpgradeButton({
     }
   }
 
-  // An empty click is a request for the next assignment. If it arrives
-  // during the click, use it once and cancel the redundant rewrite.
-  useEffect(() => {
-    const request = active.current;
-    if (!pending || !request || request.controller.signal.aborted || request.source ||
-        prompt || !suggestedPrompt || revision) return;
-    if (onReplace("", suggestedPrompt)) {
-      request.controller.abort();
-      active.current = null;
-      setPending(false);
-      setRevision({ original: "", upgraded: suggestedPrompt });
-    }
-  }, [pending, prompt, suggestedPrompt, revision, onReplace]);
-
   const redo = revision?.restored !== undefined;
   const disabled = !pending && !revision && !prompt.trim() && !messages?.length;
   const label = pending
@@ -287,10 +281,7 @@ export function PromptUpgradeButton({
         setRevision(intact ? null : { original: revision.original, upgraded: prompt, restored });
       return;
     }
-    if (!prompt && suggestedPrompt) {
-      if (onReplace("", suggestedPrompt)) setRevision({ original: "", upgraded: suggestedPrompt });
-      return;
-    }
+    // A displayed offer may be stale. Recheck current evidence on each empty click.
     const refs = prompt.match(reference) ?? [];
     const plain = prompt.replace(reference, "").trim();
     const marker = /(?:^|\s)\$prompt-upgrade$/i.test(plain);
@@ -313,7 +304,7 @@ export function PromptUpgradeButton({
       (draft.includes(suggestedPrompt.slice(0, 60)) ||
         suggestedPrompt.includes(draft.slice(0, 60)));
     const history = selectUpgradeHistory(draft || "continue this", human, {
-      anchorLatest: fromSuggestion,
+      anchorLatest: !draft || fromSuggestion,
     });
     if (!draft && !history.length) {
       toastManager.add({ type: "info", title: gt`Write an idea first` });
@@ -347,7 +338,11 @@ export function PromptUpgradeButton({
     setHoldUp(null);
     const controller = new AbortController();
     active.current = { source: prompt, controller };
+    setSlowPending(false);
     setPending(true);
+    const slowTimer = setTimeout(() => {
+      if (!controller.signal.aborted) setSlowPending(true);
+    }, SLOW_UPGRADE_NOTICE_MS);
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
       const input = {
@@ -372,14 +367,20 @@ export function PromptUpgradeButton({
         text = await edit();
         if (controller.signal.aborted) return;
         // Retry once from the original evidence, under the same deadline.
-        if (!fits(text) && !signal.aborted) text = await edit(true);
+        if (draft && !fits(text) && !signal.aborted) text = await edit(true);
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (!draft) throw error;
         text = recoverUpgrade(draft, history);
         if (!fits(text)) throw error;
       }
       if (controller.signal.aborted) return;
       if (!fits(text)) {
+        if (!draft)
+          throw Object.assign(new Error("Unusable local brief"), {
+            code: "brief_refused",
+            detail: "quality_rejected",
+          });
         const finalReason = evaluateClientAcceptance(text, draft, said)?.rule ?? "rejected";
         text = recoverUpgrade(draft, history);
         if (!fits(text)) {
@@ -430,6 +431,7 @@ export function PromptUpgradeButton({
         });
       }
     } finally {
+      clearTimeout(slowTimer);
       if (active.current?.controller === controller) {
         active.current = null;
         setPending(false);
