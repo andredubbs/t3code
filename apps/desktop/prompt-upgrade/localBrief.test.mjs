@@ -92,6 +92,8 @@ test("same subject is insufficient without an observed result", () => {
     "I plan to verify that the seed bank scanner works tomorrow.",
     "The seed bank scanner was never tested on the second tray.",
     "The seed bank catalogue was tested on the second tray.",
+    "The external Research Loop did not run. The seed bank scanner was never tested on 2 of 3 trays.",
+    "Do the seed bank scanner tests with the saved accession numbers.",
     "Done.",
   ])
     verify(history(ask, text), "refuse", "missing_evidence");

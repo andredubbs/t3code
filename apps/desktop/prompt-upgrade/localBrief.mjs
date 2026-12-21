@@ -17,7 +17,7 @@ const boundaries =
 const withdrawn =
   /\b(?:retract\w*|withdrawn|superseded|no longer valid|invalidated|disregard|earlier (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect))\b/i;
 const outcome =
-  /\b(?:now|still|works?|worked|tested|installed|verified|confirmed|reached|delivered|appears?|shows?|produces?|returns?|built|saved|reduced|remains?|available|completed|tracked|recovered|failed|missing|cannot|unverified|blocked|unable|changed|detected|supports?|measured|skips?|dropped|rejected|preserved|recorded|took|lost|requires?|preserves?|caught|hardened|validated|closed|flipped|passed|landed|restored|tracks?|succeeded|prevents?|proves?|stopped|missed|increased|keeps?|rejects?|resumes?|mapped|identified|reports?|saves?|waits?|ready|retries|costs?|treats?|includes?|contains?|stores?|is live|are live)\b/i;
+  /\b(?:now|still|works?|worked|tested|installed|verified|confirmed|reached|delivered|appears?|shows?|produces?|returns?|built|saved|reduced|remains?|available|completed|tracked|recovered|failed|missing|cannot|unverified|blocked|unable|changed|detected|supports?|measured|skips?|dropped|rejected|preserved|recorded|reopened|took|lost|requires?|preserves?|caught|hardened|validated|closed|flipped|passed|landed|restored|tracks?|succeeded|prevents?|proves?|stopped|missed|increased|keeps?|rejects?|resumes?|mapped|identified|reports?|saves?|waits?|ready|retries|costs?|treats?|includes?|contains?|stores?|is live|are live)\b/i;
 const speculative =
   /\b(?:might|would|could|should|will|perhaps|proposed|hypothetical|example|assume|suppose|imagine|if|unless|expected|simulated|pretend)\b/i;
 const common =
@@ -51,6 +51,12 @@ function candidates(source, goal) {
   )
     return ["The scope of the provision in " + reference + " is in question."];
   const direct = source
+    // Keep a reported capability in third person. Avoid dropping the object
+    // just because the sentence names an input the owner needn't supply.
+    .replace(
+      /\bwithout (a |an |the )?([\w -]{3,34}) from you\b/gi,
+      (_, article, item) => "without " + (article || "") + item + " from the user",
+    )
     .replace(
       /(^|[.!?]\s+|\n)\**I (?:verified|observed|confirmed|measured) that ([a-z])/gi,
       (_, sep, first) => sep + first.toUpperCase(),
@@ -114,14 +120,27 @@ function candidates(source, goal) {
     )
     .map((text, index) => {
       const hits = nouns(text).filter((w) => subjectTerms.has(w));
+      // The shared vocabulary strips common nouns such as "choices".
+      // A counted object plus its requested action is more specific.
+      const count = /\b\d+ of \d+ ([a-z]{5,}) ([a-z]{5,})ed\b/i.exec(text);
+      if (
+        count &&
+        count.slice(1).every((word) => new RegExp("\\b" + word + "\\b", "i").test(focus))
+      ) {
+        hits.push(count[1], count[2]);
+      }
       const measured =
-        /\b(?:\d+ of \d+|tested|fails?|measured|preserved|maps|retained|recovered|paused|confirmed|survived)\b/i.test(
+        /\b(?:\d+ of \d+|tested|fails?|measured|preserved|reopened|maps|retained|recovered|paused|confirmed|survived)\b/i.test(
           text,
         );
       return {
         text,
         hits,
-        score: 2 * Math.min(hits.length, 4) + 3 * Number(index === 0) + 2 * Number(measured),
+        score:
+          2 * Math.min(hits.length, 4) +
+          3 * Number(index === 0) +
+          2 * Number(measured) +
+          4 * Number(/\b\d+ of \d+\b/i.test(text)),
       };
     })
     .filter(
@@ -260,9 +279,18 @@ export function prepareLocalBrief(history) {
   // A separate caveat about field use cannot establish a trial, but does
   // not negate an independently observed local behavior. Keep that limit.
   const fieldLimit = /^[-* ]*Not verified in (?:the )?real world\b/im.test(reply);
-  if (noTrial.test(reply.replace(/^[-* ]*Not verified in (?:the )?real world\b/gim, "")))
-    return refuse("missing_evidence");
+  const researchGap =
+    /\b(?:external )?Research Loop(?: part of (?:your|the) request)? did not run\b/i;
+  // Distinguish an unavailable research service from an unperformed
+  // experiment. The local measurement must stand on its own.
+  const trialReport = reply
+    .replace(researchGap, "")
+    .replace(/^[-* ]*Not verified in (?:the )?real world\b/gim, "");
+  if (noTrial.test(trialReport)) return refuse("missing_evidence");
   const primary = candidates(reply, goal);
+  const researchLimit = researchGap.test(reply);
+  if (researchLimit && !primary.some((s) => /\b\d+ of \d+\b/.test(s)))
+    return refuse("missing_evidence");
   // Do not silently switch to another account when the report disagrees.
   const sources = primary.length
     ? [["report", primary]]
@@ -299,7 +327,12 @@ export function prepareLocalBrief(history) {
               s !== fact &&
               /\b(?:still|but|without|only|missing|failed|remains?|cannot)\b/i.test(s),
           );
-        const evidence = [fact, second, fieldLimit && "Field use is still unverified."]
+        const evidence = [
+          fact,
+          second,
+          fieldLimit && "Field use is still unverified.",
+          researchLimit && "The external Research Loop did not run.",
+        ]
           .filter(Boolean)
           .join(" ");
         // A proposed removal is a question to test, never evidence it worked.
@@ -309,15 +342,16 @@ export function prepareLocalBrief(history) {
             removed,
           ) &&
           nouns(removed).some((w) => nouns(fact).includes(w));
-        const lead = named
-          ? "When could we safely skip " +
-            removed +
-            "? " +
-            fact +
-            (fieldLimit ? " Field use is still unverified." : "")
-          : advisory
-            ? "What would you recommend given this result? " + evidence
-            : evidence;
+        const lead =
+          named && !researchLimit
+            ? "When could we safely skip " +
+              removed +
+              "? " +
+              fact +
+              (fieldLimit ? " Field use is still unverified." : "")
+            : advisory
+              ? "What would you recommend given this result? " + evidence
+              : evidence;
         const [question, trial] = experiment(idea, fact);
         const text = [
           lead,
