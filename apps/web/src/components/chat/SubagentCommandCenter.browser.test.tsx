@@ -337,6 +337,7 @@ describe("SubagentCommandCenter", () => {
                 result: "315/315 repos audited",
               }),
             ],
+            locale: undefined,
             stopDisabled: false,
             stopping: false,
             onStop: async () => undefined,
