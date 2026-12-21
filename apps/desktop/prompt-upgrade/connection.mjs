@@ -1,12 +1,26 @@
 // Only reviewed, transferable methods have public wording. No foreign title,
 // message, URL or catalog prose goes into a draft, model input or event log.
-import { open, lstat } from "node:fs/promises";
-import { constants } from "node:fs";
+import { projection } from "./research.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { observations } from "./evidenceBrief.mjs";
 
 const methods = [
+  {
+    id: "shared-monorepo:rappel-auto-proof",
+    proof: /post-deploy .*verified/i,
+    outcome: /\b(?:rollout|deliver(?:y|ed)?|release|install\w*|adopt\w*|deploy\w*|available (?:across|on)|works? (?:across|on)|show up in every (?:thread|client))\b/i,
+    barrier: /miss|stale|drift|actually|old version|still|inconsistent|unverified|not working|broken|parity|recheck/i,
+    evidence: /deploy|install|release|rollout|consumer|client|build|version|provider/i,
+    already: /post.deploy (?:interaction|behavior|consumer)|exercise the exact action|destination replay|replay the (?:same|actual) gesture/i,
+    label: "Recover only the missed destinations",
+    reason: "A shared app now checks real interactions after deployment. Try the same technique where delivery has been uncertain.",
+    opening: "I want the next rollout to tell me which people can actually use the change and recover just the cases where they still can’t.",
+    idea: "Borrow the post-deployment interaction check from our shared apps. Pick the smallest action whose result differs between the old and new behavior. Replay it in isolation at each eligible destination, keeping unrelated data and permissions separate.",
+    research: "Use the external Research Loop to compare synthetic user journeys with version checks and evidence from actual use. Find a failure that passes the synthetic check.",
+    trial: "Compare all three against a stale client and a current client with a missing dependency. Count false assurances, unnecessary retries and the time until the action actually works.",
+    repeat: "Hill-climb on the misses. Try an unfamiliar destination, change one dependency and show which earlier results can safely stand. Never repeat a real external action as a test.",
+  },
   {
     id: "model-quality:canton-and-routing",
     proof: /matched .*verdicts|privacy.stripped eval receipts/i,
@@ -60,7 +74,9 @@ function candidates(input, baseline) {
   if (!baseline || input.advisory || input.report || input.turnKind === "failed_run") return [];
   // Explicit human scope and a current barrier are both necessary.
   const goal = input.goal ?? "";
+  if ((input.quotedFeedback ?? []).some(t => narrow.test(t))) return [];
   if (!estate.test(goal) || narrow.test(goal) || narrow.test(input.originalGoal ?? "") || /\b(?:isolated|exclude other|only this|no outside|do not use other)\b/i.test(goal)) return [];
+  if ((input.threadArc ?? []).some(m => m.role === "user" && narrow.test(m.text))) return [];
   const objective = goal.split(/(?<=[.!?])\s+|\n/)[0].slice(0, 300);
   const seen = [baseline, goal, ...(input.threadArc ?? []).map(m => m.text), ...(input.priorSuggestions ?? []), input.result].join("\n");
   return methods.filter(m => m.outcome.test(objective) && m.barrier.test(goal) &&
@@ -82,31 +98,41 @@ export function connection(input, baseline, catalog, now = Date.now()) {
   const age = now - Date.parse(catalog.observed_at);
   if (!(age >= 0 && age < 86400000)) return;
   const fresh = catalog.items.filter(r => live(r, now));
+  let best, margin = 0;
   for (const m of candidates(input, baseline)) {
     const row = fresh.find(r => r.id === m.id);
     if (!row || typeof row.evidence !== "string" || !m.proof.test(row.evidence) || !Array.isArray(row.required_tracks) ||
         !row.required_tracks.length || !row.required_tracks.every(id => fresh.some(r => r.track_id === id))) continue;
     const fact = observations(input.result).find(s => m.evidence.test(s) && /\d|now|found|verified|available|ready|used|works|learned|built|installed/i.test(s));
     if (!fact || /\b(?:no longer|failed|unavailable|unverified|not yet|doesn.t|cannot|couldn.t)\b/i.test(fact)) continue;
-    const text = [m.opening, "Your report says “" + fact.replace(/[“”]/g, "'") + "” " + m.idea,
+    const text = [m.opening, fact + " " + m.idea,
       m.research, m.trial, m.repeat + " Keep private material local and respect all existing holds."].join("\n\n");
-    return { text, label: m.label, reason: m.reason, move: "reframe_decision" };
+    const gain = valueFor(text, input, m) - valueFor(baseline, input, m);
+    if (gain <= margin) continue;
+    margin = gain;
+    best = { text, label: m.label, reason: m.reason, move: "reframe_decision" };
   }
+  return best;
 }
 
-// Read the small local projection only on a qualifying visible turn. Recheck
-// on each request. No polling, rollout changes, database scan or new job.
+// Both contenders take the same rubric without labels or origin. A source
+// mention or a longer draft earns nothing. Ties stay in the conversation.
+function valueFor(text, input, m) {
+  const plan = text.replace(/“[^”]*”/g, "");
+  const actions = /remove|avoid|skip|recover|spare|eliminate|no longer|without|prevent|reduce|save|fewer|less work/i;
+  const result = /time|minutes|misuse|errors|corrections?|intervention|cost|count|expired|failures|rerun|retries/i;
+  const comparison = /blind|hide the source|same (?:cases?|session|example)|compare|competing/i;
+  const change = /withdraw|revers|unseen|unfamiliar|hold out|reopen|chang(?:e|ed) (?:a|one|the) (?:source|dependency|preference)/i;
+  const terms = new Set((input.goal.toLowerCase().match(/[a-z]{5,}/g) ?? [])
+    .filter(w => !/^(?:across|projects|would|should|using|every|please|through|again|could|their)$/.test(w)));
+  const grounded = [...terms].some(w => plan.toLowerCase().includes(w.replace(/s$/, "")));
+  return Number(grounded) + Number(m.outcome.test(plan)) + Number(m.barrier.test(plan)) +
+    Number(actions.test(plan)) + Number(result.test(plan)) + Number(comparison.test(plan)) +
+    Number(change.test(plan));
+}
+
+const capabilities = projection(join(homedir(), ".local/state/estate-work/capability-changes.json"), data => data);
+export const primeCapabilities = capabilities.prime;
 export async function compareConnection(input, baseline) {
-  if (!candidates(input, baseline).length) return;
-  const path = join(homedir(), ".local/state/estate-work/capability-changes.json");
-  let file;
-  try {
-    const meta = await lstat(path);
-    if (!meta.isFile() || meta.uid !== process.getuid() || meta.mode & 0o022 || meta.size > 512000) return;
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = await file.stat();
-    if (info.ino !== meta.ino || info.dev !== meta.dev || info.size !== meta.size) return;
-    return connection(input, baseline, JSON.parse(await file.readFile("utf8")));
-  } catch { return; }
-  finally { await file?.close().catch(() => {}); }
+  if (candidates(input, baseline).length) return connection(input, baseline, capabilities.read());
 }

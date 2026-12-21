@@ -10,7 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, filterPivotedSuggestions, generateDetailed, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -258,7 +258,13 @@ async function edit(endpoint, body, proof, controller, reply) {
       const bundled = byRunInput.byRun === undefined && byRunInput.fullBrief === true &&
         byRunInput.lookupComplete === true && byRunInput.format === "set" &&
         typeof byRunInput.threadId === "string" && !byRunInput.cacheOnly &&
-        !byRunInput.background && !byRunInput.backfill && byRunInput.turnKind !== "failed_run";
+        !byRunInput.background && !byRunInput.backfill &&
+        // The UI classifies failure language in successful answers as failed_run.
+        // Preserve the legacy recovery path only for genuinely unfinished runs.
+        (byRunInput.turnKind !== "failed_run" ||
+          (typeof byRunInput.runKey === "string" && byRunInput.runKey.length <= 1024 &&
+            byRunInput.threadId.length <= 256 &&
+            (await sharedOpportunities())?.isCurrent({ ...byRunInput, byRun: true })));
       if (byRunInput.byRun === true || bundled) {
         const { threadId, runKey, time } = byRunInput;
         if (!Number.isSafeInteger(time) || Math.abs(time - Date.now()) > 15000 ||
@@ -753,7 +759,7 @@ async function edit(endpoint, body, proof, controller, reply) {
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
     const input = { draft, history, acceptedSuggestion: acceptedSuggestion === true };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(input.acceptedSuggestion || !draft.trim() ? 68_000 : 56_000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) || !draft.trim() ? 68_000 : 56_000)]);
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
       await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {
@@ -918,6 +924,8 @@ function serveLegacyEditor() {
   });
   server.requestTimeout = 10000;
   server.listen(port, host, () => {
+    // Warm public methods and verified capabilities only. No thread reads.
+    void import("./preload.mjs").then(m => m.primeDiscovery()).catch(() => {});
     followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
     recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
   });

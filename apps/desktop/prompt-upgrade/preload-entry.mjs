@@ -1,7 +1,8 @@
+import { primeResearch, researchFor } from "./research.mjs";
 import { assignmentIntent } from "../../../packages/shared/src/assignmentIntent.ts";
 import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
-import { compareConnection } from "./connection.mjs";
-import { evidenceBrief } from "./evidenceBrief.mjs";
+import { compareConnection, primeCapabilities } from "./connection.mjs";
+import { evidenceBrief, canned } from "./evidenceBrief.mjs";
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
@@ -13,6 +14,13 @@ import { classifyFollowup } from "../../web/src/components/chat/suggestionTeleme
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
+
+export { researchFor };
+export function primeDiscovery() {
+  const stopResearch = primeResearch();
+  const stopCapabilities = primeCapabilities();
+  return () => { stopResearch(); stopCapabilities(); };
+}
 
 function enabled(root) {
   try {
@@ -64,11 +72,13 @@ export function emptyUpgrade(history) {
     history.some(t => t.role === "user" && /\b(?:advice only|read.only|review only|do not implement)\b/i.test(t.text));
   const result = last.text.trim();
   const turnKind = advisory ? "question_advice" : "post_success";
-  const text = evidenceBrief({ goal, result, advisory, turnKind });
+  const input = { goal, result, advisory, turnKind };
   const sentUserMessages = history.filter(t => t.role === "user").map(t => t.text);
   const ctx = { goal, advisory, turnKind, reply: result, sentUserMessages };
-  if (!text || !evaluateSuggestionQuality(text, ctx).ok) return;
-  return { text, ctx };
+  for (const idea of [...researchFor(input), undefined]) {
+    const text = evidenceBrief(input, "", idea);
+    if (text && evaluateSuggestionQuality(text, ctx).ok) return { text, ctx };
+  }
 }
 
 export function previewInput(draft, messages) {
@@ -177,7 +187,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
   if (!input) return "skip";
   if (report) input.report = true;
-  const accept = text => text && qualifies(text, input) &&
+  const accept = text => text && !canned(text) && qualifies(text, input) &&
     authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
@@ -196,24 +206,28 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     offer(stored.current);
     return "ready";
   }
+  if (visible && !report) {
+    const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
+    if (feedback === null) return "private";
+    if (feedback.length) input.quotedFeedback = feedback;
+  }
   // Serve a grounded draft immediately, including on a cold open while the
   // generation lane is occupied. Never start an inference on each keystroke.
   if (visible && !refresh) {
-    const seed = stored.current && stored.current.length < 900 &&
+    const seed = stored.current && !canned(stored.current) && stored.current.length < 900 &&
       authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context) ? stored.current : "";
-    const local = evidenceBrief(input, seed);
-    if (accept(local)) {
+    let local;
+    for (const idea of [...researchFor(input), undefined]) {
+      const text = evidenceBrief(input, seed, idea);
+      if (accept(text)) { local = text; break; }
+    }
+    if (local) {
       if (onLocal) onLocal(input, local, accept);
       else {
         onStored?.(input, local);
         return "local";
       }
     }
-  }
-  if (visible && !report) {
-    const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
-    if (feedback === null) return "private";
-    if (feedback.length) input.quotedFeedback = feedback;
   }
   const answer = await request(input);
   const choose = set => [set.text, ...set.options.map(o => o.text)].find(accept);

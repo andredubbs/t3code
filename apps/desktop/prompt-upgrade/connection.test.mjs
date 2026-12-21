@@ -1,3 +1,8 @@
+import { researchPlan, projection } from "./research.mjs";
+import { mkdtempSync, writeFileSync, renameSync, symlinkSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyUpgrade } from "./preload-entry.mjs";
@@ -10,7 +15,7 @@ const input = {
   goal: "Make T3 composer suggestions learn from my corrections across projects.",
   result: "The composer now shows three suggestions for each completed turn. Readers still have to give the same feedback twice.",
 };
-const baseline = evidenceBrief(input);
+const baseline = "Make T3 composer suggestions reflect my corrections. Compare them with previously accepted messages in this conversation.";
 const row = {
   stage: "in_use", raw_stage: "in_use", gate_reason: "verified_live", eligible_to_use_now: true,
   authority: "coordinator", consumers_live: 2, blocked_by: [], reopened_dependencies: [],
@@ -87,4 +92,53 @@ test("empty Upgrade works from the submitted pair only, with boundaries intact",
   }
   const advisory = emptyUpgrade([{role:"user",text:"How should we improve the composer suggestions?"},report]);
   assert.match(advisory.text,/Keep this as a proposal/);
+});
+
+test("research needs a purpose and evidence, respects corrections and suppresses repetition", () => {
+  const ids = new Set(["outside:hofmann-online-interleaving","outside:kittur-purpose-mechanism"]);
+  const focused = {...input, quotedFeedback:["We need to discover overlooked ideas."]};
+  assert.match(researchPlan(focused,ids)[0].source,/analogy mining/);
+  const first = researchPlan(input,ids)[0];
+  assert.match(first.source,/interleaved/);
+  assert.deepEqual(researchPlan({...input,result:"The devices have been updated."},ids),[]);
+  assert.deepEqual(researchPlan({...input,priorSuggestions:[first.question]},ids),[]);
+  assert.deepEqual(researchPlan({...input,originalGoal:"No external research."},ids),[]);
+  assert.deepEqual(researchPlan(focused,new Set()),[]);
+  const draft = evidenceBrief(input,"",first);
+  assert.match(draft,/actual|choice/);
+  assert.ok(draft.includes(first.question) && draft.includes(first.trial));
+  assert.equal(evidenceBrief({...input,quotedFeedback:["No web."]}),"");
+});
+
+test("a competitive conversation draft wins a tie and a tracking request does not become deployment", () => {
+  const strong = "Compare suggestions blind across projects. Change a preference on an unseen case. Count corrections and eliminate repeat interventions.";
+  assert.equal(suggest({},catalog,strong),undefined);
+  const replay = {...shared,id:"shared-monorepo:rappel-auto-proof",evidence:"post-deploy action verified"};
+  const data = {...catalog,items:[replay]};
+  const request = {goal:"Make the rollout work across our apps despite stale clients.",
+    result:"The installed client now shows the latest version in one workspace."};
+  assert.equal(suggest(request,data).label,"Recover only the missed destinations");
+  assert.equal(suggest({...request,goal:"Track every thread across our apps, including stale ones."},data),undefined);
+  assert.equal(suggest({threadArc:[{role:"user",text:"No cross-project work."}]}),undefined);
+});
+
+test("warming reads no private directory fields into a prompt and invalidates on replacement", t => {
+  const dir = mkdtempSync(join(tmpdir(),"opportunity-test-"));
+  const file = join(dir,"directory");
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(file,JSON.stringify([{id:"outside:hofmann-online-interleaving",text:"FOREIGN"}]));
+  const feed = projection(file, rows => new Set(rows.map(r=>r.id)));
+  const stop = feed.prime();
+  t.after(stop);
+  const plans = researchPlan(input,feed.read());
+  assert.equal(plans.length,1);
+  assert.doesNotMatch(JSON.stringify(plans),/FOREIGN/);
+  writeFileSync(file+".next","[]");
+  renameSync(file+".next",file);
+  assert.deepEqual(researchPlan(input,feed.read()),[]);
+  writeFileSync(file,"{");
+  assert.equal(feed.read(),undefined);
+  renameSync(file,file+".old");
+  symlinkSync(file+".old",file);
+  assert.equal(feed.read(),undefined);
 });
