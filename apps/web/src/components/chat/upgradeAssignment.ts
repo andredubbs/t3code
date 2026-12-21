@@ -111,7 +111,7 @@ function excerpt(text: string, limit: number): string {
 
 // Preserve separate findings in source order. Clipping just the ends of a long
 // report often kept the launch announcement and discarded the measured result.
-function reportExcerpt(text: string, limit: number, proposal = false): string {
+function reportExcerpt(text: string, limit: number, proposal = false, focus?: Set<string>): string {
   if (text.length <= limit) return text;
   const parts = text
     .split(/\n+|(?<!#{1,3} \d+\.)(?<=[.!?])\s+/u)
@@ -121,6 +121,11 @@ function reportExcerpt(text: string, limit: number, proposal = false): string {
   const ranked = parts
     .map((part, index) => {
       const measured = /\d/.test(part.replace(/https?:\/\/\S+/g, ""));
+      // A number or citation is a weak proxy for the finding the person
+      // asked about. Only rescore the bounded report on an empty click.
+      const matches = focus
+        ? [...topicWords(part)].filter((w) => w.length >= 5 && focus.has(w)).length
+        : 0;
       const unresolved =
         /\b(?:still|yet|but|however|despite|remain\w*|miss\w*|unproven|unverified|manual\w*|no|not|cannot|without|blocked|failed|shortfall|by hand)\b/i.test(
           part,
@@ -130,6 +135,11 @@ function reportExcerpt(text: string, limit: number, proposal = false): string {
         index,
         score:
           (index === 0 ? 9 : 0) +
+          Math.min(2, matches) * 4 +
+          (focus &&
+          /\b(?:no longer|used up|now|still|never tested|not verified|withdrawn)\b/i.test(part)
+            ? 7
+            : 0) +
           (proposal && /^#{1,3}\s/.test(part) ? 10 : 0) +
           (proposal && /^\*\*[^*]+:\*\*/.test(part) ? 6 : 0) +
           (unresolved ? 4 : 0) +
@@ -161,7 +171,7 @@ function reportExcerpt(text: string, limit: number, proposal = false): string {
 export function selectUpgradeHistory(
   draft: string,
   messages: readonly { role: string; text: string }[],
-  options?: { readonly anchorLatest?: boolean },
+  options?: { readonly anchorLatest?: boolean; readonly emptyBrief?: boolean },
 ): UpgradeHistoryMessage[] {
   const draftText = plainHistoryText(draft);
   if (
@@ -191,10 +201,15 @@ export function selectUpgradeHistory(
       if (role === "user") turn = undefined;
       continue;
     }
-    if (ACKNOWLEDGEMENT.test(text) && !(resume && /^no\b/i.test(text))) continue;
+    if (
+      !(options?.emptyBrief && role === "user") &&
+      ACKNOWLEDGEMENT.test(text) &&
+      !(resume && /^no\b/i.test(text))
+    )
+      continue;
     if (role === "user" && AUTO_RESUME.test(text)) continue;
     // Keep the replies after a bare continuation attached to the actual request.
-    if (resume && turn && role === "user" && RESUME.test(text)) continue;
+    if (!options?.emptyBrief && resume && turn && role === "user" && RESUME.test(text)) continue;
     const index = history.length;
     if (role === "user") {
       turn = {
@@ -283,6 +298,20 @@ export function selectUpgradeHistory(
     turns.find((candidate, index) => relevant[index] && !candidate.correction) ??
     turns.find((_, index) => relevant[index]);
 
+  const continuation =
+    options?.emptyBrief &&
+    /^(?:please )?(?:continue(?: this)?|go ahead|let['’]?s do it|keep going|do it|proceed)[.! ]*$/i.test(
+      history[latestUserTurn.user]!.text,
+    );
+  const request = continuation ? turns.at(-2) : latestUserTurn;
+  const focus =
+    options?.emptyBrief && request
+      ? topicWords(
+          history[request.user]!.text.split(
+            /\n\s*\n(?:use the external|hill.climb|compare|before revealing)/i,
+          )[0]!,
+        )
+      : undefined;
   const selected = new Map<number, UpgradeHistoryMessage>();
   const selectedText = new Set<string>();
   let remaining = HISTORY_BUDGET;
@@ -292,15 +321,17 @@ export function selectUpgradeHistory(
     const key = `${role}: ${text}`;
     if (selectedText.has(key)) return;
     const room = Math.min(limit, remaining);
-    const clipped = role === "assistant" ? reportExcerpt(text, room, action) : excerpt(text, room);
+    const clipped =
+      role === "assistant" ? reportExcerpt(text, room, action, focus) : excerpt(text, room);
     selected.set(index, { role, text: clipped });
     selectedText.add(key);
     remaining -= clipped.length;
   };
   if (extendLatest || anchorLatest) {
-    add(latestUserTurn.user, CORRECTION_BUDGET);
+    add(latestUserTurn.user, options?.emptyBrief ? GOAL_BUDGET : CORRECTION_BUDGET);
+    if (continuation && request) add(request.user, GOAL_BUDGET);
     const report = latestUserTurn.attempts.at(-1);
-    if (report !== undefined) add(report, anchorLatest ? 1_200 : 900);
+    if (report !== undefined) add(report, options?.emptyBrief ? 1_700 : anchorLatest ? 1_200 : 900);
   }
   if (goal) add(goal.user, GOAL_BUDGET);
 

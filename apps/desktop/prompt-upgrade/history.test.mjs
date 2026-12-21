@@ -199,3 +199,57 @@ NodeTest.test(
     );
   },
 );
+
+NodeTest.test(
+  "empty brief keeps the immediate request before a short resume and the current observation",
+  () => {
+    const current = {
+      role: "assistant",
+      text: "The depot sorter recovered the first parcel after the interruption.",
+    };
+    const result = selectUpgradeHistory(
+      "continue this",
+      [
+        { role: "user", text: "Compare two unrelated methods of map folding." },
+        goal,
+        { role: "user", text: "lets do it" },
+        current,
+      ],
+      { anchorLatest: true, emptyBrief: true },
+    );
+    NodeAssert.equal(result.filter((x) => x.role === "user").at(-2)?.text, goal.text);
+    NodeAssert.deepEqual(result.at(-1), current);
+  },
+);
+NodeTest.test(
+  "empty brief retains the main finding in a long report full of unrelated numbers",
+  () => {
+    const finding = "The depot sorter still lost two parcels when the label reader stopped.";
+    const result = selectUpgradeHistory(
+      "continue this",
+      [
+        { role: "user", text: "Improve the depot sorter and the parcel label reader." },
+        {
+          role: "assistant",
+          text: [
+            "We tried two approaches.",
+            finding,
+            ...Array.from(
+              { length: 120 },
+              (_, n) => "The other machine failed the unrelated check on " + n + " items.",
+            ),
+          ].join("\n"),
+        },
+      ],
+      { anchorLatest: true, emptyBrief: true },
+    );
+    NodeAssert.ok(result.at(-1)?.text.includes(finding));
+    NodeAssert.ok(result.reduce((sum, m) => sum + m.text.length, 0) <= 3500);
+  },
+);
+
+NodeTest.test("awaiting a continuation cannot revive an earlier result", () => {
+  const current = {role:"user",text:"Continue"};
+  const history = selectUpgradeHistory("continue this",[goal,report,current],{anchorLatest:true,emptyBrief:true});
+  NodeAssert.deepEqual(history.at(-1),current);
+});

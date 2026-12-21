@@ -463,3 +463,49 @@ it("surfaces specific local-editing hold-up reasons and clears them when the dra
     .element(page.getByRole("button", { name: "Upgrade prompt", exact: true }))
     .toBeVisible();
 });
+
+it("keeps the composer empty on a known refusal, even with an old offer", async () => {
+  vi.clearAllMocks();
+  const { thread, updatedAt } = makeThreadProjectionFixture();
+  const message = (
+    role: "user" | "assistant",
+    text: string,
+  ): OrchestrationV2ConversationMessage => ({
+    id: MessageId.make(text),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    role,
+    text,
+    attachments: [],
+    streaming: false,
+    createdBy: role === "user" ? "user" : "agent",
+    creationSource: role === "user" ? "web" : "provider",
+    createdAt: updatedAt,
+    updatedAt,
+  });
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockRejectedValueOnce(
+    Object.assign(new Error("refused"), { code: "brief_refused", detail: "withdrawn" }),
+  );
+  await using _screen = await render(
+    <PromptUpgradeButton
+      prompt=""
+      suggestedPrompt="Stale idea"
+      messages={[
+        message("user", "Make catalog exports repeatable across projects."),
+        message("assistant", "The catalogue export result was withdrawn."),
+      ]}
+      onReplace={replace}
+    >
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect
+    .element(page.getByRole("status"))
+    .toHaveTextContent("The result was withdrawn. The composer is unchanged. No model was called.");
+  expect(requestUpgrade).toHaveBeenCalledTimes(1);
+  expect(replace).not.toHaveBeenCalled();
+  await expect.element(page.getByRole("button", { name: "Check again for a brief" })).toBeVisible();
+});

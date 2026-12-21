@@ -98,6 +98,11 @@ function candidates(source, goal) {
     .filter(
       (s) =>
         !noTrial.test(s) &&
+        !/\b(?:run_id|run is registered|can be resumed with|[a-z_]+\([a-z_]+=)/i.test(s) &&
+        !/(?:~|\/Users|\/home|\.\.)\//.test(s) &&
+        !/^(?:Do|Remove|Choose|Switch|Set|Replace|Compare|Repeat|Retry|Run|Ensure|Test|Verify)\b/i.test(
+          s,
+        ) &&
         (outcome.test(s) ||
           /\b(?:is|are|was|were|has|have|fails?|passed|maps|retained|replayed|survived|paused|overstates)\b/i.test(
             s,
@@ -274,18 +279,30 @@ export function prepareLocalBrief(history) {
     if (!facts.length) continue;
     const methods = researchPlan({ goal, result: facts.join(" "), advisory, turnKind }, active);
     if (!methods.length) return refuse("no_method");
-    for (const fact of facts.slice(0, 3)) {
+    // A resumed operation can succeed locally while an unrelated dependency
+    // remains blocked. Prefer its recovery and retain the observed invariant.
+    const resumed = continuation && facts.find((s) => /\brecovered\b/i.test(s));
+    const removed = /^\**Remove (the [\w -]{3,55})[.!]/i.exec(reply)?.[1];
+    const preferred =
+      resumed || (removed && facts.find((s) => nouns(removed).some((w) => nouns(s).includes(w))));
+    const ordered = preferred ? [preferred, ...facts.filter((s) => s !== preferred)] : facts;
+    for (const fact of ordered.slice(0, 3)) {
       const ctx = { goal, advisory, turnKind, reply: reply || fact, sentUserMessages: users };
       for (const idea of methods) {
-        const second = facts.find(
-          (s) =>
-            s !== fact && /\b(?:still|but|without|only|missing|failed|remains?|cannot)\b/i.test(s),
-        );
+        const second =
+          (resumed &&
+            facts.find(
+              (s) => s !== fact && /\bstill (?:showed|shows|had|has|reported|retained)\b/i.test(s),
+            )) ||
+          facts.find(
+            (s) =>
+              s !== fact &&
+              /\b(?:still|but|without|only|missing|failed|remains?|cannot)\b/i.test(s),
+          );
         const evidence = [fact, second, fieldLimit && "Field use is still unverified."]
           .filter(Boolean)
           .join(" ");
         // A proposed removal is a question to test, never evidence it worked.
-        const removed = /^\**Remove (the [\w -]{3,55})[.!]/i.exec(reply)?.[1];
         const named =
           removed &&
           !/\b(?:safety|security|approval|permission|hold|review|lock|guard|restriction|consent|policy|check)\b/i.test(

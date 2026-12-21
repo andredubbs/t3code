@@ -237,9 +237,11 @@ export function PromptUpgradeButton({
       : revision
         ? gt`Undo prompt upgrade`
         : holdUp !== null
-          ? holdUp.retryable
-            ? gt`Retry prompt upgrade`
-            : gt`Edit draft locally`
+          ? holdUp.code === "brief_refused"
+            ? gt`Check again for a brief`
+            : holdUp.retryable
+              ? gt`Retry prompt upgrade`
+              : gt`Edit draft locally`
           : kept !== null
             ? gt`Upgrade prompt again`
             : gt`Upgrade prompt`;
@@ -305,6 +307,7 @@ export function PromptUpgradeButton({
         suggestedPrompt.includes(draft.slice(0, 60)));
     const history = selectUpgradeHistory(draft || "continue this", human, {
       anchorLatest: !draft || fromSuggestion,
+      emptyBrief: !draft,
     });
     if (!draft && !history.length) {
       toastManager.add({ type: "info", title: gt`Write an idea first` });
@@ -480,7 +483,9 @@ export function PromptUpgradeButton({
           ) : revision ? (
             <T>Undo upgrade</T>
           ) : holdUp !== null ? (
-            holdUp.retryable ? (
+            holdUp.code === "brief_refused" ? (
+              <T>Check again</T>
+            ) : holdUp.retryable ? (
               <T>Retry upgrade</T>
             ) : (
               <T>Edit locally</T>
