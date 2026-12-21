@@ -3,6 +3,7 @@ import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLoc
 import { directoryDigest } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
+import { compileAndPersistAll, refreshCompilerAndSync } from "./compiler.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -1048,18 +1049,18 @@ function serveLegacyEditor() {
     // Warm public methods, verified capabilities, and persistent OpenCode server.
     enableWarmOpenCode();
     try {
-      refreshBanditState();
-      refreshOptimizerPolicy();
+      compileAndPersistAll();
+      void refreshCompilerAndSync().catch(() => {});
     } catch {
-      /* Bandit and optimizer policy refresh are best-effort on startup. */
+      /* Compiler startup refresh and peer sync are best-effort. */
     }
     const banditTimer = setInterval(() => {
-      try {
-        refreshBanditState();
-        refreshOptimizerPolicy();
-      } catch {
-        /* Non-fatal periodic closed-loop bandit and rubric policy update. */
-      }
+      void refreshCompilerAndSync().catch(() => {
+        try {
+          refreshBanditState();
+          refreshOptimizerPolicy();
+        } catch {}
+      });
     }, 10 * 60_000);
     banditTimer.unref?.();
     void import("./preload.mjs")

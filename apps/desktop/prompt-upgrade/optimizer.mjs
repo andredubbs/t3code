@@ -20,6 +20,8 @@ import {
   classifyTurnClass,
   computeEditRatio,
   isSlashHousekeepingCommand,
+  loadOfferMetaMap,
+  summarizeAttribution,
 } from "./evaluator.mjs";
 
 export const OPTIMIZER_POLICY_FILE = NodePath.join(
@@ -49,6 +51,10 @@ const OFFER_EXECUTION_CLOSE_RE =
   /\b(?:finish|close|unblock|resolve|fix|ensure|stop|enforce|run|install|verify|land|apply|wire|complete|answer|decide|settle|clear)\b/i;
 const OFFER_MANUAL_HANDOFF_RE =
   /\b(?:i(?:'ll| will) (?:finish|complete|click|sign[- ]?in|unlock|press|approve|confirm|do|handle|run) .{0,45}\b(?:myself|manually|through settings|on (?:the )?(?:air|pro|phone))|once i (?:confirm|click|press|unlock|finish|sign[- ]?in))\b/i;
+const OFFER_RHETORICAL_META_Q_RE =
+  /^\s*(?:what would (?:a|an|it take|measuring|the most reliable)|where exactly did we|why are we talking about|how confident should i|can you reconstruct what actually)\b/i;
+const ASST_ENGINEERING_RE =
+  /\b(?:commit|branch|pr\s*#?\d+|repo|build|test|deploy|daemon|sqlite|typescript|python|script|endpoint|server|rpc|json|cli|launchd|docker|git)\b/i;
 const SEND_FRUSTRATED_STOP_RE =
   /\b(?:waiting on|why did you stop|taking so long|wtf|fucking|misunderstood|focus on|still failing|still broken|stop skipping)\b/i;
 
@@ -68,6 +74,7 @@ export function extractContextFeatures(input) {
     asstEndsQuestion: ASST_QUESTION_RE.test(tail),
     asstHasReview: ASST_REVIEW_RE.test(asst),
     asstLong: asst.length > 3500,
+    asstPersonalOrPracticalQA: !ASST_ENGINEERING_RE.test(asst) && !ASST_ENGINEERING_RE.test(String(input?.goal || "")),
   };
 }
 
@@ -87,6 +94,7 @@ export function extractCandidateFeatures(text, context = {}) {
   const offerAddressesOpenStep =
     OFFER_EXECUTION_CLOSE_RE.test(first160) && !offerIsQuestion && !offerOverlong;
   const offerManualHandoff = OFFER_MANUAL_HANDOFF_RE.test(s);
+  const offerRhetoricalMetaQ = OFFER_RHETORICAL_META_Q_RE.test(s) && s.includes("?");
   const developedCleanSweet = style === "developed_brief" && !offerIsQuestion && !offerOverlong && !offerManualHandoff;
   const rlCleanAction = offerHasResearchLoop && !offerIsQuestion && !offerManualHandoff;
   return {
@@ -95,6 +103,7 @@ export function extractCandidateFeatures(text, context = {}) {
     style,
     developed: style === "developed_brief",
     offerIsQuestion,
+    offerRhetoricalMetaQ,
     offerFirstPersonOut,
     offerConcreteAnchor,
     offerHasResearchLoop,
@@ -111,6 +120,7 @@ export function extractCandidateFeatures(text, context = {}) {
 
 export function classifyFailureTrace(ctx, cand, sentText = "") {
   if (cand.offerManualHandoff) return "manual_human_handoff";
+  if (cand.offerRhetoricalMetaQ) return "rhetorical_meta_question";
   if (cand.offerIsQuestion && !ctx.advisory) return "question_opener_on_action";
   if (ctx.asstUnfinishedOrHold && (cand.offerOverlong || !cand.offerAddressesOpenStep)) {
     return "premature_stop_over_abstract";
@@ -126,10 +136,11 @@ export function classifyFailureTrace(ctx, cand, sentText = "") {
 }
 
 // Extract detailed, privacy-safe feature records (zero raw text retained in output).
-export function collectDetailedSendOutcomes(userdataRoot, { host = "local" } = {}) {
+export function collectDetailedSendOutcomes(userdataRoot, { host = "local", metaPath } = {}) {
   const dbPath = NodePath.join(userdataRoot, "statev2.sqlite");
   const oppDir = NodePath.join(userdataRoot, "composer-opportunities");
   if (!NodeFS.existsSync(dbPath) || !NodeFS.existsSync(oppDir)) return [];
+  const metaMap = loadOfferMetaMap(metaPath);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const threads = db
@@ -215,6 +226,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local" } = {
         const reward = exact ? 1.0 : accepted ? Number(Math.max(0.25, 1 - er).toFixed(3)) : 0;
         const failureTrace = accepted ? null : classifyFailureTrace(ctx, cand, nextMsg.text);
 
+        const metaEntry = metaMap.get(item.key) || null;
         records.push({
           host,
           at: nextMsg.createdAt || run.completedAt || "",
@@ -224,6 +236,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local" } = {
           turnClass: ctx.turnClass,
           ctx,
           cand,
+          ...(metaEntry ? { meta: metaEntry } : {}),
           editRatio: er,
           exact,
           accepted,
@@ -247,7 +260,7 @@ export function collectDetailedSendOutcomes(userdataRoot, { host = "local" } = {
 // Each rule is evaluated empirically on trainRecords with Beta-shrunk lift AND a
 // cross-provider Pareto non-regression filter so small Claude slices cannot overfit
 // or regress Codex/Gemini acceptance.
-const RUBRIC_CATALOG = [
+export const RUBRIC_CATALOG = [
   {
     id: "no_question_opener",
     scope: "developed_non_advisory",
@@ -318,7 +331,7 @@ function shrunkRate(hits, n, priorMean = 0.6, priorStrength = 4) {
   return (hits + priorMean * priorStrength) / (n + priorStrength);
 }
 
-function measureRuleLift(records, feature, desired) {
+export function measureRuleLift(records, feature, desired) {
   const pos = records.filter((r) => Boolean(r.cand[feature]) === desired);
   const neg = records.filter((r) => Boolean(r.cand[feature]) !== desired);
   if (!pos.length || !neg.length) {
@@ -432,14 +445,26 @@ export function fitReflectiveRubric(
   };
 }
 
-export function activeRubricRulesForContext(ctx, rubricPolicy) {
-  if (!rubricPolicy?.admittedRules?.length) return [];
-  const cap = rubricPolicy.maxActiveDirectives || 4;
-  const matching = rubricPolicy.admittedRules.filter((rule) => {
+export function activeRubricRulesForContext(ctx, rubricPolicy, extraPromoted = []) {
+  const baseRules = rubricPolicy?.admittedRules || [];
+  const merged = [...baseRules];
+  const seen = new Set(baseRules.map((r) => r.id));
+  for (const extra of extraPromoted || []) {
+    if (extra && extra.id && !seen.has(extra.id)) {
+      seen.add(extra.id);
+      merged.push(extra);
+    }
+  }
+  if (!merged.length) return [];
+  const cap = rubricPolicy?.maxActiveDirectives || 4;
+  const matching = merged.filter((rule) => {
     if (rule.scope === "global") return true;
     if (rule.scope === "developed_non_advisory") return !ctx.advisory;
     if (rule.scope === "open_strategic") {
       return ctx.turnClass === "open_strategic" && !ctx.asstUnfinishedOrHold;
+    }
+    if (rule.scope === "ctx:personal_qa") {
+      return Boolean(ctx.asstPersonalOrPracticalQA);
     }
     if (rule.scope.startsWith("provider:")) {
       return ctx.provider === rule.scope.slice("provider:".length);
@@ -454,14 +479,14 @@ export function activeRubricRulesForContext(ctx, rubricPolicy) {
     const prioA = a.alwaysGuard ? 2 : a.scope !== "global" ? 1 : 0;
     const prioB = b.alwaysGuard ? 2 : b.scope !== "global" ? 1 : 0;
     if (prioB !== prioA) return prioB - prioA;
-    return b.overall.shrunkLift - a.overall.shrunkLift;
+    return (b.overall?.shrunkLift ?? 0) - (a.overall?.shrunkLift ?? 0);
   });
   return matching.slice(0, cap);
 }
 
-export function buildRubricGuidance(input, rubricPolicy) {
+export function buildRubricGuidance(input, rubricPolicy, extraPromoted = []) {
   const ctx = extractContextFeatures(input);
-  const rules = activeRubricRulesForContext(ctx, rubricPolicy);
+  const rules = activeRubricRulesForContext(ctx, rubricPolicy, extraPromoted);
   if (!rules.length) return "";
   return (
     "\nLearned quality rubric (from verified send outcomes): " +
@@ -818,6 +843,7 @@ export function refreshOptimizerPolicy(
     updatedAt: new Date().toISOString(),
     activeMode: mode,
     totalOutcomes: allRecords.length,
+    attribution: summarizeAttribution(allRecords),
     rubric,
     bt,
     offlineComparison: {

@@ -15,6 +15,145 @@ export const BANDIT_STATE_FILE = NodePath.join(
   ".local/state/t3-prompt-upgrade/style-bandit.json",
 );
 
+export const OFFER_META_FILE = NodePath.join(
+  NodeOS.homedir(),
+  ".local/state/t3-prompt-upgrade/offer-meta.json",
+);
+
+export function offerKeyDigest(threadId, runId, providerInstanceId) {
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([String(threadId || ""), String(runId || ""), providerInstanceId ?? null]))
+    .digest("hex");
+}
+
+function normalizeModelRoute(backend) {
+  const s = String(backend || "").toLowerCase();
+  if (s.includes("deepseek")) return "deepseek-v4.1-flash-fast";
+  if (s.includes("hy4")) return "hy4-flash";
+  if (s.includes("claude")) return "claude";
+  if (s.includes("codex")) return "codex";
+  if (!s) return "unknown";
+  return s.replace(/^opencode:(?:opencode-go\/)?/, "");
+}
+
+// Persist privacy-safe generation metadata keyed ONLY by offerKeyDigest (zero text).
+export function recordOfferMeta(digest, meta, metaPath = OFFER_META_FILE, maxEntries = 2500) {
+  if (!digest || typeof digest !== "string" || !meta || typeof meta !== "object") return false;
+  try {
+    let store = { version: 1, entries: {} };
+    if (NodeFS.existsSync(metaPath)) {
+      try {
+        const parsed = JSON.parse(NodeFS.readFileSync(metaPath, "utf8"));
+        if (parsed && typeof parsed.entries === "object") store = parsed;
+      } catch {
+        /* Start fresh if corrupted. */
+      }
+    }
+    const cleanRubricIds = Array.isArray(meta.activeRubricIds)
+      ? meta.activeRubricIds.filter((id) => typeof id === "string" && /^[a-z0-9_:-]{2,64}$/i.test(id)).slice(0, 8)
+      : [];
+    store.entries[digest] = {
+      at: new Date().toISOString(),
+      angle: typeof meta.selectedAngle === "string" ? meta.selectedAngle : typeof meta.winnerAngle === "string" ? meta.winnerAngle : "unknown",
+      candidateCount: Number.isFinite(meta.candidateCount) ? meta.candidateCount : 1,
+      activeRubricIds: cleanRubricIds,
+      modelRoute: normalizeModelRoute(meta.modelRoute || meta.backend),
+      btScore: Number.isFinite(meta.btScore) ? Number(meta.btScore.toFixed(4)) : null,
+      rubricScore: Number.isFinite(meta.rubricScore) ? Number(meta.rubricScore.toFixed(4)) : null,
+      optimizerMode: typeof meta.optimizerMode === "string" ? meta.optimizerMode : "hybrid_selective",
+      style: typeof meta.style === "string" ? meta.style : null,
+      provider: classifyProviderFamily(meta.provider),
+    };
+    const keys = Object.keys(store.entries);
+    if (keys.length > maxEntries) {
+      keys.sort((a, b) => String(store.entries[a]?.at || "").localeCompare(String(store.entries[b]?.at || "")));
+      for (const k of keys.slice(0, keys.length - maxEntries)) delete store.entries[k];
+    }
+    NodeFS.mkdirSync(NodePath.dirname(metaPath), { recursive: true, mode: 0o700 });
+    const tmp = `${metaPath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+    NodeFS.writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
+    NodeFS.renameSync(tmp, metaPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadOfferMetaMap(metaPath = OFFER_META_FILE) {
+  try {
+    if (!NodeFS.existsSync(metaPath)) return new Map();
+    const parsed = JSON.parse(NodeFS.readFileSync(metaPath, "utf8"));
+    return new Map(Object.entries(parsed?.entries || {}));
+  } catch {
+    return new Map();
+  }
+}
+
+export function summarizeAttribution(records) {
+  const tally = () => ({ n: 0, accepted: 0, exact: 0, erSum: 0, rewardSum: 0 });
+  const bump = (map, key, r) => {
+    if (!key) return;
+    const slot = map.get(key) || tally();
+    slot.n += 1;
+    if (r.accepted) slot.accepted += 1;
+    if (r.exact) slot.exact += 1;
+    slot.erSum += r.editRatio;
+    slot.rewardSum += r.reward;
+    map.set(key, slot);
+  };
+  const finish = (map) => {
+    const out = {};
+    for (const [k, s] of map) {
+      const alpha = Number((1 + s.rewardSum).toFixed(4));
+      const beta = Number((1 + (s.n - s.rewardSum)).toFixed(4));
+      out[k] = {
+        n: s.n,
+        accepted: s.accepted,
+        exact: s.exact,
+        acceptRate: s.n ? Number((s.accepted / s.n).toFixed(4)) : null,
+        exactRate: s.n ? Number((s.exact / s.n).toFixed(4)) : null,
+        avgEditRatio: s.n ? Number((s.erSum / s.n).toFixed(4)) : null,
+        alpha,
+        beta,
+        meanReward: Number((alpha / (alpha + beta)).toFixed(4)),
+      };
+    }
+    return out;
+  };
+  const byAngle = new Map();
+  const byModel = new Map();
+  const byRubricId = new Map();
+  const byProviderAngle = new Map();
+  const byProviderModel = new Map();
+  let attributedCount = 0;
+  for (const r of records) {
+    const m = r.meta;
+    if (!m) continue;
+    attributedCount += 1;
+    const prov = r.provider || "other";
+    if (m.angle && m.angle !== "unknown") {
+      bump(byAngle, m.angle, r);
+      bump(byProviderAngle, `${prov}|${m.angle}`, r);
+    }
+    if (m.modelRoute && m.modelRoute !== "unknown") {
+      bump(byModel, m.modelRoute, r);
+      bump(byProviderModel, `${prov}|${m.modelRoute}`, r);
+    }
+    for (const rid of m.activeRubricIds || []) {
+      bump(byRubricId, rid, r);
+    }
+  }
+  return {
+    attributedCount,
+    totalCount: records.length,
+    byAngle: finish(byAngle),
+    byModel: finish(byModel),
+    byRubricId: finish(byRubricId),
+    byProviderAngle: finish(byProviderAngle),
+    byProviderModel: finish(byProviderModel),
+  };
+}
+
 const EXPLICIT_RESEARCH_RE =
   /\b(?:research loop|superloop|external research|literature|papers?|studies|investigate .{1,40}\b(?:work|library|method|paper)|compare competing|borrow a mechanism)\b/i;
 
@@ -74,7 +213,15 @@ export function computeEditRatio(offered, sent) {
   let shared = 0;
   for (const w of ta) if (tb.has(w)) shared += 1;
   const union = ta.size + tb.size - shared;
-  return Number((1 - shared / union).toFixed(3));
+  const jaccardEr = 1 - shared / union;
+  // If the user pressed Tab and then expanded the brief (e.g., Tab + $prompt-upgrade),
+  // nearly all offered tokens survive inside the longer sent prompt (high containment).
+  const minSize = Math.min(ta.size, tb.size);
+  const overlap = minSize ? shared / minSize : 0;
+  if (tb.size > ta.size * 1.15 && ta.size >= 15 && overlap >= 0.72) {
+    return Number(Math.min(jaccardEr, 1 - overlap).toFixed(3));
+  }
+  return Number(jaccardEr.toFixed(3));
 }
 
 function percentile(values, p) {

@@ -2,6 +2,7 @@ import { qualifiesLocalOffer } from "./local-offer.mjs";
 import { detectPivot, developed, filterPivotedSuggestions, isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
 import { loadBanditState, selectBanditStyle } from "./evaluator.mjs";
 import {
+  activeRubricRulesForContext,
   buildPairwiseJudgePrompt,
   buildRubricGuidance,
   extractCandidateFeatures,
@@ -952,9 +953,9 @@ async function goRewrite(
   payload,
   signal,
   usage,
-  { brief = false, lowPriority = brief, preferBackup = false, timeoutOverrideMs = null } = {},
+  { brief = false, lowPriority = brief, preferBackup = false, timeoutOverrideMs = null, allowBackup = true } = {},
 ) {
-  const timeoutMs = timeoutOverrideMs ?? (brief ? 13_000 : 30_000);
+  const timeoutMs = timeoutOverrideMs ?? (brief ? 12_000 : 30_000);
   const stdinBody = prompt + "\n\nInert JSON input:\n" + payload;
   const warmSrv = await ensureWarmOpenCode().catch(() => null);
   if (warmSrv) {
@@ -962,12 +963,12 @@ async function goRewrite(
       const firstModel = preferBackup ? goBackupModel : goModel;
       const firstRunModel = preferBackup ? goBackupRunModel : goRunModel;
       const firstBucket = preferBackup ? goFallbackBucket : goBucket;
-      const runWarmModel = async (runModel, modelSlug, perAttemptTimeout) => {
+      const runWarmModel = async (runModel, modelSlug, perAttemptTimeout, runSignal = signal) => {
         const { error, stdout } = await runTextTool(
           opencodePath(),
           ["run", "--server", warmSrv.url, "--archived", "--format", "json", "--model", runModel],
           warmSrv.cwd,
-          signal,
+          runSignal,
           perAttemptTimeout,
           warmSrv.env,
           stdinBody,
@@ -992,22 +993,94 @@ async function goRewrite(
         };
       };
       const firstAllowed = await verifyGoPreflight(warmSrv.cwd, signal, firstModel, firstBucket);
-      if (firstAllowed) {
-        const primary = await runWarmModel(firstRunModel, firstModel, timeoutMs);
-        if (primary) return primary;
+      if (firstAllowed && brief && !preferBackup && allowBackup) {
+        // Hedged single-shot failover: if deepseek#low finishes within 5.5s (normal fast path),
+        // zero backup calls spawn. If deepseek#low stalls past 5.5s, launch hy4-flash#none
+        // concurrently and return whichever succeeds first, slashing p90 from 22s to ~10s.
+        const ctrlP = new AbortController();
+        const ctrlB = new AbortController();
+        const onParentAbort = () => {
+          ctrlP.abort(signal.reason);
+          ctrlB.abort(signal.reason);
+        };
+        signal?.addEventListener("abort", onParentAbort, { once: true });
+        let hedgeTimer = null;
+        try {
+          const hedged = await new Promise((resolve) => {
+            let done = false;
+            let remaining = 1;
+            let backupLaunched = false;
+            const finish = (val) => {
+              if (done) return;
+              done = true;
+              if (hedgeTimer) clearTimeout(hedgeTimer);
+              ctrlP.abort(new Error("HedgeWon"));
+              ctrlB.abort(new Error("HedgeWon"));
+              resolve(val);
+            };
+            const launchBackup = async () => {
+              if (done || backupLaunched || signal?.aborted) return;
+              backupLaunched = true;
+              remaining += 1;
+              try {
+                const okB = await verifyGoPreflight(warmSrv.cwd, ctrlB.signal, goBackupModel, goFallbackBucket);
+                if (!done && okB) {
+                  const bRes = await runWarmModel(goBackupRunModel, goBackupModel, 14_000, ctrlB.signal);
+                  if (bRes) return finish(bRes);
+                }
+              } catch {
+                /* Backup aborted or failed. */
+              } finally {
+                remaining -= 1;
+                if (!done && remaining <= 0) finish(null);
+              }
+            };
+            hedgeTimer = setTimeout(() => { void launchBackup(); }, 5_500);
+            hedgeTimer.unref?.();
+            runWarmModel(firstRunModel, firstModel, timeoutMs, ctrlP.signal)
+              .then((pRes) => {
+                if (pRes) return finish(pRes);
+                if (!done && !backupLaunched) {
+                  if (hedgeTimer) clearTimeout(hedgeTimer);
+                  void launchBackup();
+                }
+              })
+              .catch(() => {
+                if (!done && !backupLaunched) {
+                  if (hedgeTimer) clearTimeout(hedgeTimer);
+                  void launchBackup();
+                }
+              })
+              .finally(() => {
+                remaining -= 1;
+                if (!done && remaining <= 0) finish(null);
+              });
+          });
+          if (signal?.aborted) throw new Error("Aborted");
+          if (hedged) return hedged;
+        } finally {
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          signal?.removeEventListener("abort", onParentAbort);
+        }
+      } else {
+        if (firstAllowed) {
+          const primary = await runWarmModel(firstRunModel, firstModel, timeoutMs);
+          if (primary) return primary;
+        }
+        // If deepseek-v4.1-flash-fast#low is ineligible, stalls, or fails on a brief call,
+        // fail over on the same warm server to verified non-paid hy4-flash#none (~5-7s, 0 reasoning tokens).
+        if (
+          brief &&
+          allowBackup &&
+          !preferBackup &&
+          !signal?.aborted &&
+          (await verifyGoPreflight(warmSrv.cwd, signal, goBackupModel, goFallbackBucket))
+        ) {
+          const backup = await runWarmModel(goBackupRunModel, goBackupModel, 14_000);
+          if (backup) return backup;
+        }
       }
-      // If deepseek-v4.1-flash-fast#low is ineligible, stalls, or fails on a brief call,
-      // fail over on the same warm server to verified non-paid hy4-flash#none (~5-7s, 0 reasoning tokens).
-      if (
-        brief &&
-        !preferBackup &&
-        !signal?.aborted &&
-        (await verifyGoPreflight(warmSrv.cwd, signal, goBackupModel, goFallbackBucket))
-      ) {
-        const backup = await runWarmModel(goBackupRunModel, goBackupModel, 18_000);
-        if (backup) return backup;
-      }
-      if (!firstAllowed) return null;
+      if (!firstAllowed || !allowBackup) return null;
       // If warm server failed, tear it down so the next request spawns fresh
       // and fall through to one isolated cold run.
       if (warmOpenCode === warmSrv) {
@@ -1735,8 +1808,16 @@ export async function developBrief(
     : research.length
       ? "\nOptional outside methods (use one only if it sharpens the mechanism; never claim research already ran): " + JSON.stringify(research)
       : "";
+  const promotedDirectives = policy?.compiler?.promotedDirectives || [];
+  const activeRules =
+    mode === "baseline" || !policy?.rubric
+      ? []
+      : activeRubricRulesForContext(extractContextFeatures(input), policy.rubric, promotedDirectives);
+  const activeRubricIds = activeRules.map((r) => r.id);
   const rubricBlock =
-    mode === "baseline" || !policy?.rubric ? "" : buildRubricGuidance(input, policy.rubric);
+    mode === "baseline" || !policy?.rubric
+      ? ""
+      : buildRubricGuidance(input, policy.rubric, promotedDirectives);
   const instruction = upgrade
     ? "Deepen the proposed user message in draft. Output ONLY new paragraphs to append. Preserve every constraint, never repeat the original. Make the central new idea different from anything already in draft."
     : input.reconnectToTurn
@@ -1769,7 +1850,7 @@ export async function developBrief(
     (mode === "pairwise_bt" ||
       mode === "pairwise_llm" ||
       (mode === "hybrid_selective" &&
-        (ctxFeats.provider === "claude" || ctxFeats.asstUnfinishedOrHold || ctxFeats.asstEndsQuestion)));
+        (ctxFeats.provider === "claude" || ctxFeats.provider === "opencode" || ctxFeats.asstEndsQuestion)));
 
   if (runPairwise) {
     const promptA = baseDir + rubricBlock + directExecutionAngle + "\n" + instruction;
@@ -1788,7 +1869,7 @@ export async function developBrief(
     let graceTimer = null;
     const armGrace = (otherCtrl) => {
       if (graceTimer) return;
-      graceTimer = setTimeout(() => otherCtrl.abort(new Error("HedgeGraceExpired")), 3_500);
+      graceTimer = setTimeout(() => otherCtrl.abort(new Error("HedgeGraceExpired")), 1_800);
       graceTimer.unref?.();
     };
     let ansA = null;
@@ -1797,14 +1878,14 @@ export async function developBrief(
     let candB = null;
     try {
       await Promise.all([
-        goRewrite(promptA, source, ctrlA.signal, {}, { brief: true, lowPriority, preferBackup: false, timeoutOverrideMs: 13_000 })
+        goRewrite(promptA, source, ctrlA.signal, {}, { brief: true, lowPriority, preferBackup: false, allowBackup: false, timeoutOverrideMs: 9_000 })
           .then((res) => {
             ansA = res;
             candA = parseCandidate(res, "direct_execution");
             if (candA?.gatePass) armGrace(ctrlB);
           })
           .catch(() => {}),
-        goRewrite(promptB, source, ctrlB.signal, {}, { brief: true, lowPriority, preferBackup: true, timeoutOverrideMs: 15_000 })
+        goRewrite(promptB, source, ctrlB.signal, {}, { brief: true, lowPriority, preferBackup: true, allowBackup: false, timeoutOverrideMs: 11_000 })
           .then((res) => {
             ansB = res;
             candB = parseCandidate(res, "strategic_research");
@@ -1824,23 +1905,37 @@ export async function developBrief(
         text: cands[0].text,
         options: [],
         backend: cands[0].backend,
+        modelRoute: cands[0].backend,
         style: chosenStyle,
         banditBucket: banditPick?.bucket || null,
         optimizerMode: mode,
+        selectedAngle: cands[0].angle,
         winnerAngle: cands[0].angle,
+        activeRubricIds,
         candidateCount: 1,
         score: s.combined,
+        btScore: s.btScore,
+        rubricScore: s.rubScore,
       };
     }
     const scored = cands.map((c) => ({ ...c, ...scoreCandidateCombined(c.text, input, policy) }));
     // Always prefer quality-gate-passing candidates over gate-failing ones before ranking by BT/LLM.
     const eligible = scored.some((c) => c.gatePass) ? scored.filter((c) => c.gatePass) : scored;
-    let winner = eligible.length === 1
-      ? eligible[0]
-      : eligible[0].combined >= eligible[1].combined
-        ? eligible[0]
-        : eligible[1];
+    let winner;
     let judgeSource = eligible.length === 1 ? "gate_filtered_single" : "bradley_terry_hybrid";
+    if (eligible.length === 1) {
+      winner = eligible[0];
+    } else {
+      // Incorporate live per-provider per-angle attribution posterior when available (small calibrated nudge).
+      const provAttr = policy?.attribution?.byProviderAngle || {};
+      const angleBonus = (c) => {
+        const slot = provAttr[`${ctxFeats.provider}|${c.angle}`];
+        return slot && slot.n >= 5 ? (slot.meanReward - 0.5) * 0.12 : 0;
+      };
+      const score0 = eligible[0].combined + angleBonus(eligible[0]);
+      const score1 = eligible[1].combined + angleBonus(eligible[1]);
+      winner = score0 >= score1 ? eligible[0] : eligible[1];
+    }
     if (mode === "pairwise_llm" && eligible.length === 2 && !signal.aborted) {
       const judged = await runWarmPairwiseJudge(cleanGoal, cleanResult, eligible[0].text, eligible[1].text, signal, lowPriority).catch(() => null);
       if (judged && eligible[judged.winnerIdx]) {
@@ -1852,32 +1947,42 @@ export async function developBrief(
       text: winner.text,
       options: [],
       backend: winner.backend,
+      modelRoute: winner.backend,
       style: winner.cand.style,
       banditBucket: banditPick?.bucket || null,
       optimizerMode: mode,
+      selectedAngle: winner.angle,
       winnerAngle: winner.angle,
+      activeRubricIds,
       judgeSource,
       candidateCount: scored.length,
       score: winner.combined,
+      btScore: winner.btScore,
+      rubricScore: winner.rubScore,
       margin: Number(Math.abs(scored[0].combined - scored[1].combined).toFixed(4)),
     };
   }
 
   // Approach A (Reflective Failure-Trace Rubric, 1 call, +0ms overhead) or Baseline.
   const answer = await goRewrite(baseDir + direction + rubricBlock + "\n" + instruction, source, signal, {}, { brief: true, lowPriority });
-  const single = parseCandidate(answer, mode === "baseline" ? "baseline" : "reflective_rubric");
+  const single = parseCandidate(answer, isAdvisory ? "advisory_question" : mode === "baseline" ? "baseline" : "reflective_rubric");
   if (!single) return empty;
   const s = scoreCandidateCombined(single.text, input, policy);
   return {
     text: single.text,
     options: [],
     backend: single.backend,
+    modelRoute: single.backend,
     style: chosenStyle,
     banditBucket: banditPick?.bucket || null,
     optimizerMode: mode,
+    selectedAngle: single.angle,
     winnerAngle: single.angle,
+    activeRubricIds,
     candidateCount: 1,
     score: s.combined,
+    btScore: s.btScore,
+    rubricScore: s.rubScore,
   };
 }
 

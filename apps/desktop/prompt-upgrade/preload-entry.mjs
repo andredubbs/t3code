@@ -13,6 +13,7 @@ import { classifyFollowup } from "../../web/src/components/chat/suggestionTeleme
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
+import { offerKeyDigest, recordOfferMeta } from "./evaluator.mjs";
 
 export { activeResearch, researchFor, canned };
 export function primeDiscovery() {
@@ -216,13 +217,18 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       }
     }
   }
-  const answer = await request(input);
-  const choose = set => [set.text, ...set.options.map(o => o.text)].find(accept);
-  let candidate = choose(answer);
+  let winningAnswer = await request(input);
+  const choose = set => [set.text, ...(set.options ?? []).map(o => o.text)].find(accept);
+  let candidate = choose(winningAnswer);
   // Desktop Compare can accept an option the server cannot bind to this
   // turn. Give the writer the missing link once. Do not retry abstentions.
-  if (!candidate && answer.text && enabled(root) && readRun(db, threadId, visible)?.id === runId) {
-    candidate = choose(await request({ ...input, reconnectToTurn: true }));
+  if (!candidate && winningAnswer?.text && enabled(root) && readRun(db, threadId, visible)?.id === runId) {
+    const retried = await request({ ...input, reconnectToTurn: true });
+    const retryCand = choose(retried);
+    if (retryCand) {
+      winningAnswer = retried;
+      candidate = retryCand;
+    }
   }
   if (!candidate) return "abstained";
   // Do not clobber a new turn or a better proposal saved while generating.
@@ -239,6 +245,21 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const superseded = current.current && authoredFor(run, messages, runs, candidate,
     [...current.priorSuggestions, current.current], context) ? current.current : undefined;
   await persistOpportunity(root, run, candidate, briefRevision, superseded);
+  // Record privacy-safe generation metadata keyed by offerKeyDigest (zero text)
+  // so closed-loop evaluation measures true per-angle, per-model, and per-rubric win rates.
+  if (winningAnswer && (winningAnswer.selectedAngle || winningAnswer.winnerAngle || winningAnswer.backend)) {
+    recordOfferMeta(offerKeyDigest(threadId, run.id, run.providerInstanceId), {
+      selectedAngle: winningAnswer.selectedAngle || winningAnswer.winnerAngle || "unknown",
+      candidateCount: winningAnswer.candidateCount ?? 1,
+      activeRubricIds: winningAnswer.activeRubricIds ?? [],
+      modelRoute: winningAnswer.modelRoute || winningAnswer.backend || "unknown",
+      btScore: winningAnswer.btScore ?? null,
+      rubricScore: winningAnswer.rubricScore ?? null,
+      optimizerMode: winningAnswer.optimizerMode || "hybrid_selective",
+      style: winningAnswer.style || null,
+      provider: run.providerInstanceId || input.provider || "other",
+    });
+  }
   onStored?.(input, candidate, accept);
   offer(candidate);
   return "prepared";

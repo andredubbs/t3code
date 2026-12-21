@@ -621,3 +621,123 @@ test("developed() accepts grounded advisory questions without demanding 4-paragr
   assert.equal(developed(advisoryQ, advisoryCtx), true);
   assert.equal(developed("Fix it now.", advisoryCtx), false);
 });
+
+test("offer metadata attribution records privacy-safe angle/model/rubric fields and Tab+Upgrade containment is recognized as accepted", async () => {
+  const { computeEditRatio, offerKeyDigest, recordOfferMeta, loadOfferMetaMap, summarizeAttribution } = await import("./evaluator.mjs");
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-meta-attr-"));
+  const metaPath = NodePath.join(root, "offer-meta.json");
+  try {
+    // Tab + Upgrade expansion: user keeps >=72% of offered tokens and expands the prompt
+    const offered = "What would it take for me to trust that I can ignore T3 entirely until something actually needs me? You reopened 32 threads that still needed my attention and left the carryover queue unverified.";
+    const expanded = "What would it take for me to trust that I can ignore T3 entirely until something actually needs me? You said you reopened 32 threads that still needed my attention and left the carryover queue unverified. Build the full reconciliation audit across Pro and Air, compare deterministic replay against shadow gating, and prove zero false reopens on an unseen second cycle.";
+    assert.ok(computeEditRatio(offered, expanded) <= 0.3, "expected Tab+Upgrade expansion to score as accepted");
+
+    const d1 = offerKeyDigest("thread-1", "run-1", "claudeAgent");
+    const d2 = offerKeyDigest("thread-2", "run-2", "codex-freed");
+    assert.equal(recordOfferMeta(d1, {
+      selectedAngle: "direct_execution",
+      candidateCount: 2,
+      activeRubricIds: ["no_question_opener", "mut_opencode_no_question_opener"],
+      modelRoute: "opencode:opencode-go/deepseek-v4.1-flash-fast",
+      btScore: 0.91,
+      rubricScore: 1.0,
+      provider: "claudeAgent",
+    }, metaPath), true);
+    assert.equal(recordOfferMeta(d2, {
+      selectedAngle: "strategic_research",
+      candidateCount: 2,
+      activeRubricIds: ["research_loop_imperative"],
+      modelRoute: "opencode:opencode-go/hy4-flash",
+      btScore: 0.88,
+      rubricScore: 1.0,
+      provider: "codex-freed",
+    }, metaPath), true);
+
+    const rawFile = NodeFS.readFileSync(metaPath, "utf8");
+    assert.ok(!rawFile.includes("thread-1"), "raw thread ID must never be written to offer-meta.json");
+    const loaded = loadOfferMetaMap(metaPath);
+    assert.equal(loaded.get(d1).modelRoute, "deepseek-v4.1-flash-fast");
+    assert.equal(loaded.get(d2).modelRoute, "hy4-flash");
+
+    const attr = summarizeAttribution([
+      { provider: "claude", accepted: true, exact: true, editRatio: 0, reward: 1, meta: loaded.get(d1) },
+      { provider: "codex", accepted: false, exact: false, editRatio: 0.9, reward: 0, meta: loaded.get(d2) },
+    ]);
+    assert.equal(attr.attributedCount, 2);
+    assert.equal(attr.byAngle.direct_execution.acceptRate, 1);
+    assert.equal(attr.byModel["deepseek-v4.1-flash-fast"].acceptRate, 1);
+    assert.equal(attr.byModel["hy4-flash"].acceptRate, 0);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("compiler mSPRT rollback guard, GEPA dynamic mutation, and federated peer stats merge work cleanly without raw text", async () => {
+  const {
+    computeMsprt,
+    estimateDaysToPower,
+    sampleThompsonArm,
+    exportLocalStats,
+    loadMergedPeerRecords,
+    runOfflineGepaPareto,
+  } = await import("./compiler.mjs");
+  const { extractContextFeatures, extractCandidateFeatures } = await import("./optimizer.mjs");
+
+  // Always-valid mSPRT: tiny sample continues, strong regression rolls back, strong lift promotes
+  assert.equal(computeMsprt(3, 2, 3, 2).decision, "continue");
+  assert.equal(computeMsprt(80, 68, 80, 32).decision, "rollback");
+  assert.ok(computeMsprt(80, 68, 80, 32).pAlwaysValid < 0.01);
+  assert.equal(computeMsprt(80, 36, 80, 68).decision, "promote");
+
+  // Days-to-power reflects small-slice OpenCode drag vs high-volume Gemini
+  const openDays = estimateDaysToPower(0.3, 0.1, 6.0);
+  const gemDays = estimateDaysToPower(0.65, 0.1, 97.0);
+  assert.ok(openDays.daysAtTraffic > gemDays.daysAtTraffic * 10);
+
+  // Thompson sampler strongly prefers the higher-posterior arm
+  let wins = 0;
+  for (let i = 0; i < 40; i++) {
+    const pick = sampleThompsonArm([{ id: "good", alpha: 30, beta: 3 }, { id: "bad", alpha: 3, beta: 30 }]);
+    if (pick.arm.id === "good") wins += 1;
+  }
+  assert.ok(wins >= 38);
+
+  // Dynamic GEPA mutation promotes OpenCode anti-question directive without regressing Codex/Gemini
+  const synth = [];
+  const goodText = "Fix the quota admission bug across the 3 active seats and verify clean recovery.\n\nCompare direct admission caching against lock-free polling; caching wins unless stale seats linger.\n\nRun an external Research Loop across primary implementations of token-bucket admission.\n\nBenchmark both on 20 unseen runs, hill-climb failures, and roll out across Pro and Air.";
+  const metaQText = "What would a medical device engineer need to establish before trusting this pen for 4 doses?";
+  for (let i = 0; i < 48; i++) {
+    const prov = i % 4 === 0 ? "opencode" : i % 4 === 1 ? "claude" : i % 4 === 2 ? "codex" : "gemini";
+    const ctx = extractContextFeatures({ provider: prov, surface: "web", goal: "Fix quota bug", result: "3 seats still pending." });
+    const at = `2026-12-20T12:${String(i).padStart(2, "0")}:00Z`;
+    synth.push({
+      host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
+      ctx, cand: extractCandidateFeatures(goodText, ctx), editRatio: 0, exact: true, accepted: true, reward: 1, failureTrace: null,
+    });
+    synth.push({
+      host: "pro", at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
+      ctx, cand: extractCandidateFeatures(metaQText, ctx), editRatio: 0.95, exact: false, accepted: false, reward: 0, failureTrace: "rhetorical_meta_question",
+    });
+  }
+  const gepa = runOfflineGepaPareto(synth);
+  assert.ok(gepa.promotedDirectives.some((d) => d.id === "mut_no_rhetorical_meta_question"));
+
+  // Federated peer stats export & merge never persists raw prompt text
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-peer-sync-"));
+  try {
+    const localPath = NodePath.join(tmpDir, "local-stats.json");
+    const peersDir = NodePath.join(tmpDir, "peers");
+    NodeFS.mkdirSync(peersDir, { recursive: true });
+    exportLocalStats(synth.slice(0, 10), { selfId: "air", localStatsPath: localPath });
+    const proPayload = exportLocalStats(synth.slice(10, 30), { selfId: "pro", localStatsPath: NodePath.join(peersDir, "pro.json") });
+    assert.equal(proPayload.count, 20);
+    const raw = NodeFS.readFileSync(localPath, "utf8");
+    assert.ok(!raw.includes("medical device"), "exported peer stats must never contain raw prompt text");
+    const merged = loadMergedPeerRecords(synth.slice(0, 10), { selfId: "air", peersDir });
+    assert.equal(merged.records.length, 30);
+    assert.equal(merged.peerCounts.air, 10);
+    assert.equal(merged.peerCounts.pro, 20);
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

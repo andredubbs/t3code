@@ -22,6 +22,7 @@ import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mj
 import { directoryHealth } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
+import { refreshCompilerAndSync } from "./compiler.mjs";
 import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
@@ -981,8 +982,9 @@ async function main() {
     args.live && handshake.ok ? await runLiveSuggestCanary(config.port, config.key) : null;
   const uiClick = args.ui ? await runUiClickVerification() : null;
   const telemetry = summarizeTelemetry();
-  const closedLoop = args.eval ? refreshBanditState().state : null;
-  const optimizer = args.eval ? refreshOptimizerPolicy().policy : null;
+  const compiled = args.eval ? await refreshCompilerAndSync().catch(() => null) : null;
+  const closedLoop = args.eval ? compiled?.banditState ?? refreshBanditState().state : null;
+  const optimizer = args.eval ? compiled?.policy ?? refreshOptimizerPolicy().policy : null;
 
   const failed = [];
   if (!service.ok) failed.push(`service(${service.layer || "editor_service"})`);
