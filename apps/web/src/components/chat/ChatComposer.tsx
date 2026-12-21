@@ -5566,7 +5566,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 !prompt.trimStart().startsWith("/") ? (
                   <AssignmentPicker
                     runKey={activeThread?.latestRun?.runId ?? null}
-                    threadId={freshSessionArmed ? null : (activeThread?.id ?? null)}
+                    threadId={
+                      freshSessionArmed || primaryEnvironmentId !== environmentId
+                        ? null
+                        : (activeThread?.id ?? null)
+                    }
                     upgradeRunKey={freshSessionArmed ? null : (activeRunKey ?? previewRunKey ?? null)}
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
                     suggestedPrompt={freshSessionArmed ? null : promptSuggestion}
