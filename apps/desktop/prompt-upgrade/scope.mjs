@@ -312,7 +312,7 @@ const UNGROUNDED_GENERIC_OPENING =
   /^(?:start at the point where i would actually use|take the strongest proposed solution and construct two almost identical|let me decide whether i need to act from the opening alone|find the moments where my only contribution was to tell the system to keep going|give me a way to find the first missing result without checking every item|show me which parts of the full set i asked for could vanish|make the second visit at my usual entry point|show me the first place the delivered version and the one i actually reach diverge|find one item marked complete that i still cannot use|replay the last case without my reminder|find the observation most likely to reverse the leading recommendation|separate what the checks established from what happens at my usual entry point|find the earliest moment a better decision would have spared me a correction|find the first point where what i can use diverges from what was built|find the first signal that says success even though the action i tried can still fail)/i;
 
 const WAITING_ON_HUMAN_TAIL =
-  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:which|whether|what|how you want|if you (?:approve|confirm|authorize|grant|prefer|choose|decided|have the))|tell me (?:which|whether) you (?:want|prefer)|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
+  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather(?=[^.!?\n]{0,140}(?:\?|, (?:let me know|tell me|choose|confirm|say so|reply)))|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:which|whether|what|how you want|if you (?:approve|confirm|authorize|grant|prefer|choose|decided|have the))|tell me (?:which|whether) you (?:want|prefer)|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
 
 const NARROW_NEXT_TEST =
   /^(?:run (?:the )?(?:next |unit |remaining )?tests?|write (?:a |some )?(?:unit )?tests?|check (?:the )?(?:logs?|status|output|error|port)|verify (?:the )?(?:last|previous) (?:answer|change|fix)|re-?run (?:it|that|the command|the check)|summarize what happened|try it again|look at the logs?)\b/i;
@@ -435,7 +435,6 @@ export function suggestionQualityFailure(text, context = null) {
   if (UNGROUNDED_GENERIC_OPENING.test(trimmed))
     return "ungrounded_generic_template";
   const minAnchors = threadTerms.size >= 6 ? 2 : threadTerms.size >= 2 ? 1 : 0;
-  if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
   if (
     context.turnKind === "post_success" &&
     context.produced &&
@@ -460,6 +459,7 @@ export function suggestionQualityFailure(text, context = null) {
     }
   }
   if (underdevelopedBrief(trimmed, context)) return "underdeveloped_brief";
+  if (minAnchors > 0 && sharedDomain < minAnchors) return "low_topic_grounding";
   const substantiveAnchored = wordCount >= 45 && sharedDomain >= 3;
   if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever)
     return "weak_ambition_no_mechanism_or_falsifier";

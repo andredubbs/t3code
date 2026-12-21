@@ -298,3 +298,10 @@ test("cold report uses the actual effects, without guessing a topic or borrowing
   assert.equal(developed(brief, input), true);
   assert.equal(evidenceBrief({ ...input, result: "No evidence." }), "");
 });
+
+import { isWaitingOnHumanInput as awaitingChoice } from "./scope.mjs";
+test("optional advice is different from a pending choice", () => {
+  assert.equal(awaitingChoice("If you'd rather it never restart, turn the setting off. The checks are complete."), false);
+  assert.equal(awaitingChoice("If you'd rather wait, let me know."), true);
+  assert.equal(awaitingChoice("Which option do you prefer?"), true);
+});

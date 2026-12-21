@@ -100,7 +100,7 @@ const UNGROUNDED_GENERIC_OPENING =
 // Polite optional closing offers ("Let me know if you also want...") at the end of a completed reply
 // do NOT mean the assistant is blocked on human input.
 const WAITING_ON_HUMAN_TAIL =
-  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:which|whether|what|how you want|if you (?:approve|confirm|authorize|grant|prefer|choose|decided|have the))|tell me (?:which|whether) you (?:want|prefer)|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
+  /\b(?:send (?:them|it|those) to me|if you(?:'d| would) rather(?=[^.!?\n]{0,140}(?:\?|, (?:let me know|tell me|choose|confirm|say so|reply)))|which (?:option|one|direction|approach|path) (?:do|would) you (?:want|prefer)|let me know (?:which|whether|what|how you want|if you (?:approve|confirm|authorize|grant|prefer|choose|decided|have the))|tell me (?:which|whether) you (?:want|prefer)|once you (?:send|share|confirm|provide|reply)|(?:drop|paste) (?:it|them) here|want me to [^\n.?]{3,60}\?)\b/i;
 
 // Narrow single-step checks that stop short of any larger outcome or systemic lever.
 const NARROW_NEXT_TEST =
