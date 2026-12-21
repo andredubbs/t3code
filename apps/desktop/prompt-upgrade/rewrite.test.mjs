@@ -208,12 +208,13 @@ test("align accepts keyed proposal objects and blocks mid-sentence capitalizatio
   assert.equal(midRes, "NO_CHANGE");
 });
 
-test("outside evidence can overturn a design choice and the lesson transfers to a new case", async () => {
+test("every writer pictures the finished result and asks for research only when it could change a decision", async () => {
   const { demandSuggestion } = await import("./generate.mjs");
   const { nextDirection, assignmentDepth } = await import("./client-guard.mjs");
   for (const prompt of [propose, demandSuggestion, nextDirection, assignmentDepth]) {
-    assert.match(prompt, /fresh external research.*overturn the premise/);
-    assert.match(prompt, /Research Loop or Superloop.*real use.*hill-climb.*unfamiliar case/);
+    assert.match(prompt, /finished result easy to picture/);
+    assert.match(prompt, /research only when what it finds could change a specific decision/);
+    assert.doesNotMatch(prompt, /Superloop|hill-climb the winner/);
     assert.match(prompt, /Never claim research happened or add work to a fixed request/);
   }
   const open = "Design a better way to remove a yarn cake from our winder.";
@@ -248,7 +249,7 @@ test("open work asks for a developed brief without rejecting a short one", async
   const { validSuggestionReason } = await import("./scope.mjs");
   const context = { goal: "go", originalGoal: "Redesign how our agents build physical objects.", turnKind: "continuation" };
   const short = "Use a second photo to compare the rim and base of the wooden cup with the fitted geometry.";
-  assert.match(demandSuggestionFor(context), /Write the developed brief now/);
+  assert.match(demandSuggestionFor(context), /finished result in ordinary use/);
   assert.equal(validSuggestionReason("Have our agents build the wooden cup from two photos, then redesign the rim where the objects disagree.", false, context), null);
   for (const goal of ["Fix the typo in the design workflow.", "Give me a short redesign.", "Rename our agents.", "Which cup is larger?"]) {
     assert.equal(needsDevelopedBrief({ ...context, goal }), false);

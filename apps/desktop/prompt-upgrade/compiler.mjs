@@ -265,17 +265,6 @@ const MUTATION_TEMPLATES = [
       "On practical non-code planning or troubleshooting threads, stay direct and concrete about the user's immediate next step rather than posing abstract philosophical meta-questions.",
   },
   {
-    id: "mut_claude_sweet_spot_bounded",
-    origin: "gepa_mutation",
-    scope: "provider:claude",
-    feature: "developedCleanSweet",
-    desired: true,
-    triggerTrace: "premature_stop_over_abstract",
-    weight: 1.15,
-    directive:
-      "On Claude threads, strictly cap total length at 1,350-1,950 chars across 4 tight 2-sentence paragraphs (NEVER exceed 2,050 chars), open imperatively on the concrete remaining step with zero reflective-question openers and zero manual click handoffs.",
-  },
-  {
     id: "mut_concrete_anchor_when_missing",
     origin: "gepa_mutation",
     scope: "global",

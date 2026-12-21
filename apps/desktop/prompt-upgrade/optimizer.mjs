@@ -301,15 +301,6 @@ export const RUBRIC_CATALOG = [
       "Never write a prompt that promises 'I will click/sign in/finish X myself' or assigns manual device steps to the user; keep all authorized execution and automation with the agent.",
   },
   {
-    id: "bounded_four_para_sweet_spot",
-    scope: "developed_non_advisory",
-    feature: "offerOverlong",
-    desired: false,
-    weight: 1.0,
-    directive:
-      "Keep developed briefs crisp and bounded to 3-4 tight paragraphs (1,150-2,100 chars); avoid sprawling 5-6 paragraph treatises over 2,200 chars.",
-  },
-  {
     id: "imperative_outcome_first",
     scope: "global",
     feature: "offerFirstPersonOut",
@@ -317,24 +308,6 @@ export const RUBRIC_CATALOG = [
     weight: 0.9,
     directive:
       "Open in direct imperative or first-person outcome voice ('Fix...', 'Build...', 'Close...', 'Make...') anchored to the user's real goal and latest result.",
-  },
-  {
-    id: "sweet_spot_no_thin_oneliner",
-    scope: "global",
-    feature: "offerTooShort",
-    desired: false,
-    weight: 0.85,
-    directive:
-      "Avoid thin sub-700-char prompts on open work; deliver a complete, self-contained assignment grounded in concrete specifics from the last reply.",
-  },
-  {
-    id: "research_loop_imperative",
-    scope: "open_strategic",
-    feature: "rlCleanAction",
-    desired: true,
-    weight: 1.0,
-    directive:
-      "On open strategic turns (without an active stop/blocker), pair a direct imperative opener with one concrete Research Loop comparing a competing mechanism and stating what evidence would overturn it.",
   },
   {
     id: "unfinished_close_open_step",
@@ -536,8 +509,6 @@ export const BT_FEATURE_NAMES = [
   "developedCleanSweet",
   "developed_x_question",
   "developed_x_overlong",
-  "rlCleanAction",
-  "rl_x_question",
   "offerManualHandoff",
   "offerIsQuestion",
   "offerFirstPersonOut",
@@ -563,8 +534,6 @@ export function btFeatureVector(ctx, cand) {
     cand.developedCleanSweet ? 1 : 0,
     cand.developed && cand.offerIsQuestion ? 1 : 0,
     cand.developed && cand.offerOverlong ? 1 : 0,
-    cand.rlCleanAction ? 1 : 0,
-    cand.offerHasResearchLoop && cand.offerIsQuestion ? 1 : 0,
     cand.offerManualHandoff ? 1 : 0,
     cand.offerIsQuestion ? 1 : 0,
     cand.offerFirstPersonOut ? 1 : 0,
