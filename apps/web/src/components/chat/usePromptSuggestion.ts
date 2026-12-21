@@ -53,6 +53,7 @@ const threadCacheKey = (environmentId: EnvironmentId, threadId: string) =>
 
 type DesktopSuggestionEntry = {
   readonly report?: boolean;
+  readonly pending?: boolean;
   readonly text: string | null;
   readonly options: readonly Assignment[];
   readonly unavailable?: boolean;
@@ -147,6 +148,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
     try {
       const parsed = JSON.parse(trimmed) as {
         report?: boolean;
+        pending?: boolean;
         text?: unknown;
         options?: readonly {
           label?: unknown;
@@ -189,7 +191,12 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
         typeof parsed.text === "string" && validProposal(parsed.text, 70)
           ? parsed.text.trim()
           : (options[0]?.text ?? null);
-      return { text: primary, options, report: parsed.report === true };
+      return {
+        text: primary,
+        options,
+        report: parsed.report === true,
+        pending: parsed.pending === true,
+      };
     } catch {
       /* Fall through to plain-text handling. */
     }
@@ -432,11 +439,14 @@ export function usePromptSuggestion(
 
   // The server checks the shared offer before the local editor can start. Only
   // a miss needs a generation payload. Remote threads stay on their own server.
+  // If the daemon returned a quick local draft while a full brief is still
+  // generating (pending=true), allow one follow-up fetch to pick up the ready brief.
+  const waitingForFullBrief = desktopEntry?.pending === true;
   const fallbackKey =
-    active && localEditor && !gatedAuthored && !desktopEntry
-      ? key
+    active && localEditor && !gatedAuthored && (!desktopEntry || waitingForFullBrief)
+      ? `${key}\u0000${waitingForFullBrief ? "refresh" : "initial"}`
       : null;
-  const request = useRef<{ controller: AbortController; attempted: boolean } | null>(null);
+  const request = useRef<{ controller: AbortController; attempted: boolean; refreshCount: number } | null>(null);
   const startFallback = useEffectEvent((controller: AbortController) => {
     if (!key || !threadId || !run || !messages || hasDraft || desktopInFlight.has(key)) return;
     if (request.current?.attempted) return;
@@ -450,16 +460,16 @@ export function usePromptSuggestion(
       .then((raw) => {
         if (controller.signal.aborted) return;
         const parsed = parseDesktopResponse(raw);
-        if (!parsed.text && !parsed.options.length) return;
-        recordDesktopSuggestion(key, parsed);
-        if (tKey && runId) {
-          const texts = parsed.options.length
-            ? parsed.options.map((o) => o.text)
-            : parsed.text
-              ? [parsed.text]
-              : [];
-          recordOfferedForRun(tKey, runId, texts);
+        if (!parsed.text && !parsed.options.length) {
+          if (waitingForFullBrief) {
+            recordDesktopSuggestion(key, {
+              ...(desktopEntry ?? { text: null, options: [] }),
+              pending: false,
+            });
+          }
+          return;
         }
+        recordDesktopSuggestion(key, parsed);
       })
       // Another attempt needs a newly opened eligible composer.
       .catch(() => {})
@@ -474,7 +484,7 @@ export function usePromptSuggestion(
   useEffect(() => {
     if (!fallbackKey) return;
     const controller = new AbortController();
-    request.current = { controller, attempted: false };
+    request.current = { controller, attempted: false, refreshCount: 0 };
     return () => {
       request.current = null;
       if (desktopInFlight.get(fallbackKey) === controller) desktopInFlight.delete(fallbackKey);
@@ -485,12 +495,13 @@ export function usePromptSuggestion(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the launch as soon as a draft, a newer answer or a cache hit arrives.
   useEffect(() => {
     if (!fallbackKey || hasDraft || !ready || request.current?.attempted) return;
+    const delayMs = waitingForFullBrief ? 5_000 : 250;
     const timer = setTimeout(() => {
       const controller = request.current?.controller;
       if (controller && !controller.signal.aborted) startFallback(controller);
-    }, 250);
+    }, delayMs);
     return () => clearTimeout(timer);
-  }, [fallbackKey, hasDraft, ready, messages]);
+  }, [fallbackKey, hasDraft, ready, messages, waitingForFullBrief]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- emit the quality-gate receipt once per rejected run.
   useEffect(() => {
@@ -518,6 +529,7 @@ export function usePromptSuggestion(
   return {
     suggestion,
     suggestionOption,
+    activeRunKey: run ? `${run.threadId}:${run.id}:${run.ordinal}` : undefined,
     previewRunKey: desktopActive && suggestion && run
       ? `${run.threadId}:${run.id}:${run.ordinal}`
       : undefined,

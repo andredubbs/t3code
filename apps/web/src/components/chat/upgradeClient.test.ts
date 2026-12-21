@@ -67,13 +67,19 @@ describe("upgradeClient error classification", () => {
         return new Response(null, { status: 204, headers: { "x-t3-prompt-editor": "once" } });
       }
       expect(url).toBe("/_prompt-editor/upgrade");
-      expect(JSON.parse(String(init?.body)).draft).toBe("continue the work here");
+      const sent = JSON.parse(String(init?.body));
+      expect(sent.draft).toBe("continue the work here");
+      expect(sent.threadId).toBe("thread-abc");
+      expect(sent.runKey).toBe("thread-abc:run-1:1");
       return new Response("Continue the work here.");
     });
     const draft = "continue the work here";
-    expect(await requestUpgrade({ draft, history: [] }, new AbortController().signal)).toBe(
-      "Continue the work here.",
-    );
+    expect(
+      await requestUpgrade(
+        { draft, history: [], threadId: "thread-abc", runKey: "thread-abc:run-1:1" },
+        new AbortController().signal,
+      ),
+    ).toBe("Continue the work here.");
     expect(calls).toEqual([
       "/upgrade-local.json",
       "/_prompt-editor/available",

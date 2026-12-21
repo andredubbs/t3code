@@ -14,6 +14,8 @@ import { assignmentsForDraft, type Assignment } from "./assignmentSelection";
 // the end so even a draft containing inline context chips stays intact.
 export function AssignmentPicker({
   runKey,
+  threadId,
+  upgradeRunKey,
   prompt,
   options,
   messages,
@@ -22,6 +24,8 @@ export function AssignmentPicker({
   onReplace,
 }: {
   readonly runKey: string | null;
+  readonly threadId?: string | null;
+  readonly upgradeRunKey?: string | null;
   readonly prompt: string;
   readonly messages: readonly Message[] | undefined;
   readonly options: readonly Assignment[];
@@ -221,6 +225,8 @@ export function AssignmentPicker({
         prompt={prompt}
         messages={messages}
         suggestedPrompt={suggestedPrompt ?? null}
+        threadId={threadId ?? null}
+        runKey={upgradeRunKey ?? null}
         onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}
       >
         {picker}

@@ -7,6 +7,8 @@ export type UpgradeInput = {
   acceptedSuggestion?: boolean;
   draft: string;
   history: readonly { role: string; text: string }[];
+  threadId?: string;
+  runKey?: string;
 };
 export type SuggestInput = {
   runKey: string;

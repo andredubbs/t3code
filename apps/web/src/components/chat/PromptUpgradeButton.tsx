@@ -52,6 +52,8 @@ export function PromptUpgradeButton({
   prompt,
   messages,
   suggestedPrompt,
+  threadId,
+  runKey,
   children,
   onReplace,
 }: {
@@ -59,6 +61,8 @@ export function PromptUpgradeButton({
   readonly children: React.ReactNode;
   readonly messages: readonly Message[] | undefined;
   readonly suggestedPrompt?: string | null;
+  readonly threadId?: string | null;
+  readonly runKey?: string | null;
   readonly onReplace: (expected: string, replacement: string) => boolean;
 }) {
   const gt = useGT();
@@ -352,6 +356,8 @@ export function PromptUpgradeButton({
         draft,
         history,
         ...(draft && draft === suggestedPrompt ? { acceptedSuggestion: true } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(runKey ? { runKey } : {}),
       };
       // An echoed complaint about a control can be cleaned locally. Never
       // excuse newly generated insults or authorization on that basis.

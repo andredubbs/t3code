@@ -509,3 +509,27 @@ it("keeps the composer empty on a known refusal, even with an old offer", async 
   expect(replace).not.toHaveBeenCalled();
   await expect.element(page.getByRole("button", { name: "Check again for a brief" })).toBeVisible();
 });
+
+it("forwards threadId and runKey to requestUpgrade for thin-client server resolution", async () => {
+  vi.clearAllMocks();
+  const replace = vi.fn(() => true);
+  vi.mocked(requestUpgrade).mockResolvedValueOnce(sortingRewrite);
+  await using _screen = await render(
+    <PromptUpgradeButton
+      prompt={sortingDraft}
+      messages={undefined}
+      threadId="thread-xyz"
+      runKey="thread-xyz:run-7:7"
+      onReplace={replace}
+    >
+      <span>Compare</span>
+    </PromptUpgradeButton>,
+  );
+  await page.getByRole("button", { name: "Upgrade prompt", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Undo prompt upgrade" })).toBeVisible();
+  expect(vi.mocked(requestUpgrade).mock.calls[0]?.[0]).toMatchObject({
+    draft: sortingDraft,
+    threadId: "thread-xyz",
+    runKey: "thread-xyz:run-7:7",
+  });
+});
