@@ -235,7 +235,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         // Never queue work for departed composers or start an orphan retry.
         const signal = AbortSignal.timeout(68_000);
         // A single visible composer can spend inference. Cache hits never queue behind it.
-        const { state, text } = await cache.brief({ threadId, runKey }, async input => {
+        const { state, text, report } = await cache.brief({ threadId, runKey }, async input => {
           const empty = { text: "", options: [] };
           if (briefJob?.key === runKey) return briefJob.promise;
           // An explicit click takes priority. A visible composer awaiting it
@@ -244,7 +244,7 @@ async function edit(endpoint, body, proof, controller, reply) {
           if (briefJob) await briefJob.promise.catch(() => {});
           if (upgradeDone) await upgradeDone.promise;
           if (signal.aborted || controller.signal.aborted || briefJob || upgradeInFlight ||
-              !editorConfigured() || !cache.isCurrent({ threadId, runKey })) return empty;
+              !editorConfigured() || !cache.isCurrent({ threadId, runKey, byRun: true })) return empty;
           const job = { key: runKey, promise: developBrief(input, signal) };
           briefJob = job;
           try { return await job.promise; }
@@ -252,7 +252,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         }, developed);
         recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text, options: [] }));
+        return end(200, JSON.stringify({ text, options: [], report }));
       }
       const {
         runKey,

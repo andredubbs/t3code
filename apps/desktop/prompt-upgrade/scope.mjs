@@ -388,7 +388,6 @@ function hasLiftedFillerQuote(text) {
 export function suggestionQualityFailure(text, context = null) {
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (trimmed.length < 70 || trimmed.length > MAX_SUGGESTION_CHARS) return "too_short_or_empty";
-  if (underdevelopedBrief(trimmed, context)) return "underdeveloped_brief";
   if (MAD_LIB_TEMPLATE.test(trimmed)) return "mad_lib_template";
   if (CANNED_KEYWORD_TEMPLATE.test(trimmed)) return "canned_keyword_template";
   if (hasLiftedFillerQuote(trimmed)) return "lifted_filler_phrase";
@@ -460,6 +459,7 @@ export function suggestionQualityFailure(text, context = null) {
       return "ignores_new_result";
     }
   }
+  if (underdevelopedBrief(trimmed, context)) return "underdeveloped_brief";
   const substantiveAnchored = wordCount >= 45 && sharedDomain >= 3;
   if (substantiveAnchored ? !hasLever && !hasFalsifier : !hasLever)
     return "weak_ambition_no_mechanism_or_falsifier";

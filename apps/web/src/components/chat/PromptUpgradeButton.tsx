@@ -220,6 +220,20 @@ export function PromptUpgradeButton({
     }
   }
 
+  // An empty click is a request for the next assignment. If it arrives
+  // during the click, use it once and cancel the redundant rewrite.
+  useEffect(() => {
+    const request = active.current;
+    if (!pending || !request || request.controller.signal.aborted || request.source ||
+        prompt || !suggestedPrompt || revision) return;
+    if (onReplace("", suggestedPrompt)) {
+      request.controller.abort();
+      active.current = null;
+      setPending(false);
+      setRevision({ original: "", upgraded: suggestedPrompt });
+    }
+  }, [pending, prompt, suggestedPrompt, revision, onReplace]);
+
   const redo = revision?.restored !== undefined;
   const disabled = !pending && !revision && !prompt.trim() && !messages?.length;
   const label = pending
@@ -249,7 +263,7 @@ export function PromptUpgradeButton({
             ? `${holdUp.title} ${holdUp.recovery}`
             : kept !== null
               ? gt`Nothing useful to add, so your draft is unchanged. Click to try a different approach.`
-              : gt`Rewrite here with Claude using relevant messages from this thread. Nothing posts to the thread.`;
+              : gt`Prepare a full prompt here using relevant messages from this thread. Nothing posts to the thread.`;
   async function upgrade() {
     if (active.current) {
       active.current.controller.abort();
@@ -271,6 +285,10 @@ export function PromptUpgradeButton({
         : revision.original;
       if (onReplace(prompt, restored))
         setRevision(intact ? null : { original: revision.original, upgraded: prompt, restored });
+      return;
+    }
+    if (!prompt && suggestedPrompt) {
+      if (onReplace("", suggestedPrompt)) setRevision({ original: "", upgraded: suggestedPrompt });
       return;
     }
     const refs = prompt.match(reference) ?? [];

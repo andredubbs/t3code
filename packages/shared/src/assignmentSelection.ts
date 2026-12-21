@@ -1684,7 +1684,7 @@ export function extractProducedResult(
 const localOnlyBoundary =
   /\b(?:offline[- ]only|on[- ]device only|no (?:cloud|remote) (?:models?|providers?|calls?|llms?|ai|upload|sharing)|do not (?:share|upload|send) (?:this |the )?(?:thread|draft|conversation|data|notes|files?)(?: to (?:cloud|claude|external|remote))?|keep (?:this |the )?(?:thread|conversation|chat|draft) (?:strictly )?(?:private|local|local[- ]only)|(?:this (?:is|stays)|keep (?:this|it)) (?:strictly )?(?:private|local[- ]only)|keep (?:this |it )?strictly (?:private|local))\b/i;
 
-const blocksCloudSuggestions = (text: string) =>
+export const blocksCloudSuggestions = (text: string) =>
   localOnlyBoundary.test(text) || matchCloudBan(text) !== null;
 
 export function opportunityContext(...args: Parameters<typeof turnContext>) {

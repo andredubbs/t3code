@@ -283,3 +283,18 @@ test("an aborted composer cannot start a new generation", async () => {
   const answer = await developBrief({ goal: "Improve my workflow" }, AbortSignal.abort());
   assert.deepEqual(answer, { text: "", options: [] });
 });
+
+import { evidenceBrief } from "./evidenceBrief.mjs";
+
+test("cold report uses the actual effects, without guessing a topic or borrowing a peer's authority", () => {
+  const input = {
+    goal: "Trip sheet automation", advisory: true, report: true,
+    result: "The edit triggered a recalculation on the Mac. The API write changed the same cell but did not recalculate the total.",
+  };
+  const brief = evidenceBrief(input);
+  assert.match(brief, /recalculation on the Mac/);
+  assert.match(brief, /did not recalculate the total/);
+  assert.doesNotMatch(brief, /itinerary|flights|bookings|authorized/i);
+  assert.equal(developed(brief, input), true);
+  assert.equal(evidenceBrief({ ...input, result: "No evidence." }), "");
+});

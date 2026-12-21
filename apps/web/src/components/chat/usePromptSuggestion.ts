@@ -52,6 +52,7 @@ const threadCacheKey = (environmentId: EnvironmentId, threadId: string) =>
   `${environmentId}\u0000${threadId}`;
 
 type DesktopSuggestionEntry = {
+  readonly report?: boolean;
   readonly text: string | null;
   readonly options: readonly Assignment[];
   readonly unavailable?: boolean;
@@ -145,6 +146,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
   if (trimmed.startsWith("{")) {
     try {
       const parsed = JSON.parse(trimmed) as {
+        report?: boolean;
         text?: unknown;
         options?: readonly {
           label?: unknown;
@@ -187,7 +189,7 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
         typeof parsed.text === "string" && validProposal(parsed.text, 70)
           ? parsed.text.trim()
           : (options[0]?.text ?? null);
-      return { text: primary, options };
+      return { text: primary, options, report: parsed.report === true };
     } catch {
       /* Fall through to plain-text handling. */
     }
@@ -373,6 +375,11 @@ export function usePromptSuggestion(
     const needsValidation = active && (!desktopActive || authored !== null || !!desktopEntry);
     const priorOffered = needsValidation && tKey && runId ? priorOfferedForThread(tKey, runId) : [];
     const oppCtx = needsValidation && run && messages ? opportunityContext(run, messages, runs) : null;
+    // For a completed worker report the signed local service uses the
+    // thread title and final answer, never a peer message as the user's ask.
+    const report = desktopEntry?.report && run && messages?.findLast(
+      m => m.runId === run.id && m.role === "assistant" && !m.streaming,
+    );
     const qualityCtx: SuggestionQualityContext | null = oppCtx
       ? {
           goal: oppCtx.request,
@@ -386,7 +393,13 @@ export function usePromptSuggestion(
           priorSuggestions: priorOffered,
           sentUserMessages: oppCtx.history,
         }
-      : null;
+      : report && threadTitle ? {
+          goal: threadTitle,
+          reply: report.text,
+          turnKind: "question_advice",
+          advisory: true,
+          priorSuggestions: priorOffered,
+        } : null;
 
     // Desktop never offers the browser's local templates. Don't rank them against its history.
     const localOptions =
