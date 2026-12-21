@@ -3,6 +3,10 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 
+import {
+  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
+  DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
+} from "@t3tools/contracts";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -73,6 +77,31 @@ export { isHomeOwnershipLocked };
 // A quitting app's backend holds the lock until it exits, which can outlast the relaunch of an update.
 const HOME_OWNERSHIP_RELEASE_GRACE = Duration.sum(BACKEND_QUIT_STOP_TIMEOUT, Duration.seconds(3));
 const HOME_OWNERSHIP_RELEASE_POLL_INTERVAL = Duration.millis(250);
+
+const decodeUpdateMarker = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ startedAt: Schema.Number, expiresAt: Schema.Number })),
+);
+
+/** Native installation may use the first part of the handoff before the detached server drains. */
+export const updateHandoffDeadline = Effect.fn("DesktopHomeOwner.updateHandoffDeadline")(
+  function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir } = yield* DesktopEnvironment.DesktopEnvironment;
+    const marker = yield* fs
+      .readFileString(path.join(baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE))
+      .pipe(Effect.flatMap(decodeUpdateMarker), Effect.option);
+    if (Option.isNone(marker)) return undefined;
+    const { startedAt, expiresAt } = marker.value;
+    const now = yield* Clock.currentTimeMillis;
+    if (!Number.isFinite(startedAt) || !Number.isFinite(expiresAt)) return undefined;
+    if (startedAt > now || expiresAt <= startedAt) return undefined;
+    const deadline =
+      Math.min(expiresAt, startedAt + DESKTOP_UPDATE_IN_PROGRESS_TTL_MS) +
+      DESKTOP_UPDATE_IN_PROGRESS_TTL_MS;
+    return deadline > now ? deadline : undefined;
+  },
+);
 
 /** Whether the ownership lock is free, or frees within the grace a shutting-down server needs. */
 export const awaitHomeOwnershipRelease = Effect.fn("DesktopHomeOwner.awaitHomeOwnershipRelease")(
@@ -213,8 +242,9 @@ export const reclaimHomeFromSshServer = Effect.fn("DesktopHomeOwner.reclaimHomeF
  * reclaimable from SSH. Reclaim is retried because an SSH server may record itself while we wait.
  */
 export const awaitHomeAvailable = Effect.fn("DesktopHomeOwner.awaitHomeAvailable")(function* () {
-  const deadline =
+  const normalDeadline =
     (yield* Clock.currentTimeMillis) + Duration.toMillis(HOME_OWNERSHIP_RELEASE_GRACE);
+  const deadline = Math.max(normalDeadline, (yield* updateHandoffDeadline()) ?? normalDeadline);
   while (yield* isHomeOwnershipLocked()) {
     if (yield* reclaimHomeFromSshServer()) return true;
     if ((yield* Clock.currentTimeMillis) >= deadline) return false;

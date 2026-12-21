@@ -47,6 +47,9 @@ export const make = Effect.gen(function* () {
   const readLiveHomeOwner = DesktopHomeOwner.readLiveHomeOwner().pipe(
     Effect.provideContext(context),
   );
+  const updateHandoffDeadline = DesktopHomeOwner.updateHandoffDeadline().pipe(
+    Effect.provideContext(context),
+  );
 
   const readHostRecord = safely(async () => {
     const info = await NodeFSP.lstat(directory);
@@ -63,7 +66,15 @@ export const make = Effect.gen(function* () {
     if (record === undefined || (port !== undefined && record.port !== port)) return undefined;
     const matches = (owner: DesktopHomeOwner.HomeOwner) =>
       owner.pid === record.pid && owner.port === record.port;
-    const hasRecordedOwner = readLiveHomeOwner.pipe(Effect.map(Option.exists(matches)));
+    const hasRecordedOwner = Effect.gen(function* () {
+      const owner = yield* readLiveHomeOwner;
+      if (Option.isNone(owner) || !matches(owner.value)) return false;
+      // The prior desktop can leave a valid owner record while its detached backend drains.
+      return (
+        owner.value.serverVersion === environment.appVersion ||
+        (yield* updateHandoffDeadline) === undefined
+      );
+    });
     if (!(yield* hasRecordedOwner) || !(yield* encryptionAvailable)) return undefined;
 
     const ciphertext = yield* safely(() => readRegularFile(secretPath, 4096, true));

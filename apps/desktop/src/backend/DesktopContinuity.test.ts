@@ -7,10 +7,16 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import {
+  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
+  DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -80,7 +86,7 @@ const fixture = Effect.fnUntraced(function* (available = true) {
     homeDirectory: home,
     platform: "darwin",
     processArch: "arm64",
-    appVersion: "0.0.0",
+    appVersion: "0.0.2",
     appPath: "/repo",
     isPackaged: true,
     resourcesPath: "/missing/resources",
@@ -120,13 +126,14 @@ const fixture = Effect.fnUntraced(function* (available = true) {
 
   const make = DesktopContinuity.make.pipe(Effect.provide(Layer.mergeAll(environment, storage)));
   const enable = Effect.promise(() => NodeFSP.writeFile(enabledPath, "1\n"));
-  const writeRuntime = (ownerPort: number) =>
+  const writeRuntime = (ownerPort: number, serverVersion?: string) =>
     NodeFSP.writeFile(
       NodePath.join(stateDir, "server-runtime.json"),
-      JSON.stringify({ pid: process.pid, port: ownerPort }),
+      JSON.stringify({ pid: process.pid, port: ownerPort, serverVersion }),
     );
   return {
     directory,
+    updateMarkerPath: NodePath.join(home, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
     stateDir,
     secretPath,
     enabledPath,
@@ -237,6 +244,34 @@ describe("DesktopContinuity", () => {
           assert.isUndefined(yield* continuity.resolveLaunchSecret(port));
           const after = yield* Effect.promise(() => NodeFSP.readFile(home.secretPath));
           assert.isTrue(after.equals(before));
+        }),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not reattach to the previous version while it drains after an update", () =>
+    Effect.gen(function* () {
+      const home = yield* fixture();
+      yield* home.enable;
+      const continuity = yield* home.make;
+      const secret = yield* continuity.resolveLaunchSecret(port);
+      assert.isString(secret);
+      const startedAt = yield* Clock.currentTimeMillis;
+      const expiresAt = startedAt + DESKTOP_UPDATE_IN_PROGRESS_TTL_MS;
+      yield* Effect.promise(async () => {
+        await writeRecord(home.directory, secret!);
+        await home.writeRuntime(port, "0.0.1");
+        await NodeFSP.writeFile(home.updateMarkerPath, JSON.stringify({ startedAt, expiresAt }));
+      });
+      yield* withLock(
+        home.stateDir,
+        Effect.gen(function* () {
+          yield* TestClock.adjust("75 seconds");
+          assert.isUndefined(yield* continuity.findLivePort);
+          assert.isUndefined(yield* continuity.resolveLaunchSecret(port));
+
+          yield* TestClock.adjust("45 seconds");
+          assert.equal(yield* continuity.findLivePort, port);
         }),
       );
     }).pipe(Effect.provide(NodeServices.layer)),

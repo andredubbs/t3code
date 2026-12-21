@@ -4,6 +4,8 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -72,6 +74,35 @@ describe("DesktopHomeOwner.awaitHomeOwnershipRelease", () => {
         assert.isFalse(yield* Fiber.join(owned));
         held.close();
       }),
+    ),
+  );
+});
+
+describe("DesktopHomeOwner.awaitHomeAvailable", () => {
+  it.effect("waits beyond an ordinary shutdown when the update marker is recent", () =>
+    withTempHome((userdata) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { baseDir } = yield* DesktopEnvironment.DesktopEnvironment;
+        const runtimeDir = `${baseDir}/runtime`;
+        yield* fs.makeDirectory(runtimeDir);
+        const now = yield* Clock.currentTimeMillis;
+        yield* fs.writeFileString(
+          `${runtimeDir}/${DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE}`,
+          JSON.stringify({ startedAt: now - 59_000, expiresAt: now + 1_000 }),
+        );
+        const held = new NodeSqlite.DatabaseSync(`${userdata}/server-owner.sqlite`);
+        try {
+          held.exec("BEGIN EXCLUSIVE");
+          const available = yield* Effect.forkChild(DesktopHomeOwner.awaitHomeAvailable());
+          yield* TestClock.adjust("28 seconds");
+          held.exec("ROLLBACK");
+          yield* TestClock.adjust("1 second");
+          assert.isTrue(yield* Fiber.join(available));
+        } finally {
+          held.close();
+        }
+      }).pipe(Effect.scoped),
     ),
   );
 });
