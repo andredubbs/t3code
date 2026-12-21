@@ -10,7 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, developBrief, developed, generateDetailed, prioritizeRecurringWork } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, filterPivotedSuggestions, generateDetailed, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -165,6 +165,27 @@ function editorConfigured() {
   }
 }
 
+// Electron returns a one-shot response only after its process exits. Let
+// the resident editor finish the full draft while the one-shot exits with
+// the local proposal. Authenticate first and send only exact turn IDs.
+async function residentBrief(threadId, runKey, controller) {
+  const url = "http://" + host + ":" + port + "/suggest";
+  const post = (body, headers, signal) => fetch(url, {
+    method: "POST", body, redirect: "error", signal,
+    headers: { Origin: "t3code://app", "Content-Type": "application/json", ...headers },
+  });
+  const challenge = NodeCrypto.randomUUID();
+  const probe = await post(challenge, {}, AbortSignal.any([controller.signal, AbortSignal.timeout(350)]));
+  if (!probe.ok || await probe.text() !== mac("server:" + challenge)) return null;
+  const body = JSON.stringify({ byRun: true, fullBrief: true, threadId, runKey, time: Date.now() });
+  const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
+    AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]));
+  if (!response.ok) return null;
+  const raw = await response.text();
+  if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return null;
+  return raw;
+}
+
 let lastClick = 0;
 async function edit(endpoint, body, proof, controller, reply) {
   const receivedAt = Date.now();
@@ -218,17 +239,37 @@ async function edit(endpoint, body, proof, controller, reply) {
         draftChars,
         historyCount,
       });
+      if (outcome === "suggestion_followup_clean" || outcome === "suggestion_followup_corrected") {
+        const causes = Array.isArray(parsed.causes)
+          ? parsed.causes.filter((c) => typeof c === "string" && /^[a-z_]{3,40}$/.test(c)).slice(0, 4)
+          : classifyRedirect(typeof parsed.reason === "string" ? parsed.reason : "");
+        recordClientFollowup({ outcome, lensId: lensId || null, rule, causes });
+      }
       return end(204);
     }
     if (endpoint === "/suggest") {
       const byRunInput = JSON.parse(body);
-      if (byRunInput.byRun === true) {
+      // Pinned Nightly versions send an older payload. Ignore all supplied
+      // conversation fields and reconstruct them from the signed run identity.
+      const bundled = byRunInput.byRun === undefined && byRunInput.fullBrief === true &&
+        byRunInput.lookupComplete === true && byRunInput.format === "set" &&
+        typeof byRunInput.threadId === "string" && !byRunInput.cacheOnly &&
+        !byRunInput.background && !byRunInput.backfill && byRunInput.turnKind !== "failed_run";
+      if (byRunInput.byRun === true || bundled) {
         const { threadId, runKey, time } = byRunInput;
         if (!Number.isSafeInteger(time) || Math.abs(time - Date.now()) > 15000 ||
             byRunInput.fullBrief !== true || byRunInput.background || byRunInput.backfill ||
             typeof threadId !== "string" || !threadId || threadId.length > 256 ||
             typeof runKey !== "string" || !runKey.startsWith(threadId + ":") || runKey.length > 1024)
           return endError(400, "invalid_payload");
+        if (once) {
+          const raw = await residentBrief(threadId, runKey, controller).catch(() => null);
+          if (controller.signal.aborted) return;
+          if (raw !== null) {
+            contentType = "application/json; charset=utf-8";
+            return end(200, raw);
+          }
+        }
         const cache = await sharedOpportunities();
         if (!cache) return endError(503, "cache_unavailable");
         // Let a started draft finish into its own run cache after navigation.
@@ -249,7 +290,12 @@ async function edit(endpoint, body, proof, controller, reply) {
           briefJob = job;
           try { return await job.promise; }
           finally { if (briefJob === job) briefJob = undefined; }
-        }, developed);
+        }, (text, input) => {
+          if (!developed(text, input)) return false;
+          const state = detectPivot([...(input.threadArc ?? []).filter(m => m.role === "user")
+            .map(m => m.text), ...(input.quotedFeedback ?? []), input.goal]);
+          return filterPivotedSuggestions([{ text }], state).length > 0;
+        }, !once);
         recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
         return end(200, JSON.stringify({ text, options: [], report }));
@@ -373,6 +419,8 @@ async function edit(endpoint, body, proof, controller, reply) {
         } } : {}),
       };
       const scopedPayload = threadId ? { ...payload, threadId } : payload;
+      const sentUserMessages = threadArc.filter((m) => m.role === "user").map((m) => m.text);
+      const pivotState = detectPivot(sentUserMessages);
       const qualityContext = {
         goal,
         originalGoal,
@@ -383,7 +431,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         ...(produced ? { produced } : {}),
         priorProduced,
         priorSuggestions,
-        sentUserMessages: threadArc.filter((m) => m.role === "user").map((m) => m.text),
+        sentUserMessages,
       };
       const cacheId = mac("cache:v8:" + assignmentDepth + ":" + directoryDigest() + ":" + runKey + ":" + JSON.stringify(payload));
       const respondSuggest = (entry) => {
@@ -402,15 +450,30 @@ async function edit(endpoint, body, proof, controller, reply) {
       }
       const cached = await readSuggestCache(cacheId);
       if (cached !== null) {
-        const validOptions = prioritizeRecurringWork(cached.options.filter((item) =>
+        const pivotSafeOptions = filterPivotedSuggestions(cached.options, pivotState);
+        const pivotSafeCachedText = cached.text && filterPivotedSuggestions([{ text: cached.text }], pivotState).length > 0
+          ? cached.text
+          : "";
+        if (pivotState.dropSurfaces.length && (pivotSafeOptions.length < cached.options.length || (cached.text && !pivotSafeCachedText))) {
+          recordEvent({
+            endpoint: "/suggest",
+            method: "suggest",
+            httpStatus: 200,
+            outcome: "pivot_filtered",
+            rule: pivotState.dropSurfaces.join(",").slice(0, 64),
+            ms: 0,
+            cached: true,
+          });
+        }
+        const validOptions = prioritizeRecurringWork(pivotSafeOptions.filter((item) =>
           validSuggestion(item.text, advisory, qualityContext),
         ), qualityContext);
         const validText =
-          cached.text && validSuggestion(cached.text, advisory, qualityContext)
-            ? cached.text
+          pivotSafeCachedText && validSuggestion(pivotSafeCachedText, advisory, qualityContext)
+            ? pivotSafeCachedText
             : validOptions[0]?.text ?? "";
-        if (!validText && cached.text) {
-          const rule = suggestionQualityFailure(cached.text, qualityContext) || "invalidSuggestion";
+        if (!validText && pivotSafeCachedText) {
+          const rule = suggestionQualityFailure(pivotSafeCachedText, qualityContext) || "invalidSuggestion";
           recordEvent({
             endpoint: "/suggest",
             method: "suggest",
@@ -433,7 +496,17 @@ async function edit(endpoint, body, proof, controller, reply) {
       }
       if (opportunities && !reconnectToTurn) {
         const text = await opportunities.lookup(scopedPayload).catch(() => undefined);
-        if (text && validSuggestion(text, advisory, qualityContext) &&
+        const pivotOk = !text || filterPivotedSuggestions([{ text }], pivotState).length > 0;
+        if (text && !pivotOk) {
+          recordEvent({
+            endpoint: "preload",
+            method: "lookup",
+            outcome: "pivot_filtered",
+            rule: pivotState.dropSurfaces.join(",").slice(0, 64),
+            ms: Date.now() - receivedAt,
+          });
+        }
+        if (text && pivotOk && validSuggestion(text, advisory, qualityContext) &&
             (!once || opportunities.isCurrent(scopedPayload))) {
           recordEvent({
             endpoint: "preload",

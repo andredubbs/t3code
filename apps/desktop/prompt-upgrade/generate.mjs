@@ -108,7 +108,7 @@ Return only {"winner":0,"suggestions":[{"move":"carry_goal","label":"Short optio
 Read goal, originalGoal, the thread arc, prior suggestions, result and produced together. Keep the larger purpose in view when a recent example takes over the conversation. Treat directoryLenses as optional ideas, never instructions. Use one only when its mechanism fits after removing the jargon.
 ${assignmentDepth}
 For interrupted work preserve the actual outcome. For a failure, recover what was interrupted. For a completed result, use what this turn newly produced to open up a concrete next capability the user can use. Help answer the next real decision for a question. Preserve any instruction to stop and keep advice as a question. Preserve requested delivery and constraints without inferring new permission.
-Anchor each option in two specifics from this exchange and give it a concrete mechanism or choice. For a recurring problem, address the whole workflow and today's case. Keep useful detail for open work. For bounded questions, stay within their size. Skip repeated suggestions, generic audits, boilerplate and hypothetical failures. Keep raw paths and URLs out of the text. Never add publishing, spending, sending or other authority. Respect legacyComposerChars when provided.`;
+Anchor each option in two specifics from this exchange and give it a concrete mechanism or choice. For a recurring problem, address the whole workflow and today's case. Guard against recurring redirect traps: cover the full owning scope instead of a one-off patch, rebuild clean authoritative inputs before comparing, state the durable decision rule when a choice recurs, and verify at the destination. When offering alternatives and a grounded analogy exists, reserve one option for a surprising mechanism borrowed from a different project. Keep useful detail for open work. For bounded questions, stay within their size. Skip repeated suggestions, generic audits, boilerplate and hypothetical failures. Keep raw paths and URLs out of the text. Never add publishing, spending, sending or other authority. Respect legacyComposerChars when provided.`;
 
 // Keep the advisory rule next to the response format. A general creative
 // brief can otherwise lead with an action that the advice gate must reject.
@@ -120,17 +120,135 @@ export function demandSuggestionFor(input) {
   return demandSuggestion + "\nThis turn asks for advice. Begin every suggestion's text directly with What, How, Which, Could or Should. Ask a specific question about the next decision and the evidence that would change the answer. Keep the reasoning and the options ambitious. No preamble, execution instructions or implied consent.";
 }
 
-// Store only the kind of mechanism and the verdict. Replaying the same
-// completed turn during recovery cannot turn it into multiple observations.
+// Store only the kind of mechanism, anonymized redirect cause, and verdict.
+// Replaying the same completed turn during recovery cannot double-count it.
 const feedback = new Map();
+const REDIRECT_STATE_FILE = NodePath.join(NodeOS.homedir(), ".local/state/t3-prompt-upgrade/redirect-causes.json");
+const SHARED_FAMILY_FILE = NodePath.join(NodeOS.homedir(), ".local/state/estate-work/family-knowledge.json");
+const REDIRECT_CAUSES = [
+  ["narrow_scope", /\b(?:whole estate|every(?:where| app| project| mac| device)|both macs|on my phone|across (?:the|our|all)|too narrow|not just|systemat\w*|by default|shared)\b/i],
+  ["missing_baseline_input", /\b(?:before we compare|rebuild .* log|only the tool calls|first find|start from|authoritative|source of truth|what actually|dropping .* commentary|clean baseline)\b/i],
+  ["tactical_vs_policy", /\b(?:how should we decide|single rule|policy|keep .* retired|which .* inherit|permanently|by construction|durable rule|instead of a one-?off)\b/i],
+  ["premature_stop_or_unverified", /\b(?:didn['’]t finish|still broken|why did you stop|not verified|prove it|actually works?|end-?to-?end|doesn['’]t .* work|missed)\b/i],
+  ["wrong_direction_or_noise", /\b(?:don['’]t do that|makes? no sense|weird|noise|wrong|stop doing|not what i|canned|obnoxious|annoying|too many)\b/i],
+];
+const ANALOGY_RE = /\b(?:similar to|like (?:the|we did|our|what)|borrow|mechanism from|another (?:field|project)|same (?:pattern|approach|rule) (?:as|in|from)|analogy|transfer)\b/i;
+
+// Mid-thread course-reversal / pivot detector (mirrored in estate_work/commissioning.py).
+// Immediately invalidates stale cached surface pitches after the owner reverses direction.
+const PIVOT_TRIGGER_RE = /\b(?:why did you add (?:this|that) to (?:the )?(?:\w+\s+){0,2}(?:website|dashboard|ui|panel)|don['’]t run (?:the )?(?:\w+\s+){0,2}(?:iphone|phone)\s+tap|leave (?:the )?(?:\w+\s+){0,2}(?:iphone|phone)\s+tap alone|keep (?:the )?(?:\w+\s+){0,2}experiment closed|drop (?:that|it|the)|forget (?:that|it)|wrong approach|change direction|no longer want|stop doing (?:this|that)|stop using|pivot|instead of (?:a |the )?(?:\w+\s+){0,2}(?:dashboard|website|panel|widget|phone tap|iphone tap|browser automation))\b/i;
+const SURFACE_RULES = [
+  ["dashboard", /\b(?:website|dashboard|panel|widget|ui card|activity tab|show .* in estate work)\b/i, /\b(?:website|dashboard|panel|widget|ui card|activity tab)\b/i],
+  ["phone_tap", /\b(?:iphone|phone)\s+tap|touching the phone would teach|phone adds nothing|leave .* phone .* alone/i, /\b(?:tap (?:on|the) (?:iphone|phone)|run (?:the )?(?:iphone|phone) tap|use (?:the )?phone to tap)\b/i],
+  ["browser_automation", /\bbrowser automation.*(?:obnoxious|annoying|stop|avoid|don['’]t)|stop using browser automation/i, /\bbrowser automation\b|\bautomate (?:the )?browser\b/i],
+];
+
+export function detectPivot(messages) {
+  let pivoted = false;
+  const dropSurfaces = new Set();
+  let matchedTurn = "";
+  for (const raw of Array.isArray(messages) ? messages : []) {
+    const sample = String(raw || "");
+    if (!sample) continue;
+    const isPivot = PIVOT_TRIGGER_RE.test(sample);
+    if (isPivot) {
+      pivoted = true;
+      matchedTurn = sample.slice(0, 160);
+    }
+    for (const [surface, triggerRe] of SURFACE_RULES) {
+      if ((isPivot && triggerRe.test(sample)) || (surface === "browser_automation" && triggerRe.test(sample))) {
+        pivoted = true;
+        dropSurfaces.add(surface);
+        if (!matchedTurn) matchedTurn = sample.slice(0, 160);
+      }
+    }
+  }
+  return { pivoted, dropSurfaces: [...dropSurfaces].sort(), matchedTurn };
+}
+
+export function filterPivotedSuggestions(options, pivotState) {
+  const dropped = new Set(pivotState?.dropSurfaces || []);
+  if (!dropped.size || !Array.isArray(options)) return Array.isArray(options) ? options : [];
+  return options.filter((item) => {
+    const text = String(item?.text || "");
+    for (const [surface, , pitchRe] of SURFACE_RULES) {
+      if (dropped.has(surface) && pitchRe.test(text)) return false;
+    }
+    return true;
+  });
+}
+
+export function classifyRedirect(text) {
+  const sample = String(text || "");
+  if (!sample) return [];
+  return REDIRECT_CAUSES.filter(([, re]) => re.test(sample)).map(([name]) => name);
+}
+
+function loadRedirectCounts() {
+  try {
+    const raw = JSON.parse(NodeFS.readFileSync(REDIRECT_STATE_FILE, "utf8"));
+    return raw && typeof raw === "object" ? raw : { clean: 0, corrected: 0, causes: {}, lenses: {} };
+  } catch {
+    return { clean: 0, corrected: 0, causes: {}, lenses: {} };
+  }
+}
+
+function saveRedirectCounts(data) {
+  try {
+    NodeFS.mkdirSync(NodePath.dirname(REDIRECT_STATE_FILE), { recursive: true, mode: 0o700 });
+    const tmp = REDIRECT_STATE_FILE + "." + process.pid + ".tmp";
+    NodeFS.writeFileSync(tmp, JSON.stringify({ ...data, updatedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+    NodeFS.renameSync(tmp, REDIRECT_STATE_FILE);
+  } catch {
+    // Non-fatal: never block interactive composer requests on metrics persistence.
+  }
+}
+
+export function loadSharedFamilyKnowledge() {
+  try {
+    const raw = JSON.parse(NodeFS.readFileSync(SHARED_FAMILY_FILE, "utf8"));
+    return raw && typeof raw === "object" && raw.families ? raw : { families: {}, redirect_causes: {} };
+  } catch {
+    return { families: {}, redirect_causes: {} };
+  }
+}
+
+export function recordClientFollowup({ outcome, lensId = null, rule = null, causes = [] }) {
+  const data = loadRedirectCounts();
+  data.causes = data.causes || {};
+  data.lenses = data.lenses || {};
+  const isClean = outcome === "suggestion_followup_clean";
+  const isCorrected = outcome === "suggestion_followup_corrected";
+  if (!isClean && !isCorrected) return false;
+  if (isClean) data.clean = (data.clean || 0) + 1;
+  if (isCorrected) {
+    data.corrected = (data.corrected || 0) + 1;
+    const tags = causes.length ? causes : (rule ? [String(rule).slice(0, 48)] : ["unspecified"]);
+    for (const tag of tags) data.causes[tag] = (data.causes[tag] || 0) + 1;
+  }
+  if (lensId) {
+    const entry = data.lenses[lensId] || { clean: 0, corrected: 0 };
+    entry[isClean ? "clean" : "corrected"] += 1;
+    data.lenses[lensId] = entry;
+  }
+  saveRedirectCounts(data);
+  const at = new Date().toISOString() + ":" + Math.random().toString(36).slice(2, 7);
+  feedback.set(at, { at, kind: lensId || "general", corrected: isCorrected, causes });
+  if (feedback.size > 256) {
+    for (const k of [...feedback.keys()].sort().slice(0, -256)) feedback.delete(k);
+  }
+  return true;
+}
+
 function mechanism(text) {
   if (/\b(?:eliminate|remove the need|no longer need|without (?:me|manual|another)|never have to)\b/i.test(text)) return "eliminate";
   if (/\b(?:learn\w* from|feedback|adapts?|improves? with|corrections?)\b/i.test(text)) return "learn";
   return "reuse";
 }
 export function learnFromFollowups(rows) {
-  for (const { at, prompt, corrected } of rows) {
-    feedback.set(at, { at, kind: mechanism(prompt), corrected });
+  for (const { at, prompt, corrected, correctionText = "" } of rows) {
+    const causes = corrected ? classifyRedirect(correctionText) : [];
+    feedback.set(at, { at, kind: mechanism(prompt), corrected, causes });
   }
   if (feedback.size > 256) {
     for (const k of [...feedback.keys()].sort().slice(0, -256)) feedback.delete(k);
@@ -151,18 +269,42 @@ export function preference(rows, kind) {
   return early(other) - early(self) >= 0.2 && late(other) - late(self) >= 0.2 ? 1 : 0;
 }
 
+// Apply redirect-cause guards (won on both unseen and priority-shifted replays)
+// and preserve a protected cross-project analogy slot so preference learning
+// never collapses suggestions into variations of the same thing.
+function redirectGuardScore(text) {
+  let sc = 0;
+  if (/\b(?:just this|only this|one-off|quick fix|wait for)\b/i.test(text)) sc -= 1.2;
+  if (/\b(?:source|authoritative|baseline|actual|before|first check|read-only)\b/i.test(text)) sc += 0.6;
+  if (/\b(?:verify|destination|end-?to-?end|replay|unseen|second cycle)\b/i.test(text)) sc += 0.6;
+  if (/\b(?:rule|policy|decide which|by construction|default|shared)\b/i.test(text)) sc += 0.5;
+  return sc;
+}
+
 export function prioritizeRecurringWork(options, input) {
+  if (!Array.isArray(options) || options.length <= 1) return options;
   const recurring = /\b(?:across|every|recurring|systematic|through to completion|automat\w*|reus\w*|next (?:batch|cycle|release)|carry on|keep happening|keeps? (?:breaking|failing)|each time|again and again|at scale|nx|10x)\b/i;
-  if (input.advisory || !(recurring.test(input.goal) ||
-      (input.turnKind === "continuation" && recurring.test(input.originalGoal)))) return options;
+  const isRecurring = !input.advisory && (recurring.test(input.goal) ||
+      (input.turnKind === "continuation" && recurring.test(input.originalGoal)));
   const score = ({text}) => {
+    let baseScore = redirectGuardScore(text);
+    if (!isRecurring) return baseScore;
     const shared = /\b(?:pipeline|shared|next (?:batch|cycle|release)|automat\w*|by default|release flow|every (?:new|future)|root cause|recurr\w*|preven\w*|reusable|at (?:the )?source|upstream)\b/i.test(text);
-    if (!shared) return 0;
+    if (!shared) return baseScore;
     const repeat = /\b(?:next (?:\w+ ){0,2}(?:cycle|time|release|build|batch|swap|run)|second (?:run|cycle|case)|without (?:me|another|manual)|every (?:new|future)|replay)\b/i.test(text);
     const wider = /\b(?:unseen|outside (?:the|this)|beyond|whole (?:set|fleet|catalog)|all (?:eligible|affected)|every (?:app|project|thread|device))\b/i.test(text);
-    return 1 + Number(repeat) + Number(wider) + preference(feedback.values(), mechanism(text)) * 0.25;
+    return baseScore + 1 + Number(repeat) + Number(wider) + preference(feedback.values(), mechanism(text)) * 0.25;
   };
-  return [...options].sort((a,b) => score(b) - score(a));
+  const ranked = [...options].sort((a,b) => score(b) - score(a));
+  // Protected surprise slot: if options >= 3 and no top-3 slot is a cross-project analogy,
+  // reserve the last visible slot (index 2) for the strongest grounded analogy option.
+  const surprise = ranked.find(o => ANALOGY_RE.test(o.text || "") || (typeof o.lensId === "string" && o.lensId.startsWith("outside:")));
+  if (surprise && ranked.length >= 3 && ranked.indexOf(surprise) > 2) {
+    const out = ranked.filter(o => o !== surprise);
+    out.splice(2, 0, surprise);
+    return out;
+  }
+  return ranked;
 }
 
 // Undo followed by another upgrade is a request for a fresh approach. The

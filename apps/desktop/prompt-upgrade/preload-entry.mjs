@@ -258,7 +258,7 @@ export function openOpportunityCache(root) {
       return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
     },
     // Resolve the exact run here. The client supplies neither history nor draft text.
-    async brief(payload, request, qualifies) {
+    async brief(payload, request, qualifies, backgroundWriter = true) {
       payload = { ...payload, byRun: true };
       if (!this.isCurrent(payload)) return { state: "stale", text: "" };
       const { threadId } = payload;
@@ -271,9 +271,14 @@ export function openOpportunityCache(root) {
       // in a composer after returning the response.
       let immediate;
       const local = new Promise(resolve => { immediate = resolve; });
-      const writing = prepare(db, root, threadId, run.id, request, undefined,
+      let served = false;
+      const writing = prepare(db, root, threadId, run.id, input =>
+        served && !backgroundWriter ? { text: "", options: [] } : request(input), undefined,
         (input, text) => { saved = text; report = input.report === true; }, undefined, false, qualifies, true,
-        (input, text) => immediate({ state: "local", text, report: input.report === true }))
+        (input, text) => {
+          served = true;
+          immediate({ state: "local", text, report: input.report === true });
+        })
         .then(state => ({ state, text: saved, report }));
       const result = await Promise.race([local, writing]);
       return this.isCurrent(payload) ? result : { state: "stale", text: "" };
