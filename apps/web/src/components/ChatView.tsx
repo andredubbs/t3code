@@ -2986,6 +2986,7 @@ export default function ChatView(props: ChatViewProps) {
     // A waiting run is checkpoint drain; Stop there reaches its background work.
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
     pendingBackgroundTasks,
+    environmentUnavailable: activeEnvironmentUnavailable,
     turnItems: backgroundWorkTurnItems,
     subagents: serverProjection?.subagents,
     activePendingApproval,

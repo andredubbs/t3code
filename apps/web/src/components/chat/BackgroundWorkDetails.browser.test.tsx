@@ -103,7 +103,7 @@ it("offers to open a subagent running in a linked environment", async () => {
 });
 
 it("offers Details for a task the line already shows only when the line is cut off", async () => {
-  const view = (width: number) => (
+  const view = (width: number, environmentUnavailable = false) => (
     <div style={{ width }}>
       <ThreadNow
         attention={null}
@@ -111,11 +111,12 @@ it("offers Details for a task the line already shows only when the line is cut o
         work={
           backgroundWorkNowItems({
             environmentId: EnvironmentId.make("test"),
+            environmentUnavailable,
             threadId: ThreadId.make("thread"),
             locale: undefined,
             tasks: [
               {
-                taskId: "shell-task",
+                taskId: "shell-item",
                 itemId: TurnItemId.make("shell-item"),
                 kind: "command",
                 description: "sleep 600 && echo done",
@@ -137,7 +138,7 @@ it("offers Details for a task the line already shows only when the line is cut o
                 ordinal: 1,
                 status: "running",
                 title: null,
-                startedAt: null,
+                startedAt: DateTime.makeUnsafe(Date.now() - 2_835_000),
                 completedAt: null,
                 updatedAt: DateTime.makeUnsafe("2026-11-09T00:00:00Z"),
                 type: "command_execution",
@@ -160,6 +161,19 @@ it("offers Details for a task the line already shows only when the line is cut o
     .element(page.getByRole("button", { name: "Details", exact: true }))
     .not.toBeInTheDocument();
 
+  const commandLine = () => document.querySelector("[data-thread-now-line]")?.textContent;
+  const stop = page.getByRole("button", { name: "Stop", exact: true });
+  expect(commandLine()).toMatch(/47m \d+s/);
+  for (const width of [600, 380]) {
+    await screen.rerender(view(width, true));
+    expect(commandLine()).toContain("Command status unavailable");
+    expect(commandLine()).toContain("sleep 600 && echo done");
+    expect(commandLine()).not.toMatch(/47m \d+s|Waiting/);
+    await expect.element(stop).not.toBeInTheDocument();
+    await screen.rerender(view(width));
+    await expect.element(stop).toBeVisible();
+    expect(commandLine()).toMatch(/47m \d+s/);
+  }
   await screen.rerender(view(160));
   await screen.getByRole("button", { name: "Details", exact: true }).click();
   const details = page.getByRole("region", { name: "Background work" });

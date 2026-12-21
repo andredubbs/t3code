@@ -256,6 +256,7 @@ export function backgroundWorkNowItems(
 }
 
 interface BackgroundWorkNowInput {
+  readonly environmentUnavailable?: boolean;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
@@ -308,6 +309,16 @@ function backgroundWorkNowItem(
     };
   });
   const [only] = rows.length === 1 ? rows : [];
+  // The disconnected host can finish a command without updating this snapshot.
+  // Keep the command recognizable, but never advance its clock or offer Stop.
+  if (input.environmentUnavailable && !forUser && rows.every((row) => row.kind === "command")) {
+    return {
+      id: `background-work:${input.threadId}`,
+      icon: <TerminalIcon />,
+      title: <T>Command status unavailable</T>,
+      description: only?.label,
+    };
+  }
   const newest = rows
     .filter((row) => row.activity)
     .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
