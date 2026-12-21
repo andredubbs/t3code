@@ -16,7 +16,7 @@ export function observations(result) {
 }
 
 const limitation = /\b(?:but|still|yet|missing|cannot|couldn't|failed|remains?|unverified|blocked|waiting|until|except|only|did not|does not|no longer|without)\b/i;
-const demonstrated = /\b(?:tracked|can|works?|used|verified|shows?|available|completed|changed|now|ready|triggered|installed|reached|supports?|runs?|returns?|proved|recovered|built|saved|reduced)\b/i;
+const demonstrated = /\b(?:tracked|can|works?|used|verified|shows?|available|completed|changed|now|ready|triggered|installed|reached|supports?|runs?|returns?|proved|recovered|built|saved|reduced|restarted|updated|patched|deployed|reloaded|synced|pinned)\b/i;
 
 export function evidenceBrief(input, seed = "", idea) {
   const { result, goal, advisory, report } = input;
@@ -35,12 +35,28 @@ export function evidenceBrief(input, seed = "", idea) {
   const second = (gap !== fact && gap) || rows.find(s => s !== fact && demonstrated.test(s));
   if (!fact || (!second && !seed && !(idea && relevant))) return "";
   const ready = seed && !canned(seed) && !noise.test(seed);
+  const converging =
+    !advisory &&
+    !report &&
+    (input.turnKind === "failed_run" ||
+      input.turnKind === "frustrated_correction" ||
+      /\b(?:still (?:broken|not live|failing|stuck|blocked|pinned)|outage|503|aborted|timed? out|taking (?:so|too) long|need (?:them|this|it) live|fix it|unblock)\b/i.test(
+        goal,
+      )) &&
+    !/\b(?:research loop|superloop|external research|literature|papers?)\b/i.test(goal);
   // A bare status update is not enough to invent a new commission.
-  if (!ready && !idea && !(report && gap)) return "";
+  if (!ready && !idea && !(report && gap) && !(converging && gap)) return "";
   const evidence = [fact,second ?? (relevant !== fact && relevant)].filter(Boolean).join(" ");
   const lead = ready ? seed : advisory || report
     ? "How would you explain the difference? " + evidence
     : evidence;
+  if (converging) {
+    const repairQuestion =
+      "Eliminate the root cause behind this failure across the shared contract instead of patching one symptom in isolation.";
+    const repairCheck =
+      "Verify the fix end-to-end at the live destination on every affected host and confirm the next cycle stays healthy without another manual restart or workaround.";
+    return [lead, ready ? evidence : "", repairQuestion, repairCheck].filter(Boolean).join("\n\n");
+  }
   const contrast = gap && !idea;
   if (contrast && !/\b(?:same|identical|equivalent|different|only|instead|but|whereas)\b/i.test(gap)) return "";
   const question = idea?.question ??

@@ -126,7 +126,7 @@ export function quotedFeedback(past, threadId) {
   return chosen;
 }
 
-export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, onLocal) {
+export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, onLocal, extraPrior = []) {
   const run = readRun(db, threadId, visible);
   if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
   const parse = row => JSON.parse(row.payload_json);
@@ -166,11 +166,14 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   if (!context || (!visible && !messages.some(m => m.role === "user" &&
       m.createdBy === "user" && ["web","mobile"].includes(m.creationSource)))) return "skip";
   const stored = await loadOpportunity(root, run);
-  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
+  const mergedPrior = extraPrior.length
+    ? [...new Set([...stored.priorSuggestions, ...extraPrior])]
+    : stored.priorSuggestions;
+  const input = buildSuggestionPayload(run, messages, runs, mergedPrior, context);
   if (!input) return "skip";
   if (report) input.report = true;
   const accept = text => text && !canned(text) && qualifies(text, input) &&
-    authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
+    authoredFor(run, messages, runs, text, mergedPrior, context);
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
   if (readRun(db, threadId, visible)?.id !== runId || !enabled(root)) return "stale";
@@ -270,12 +273,154 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 // server cache without watching the DB, scanning threads or starting work.
 export function openOpportunityCache(root) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
+  // Track recently served ephemeral local briefs per thread so consecutive
+  // turns never repeat identical template text and trip repeated_across_turns.
+  const servedLocalByThread = new Map();
+  const recentLocalFor = (threadId, runId) => {
+    const byRun = servedLocalByThread.get(threadId);
+    if (!byRun) return [];
+    const out = [];
+    for (const [rId, text] of byRun) {
+      if (rId !== runId && text) out.push(text);
+    }
+    return out.slice(-6);
+  };
+  const noteLocalServed = (threadId, runId, text) => {
+    if (!threadId || !runId || !text) return;
+    let byRun = servedLocalByThread.get(threadId);
+    if (!byRun) {
+      if (servedLocalByThread.size >= 64) {
+        servedLocalByThread.delete(servedLocalByThread.keys().next().value);
+      }
+      byRun = new Map();
+      servedLocalByThread.set(threadId, byRun);
+    }
+    byRun.set(runId, text);
+    if (byRun.size > 8) byRun.delete(byRun.keys().next().value);
+  };
   return {
     isCurrent(payload) {
       if (!enabled(root)) return false;
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];
       const run = readRun(db, threadId, payload.byRun === true);
       return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+    },
+    // Thin-client contract: resolve an empty Upgrade click directly from
+    // statev2.sqlite + stored offers so preview == insert and history never clips.
+    async resolveEmptyUpgrade(threadId, runKey) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
+      const run = readRun(db, threadId, true);
+      if (!run || run.status !== "completed" || run.delegatedTaskId) return null;
+      if (runKey && runKey !== `${threadId}:${run.id}:${run.ordinal}`) return null;
+      const parse = (row) => JSON.parse(row.payload_json);
+      const runs = db
+        .prepare(
+          `SELECT payload_json FROM orchestration_v2_projection_runs
+           WHERE thread_id=? ORDER BY ordinal DESC LIMIT 128`,
+        )
+        .all(threadId)
+        .reverse()
+        .map(parse);
+      const projected = db
+        .prepare(
+          `SELECT payload_json FROM orchestration_v2_projection_messages
+           WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 384`,
+        )
+        .all(threadId)
+        .reverse()
+        .map(parse);
+      const messages = completedAnswers(projected);
+      const human = messages.filter(
+        (m) =>
+          !m.streaming &&
+          !m.notification &&
+          !m.scheduledTaskId &&
+          !m.senderThreadId &&
+          !m.linkedSender &&
+          !m.workflowScript &&
+          !m.idleCompaction &&
+          !m.delegatedCompletion &&
+          (m.role === "assistant" || m.createdBy === "user"),
+      );
+      const latestUser = human.findLast((m) => m.role === "user");
+      const latestAssistant = human.findLast((m) => m.role === "assistant");
+      if (
+        human.some(
+          (m) =>
+            blocksCloudSuggestions(m.text) ||
+            matchCloudBan(m.text) ||
+            matchCredential(m.text) ||
+            hasSecretText(m.text),
+        )
+      ) {
+        return { kind: "refuse", reason: "restricted" };
+      }
+      if (latestUser && stop.test(latestUser.text)) {
+        return { kind: "refuse", reason: "restricted" };
+      }
+      const withdrawnRe =
+        /\b(?:retract\w*|withdrawn|superseded|no longer valid|invalidated|disregard|earlier (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect)|disproved|untrue|contradicted)\b/i;
+      if (
+        (latestAssistant && withdrawnRe.test(latestAssistant.text)) ||
+        (latestUser && withdrawnRe.test(latestUser.text))
+      ) {
+        return { kind: "refuse", reason: "withdrawn" };
+      }
+      const context = opportunityContext(run, messages, runs);
+      if (context) {
+        const stored = await loadOpportunity(root, run);
+        if (
+          stored.current &&
+          !canned(stored.current) &&
+          authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context)
+        ) {
+          return { kind: "stored", text: stored.current };
+        }
+      }
+      const history = selectUpgradeHistory("continue this", human, {
+        anchorLatest: true,
+        emptyBrief: true,
+      });
+      return history.length ? { kind: "history", history } : null;
+    },
+    // Enrich a typed-draft Upgrade request using the full unclipped thread in SQLite.
+    enrichUpgradeHistory(threadId, draft, clientHistory) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return clientHistory;
+      try {
+        const projected = db
+          .prepare(
+            `SELECT payload_json FROM orchestration_v2_projection_messages
+             WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 256`,
+          )
+          .all(threadId)
+          .reverse()
+          .map((row) => JSON.parse(row.payload_json));
+        const messages = completedAnswers(projected);
+        const human = messages.filter(
+          (m) =>
+            !m.streaming &&
+            !m.notification &&
+            !m.scheduledTaskId &&
+            !m.senderThreadId &&
+            !m.linkedSender &&
+            !m.workflowScript &&
+            !m.idleCompaction &&
+            !m.delegatedCompletion &&
+            (m.role === "assistant" || m.createdBy === "user"),
+        );
+        if (!human.length) return clientHistory;
+        const selected = selectUpgradeHistory(draft, human, { anchorLatest: true });
+        if (!selected.length) return clientHistory;
+        const raw = JSON.stringify(selected);
+        if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return clientHistory;
+        const selectedChars = selected.reduce((n, m) => n + m.text.length, 0);
+        const clientChars = Array.isArray(clientHistory)
+          ? clientHistory.reduce((n, m) => n + (typeof m?.text === "string" ? m.text.length : 0), 0)
+          : 0;
+        return selectedChars <= 3500 && selectedChars > clientChars ? selected : clientHistory;
+      } catch {
+        return clientHistory;
+      }
     },
     // Resolve the exact run here. The client supplies neither history nor draft text.
     async brief(payload, request, qualifies, backgroundWriter = true) {
@@ -303,17 +448,23 @@ export function openOpportunityCache(root) {
       let immediate;
       const local = new Promise(resolve => { immediate = resolve; });
       let served = false;
+      const extraPrior = recentLocalFor(threadId, run.id);
       const writing = prepare(db, root, threadId, run.id, input =>
         served && !backgroundWriter ? { text: "", options: [] } : request(input), undefined,
         (input, text, accept) => { saved = { input, text, accept }; }, undefined, false, qualifies, true,
         (input, text, accept) => {
           served = true;
-          immediate({ state: "local", input, text, accept });
-        })
+          noteLocalServed(threadId, run.id, text);
+          immediate({ state: "local", input, text, accept, pending: backgroundWriter });
+        }, extraPrior)
         .then(state => ({ state, ...saved }));
       const first = await Promise.race([local, writing]);
       const result = first.text
-        ? { state: first.state, ...await choices(first.input, first.text, first.accept) }
+        ? {
+            state: first.state,
+            ...(first.pending ? { pending: true } : {}),
+            ...await choices(first.input, first.text, first.accept),
+          }
         : { state: first.state, text: "" };
       return this.isCurrent(payload) ? result : { state: "stale", text: "" };
     },

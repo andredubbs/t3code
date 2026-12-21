@@ -10,7 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -288,7 +288,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         // Never queue work for departed composers or start an orphan retry.
         const signal = AbortSignal.timeout(68_000);
         // A single visible composer can spend inference. Cache hits never queue behind it.
-        const { state, text, report, options = [] } = await cache.brief({ threadId, runKey }, async input => {
+        const { state, text, report, pending = false, options = [] } = await cache.brief({ threadId, runKey }, async input => {
           const empty = { text: "", options: [] };
           if (localOnly) return empty;
           if (briefJob?.key === runKey) return briefJob.promise;
@@ -311,7 +311,7 @@ async function edit(endpoint, body, proof, controller, reply) {
         }, !once);
         recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text, options, report }));
+        return end(200, JSON.stringify({ text, options, report, ...(pending ? { pending: true } : {}) }));
       }
       const {
         runKey,
@@ -702,7 +702,15 @@ async function edit(endpoint, body, proof, controller, reply) {
       }
     }
     const t0 = Date.now();
-    const { draft, history, time, repair = false, acceptedSuggestion = false } = JSON.parse(body);
+    const {
+      draft,
+      history,
+      time,
+      repair = false,
+      acceptedSuggestion = false,
+      threadId,
+      runKey,
+    } = JSON.parse(body);
     const method = repair ? "repair" : "rewrite";
     const draftChars = typeof draft === "string" ? draft.length : -1;
     const historyCount = Array.isArray(history) ? history.length : -1;
@@ -715,6 +723,8 @@ async function edit(endpoint, body, proof, controller, reply) {
       Math.abs(time - Date.now()) > 15000 ||
       typeof draft !== "string" ||
       draft.length > 48000 ||
+      (threadId !== undefined && (typeof threadId !== "string" || threadId.length > 256)) ||
+      (runKey !== undefined && (typeof runKey !== "string" || runKey.length > 1024)) ||
       !Array.isArray(history) ||
       history.length > 60 ||
       !history.every((m) => ["user", "assistant"].includes(m?.role) && typeof m.text === "string") ||
@@ -735,9 +745,51 @@ async function edit(endpoint, body, proof, controller, reply) {
       return endError(400, "invalid_payload", invalidRule);
     }
     // Every empty request terminates here, including legacy repair retries.
-    // A missing provider, occupied generation slot or unavailable model is irrelevant.
+    // When threadId is provided (thin-client contract), prefer the exact
+    // already-validated offer for that run so preview == insert, or fall back
+    // to full unclipped SQLite history before local brief construction.
     if (!draft.trim()) {
-      const local = await import("./preload.mjs").then(m => m.prepareLocalBrief(history))
+      let effectiveHistory = history;
+      if (threadId) {
+        const cache = await sharedOpportunities();
+        const resolved = await cache?.resolveEmptyUpgrade(threadId, runKey).catch(() => null);
+        if (resolved?.kind === "refuse") {
+          recordEvent({
+            endpoint,
+            method,
+            outcome: "refused",
+            rule: resolved.reason,
+            backend: "local-evidence",
+            httpStatus: 422,
+            ms: Date.now() - t0,
+            draftChars,
+            historyCount,
+            historyChars,
+            outputChars: 0,
+          });
+          return endError(422, "brief_refused", resolved.reason);
+        }
+        if (resolved?.kind === "stored" && resolved.text) {
+          recordEvent({
+            endpoint,
+            method,
+            outcome: "stored_offer",
+            rule: null,
+            backend: "stored-offer",
+            httpStatus: 200,
+            ms: Date.now() - t0,
+            draftChars,
+            historyCount,
+            historyChars,
+            outputChars: resolved.text.length,
+          });
+          return end(200, resolved.text);
+        }
+        if (resolved?.kind === "history" && Array.isArray(resolved.history) && resolved.history.length) {
+          effectiveHistory = resolved.history;
+        }
+      }
+      const local = await import("./preload.mjs").then(m => m.prepareLocalBrief(effectiveHistory))
         .catch(() => ({state:"refuse",reason:"operation_unavailable"}));
       const reason = local.state === "refuse" ? local.reason :
         !developed(local.text,local.ctx) || !filterPivotedSuggestions([{text:local.text}],
@@ -762,8 +814,15 @@ async function edit(endpoint, body, proof, controller, reply) {
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
-    const input = { draft, history, acceptedSuggestion: acceptedSuggestion === true };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) ? 68_000 : 56_000)]);
+    let effectiveHistory = history;
+    if (threadId) {
+      const cache = await sharedOpportunities();
+      if (cache?.enrichUpgradeHistory) {
+        effectiveHistory = cache.enrichUpgradeHistory(threadId, draft, history);
+      }
+    }
+    const input = { draft, history: effectiveHistory, acceptedSuggestion: acceptedSuggestion === true };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) ? 56_000 : 45_000)]);
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
       await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {
@@ -928,7 +987,8 @@ function serveLegacyEditor() {
   });
   server.requestTimeout = 10000;
   server.listen(port, host, () => {
-    // Warm public methods and verified capabilities only. No thread reads.
+    // Warm public methods, verified capabilities, and persistent OpenCode server.
+    enableWarmOpenCode();
     void import("./preload.mjs").then(m => m.primeDiscovery()).catch(() => {});
     followFrontend(NodeOS.homedir(), JSON.stringify({ port, key }));
     recordEvent({ endpoint: "editor", method: "startup", outcome: "ready" });
@@ -940,8 +1000,12 @@ function serveLegacyEditor() {
       setTimeout(drainEditor, 150);
       return;
     }
+    stopWarm();
     process.exit(0);
   }
   process.once("SIGTERM", drainEditor);
-  process.once("SIGINT", () => process.exit(0));
+  process.once("SIGINT", () => {
+    stopWarm();
+    process.exit(0);
+  });
 }
