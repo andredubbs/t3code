@@ -65,6 +65,7 @@ test("restart recovery chooses the latest completed human turn even with an orph
   const db = new DatabaseSync(":memory:");
   try {
     db.exec(`
+      CREATE TABLE orchestration_v2_projection_messages(thread_id,role,payload_json);
       CREATE TABLE orchestration_v2_projection_threads(thread_id,updated_at,deleted_at,archived_at,payload_json);
       CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,run_id,status,completed_at);
       INSERT INTO orchestration_v2_projection_threads VALUES
@@ -80,6 +81,17 @@ test("restart recovery chooses the latest completed human turn even with an orph
     assert.equal(recentCompletions(db, "2026-12-20").length, 1);
     db.exec(`UPDATE orchestration_v2_projection_threads SET payload_json='{"createdBy":"user","settledAt":"2026-12-19"}' WHERE thread_id='a'`);
     assert.deepEqual(recentCompletions(db, "2026-12-20"), []);
+    assert.deepEqual(recentCompletions(db).map(r => r.run_id), ["recover"]);
+    db.exec(`
+      UPDATE orchestration_v2_projection_threads SET payload_json='{"createdBy":"agent","creationSource":"mcp"}' WHERE thread_id='c';
+      INSERT INTO orchestration_v2_projection_messages VALUES
+        ('c','user','{"createdBy":"user","creationSource":"mobile","runId":"agent"}');
+    `);
+    assert.deepEqual(recentCompletions(db).map(r => r.run_id), ["agent", "recover"]);
+    db.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('c',2,'worker','completed','2026-12-20')");
+    assert.deepEqual(recentCompletions(db).map(r => r.run_id), ["recover"]);
+    db.exec(`INSERT INTO orchestration_v2_projection_messages VALUES
+        ('c','user','{"createdBy":"user","creationSource":"web","runId":"worker","senderThreadId":"peer"}')`);
     assert.deepEqual(recentCompletions(db).map(r => r.run_id), ["recover"]);
   } finally { db.close(); }
 });

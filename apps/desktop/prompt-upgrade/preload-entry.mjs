@@ -17,11 +17,30 @@ function enabled(root) {
   } catch { return false; }
 }
 
+// A conversation started by an agent can become an ordinary conversation
+// once a person replies. Require direct human input on that turn. Leave
+// unattended workers, native children and cross-thread messages out.
+const humanConversation = `(
+  json_extract(t.payload_json,'$.createdBy')='user'
+  OR (json_extract(t.payload_json,'$.createdBy')='agent'
+    AND json_extract(t.payload_json,'$.creationSource')='mcp'
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+      WHERE m.thread_id=t.thread_id AND m.role='user'
+      AND json_extract(m.payload_json,'$.runId')=r.run_id
+      AND json_extract(m.payload_json,'$.createdBy')='user'
+      AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
+      AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
+      AND json_extract(m.payload_json,'$.senderThreadId') IS NULL
+      AND json_extract(m.payload_json,'$.workflowScript') IS NULL
+      AND NOT coalesce(json_extract(m.payload_json,'$.notification'),0)))
+)`;
+
 function readRun(db, threadId) {
   const row = db.prepare(`SELECT r.payload_json FROM orchestration_v2_projection_runs r
     JOIN orchestration_v2_projection_threads t ON r.thread_id=t.thread_id
     WHERE t.thread_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
-    AND json_extract(t.payload_json,'$.createdBy')='user'
+    AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+    AND ${humanConversation}
     AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
     ORDER BY r.ordinal DESC LIMIT 1`).get(threadId, new Date().toISOString());
   if (row) return JSON.parse(row.payload_json);
@@ -202,7 +221,7 @@ export function recentCompletions(db, since = "") {
     ON r.thread_id=t.thread_id AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs
       WHERE thread_id=t.thread_id)
     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND r.status='completed' AND json_extract(t.payload_json,'$.createdBy')='user'
+      AND r.status='completed' AND ${humanConversation}
       AND (r.completed_at>=? OR json_extract(t.payload_json,'$.settledAt') IS NULL)
       AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
     ORDER BY settled IS NOT NULL, r.completed_at DESC`).all(since, new Date().toISOString());
