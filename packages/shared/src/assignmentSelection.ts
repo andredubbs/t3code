@@ -1885,8 +1885,8 @@ export function buildSuggestionPayload(
   messages: Parameters<typeof turnContext>[1],
   runs?: Parameters<typeof turnContext>[2],
   extraPriorSuggestions: readonly string[] = [],
+  ctx = opportunityContext(run, messages, runs),
 ): SuggestionPayload | null {
-  const ctx = opportunityContext(run, messages, runs);
   if (!ctx) return null;
   const clean = (value: string) =>
     redactPrivateTokens(stripTransportRefs(value))

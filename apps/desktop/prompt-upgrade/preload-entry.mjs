@@ -1,6 +1,6 @@
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
-import { buildSuggestionPayload } from "../../../packages/shared/src/assignmentSelection.ts";
+import { buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
 import { completedAnswers, hasSecretText } from "../../../packages/shared/src/strategicBrief.ts";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
@@ -93,9 +93,13 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const human = messages.findLast(m => m.role === "user" && m.createdBy === "user");
   if (!human || !["web", "mobile"].includes(human.creationSource) ||
       !messages.some(m => m.runId === runId && m.role === "assistant" && !m.streaming)) return "skip";
+  // Parse this immutable snapshot once. A cache hit and each alternative
+  // used to extract the same conversation independently.
+  const context = opportunityContext(run, messages, runs);
+  if (!context) return "skip";
   const stored = await loadOpportunity(root, run);
-  const accept = text => text && authoredFor(run, messages, runs, text, stored.priorSuggestions);
-  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions);
+  const accept = text => text && authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
+  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
   if (!input) return "skip";
   const raw = JSON.stringify(input);
   if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
@@ -134,7 +138,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   // A previous proposal can be recorded for deduplication only if the
   // replacement still passes the server's repeat check with it present.
   const superseded = current.current && authoredFor(run, messages, runs, candidate,
-    [...current.priorSuggestions, current.current]) ? current.current : undefined;
+    [...current.priorSuggestions, current.current], context) ? current.current : undefined;
   await persistOpportunity(root, run, candidate, briefRevision, superseded);
   offer(candidate);
   return "prepared";

@@ -105,10 +105,11 @@ export function authoredFor(
   runs: Records["runs"],
   candidate?: string,
   priorSuggestions: readonly string[] = [],
+  preparedContext?: NonNullable<ReturnType<typeof opportunityContext>>,
 ) {
   const entry = candidate ? { text: candidate, expires: Infinity } : authored.get(keyFor(run));
   if (!entry || entry.expires <= Date.now() || !validText(entry.text)) return null;
-  const ctx = opportunityContext(run, messages, runs);
+  const ctx = preparedContext ?? opportunityContext(run, messages, runs);
   const opening = entry.text.split(/(?<=[.!?])\s/)[0]!;
   if (
     !ctx ||
