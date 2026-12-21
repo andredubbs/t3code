@@ -130,6 +130,7 @@ if (bucket !== "opencode-go") {
     requested: { allowPaid: false },
     selected: null,
   }));
+  process.exit(2);
 } else {
   console.log(JSON.stringify({
     eligible: true,

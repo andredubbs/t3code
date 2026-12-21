@@ -906,10 +906,11 @@ async function verifyGoPreflight(cwd, signal) {
       signal,
       3000,
     );
-    if (check.error) return { ok: false, unconfigured: false };
+    if (!check.stdout?.trim()) return { ok: false, unconfigured: false };
     try {
       const info = JSON.parse(check.stdout);
       const ok =
+        !check.error &&
         info.eligible === true &&
         info.verified === true &&
         info.requested?.allowPaid === false &&
