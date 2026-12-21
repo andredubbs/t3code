@@ -8915,6 +8915,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
       const failure = latestRootProviderFailure(source ?? null, projection.turnItems);
+      // Automatic quota continuations are selected before this dispatch acquires the thread lock.
+      const automaticQuotaContinuation =
+        source !== undefined &&
+        failure?.class === "usage_limit" &&
+        command.createdBy === "agent" &&
+        command.creationSource === "server";
       if (
         command.dispatchMode.type !== "start_immediately" ||
         source === undefined ||
@@ -8930,6 +8936,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !(yield* stopReachedRun(command, command.threadId, source.id))
           )) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
+        (automaticQuotaContinuation &&
+          (projection.thread.settledOverride === "settled" ||
+            !modelSelectionsEqual(projection.thread.modelSelection, source.modelSelection) ||
+            (projection.thread.limitRecovery?.runId === source.id &&
+              !projection.thread.limitRecovery.autoResume) ||
+            (projection.thread.snoozedUntil != null &&
+              DateTime.toEpochMillis(projection.thread.snoozedUntil) >
+                DateTime.toEpochMillis(yield* DateTime.now)) ||
+            (yield* stopReachedRun(command, command.threadId, source.id)))) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.runtimeRequests.some((request) => request.status === "pending")

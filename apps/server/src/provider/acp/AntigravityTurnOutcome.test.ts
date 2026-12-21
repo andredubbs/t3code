@@ -13,15 +13,18 @@ import {
   ThreadId,
   type OrchestrationV2ProviderFailure,
 } from "@t3tools/contracts/orchestrationV2";
-import { vi } from "vitest";
 
 import { limitRecoveryCommand } from "../../orchestration-v2/usageLimitRecovery.ts";
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  ERROR_MESSAGE,
+  makePartialQuotaReplay,
+  PARTIAL_QUOTA_ERROR,
+} from "./AntigravityTurnOutcome.testkit.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
 const TOOL = 8;
-const ERROR_MESSAGE = 17;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -187,50 +190,8 @@ const failureOf = <A>(outcome: A | "completed") =>
 describe("watchAntigravityPromptOutcome", () => {
   it.live("rechecks late native quota errors and never adopts a later prompt's failure", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const profile = yield* fs.makeTempDirectoryScoped();
-      const session = "quota-journal-fixture";
-      const conversations = path.join(profile, "antigravity-acp", "conversations");
-      yield* fs.makeDirectory(conversations, { recursive: true });
-      const dbPath = path.join(conversations, `${session}.db`);
-      let nextIndex = 0;
-      const append = (steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
-        const db = new NodeSqlite.DatabaseSync(dbPath);
-        try {
-          db.exec(
-            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
-          );
-          for (const [type, payload] of steps) {
-            db.prepare("INSERT INTO steps VALUES (?, ?, 3, ?)").run(nextIndex++, type, payload);
-          }
-        } finally {
-          db.close();
-        }
-      };
-      const text = Buffer.from("fixture");
-      const quota = Buffer.from(
-        "\u0012RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h59m28s.",
-      );
-      const finish = (lateSteps: ReadonlyArray<readonly [number, Uint8Array]>) =>
-        Effect.gen(function* () {
-          const check = yield* watchAntigravityPromptOutcome(profile, session);
-          append([
-            [USER_INPUT, text],
-            [PLANNER_RESPONSE, text],
-            [101, text],
-          ]);
-          const close = NodeSqlite.DatabaseSync.prototype.close;
-          const spy = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "close");
-          spy.mockImplementationOnce(function (this: NodeSqlite.DatabaseSync) {
-            close.call(this);
-            append(lateSteps);
-          });
-          return yield* check({ stopReason: "end_turn" }).pipe(
-            Effect.ensuring(Effect.sync(() => spy.mockRestore())),
-          );
-        });
-
+      const { profile, session, append, finish, text } = yield* makePartialQuotaReplay;
+      const quota = PARTIAL_QUOTA_ERROR;
       const result = failureOf(yield* finish([[ERROR_MESSAGE, quota]]));
       assert.equal(result?.failure.class, "usage_limit");
       assert.isString(result?.failure.resetAt);
@@ -254,12 +215,12 @@ describe("watchAntigravityPromptOutcome", () => {
         snoozedUntil: null,
       } as const;
       const arm = limitRecoveryCommand(candidate, true, nowMs);
-      if (arm?.type !== "thread.metadata.update")
+      if (arm?.type !== "thread.metadata.update" || arm.limitRecovery == null)
         return assert.fail("expected an eligibility record");
       assert.deepEqual(limitRecoveryCommand(candidate, true, nowMs), arm);
       assert.isNull(
         limitRecoveryCommand(
-          { ...candidate, limitRecovery: arm.limitRecovery ?? null },
+          { ...candidate, limitRecovery: { ...arm.limitRecovery, autoResume: true } },
           true,
           nowMs,
         ),
