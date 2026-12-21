@@ -344,17 +344,8 @@ export function usePromptSuggestion(
   );
 
   const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
-  // Only the admitted local OpenCode helper can generate desktop suggestions.
-  // Other configurations retain their configured server generation path.
-  const selected = settings?.textGenerationModelSelection?.instanceId;
-  const provider = selected ? settings?.providerInstances?.[selected] : undefined;
-  const localEditor =
-    desktopActive &&
-    localEnvironment &&
-    selected === "opencode" &&
-    provider?.driver === "opencode" &&
-    provider.enabled === true &&
-    provider.usageAccess === "allowed" && run?.status === "completed";
+  // Completed local runs use the on-device offer regardless of provider settings.
+  const localEditor = desktopActive && localEnvironment && run?.status === "completed";
   const { data } = useEnvironmentQuery(
     !localEditor && canRequest && active && run && threadId
       ? orchestrationEnvironment.v2.promptSuggestion({ environmentId, input: { threadId } })
@@ -455,7 +446,7 @@ export function usePromptSuggestion(
     if (request.current?.controller !== controller) return;
     request.current.attempted = true;
     desktopInFlight.set(key, controller);
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
     void requestSuggestion({ byRun: true, runKey, threadId }, signal)
       .then((raw) => {
         if (controller.signal.aborted) return;

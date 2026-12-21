@@ -10,7 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, developed, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developed, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -80,8 +80,6 @@ const suggestCooldowns = new Map();
 const SUGGEST_RETRY_MS = 5 * 60_000;
 const SERVER_SUGGESTION_HEAD_START_MS = 15_000;
 let opportunityCache;
-let briefJob;
-let upgradeDone;
 
 function sharedOpportunities() {
   return opportunityCache ??= import("./preload.mjs")
@@ -168,26 +166,36 @@ function editorConfigured() {
 // Electron returns a one-shot response only after its process exits. Let
 // the resident editor finish the full draft while the one-shot exits with
 // the local proposal. Authenticate first and send only exact turn IDs.
-async function residentBrief(threadId, runKey, controller) {
-  const url = "http://" + host + ":" + port + "/suggest";
-  const post = (body, headers, signal) => fetch(url, {
-    method: "POST", body, redirect: "error", signal,
-    headers: { Origin: "t3code://app", "Content-Type": "application/json", ...headers },
-  });
-  const challenge = NodeCrypto.randomUUID();
-  const probe = await post(challenge, {}, AbortSignal.any([controller.signal, AbortSignal.timeout(350)]));
-  if (!probe.ok || await probe.text() !== mac("server:" + challenge)) return null;
-  const body = JSON.stringify({ byRun: true, fullBrief: true, threadId, runKey, time: Date.now() });
-  // After a signed dispatch the resident may already be writing. A transport
-  // failure must not launch a second model in the short-lived process.
-  try {
-    const response = await post(body, { "X-T3-Edit": mac("suggest:" + body) },
-      AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]));
-    if (!response.ok) return false;
-    const raw = await response.text();
-    if (raw.length > 128000 || typeof JSON.parse(raw).text !== "string") return false;
-    return raw;
-  } catch { return false; }
+function qualifiesLocalOffer(text, input) {
+  if (!developed(text, input)) return false;
+  const state = detectPivot([
+    ...(input.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text),
+    ...(input.quotedFeedback ?? []), input.goal,
+  ]);
+  return filterPivotedSuggestions([{ text }], state).length > 0;
+}
+
+function refuseLocalOffer(reason) {
+  return { outcome: "refused", reason, backend: "local-evidence", text: "" };
+}
+
+async function resolveLocalOffer(threadId, runKey, history, existingCache) {
+  const preload = await import("./preload.mjs").catch(() => null);
+  if (!preload) return refuseLocalOffer("operation_unavailable");
+  const cache = threadId ? existingCache ?? await sharedOpportunities() : null;
+  const resolved = await cache?.resolveEmptyUpgrade(threadId, runKey, qualifiesLocalOffer).catch(() => null);
+  if (resolved?.kind === "refuse") return refuseLocalOffer(resolved.reason);
+  if ((resolved?.kind === "stored" || resolved?.kind === "local_preview") && resolved.text) {
+    if (!preload.activeResearch()?.size) return refuseLocalOffer("directory_unavailable");
+    return resolved.kind === "stored"
+      ? { outcome: "stored_offer", reason: null, backend: "stored-offer", text: resolved.text }
+      : { outcome: "local_preview", reason: null, backend: "local-preview", text: resolved.text };
+  }
+  const local = preload.prepareLocalBrief(resolved?.history?.length ? resolved.history : history);
+  if (local.state === "refuse") return refuseLocalOffer(local.reason);
+  if (!developed(local.text, local.ctx) || !filterPivotedSuggestions([{ text: local.text }],
+    detectPivot(local.ctx.sentUserMessages)).length) return refuseLocalOffer("quality_rejected");
+  return { outcome: local.state, reason: null, backend: "local-evidence", text: local.text };
 }
 
 let lastClick = 0;
@@ -258,13 +266,7 @@ async function edit(endpoint, body, proof, controller, reply) {
       const bundled = byRunInput.byRun === undefined && byRunInput.fullBrief === true &&
         byRunInput.lookupComplete === true && byRunInput.format === "set" &&
         typeof byRunInput.threadId === "string" && !byRunInput.cacheOnly &&
-        !byRunInput.background && !byRunInput.backfill &&
-        // The UI classifies failure language in successful answers as failed_run.
-        // Preserve the legacy recovery path only for genuinely unfinished runs.
-        (byRunInput.turnKind !== "failed_run" ||
-          (typeof byRunInput.runKey === "string" && byRunInput.runKey.length <= 1024 &&
-            byRunInput.threadId.length <= 256 &&
-            (await sharedOpportunities())?.isCurrent({ ...byRunInput, byRun: true })));
+        !byRunInput.background && !byRunInput.backfill;
       if (byRunInput.byRun === true || bundled) {
         const { threadId, runKey, time } = byRunInput;
         if (!Number.isSafeInteger(time) || Math.abs(time - Date.now()) > 15000 ||
@@ -272,46 +274,28 @@ async function edit(endpoint, body, proof, controller, reply) {
             typeof threadId !== "string" || !threadId || threadId.length > 256 ||
             typeof runKey !== "string" || !runKey.startsWith(threadId + ":") || runKey.length > 1024)
           return endError(400, "invalid_payload");
-        let localOnly = false;
-        if (once) {
-          const raw = await residentBrief(threadId, runKey, controller).catch(() => null);
-          if (controller.signal.aborted) return;
-          localOnly = raw === false;
-          if (typeof raw === "string") {
-            contentType = "application/json; charset=utf-8";
-            return end(200, raw);
-          }
-        }
         const cache = await sharedOpportunities();
         if (!cache) return endError(503, "cache_unavailable");
-        // Let a started draft finish into its own run cache after navigation.
-        // Never queue work for departed composers or start an orphan retry.
-        const signal = AbortSignal.timeout(68_000);
-        // A single visible composer can spend inference. Cache hits never queue behind it.
-        const { state, text, report, pending = false, options = [] } = await cache.brief({ threadId, runKey }, async input => {
-          const empty = { text: "", options: [] };
-          if (localOnly) return empty;
-          if (briefJob?.key === runKey) return briefJob.promise;
-          // An explicit click takes priority. A visible composer awaiting it
-          // should not lose its only chance to populate the draft.
-          if (upgradeDone) await upgradeDone.promise;
-          if (briefJob) await briefJob.promise.catch(() => {});
-          if (upgradeDone) await upgradeDone.promise;
-          if (signal.aborted || controller.signal.aborted || briefJob || upgradeInFlight ||
-              !editorConfigured() || !cache.isCurrent({ threadId, runKey, byRun: true })) return empty;
-          const job = { key: runKey, promise: developBrief(input, signal) };
-          briefJob = job;
-          try { return await job.promise; }
-          finally { if (briefJob === job) briefJob = undefined; }
-        }, (text, input) => {
-          if (!developed(text, input)) return false;
-          const state = detectPivot([...(input.threadArc ?? []).filter(m => m.role === "user")
-            .map(m => m.text), ...(input.quotedFeedback ?? []), input.goal]);
-          return filterPivotedSuggestions([{ text }], state).length > 0;
-        }, !once);
-        recordEvent({ endpoint, method: "brief", outcome: state, outputChars: text.length, ms: Date.now() - receivedAt });
+        const identity = { threadId, runKey, byRun: true };
+        const local = cache.isCurrent(identity)
+          ? await resolveLocalOffer(threadId, runKey, [], cache)
+          : refuseLocalOffer("stale");
+        // Completed worker reports can have a grounded local preview even
+        // when the composer has no submitted human goal for this run.
+        const canPrepareReport = local.reason === "missing_goal" ||
+          local.reason === "invalid_history" || local.reason === "missing_evidence";
+        const reportOffer = canPrepareReport &&
+          await import("./preload.mjs").then(m => m.activeResearch()?.size > 0).catch(() => false)
+          ? await cache.brief(identity, async () => ({ text: "", options: [] }), qualifiesLocalOffer, false)
+          : null;
+        const current = cache.isCurrent(identity);
+        const text = current ? local.text || (reportOffer?.report ? reportOffer.text : "") : "";
+        const report = !!text && !local.text;
+        const outcome = !current ? "stale" : text ? report ? "local_report" : local.outcome : "refused";
+        recordEvent({ endpoint, method: "brief", outcome, rule: text ? null : local.reason,
+          backend: "local-evidence", outputChars: text.length, ms: Date.now() - receivedAt });
         contentType = "application/json; charset=utf-8";
-        return end(200, JSON.stringify({ text, options, report, ...(pending ? { pending: true } : {}) }));
+        return end(200, JSON.stringify({ text, options: [], report }));
       }
       const {
         runKey,
@@ -744,82 +728,14 @@ async function edit(endpoint, body, proof, controller, reply) {
       });
       return endError(400, "invalid_payload", invalidRule);
     }
-    // Every empty request terminates here, including legacy repair retries.
-    // When threadId is provided (thin-client contract), prefer the exact
-    // already-validated offer for that run so preview == insert, or fall back
-    // to full unclipped SQLite history before local brief construction.
+    // The visible preview and an empty click resolve the same current-run offer.
     if (!draft.trim()) {
-      let effectiveHistory = history;
-      let resolved = null;
-      if (threadId) {
-        const cache = await sharedOpportunities();
-        const qualifiesEmpty = (text, input) => {
-          if (!developed(text, input)) return false;
-          const state = detectPivot([
-            ...(input.threadArc ?? []).filter((m) => m.role === "user").map((m) => m.text),
-            ...(input.quotedFeedback ?? []),
-            input.goal,
-          ]);
-          return filterPivotedSuggestions([{ text }], state).length > 0;
-        };
-        resolved = await cache?.resolveEmptyUpgrade(threadId, runKey, qualifiesEmpty).catch(() => null);
-        if (resolved?.kind === "refuse") {
-          recordEvent({
-            endpoint,
-            method,
-            outcome: "refused",
-            rule: resolved.reason,
-            backend: "local-evidence",
-            httpStatus: 422,
-            ms: Date.now() - t0,
-            draftChars,
-            historyCount,
-            historyChars,
-            outputChars: 0,
-          });
-          return endError(422, "brief_refused", resolved.reason);
-        }
-        if ((resolved?.kind === "stored" || resolved?.kind === "local_preview") && resolved.text) {
-          // A cached or local-preview offer cannot keep a removed prerequisite alive.
-          const researchAvailable = await import("./preload.mjs").then(m => m.activeResearch()?.size > 0).catch(() => false);
-          if (!researchAvailable) {
-            recordEvent({
-              endpoint, method, outcome: "refused", rule: "directory_unavailable",
-              backend: "local-evidence", httpStatus: 422, ms: Date.now() - t0,
-              draftChars, historyCount, historyChars, outputChars: 0,
-            });
-            return endError(422, "brief_refused", "directory_unavailable");
-          }
-          const isStored = resolved.kind === "stored";
-          recordEvent({
-            endpoint,
-            method,
-            outcome: isStored ? "stored_offer" : "local_preview",
-            rule: null,
-            backend: isStored ? "stored-offer" : "local-preview",
-            httpStatus: 200,
-            ms: Date.now() - t0,
-            draftChars,
-            historyCount,
-            historyChars,
-            outputChars: resolved.text.length,
-          });
-          return end(200, resolved.text);
-        }
-        if (resolved?.kind === "history" && Array.isArray(resolved.history) && resolved.history.length) {
-          effectiveHistory = resolved.history;
-        }
-      }
-      const local = await import("./preload.mjs").then(m => m.prepareLocalBrief(effectiveHistory))
-        .catch(() => ({state:"refuse",reason:"operation_unavailable"}));
-      const reason = local.state === "refuse" ? local.reason :
-        !developed(local.text,local.ctx) || !filterPivotedSuggestions([{text:local.text}],
-          detectPivot(local.ctx.sentUserMessages)).length ? "quality_rejected" : null;
-      recordEvent({endpoint,method,outcome:reason ? "refused" : local.state,rule:reason,
-        backend:"local-evidence",httpStatus:reason ? 422 : 200,ms:Date.now()-t0,
-        draftChars,historyCount,historyChars,outputChars:reason ? 0 : local.text.length});
-      if (reason) return endError(422,"brief_refused",reason);
-      return end(200,local.text);
+      const local = await resolveLocalOffer(threadId, runKey, history);
+      recordEvent({ endpoint, method, outcome: local.outcome, rule: local.reason,
+        backend: local.backend, httpStatus: local.reason ? 422 : 200, ms: Date.now() - t0,
+        draftChars, historyCount, historyChars, outputChars: local.text.length });
+      if (local.reason) return endError(422, "brief_refused", local.reason);
+      return end(200, local.text);
     }
     if (upgradeInFlight) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
@@ -831,7 +747,6 @@ async function edit(endpoint, body, proof, controller, reply) {
     }
     if (controller.signal.aborted) return;
     if (upgradeInFlight) return endError(429, "busy", "Another prompt upgrade is still running.");
-    upgradeDone = Promise.withResolvers();
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
@@ -921,8 +836,6 @@ async function edit(endpoint, body, proof, controller, reply) {
   } finally {
     if (owns) {
       lastClick = Date.now();
-      upgradeDone?.resolve();
-      upgradeDone = undefined;
       upgradeInFlight = Math.max(0, upgradeInFlight - 1);
     }
   }
