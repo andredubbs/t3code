@@ -2,7 +2,7 @@ import { evidenceBrief } from "./evidenceBrief.mjs";
 // The desktop and phone must agree on which run a proposal belongs to and
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
-import { completedAnswers, hasSecretText, stop } from "../../../packages/shared/src/strategicBrief.ts";
+import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText, humanText, stop } from "../../../packages/shared/src/strategicBrief.ts";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
@@ -80,6 +80,36 @@ export function feedbackFor(messages, priorSuggestions) {
   return rows;
 }
 
+// The quote body is assistant speech. Keep only the user's same-thread feedback
+// in its own small budget so short follow-ups cannot displace it.
+export function quotedFeedback(past, threadId) {
+  const comments = [];
+  let remaining = 1200;
+  for (const m of past) {
+    if (m.threadId !== threadId || m.role !== "user" || m.createdBy !== "user" ||
+        m.senderThreadId || m.notification || m.scheduledTaskId || m.linkedSender ||
+        m.workflowScript || m.idleCompaction || m.delegatedCompletion) continue;
+    const text = humanText(m.text, threadId);
+    if (blocksCloudSuggestions(text) || matchCloudBan(text) || matchCredential(text) ||
+        hasSecretText(text)) return null;
+    if (stop.test(text) || /\b(?:start over|new topic|forget that|different project|scratch that)\b/i.test(text)) {
+      comments.length = 0;
+      continue;
+    }
+    if (!text || !m.text.includes("t3-citation:") || hasPrivateText(text) ||
+        generatorInstructions.test(text) || /:\/\/|(?:^|\s)[~\/]|[<>]|\b(?:approve|authorize|permission|consent)\b/i.test(text)) continue;
+    comments.push(text);
+  }
+  const chosen = [];
+  for (const text of new Set(comments.reverse())) {
+    if (text.length > remaining || text.length > 600) continue;
+    chosen.unshift(text);
+    remaining -= text.length;
+    if (chosen.length === 6) break;
+  }
+  return chosen;
+}
+
 export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, onLocal) {
   const run = readRun(db, threadId, visible);
   if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
@@ -155,6 +185,11 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
         return "local";
       }
     }
+  }
+  if (visible && !report) {
+    const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
+    if (feedback === null) return "private";
+    if (feedback.length) input.quotedFeedback = feedback;
   }
   const answer = await request(input);
   const choose = set => [set.text, ...set.options.map(o => o.text)].find(accept);
