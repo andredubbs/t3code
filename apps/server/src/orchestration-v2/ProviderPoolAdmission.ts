@@ -517,21 +517,22 @@ const make = Effect.gen(function* () {
           resetAt: null,
         };
       }
-      const cooldownUntil = rejections.find((entry) => entry.evidence?.until != null)?.evidence
-        ?.until;
       const denialNowMs = yield* Clock.currentTimeMillis;
-      const derivedResetAt =
-        denial?.resetAt ??
-        (cooldownUntil !== undefined && cooldownUntil !== null
-          ? isoTime(cooldownUntil, denialNowMs)
-          : null);
-      const quotaExhausted = rejections.some(
-        (entry) =>
-          entry.gate === "G8" &&
-          (entry.reason === "exhausted" ||
-            entry.evidence?.remainingPct === 0 ||
-            entry.evidence?.remainingPercent === 0),
-      );
+      // Only the explicit G8 exhausted gate, with an explicit exhausted reason,
+      // can produce quota_exhausted. A percentage alone, a cooldown hold, or a
+      // new reason from a future bridge version stays a provider error.
+      const isExplicitExhaustion = (entry: (typeof rejections)[number]) =>
+        entry.gate === "G8" && (entry.reason === "quota_exhausted" || entry.reason === "exhausted");
+      const quotaExhausted = rejections.some(isExplicitExhaustion);
+      // Cooldowns carry `holdUntil` (or legacy `until`), never a quota reset.
+      // Preserve a reset time only for an explicitly exhausted quota gate.
+      const exhaustion = rejections.find(isExplicitExhaustion);
+      const exhaustionReset =
+        exhaustion?.evidence?.resetAt ?? exhaustion?.evidence?.resetsAt ?? null;
+      const derivedResetAt = quotaExhausted
+        ? (denial?.resetAt ??
+          (exhaustionReset !== null ? isoTime(exhaustionReset, denialNowMs) : null))
+        : null;
       const cooldownRejection = rejections.find(
         (entry) =>
           typeof entry.reason === "string" &&

@@ -621,22 +621,29 @@ it("classifies bridge concurrency_saturated 503 denials distinctly from usage li
   });
 });
 
-it("names a routing cooldown instead of the generic exact-target refusal", async () => {
+it("names a routing cooldown and its note without emitting a quota reset timestamp", async () => {
+  const note = "Paused by Andrew to reserve Cornell ChatGPT account";
+  const message =
+    "No eligible capacity for this turn — codex-cornell: reserved until 2027-01-01T23:55:25.363Z (" +
+    note +
+    ").";
   await using bridge = await fakeBridge(() => ({
     status: 503,
     body: {
       ok: false,
       reason: "exact_target_ineligible",
       target: "codex-cornell",
-      message: "No eligible capacity for this turn — codex-cornell: cooldown.",
-      resetAt: "2027-01-01T23:55:25.363Z",
+      message,
+      resetAt: null,
+      resumeAt: "2027-01-01T23:55:25.363Z",
       rejected: [
         {
           bucket: "codex-cornell",
           gate: "G7",
           reason: "seat_cooldown",
           summary: "cooldown",
-          evidence: { until: 1798847725363 },
+          note,
+          evidence: { holdUntil: 1798847725363, scope: "seat", note },
         },
       ],
     },
@@ -650,9 +657,81 @@ it("names a routing cooldown instead of the generic exact-target refusal", async
   expect(admission).toEqual({
     kind: "denied",
     reason: "seat_cooldown",
-    message: "No eligible capacity for this turn — codex-cornell: cooldown.",
-    resetAt: "2027-01-01T23:55:25.363Z",
+    message,
+    resetAt: null,
   });
+});
+
+it("keeps a reset timestamp on the new explicit quota_exhausted gate", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "antigravity-stunkcandy",
+      message:
+        "No eligible capacity for this turn — antigravity-stunkcandy:gemini: quota exhausted.",
+      resetAt: "2026-12-22T00:31:00.000Z",
+      rejected: [
+        {
+          bucket: "antigravity-stunkcandy:gemini",
+          gate: "G8",
+          reason: "quota_exhausted",
+          summary: "unavailable, exhausted, or stale",
+          evidence: { remainingPercent: 0, resetAt: "2026-12-22T00:31:00.000Z" },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toMatchObject({
+    kind: "denied",
+    reason: "quota_exhausted",
+    resetAt: "2026-12-22T00:31:00.000Z",
+  });
+});
+
+it("does not invent quota exhaustion from a new reason or a bare percentage", async () => {
+  for (const rejected of [
+    {
+      bucket: "future-seat",
+      gate: "G8",
+      reason: "some_new_upstream_reason",
+      evidence: { remainingPct: 0, resetAt: "2027-01-01T23:55:25.363Z" },
+    },
+    {
+      bucket: "future-seat",
+      gate: "G9",
+      reason: "interactive_reserve",
+      evidence: { remainingPercent: 0, resetAt: "2027-01-01T23:55:25.363Z" },
+    },
+  ]) {
+    await using bridge = await fakeBridge(() => ({
+      status: 503,
+      body: {
+        ok: false,
+        reason: "exact_target_ineligible",
+        target: "future-seat",
+        message: "No eligible capacity for this turn — future-seat: unavailable.",
+        resetAt: null,
+        rejected: [rejected],
+      },
+    }));
+    const admission = await Effect.runPromise(
+      ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+        Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+        Effect.provide(bridge.layer()),
+      ),
+    );
+    expect(admission).toMatchObject({ kind: "denied", resetAt: null });
+    expect((admission as { reason: string }).reason).not.toBe("quota_exhausted");
+    expect((admission as { reason: string }).reason).not.toBe("usage_limit");
+  }
 });
 
 it("names an unverified quota reading instead of calling it a pinned-seat failure", async () => {
@@ -728,7 +807,9 @@ const exhausted: Reply = {
   status: 503,
   body: {
     reason: "exact_target_ineligible",
-    rejectedAlternatives: [{ gate: "G8", evidence: { remainingPct: 0 } }],
+    rejectedAlternatives: [
+      { gate: "G8", reason: "quota_exhausted", evidence: { remainingPct: 0 } },
+    ],
   },
 };
 
