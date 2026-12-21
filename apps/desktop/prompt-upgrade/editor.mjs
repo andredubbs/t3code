@@ -717,9 +717,8 @@ async function edit(endpoint, body, proof, controller, reply) {
       draft.length > 48000 ||
       !Array.isArray(history) ||
       history.length > 60 ||
-      !history.every((m) => ["user", "assistant"].includes(m.role) && typeof m.text === "string") ||
-      historyChars > 3500 ||
-      (!draft.trim() && !history.length)
+      !history.every((m) => ["user", "assistant"].includes(m?.role) && typeof m.text === "string") ||
+      historyChars > 3500
     ) {
       const invalidRule = Math.abs(time - Date.now()) > 15000 ? "clockSkew" : historyChars > 3500 ? "historyBudgetExceeded" : "schema";
       recordEvent({
@@ -735,6 +734,20 @@ async function edit(endpoint, body, proof, controller, reply) {
       });
       return endError(400, "invalid_payload", invalidRule);
     }
+    // Every empty request terminates here, including legacy repair retries.
+    // A missing provider, occupied generation slot or unavailable model is irrelevant.
+    if (!draft.trim()) {
+      const local = await import("./preload.mjs").then(m => m.prepareLocalBrief(history))
+        .catch(() => ({state:"refuse",reason:"operation_unavailable"}));
+      const reason = local.state === "refuse" ? local.reason :
+        !developed(local.text,local.ctx) || !filterPivotedSuggestions([{text:local.text}],
+          detectPivot(local.ctx.sentUserMessages)).length ? "quality_rejected" : null;
+      recordEvent({endpoint,method,outcome:reason ? "refused" : local.state,rule:reason,
+        backend:"local-evidence",httpStatus:reason ? 422 : 200,ms:Date.now()-t0,
+        draftChars,historyCount,historyChars,outputChars:reason ? 0 : local.text.length});
+      if (reason) return endError(422,"brief_refused",reason);
+      return end(200,local.text);
+    }
     if (upgradeInFlight) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 429, outcome: "busy", rule: null, ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return endError(429, "busy", "Another prompt upgrade is still running.");
@@ -743,18 +756,6 @@ async function edit(endpoint, body, proof, controller, reply) {
       recordEvent({ endpoint: "/upgrade", method, httpStatus: 409, outcome: "unconfigured", rule: "textGenerationModelSelection", ms: Date.now() - t0, draftChars, historyCount, historyChars });
       return endError(409, "unconfigured", "No text-generation model is selected in T3 Settings.");
     }
-    if (!draft.trim() && !repair) {
-      const local = await import("./preload.mjs").then(m => m.emptyUpgrade(history)).catch(() => null);
-      if (local && developed(local.text, local.ctx) &&
-          validSuggestion(local.text, local.ctx.advisory, local.ctx) &&
-          !evaluateClientAcceptance(local.text, "", userWords(history)) &&
-          !withinScopeReason("", local.text, userWords(history), { reviewed: true }) &&
-          filterPivotedSuggestions([{ text: local.text }], detectPivot(local.ctx.sentUserMessages)).length) {
-        recordEvent({ endpoint, method, outcome: "rewritten", backend: "local-evidence",
-          httpStatus: 200, ms: Date.now() - t0, draftChars, historyCount, historyChars, outputChars: local.text.length });
-        return end(200, local.text);
-      }
-    }
     if (controller.signal.aborted) return;
     if (upgradeInFlight) return endError(429, "busy", "Another prompt upgrade is still running.");
     upgradeDone = Promise.withResolvers();
@@ -762,7 +763,7 @@ async function edit(endpoint, body, proof, controller, reply) {
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
     const input = { draft, history, acceptedSuggestion: acceptedSuggestion === true };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) || !draft.trim() ? 68_000 : 56_000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) ? 68_000 : 56_000)]);
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
       await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {

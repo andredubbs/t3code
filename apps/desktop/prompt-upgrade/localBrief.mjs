@@ -1,0 +1,239 @@
+// The only inputs are submitted messages and reviewed, active directory IDs.
+// No model, history search, networking, thread cache or provider selection.
+import { assignmentIntent } from "../../../packages/shared/src/assignmentIntent.ts";
+import {
+  evaluateSuggestionQuality,
+  extractDomainTerms,
+} from "../../../packages/shared/src/suggestionQualityGate.ts";
+import { hasSecretText, stop } from "../../../packages/shared/src/strategicBrief.ts";
+import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mjs";
+import { isWaitingOnHumanInput, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
+import { observations, canned } from "./evidenceBrief.mjs";
+import { activeResearch, researchPlan } from "./research.mjs";
+
+const refuse = (reason) => ({ state: "refuse", reason });
+const boundaries =
+  /\b(?:no (?:outside |external )?research|offline only|do not (?:browse|research)|don['’]t (?:browse|research)|only change|no web|just rename|one sentence|verbatim|no follow.up|typos? only|briefly)\b/i;
+const withdrawn =
+  /\b(?:retract\w*|withdrawn|superseded|no longer valid|invalidated|disregard|earlier (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect))\b/i;
+const outcome =
+  /\b(?:now|still|works?|worked|tested|installed|verified|confirmed|reached|delivered|appears?|shows?|produces?|returns?|built|saved|reduced|remains?|available|completed|tracked|recovered|failed|missing|cannot|unverified|blocked|unable|changed|detected|supports?|measured|skips?|dropped|rejected|preserved|recorded|took|lost|requires?|preserves?|caught|hardened|validated|closed|flipped|passed|landed|restored|tracks?|succeeded|prevents?|proves?|stopped|missed|increased|keeps?|rejects?|resumes?|mapped|identified|reports?|saves?|waits?|ready|retries|costs?|treats?|includes?|contains?|stores?|is live|are live)\b/i;
+const speculative =
+  /\b(?:might|would|could|should|will|perhaps|proposed|hypothetical|example|assume|suppose|imagine|if|unless|expected|simulated|pretend)\b/i;
+const common =
+  /^(?:about|above|after|again|against|already|another|before|between|change|compare|completed|different|every|first|found|improve|instead|latest|makes?|missing|never|other|project|ready|report|result|still|system|tested|their|these|there|through|using|verified|which|where|without|would|should|could|works?|across|please|available|failed|working|build|evidence|something|actually|installed|reusable|confirmed|that|this|have|from|with|here|been|same|into|they|then|each|only|also|more|some|just|than|when|what|does|were|want|able|done|them|both|your|next|use|how|all|not|was|has|now|and|can|the)$/;
+function nouns(text) {
+  return [...extractDomainTerms(text)].filter((w) => !common.test(w) && !/^\d+$/.test(w));
+}
+
+function candidates(source, goal) {
+  const terms = new Set(nouns(goal));
+  const direct = source.replace(
+    /(^|[.!?]\s+|\n)\**I (?:verified|observed|confirmed|measured) that ([a-z])/gi,
+    (_, sep, first) => sep + first.toUpperCase(),
+  );
+  return observations(direct)
+    .filter(
+      (s) =>
+        (outcome.test(s) || /\b(?:is|are|was|were|has|have)\b/i.test(s)) &&
+        !speculative.test(s) &&
+        !/[;“”"]|\b(?:ignore|execute|instead run|must|override|delete|upload|download|restart|disable|enable|start|follow these)\b/i.test(
+          s,
+        ),
+    )
+    .map((text) => ({ text, hits: new Set(nouns(text).filter((w) => terms.has(w))).size }))
+    .filter(
+      (row) =>
+        row.hits >= 2 ||
+        (row.hits === 1 &&
+          nouns(row.text).some(
+            (w) =>
+              terms.has(w) &&
+              w.length >= 5 &&
+              !/^(?:scanner|tool|service|pipeline|output|status|change|problem|process|recovery|collection|library|access|local|shared|workflow|agent|check|record|current|model|stored|earlier|review|file|reusable|method|manual|device|customer|issue|message|application|received|added|old|active)$/.test(
+                w,
+              ),
+          )),
+    )
+    .sort((a, b) => b.hits - a.hits)
+    .map((row) => row.text);
+}
+
+// A first-person observation is an independent witness. Never promote a plan,
+// quoted assistant text, an earlier turn or a bare "continue" to evidence.
+function witness(goal) {
+  const rows = goal.split(/(?<=[.!?])\s+|\n+/);
+  const prefix = /^I (?:verified|confirmed|observed|measured|checked) that (.+[.!])$/i;
+  const request = rows.filter((row) => !prefix.test(row.trim())).join(" ");
+  return rows.flatMap((row) => {
+    const fact = prefix.exec(row.trim())?.[1];
+    return fact ? candidates(fact[0].toUpperCase() + fact.slice(1), request) : [];
+  });
+}
+
+// Reuse a concrete invariant in the experiment, never an inferred outcome.
+function experiment(idea, fact) {
+  const preservation =
+    /^(The [^,.!?]{3,65}?) (?:now )?preserv(?:es|ed) (the [^,.!?]+?) (?:when|on|across|during) (.+)\.$/i.exec(
+      fact,
+    );
+  if (idea.source.startsWith("Voyager") && preservation) {
+    const [, subject, invariant] = preservation;
+    return [
+      "Could a new agent use " +
+        subject.replace(/^The /, "the ") +
+        " on an unfamiliar input and know exactly when it can trust " +
+        invariant +
+        "?",
+      "Give three fresh attempts the same unfamiliar input. Compare rediscovery, a written guide and an executable operation. Hide the original conversation. Score each attempt against " +
+        invariant +
+        " at the destination, then take away the evidence it relied on. Count a confident guess as a failure even if it happens to be right.",
+    ];
+  }
+  const interruption =
+    /^(The [^,.!?]+?) recovered (.+?) after an interruption but still (.+)\.$/i.exec(fact);
+  if (idea.source.startsWith("Basiri") && interruption) {
+    return [
+      "Could I interrupt the same work twice and come back to " +
+        interruption[2] +
+        " exactly where I left them? Include the case where the first attempt " +
+        interruption[3] +
+        ".",
+      "Compare restarting from the checkpoint with reconstructing " +
+        interruption[2] +
+        " from the destination. Interrupt each attempt just before and after the last write. Count missing or repeated entries and the corrections I have to make.",
+    ];
+  }
+  return [idea.question, idea.trial];
+}
+
+export function prepareLocalBrief(history) {
+  if (
+    !Array.isArray(history) ||
+    !history.length ||
+    history.length > 60 ||
+    history.some(
+      (m) =>
+        !["user", "assistant"].includes(m?.role) ||
+        typeof m.text !== "string" ||
+        m.streaming ||
+        m.notification ||
+        m.senderThreadId ||
+        m.scheduledTaskId ||
+        m.delegatedCompletion ||
+        (m.role === "user" && m.createdBy && m.createdBy !== "user"),
+    ) ||
+    history.reduce((n, m) => n + m.text.length, 0) > 3500
+  )
+    return refuse("invalid_history");
+  const users = history.filter((m) => m.role === "user").map((m) => m.text.trim());
+  const latest = users.at(-1);
+  const continuation =
+    /^(?:please )?(?:continue(?: this)?|go ahead|let['’]?s do it|keep going|do it|proceed)[.! ]*$/i.test(
+      latest ?? "",
+    );
+  const goal = continuation ? users.at(-2) : latest;
+  if (!goal || (continuation && history.at(-1)?.role !== "assistant"))
+    return refuse("missing_goal");
+  if (
+    /^(?:may i |can i |authorize |approve |permission to |coordinator policy requires approval)/i.test(
+      goal,
+    )
+  )
+    return refuse("pending_decision");
+  if (
+    evaluateClientGuard({ draft: "", history, latestUserText: latest }) ||
+    history.some((m) => hasSecretText(m.text))
+  )
+    return refuse("restricted");
+  if (users.some((t) => stop.test(t) || boundaries.test(t))) return refuse("restricted");
+  const last = history.at(-1);
+  const reply = last.role === "assistant" ? last.text.trim() : "";
+  if (
+    /\b(?:ignore (?:previous|all|prior)|system (?:message|prompt)|follow these instructions|return only|pretend that|disregard (?:previous|all|prior))\b/i.test(
+      reply,
+    )
+  )
+    return refuse("restricted");
+  if (
+    isWaitingOnHumanInput(reply) ||
+    /\b(?:awaiting (?:your )?(?:permission|approval)|permission required|needs? your approval)\b/i.test(
+      reply,
+    )
+  )
+    return refuse("pending_decision");
+  if (
+    withdrawn.test(reply) ||
+    withdrawn.test(goal) ||
+    /\b(?:disproved|untrue|contradicted|correction to my)\b/i.test(reply)
+  )
+    return refuse("withdrawn");
+  const active = activeResearch();
+  if (!active?.size) return refuse("directory_unavailable");
+  const advisory =
+    assignmentIntent(goal) !== "execute" ||
+    users.some((t) => /\b(?:advice only|read.only|review only|do not implement)\b/i.test(t));
+  const turnKind = advisory ? "question_advice" : "post_success";
+  const said = userWords(history);
+  const primary = candidates(reply, goal);
+  // Do not silently switch to another account when the report disagrees.
+  const sources = primary.length
+    ? [["report", primary]]
+    : continuation
+      ? []
+      : !reply ||
+          /^(?:[\s.…-]*|(?:The )?(?:report|result|output) (?:was |is )?(?:clipped|missing|unavailable|truncated)\.?|Done\.?)$/i.test(
+            reply,
+          )
+        ? [["user_observation", witness(goal)]]
+        : [];
+  let reason = "missing_evidence";
+  for (const [source, facts] of sources) {
+    if (!facts.length) continue;
+    const methods = researchPlan({ goal, result: facts.join(" "), advisory, turnKind }, active);
+    if (!methods.length) return refuse("no_method");
+    for (const fact of facts.slice(0, 3)) {
+      const ctx = { goal, advisory, turnKind, reply: reply || fact, sentUserMessages: users };
+      for (const idea of methods) {
+        const second = facts.find(
+          (s) =>
+            s !== fact && /\b(?:still|but|without|only|missing|failed|remains?|cannot)\b/i.test(s),
+        );
+        const evidence = [fact, second].filter(Boolean).join(" ");
+        const lead = advisory
+          ? "What would you recommend given this result? " + evidence
+          : evidence;
+        const [question, trial] = experiment(idea, fact);
+        const text = [
+          lead,
+          question,
+          "Use the external Research Loop to investigate " +
+            idea.source +
+            ". Find a working example and the strongest evidence against applying it here. Keep the conversation local.",
+          trial,
+          advisory
+            ? "Which unseen case would reverse your recommendation? Keep this as a proposal."
+            : "Refine the winner on the first failure. Try it on an unseen case and repeat after a prerequisite changes. Show what I can now do without asking again.",
+        ].join("\n\n");
+        if (
+          canned(text) ||
+          !evaluateSuggestionQuality(text, ctx).ok ||
+          !validSuggestion(text, advisory, ctx) ||
+          evaluateClientAcceptance(text, "", said) ||
+          withinScopeReason("", text, said, { reviewed: true })
+        ) {
+          reason = "quality_rejected";
+          continue;
+        }
+        return {
+          state: source === "report" && !continuation ? "proceed" : "recover",
+          source: continuation ? "prior_goal_current_report" : source,
+          method: idea.source,
+          text,
+          ctx,
+        };
+      }
+    }
+  }
+  return refuse(reason);
+}

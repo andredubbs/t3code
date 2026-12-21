@@ -1,6 +1,5 @@
 import { primeResearch, researchFor } from "./research.mjs";
-import { assignmentIntent } from "../../../packages/shared/src/assignmentIntent.ts";
-import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
+import { prepareLocalBrief } from "./localBrief.mjs";
 import { compareConnection, primeCapabilities } from "./connection.mjs";
 import { evidenceBrief, canned } from "./evidenceBrief.mjs";
 // The desktop and phone must agree on which run a proposal belongs to and
@@ -58,27 +57,10 @@ function readRun(db, threadId, visible = false) {
   if (row) return JSON.parse(row.payload_json);
 }
 
-// Older desktop builds send only a clipped history on an empty Upgrade.
-// Never guess a thread ID or attach a cached proposal from another turn.
+export { prepareLocalBrief };
 export function emptyUpgrade(history) {
-  const last = history.at(-1);
-  const goal = history.findLast(t => t.role === "user")?.text?.trim();
-  if (!goal || last?.role !== "assistant" || !last.text.trim()) return;
-  const raw = JSON.stringify(history);
-  if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw) ||
-      history.some(t => t.role === "user" && (stop.test(t.text) ||
-        /\b(?:no (?:external )?research|offline only|only change|no web|do not browse|just rename|one sentence)\b/i.test(t.text)))) return;
-  const advisory = assignmentIntent(goal) !== "execute" ||
-    history.some(t => t.role === "user" && /\b(?:advice only|read.only|review only|do not implement)\b/i.test(t.text));
-  const result = last.text.trim();
-  const turnKind = advisory ? "question_advice" : "post_success";
-  const input = { goal, result, advisory, turnKind };
-  const sentUserMessages = history.filter(t => t.role === "user").map(t => t.text);
-  const ctx = { goal, advisory, turnKind, reply: result, sentUserMessages };
-  for (const idea of [...researchFor(input), undefined]) {
-    const text = evidenceBrief(input, "", idea);
-    if (text && evaluateSuggestionQuality(text, ctx).ok) return { text, ctx };
-  }
+  const result = prepareLocalBrief(history);
+  if (result.state !== "refuse") return result;
 }
 
 export function previewInput(draft, messages) {

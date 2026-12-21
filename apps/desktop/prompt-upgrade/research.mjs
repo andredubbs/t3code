@@ -5,6 +5,18 @@ import { homedir } from "node:os";
 import { join, dirname, basename } from "node:path";
 
 const methods = [
+  ["outside:shingo-poka-yoke",
+    /prevent|wrong|accidental|miss(?:ed|ing)|mismatch|duplicate|lost|error|mistake|confus/i,
+    /skips?|missing|lost|wrong|rejected|duplicate|failed|mistake|error|mismatch|dropped/i,
+    "Shingo’s mistake-proofing methods",
+    "Where does the first wrong choice become possible? How could the right outcome become easier even when the warning goes unread?",
+    "Compare preventing the mistake at entry with catching it at the destination. Replay the same error and a legitimate exception. Count wrong results and needless interruptions."],
+  ["outside:nosek-preregistered-falsifier",
+    /verify|evidence|reliable|works?|prove|validat|trust|test|confirm|compare|whether/i,
+    /reported|verified|tested|trial|measured|evidence|passed|failed|confirmed|validation|proof|observed|result|checked/i,
+    "Nosek’s work on preregistration and tests that can overturn a claim",
+    "Which observation would make the apparent success disappear? Specify it before revealing the next result, including the evidence that would count against the preferred explanation.",
+    "Compare the current check with an independent observation of the outcome. Hide the answer until both predictions are recorded. Count false successes as well as missed improvements."],
   ["outside:kittur-purpose-mechanism",
     /discover|overlook|ambiti|blind spot|tunnel vision|surpris|new ideas?|\bcross[- ]project|opportunit/i,
     /suggest|idea|candidate|proposal|find|discover|recommend|prompt|search/i,
@@ -13,7 +25,7 @@ const methods = [
     "Compare it blind with the strongest idea from this project alone. Discard the analogy if it only changes the vocabulary."],
   ["outside:hofmann-online-interleaving",
     /recommend|suggest|rank|feedback|prefer|personaliz/i,
-    /correction|click|preference|accept|reject|rank|choice|feedback|pursu/i,
+    /correction|click|preference|accept|reject|rank|choice|feedback|pursu|suggestion/i,
     "Hofmann’s work on interleaved ranking evaluation",
     "Give competing approaches the same moment of choice. Hide their origins and switch their positions. Trace the choice through to the result I actually use.",
     "Compare that signal with clicks alone. Look for a case where position or convenience explains the apparent winner. Leave silence unscored."],
@@ -28,16 +40,16 @@ const methods = [
     /changed|decision|source|fresh|outdated|evidence|revis|supersed/i,
     "Elliott’s work on living systematic reviews",
     "Which new piece of evidence would actually change the decision? Trace each consequential choice to the smallest set of findings that could overturn it.",
-    "Compare a full review with reopening only affected choices. Change a source twice, first cosmetically and then materially. Count wasted reviews and missed reversals."],
+    "Compare a full review with reopening only affected choices. Consider a cosmetic revision followed by a material change. Count wasted reviews and missed reversals."],
   ["outside:wang-voyager-skill-library",
     /reus|repeatable|skill|systematic|next (?:agent|project)|across (?:our |the )?(?:estate|apps|projects)|every (?:agent|project)/i,
-    /worked|completed|used|ready|available|installed|verified|tested|workflow|learned|built/i,
+    /worked|completed|used|ready|available|installed|verified|tested|workflow|learned|built|recover|preserv|restored|validated|tracked|executed skill|reused/i,
     "Voyager’s reusable skill library",
     "What did this attempt teach us that another agent should be able to use without seeing this conversation? Capture the actual operation, its prerequisites and a case where it should be refused.",
     "Compare rediscovery, written guidance and a reusable operation on the same unfamiliar case. Then withdraw a prerequisite. Reward independent recovery and penalize confident misuse."],
   ["outside:basiri-chaos-steady-state",
     /recover|reliab|fail|interrup|resum|break|broken|outage|restart|all.or.nothing|partial (?:success|completion|rollback)/i,
-    /fail|retry|resume|timeout|replay|recovered|restarted|unavailable|stuck|pending|blocked/i,
+    /fail|retry|resume|timeout|replay|recover|interrupt|tracked separately|tracked independently|validated recovery|restarted|unavailable|stuck|pending|blocked/i,
     "Basiri’s work on steady states in chaos engineering",
     "Which part of the experience must survive an interruption? Recreate the failure in isolation immediately before and immediately after the point where repeating the work would have consequences.",
     "Compare resuming from saved progress with reconstructing the truth from the destination. Count lost work, duplicates and interventions before the result is usable."],
@@ -52,7 +64,7 @@ const methods = [
     /installed|destination|delivered|live|deployed|version|receipt|rollout|verified/i,
     "end-to-end verification and independent readback",
     "Could the entire delivery process report success while the person at the destination still sees the old behavior? Find the first point where those two stories can diverge.",
-    "Compare trusting the producer with independent use at the destination. Rehearse one stale consumer and one changed input. Recover only the missing result."],
+    "Compare trusting the producer with independent use at the destination. Where could a stale consumer hide a missing result?"],
   ["research:research-that-changes-decisions",
     /decid|recommend|best approach|trade.?off|compar|which|choose|research/i,
     /alternative|choice|risk|evidence|decision|recommend|option|uncertain/i,
@@ -114,5 +126,6 @@ export function projection(path, build) {
 const directory = projection(join(homedir(), ".local/share/ambition-directory/directory.json"),
   data => new Set(data.entries.filter(e => e.status === "active" &&
     (e.source_origin === "outside_primary" || e.source_origin === "research_loop")).map(e => e.id)));
+export const activeResearch = () => directory.read();
 export const primeResearch = directory.prime;
 export const researchFor = input => researchPlan(input, directory.read() ?? new Set());

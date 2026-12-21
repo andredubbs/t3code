@@ -1430,17 +1430,7 @@ export async function generateDetailed(input, method, signal, previewSeat = null
     options: [], warmUsed: false, fallbackCold: false, modelNoChange: true,
   };
   if (demandOnly && (method === "rewrite" || method === "repair") && !input.draft.trim()) {
-    const goal = input.history.findLast(t => t.role === "user")?.text ?? "";
-    const result = input.history.findLast(t => t.role === "assistant")?.text ?? "";
-    if (goal && result && !limitedBrief({ goal })) {
-      const advisory = asksForOptions(goal) || /\b(?:advice only|read.only|review only)\b/i.test(goal);
-      const context = { goal, result, threadArc: input.history, advisory };
-      const answer = await developBrief(context, signal);
-      if (!answer.text) return { ...unavailable, backend: "brief", text: "NO_CHANGE" };
-      const safe = developed(answer.text, context) && validSuggestion(answer.text, advisory) &&
-        !evaluateClientAcceptance(answer.text, "", userWords(input.history));
-      return { ...answer, text: safe ? answer.text : "NO_CHANGE", modelNoChange: !safe, warmUsed: false, fallbackCold: true };
-    }
+    throw new Error("Empty upgrades require prepareLocalBrief");
   }
   if (demandOnly && (method === "rewrite" || method === "repair") &&
       openUpgrade(input.draft, input.acceptedSuggestion) && canGenerateDemandSuggestion()) {
