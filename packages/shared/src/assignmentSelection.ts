@@ -1440,8 +1440,11 @@ function computeAssignmentsForTurn(
   const subject = extractDomainTerms(goal.slice(0, 420));
   if (subject.size < 10) return options;
   return options.filter(({ text }) => {
-    const lead = extractDomainTerms(text.split(/\n|(?<=[.!?])\s+/)[0] ?? "");
-    return [...lead].filter(term => subject.has(term)).length >= 2;
+    const paragraphs = text.split(/\n\n+/);
+    const lead = extractDomainTerms((paragraphs[0] ?? "").split(/(?<=[.!?])\s+/)[0] ?? "");
+    if ([...lead].filter((term) => subject.has(term)).length >= 2) return true;
+    const body = extractDomainTerms(paragraphs.slice(0, 2).join(" "));
+    return [...body].filter((term) => subject.has(term)).length >= 3;
   });
 }
 
