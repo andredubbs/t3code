@@ -96,7 +96,12 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   if (!finalAnswer || !ask || ask.scheduledTaskId || ask.workflowScript || ask.idleCompaction) return "skip";
   let context = opportunityContext(run, messages, runs);
   let report = false;
-  if (!context && visible && ask.createdBy === "agent" && !run.freshContext) {
+  // An ordinary open choice can support an advisory comparison. Do not
+  // answer it for the user, or convert an approval / login into a suggestion.
+  const openChoice = ask.createdBy === "user" && !stop.test(ask.text) &&
+    /\bdo you (?:want|prefer) (?:me to |the )/i.test(finalAnswer.text.slice(-700)) &&
+    !/\b(?:approval|authori[sz]\w*|permission|login|sign.in|pay|spend|purchase|submit|credentials?|consent)\b/i.test(finalAnswer.text);
+  if (!context && visible && (ask.createdBy === "agent" || openChoice) && !run.freshContext) {
     // A visible worker tab can finish with a peer handoff, monitor or tool
     // notification. Only the title and completed answer may seed a question.
     // Never turn a machine's instruction or approval into human authority.
