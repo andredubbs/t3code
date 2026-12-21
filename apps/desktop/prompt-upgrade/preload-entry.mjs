@@ -370,7 +370,7 @@ export function openOpportunityCache(root) {
       if (!context) return null;
       const stored = await loadOpportunity(root, run);
       return stored.current &&
-        !canned(stored.current) &&
+        (stored.agentWritten || !canned(stored.current)) &&
         authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, stored.agentWritten)
         ? { kind: "stored", text: stored.current, ...(stored.agentWritten ? { agentWritten: true } : {}) }
         : null;
