@@ -613,6 +613,78 @@ it("classifies bridge concurrency_saturated 503 denials distinctly from usage li
   });
 });
 
+it("names a routing cooldown instead of the generic exact-target refusal", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "codex-cornell",
+      message: "No eligible capacity for this turn — codex-cornell: cooldown.",
+      resetAt: "2027-01-01T23:55:25.363Z",
+      rejected: [
+        {
+          bucket: "codex-cornell",
+          gate: "G7",
+          reason: "seat_cooldown",
+          summary: "cooldown",
+          evidence: { until: 1798847725363 },
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toEqual({
+    kind: "denied",
+    reason: "seat_cooldown",
+    message: "No eligible capacity for this turn — codex-cornell: cooldown.",
+    resetAt: "2027-01-01T23:55:25.363Z",
+  });
+});
+
+it("names an unverified quota reading instead of calling it a pinned-seat failure", async () => {
+  await using bridge = await fakeBridge(() => ({
+    status: 503,
+    body: {
+      ok: false,
+      reason: "exact_target_ineligible",
+      target: "antigravity-stunkcandy",
+      message:
+        "No eligible capacity for this turn — antigravity-stunkcandy:3p: requested model not configured for bucket; antigravity-stunkcandy:gemini: quota observation unverified.",
+      resetAt: null,
+      rejected: [
+        {
+          bucket: "antigravity-stunkcandy:3p",
+          gate: "G1",
+          summary: "requested model not configured for bucket",
+        },
+        {
+          bucket: "antigravity-stunkcandy:gemini",
+          gate: "G8",
+          reason: "quota_unverified",
+          summary: "quota observation unverified",
+        },
+      ],
+    },
+  }));
+  const admission = await Effect.runPromise(
+    ProviderPoolAdmission.ProviderPoolLeaseService.pipe(
+      Effect.flatMap((pool) => pool.acquireAttemptLease(request)),
+      Effect.provide(bridge.layer()),
+    ),
+  );
+  expect(admission).toMatchObject({
+    kind: "denied",
+    reason: "quota_unverified",
+    resetAt: null,
+  });
+});
+
 it("names an unconfigured pinned target instead of calling every refusal a usage limit", async () => {
   // Captured live from the bridge: a pinned instance the router does not route.
   await using bridge = await fakeBridge(() => ({

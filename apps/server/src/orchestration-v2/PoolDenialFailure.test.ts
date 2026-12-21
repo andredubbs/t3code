@@ -35,6 +35,12 @@ const REFUSALS = [
     message: "This account is temporarily at its concurrent turn limit (40/40). Retry in a moment.",
     resetAt: null,
   },
+  {
+    name: "manually paused seat carrying a resume timestamp",
+    reason: "seat_cooldown",
+    message: "No eligible capacity for this turn — codex-cornell: cooldown.",
+    resetAt: "2027-01-01T23:55:25.363Z",
+  },
 ] as const;
 
 describe("classifyPoolDenialFailure", () => {
@@ -64,6 +70,17 @@ describe("classifyPoolDenialFailure", () => {
     expect(verdict.retryable).toBe(false);
     expect(verdict.message).toContain("not configured in the provider pool");
     expect(verdict.message).not.toContain("usage limit");
+  });
+
+  it("does not call a routing cooldown a usage limit just because it has a resume time", () => {
+    const paused = REFUSALS.find((entry) => entry.reason === "seat_cooldown");
+    expect(paused).toBeDefined();
+    const verdict = classifyPoolDenialFailure(paused!);
+    expect(verdict).toEqual({
+      class: "provider_error",
+      retryable: true,
+      message: paused!.message,
+    });
   });
 
   it("does not promise a window when the reset time cannot be read", () => {

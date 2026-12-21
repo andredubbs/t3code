@@ -525,15 +525,30 @@ const make = Effect.gen(function* () {
         (cooldownUntil !== undefined && cooldownUntil !== null
           ? isoTime(cooldownUntil, denialNowMs)
           : null);
+      const quotaExhausted = rejections.some(
+        (entry) =>
+          entry.gate === "G8" &&
+          (entry.evidence?.remainingPct ?? entry.evidence?.remainingPercent) === 0,
+      );
+      const cooldownRejection = rejections.find(
+        (entry) =>
+          typeof entry.reason === "string" &&
+          (entry.reason === "cooldown" || entry.reason.endsWith("_cooldown")),
+      );
+      const quotaUnverifiedRejection = rejections.find(
+        (entry) =>
+          entry.reason === "quota_unverified" || entry.reason === "stale",
+      );
       return {
         kind: "denied",
-        reason: rejections.some(
-          (entry) =>
-            entry.gate === "G8" &&
-            (entry.evidence?.remainingPct ?? entry.evidence?.remainingPercent) === 0,
-        )
+        reason: quotaExhausted
           ? "quota_exhausted"
-          : (denial?.reason ?? "pool_unavailable"),
+          : cooldownRejection !== undefined && typeof cooldownRejection.reason === "string"
+            ? cooldownRejection.reason
+            : quotaUnverifiedRejection !== undefined &&
+                typeof quotaUnverifiedRejection.reason === "string"
+              ? quotaUnverifiedRejection.reason
+              : (denial?.reason ?? "pool_unavailable"),
         message: denial?.message ?? "The provider pool has no eligible capacity for this turn.",
         resetAt: derivedResetAt,
       };

@@ -22,6 +22,13 @@ export type PoolDenialInput = {
 /** Refusals that describe T3's own routing setup, not the account's quota. */
 const UNCONFIGURED_TARGET_REASON = "exact_target_not_configured";
 
+/**
+ * Seat/model cooldowns are routing pauses (including an operator pause to reserve
+ * an account). They can carry a reset timestamp, but that does not mean a quota
+ * window was spent, so they must not be reported as a usage limit.
+ */
+const COOLDOWN_REASONS = new Set(["seat_cooldown", "shared_cooldown", "model_cooldown"]);
+
 const UNCONFIGURED_TARGET_MESSAGE =
   "This model's account is not configured in the provider pool, so the turn never started. Pick a different model, or point this model at a pool account the router knows.";
 
@@ -44,6 +51,9 @@ export function classifyPoolDenialFailure(denial: PoolDenialInput): PoolDenialVe
     };
   }
   if (denial.reason === "concurrency_saturated" || denial.reason === "exact_target_mismatch") {
+    return { class: "provider_error", retryable: true, message: denial.message };
+  }
+  if (COOLDOWN_REASONS.has(denial.reason)) {
     return { class: "provider_error", retryable: true, message: denial.message };
   }
   if (denial.reason === "quota_exhausted" || hasResetWindow(denial.resetAt)) {
