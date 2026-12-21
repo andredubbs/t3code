@@ -57,6 +57,7 @@ files_to_copy = [
     (source / "local-offer.mjs", app / "local-offer.mjs"),
     (source / "offer-quality.mjs", app / "offer-quality.mjs"),
     (source / "evaluator.mjs", app / "evaluator.mjs"),
+    (source / "optimizer.mjs", app / "optimizer.mjs"),
     (source / "meaning.mjs", app / "meaning.mjs"),
     (source / "generate.mjs", app / "generate.mjs"),
     (source / "directory.mjs", app / "directory.mjs"),

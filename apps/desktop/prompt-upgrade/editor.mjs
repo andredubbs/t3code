@@ -1,7 +1,8 @@
 import { assignmentDepth, evaluateClientAcceptance } from "./client-guard.mjs";
-import { qualifiesLocalOffer, refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
+import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLocalEvidenceOffer, resolveLocalPreload } from "./local-offer.mjs";
 import { directoryDigest } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
+import { refreshOptimizerPolicy } from "./optimizer.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import * as NodeCrypto from "node:crypto";
@@ -200,16 +201,35 @@ const HARD_PRELOAD_REFUSALS = new Set([
   "operation_unavailable",
 ]);
 
+function waitForSignalOrPromise(promise, signal) {
+  if (!signal) return promise.catch(() => {});
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    promise.then(done, done);
+  });
+}
+
 function createBriefRunner(cache, identity, signal) {
   const { threadId, runKey } = identity;
   return async (input) => {
     const empty = { text: "", options: [] };
-    if (briefJob?.key === runKey) return briefJob.promise;
-    if (upgradeDone) await upgradeDone.promise;
-    if (briefJob) await briefJob.promise.catch(() => {});
-    if (upgradeDone) await upgradeDone.promise;
+    if (signal?.aborted) return empty;
+    if (briefJob?.key === runKey) return briefJob.attach(signal);
+    if (upgradeDone) await waitForSignalOrPromise(upgradeDone.promise, signal);
+    if (signal?.aborted) return empty;
+    if (briefJob && briefJob.key !== runKey) {
+      await waitForSignalOrPromise(briefJob.promise, signal);
+    }
+    if (signal?.aborted) return empty;
+    if (briefJob?.key === runKey) return briefJob.attach(signal);
+    if (upgradeDone) await waitForSignalOrPromise(upgradeDone.promise, signal);
     if (
-      signal.aborted ||
+      signal?.aborted ||
       briefJob ||
       upgradeInFlight ||
       !editorConfigured() ||
@@ -218,16 +238,16 @@ function createBriefRunner(cache, identity, signal) {
     ) {
       return empty;
     }
-    const job = {
-      key: runKey,
-      promise: developBrief(input, signal, false, { lowPriority: false }),
-    };
+    const job = createSharedBriefJob(
+      runKey,
+      (jobSignal) => developBrief(input, jobSignal, false, { lowPriority: false }),
+      { maxDurationMs: 45_000 },
+    );
     briefJob = job;
-    try {
-      return await job.promise;
-    } finally {
+    void job.promise.finally(() => {
       if (briefJob === job) briefJob = undefined;
-    }
+    });
+    return job.attach(signal);
   };
 }
 
@@ -344,10 +364,8 @@ async function edit(endpoint, body, proof, controller, reply) {
         if (resolved.text) {
           if (canModel && resolved.outcome === "local_preview") {
             if (briefJob?.key === runKey) {
-              await Promise.race([
-                briefJob.promise.catch(() => {}),
-                delay(15_000, undefined, { signal: controller.signal }).catch(() => {}),
-              ]);
+              const refreshSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+              await briefJob.attach(refreshSignal).catch(() => {});
               if (controller.signal.aborted) return;
               const refreshed = await resolveLocalPreload(
                 preload, cache, identity, () => cache.isCurrent(identity),
@@ -1031,14 +1049,16 @@ function serveLegacyEditor() {
     enableWarmOpenCode();
     try {
       refreshBanditState();
+      refreshOptimizerPolicy();
     } catch {
-      /* Bandit refresh is best-effort on startup. */
+      /* Bandit and optimizer policy refresh are best-effort on startup. */
     }
     const banditTimer = setInterval(() => {
       try {
         refreshBanditState();
+        refreshOptimizerPolicy();
       } catch {
-        /* Non-fatal periodic closed-loop bandit update. */
+        /* Non-fatal periodic closed-loop bandit and rubric policy update. */
       }
     }, 10 * 60_000);
     banditTimer.unref?.();

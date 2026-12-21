@@ -480,3 +480,144 @@ test("contextual bandit learns surface-aware style rewards and respects hard gua
   const cmp = evaluatePoliciesOffline(synthetic);
   assert.ok(cmp.banditPolicy.matchedAcceptRate >= cmp.staticPolicy.matchedAcceptRate);
 });
+
+test("createSharedBriefJob decouples joined callers from an early caller disconnect and aborts only when all callers leave", async () => {
+  const { createSharedBriefJob } = await import("./local-offer.mjs");
+  let jobSignalAborted = false;
+  let release;
+  const started = new Promise((r) => { release = r; });
+
+  const job = createSharedBriefJob("thread-x:run-1:1", (jobSignal) => {
+    jobSignal.addEventListener("abort", () => { jobSignalAborted = true; });
+    return new Promise((resolve) => {
+      started.then(() => resolve({ text: "Full developed brief delivered safely.", options: [] }));
+    });
+  });
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = job.attach(c1.signal);
+  const p2 = job.attach(c2.signal);
+  assert.equal(job.waiterCount, 2);
+
+  // Caller 1 disconnects early: Caller 1 receives empty, but the shared generator stays alive for Caller 2.
+  c1.abort();
+  const r1 = await p1;
+  assert.equal(r1.text, "");
+  assert.equal(jobSignalAborted, false);
+  assert.equal(job.waiterCount, 1);
+
+  release();
+  const r2 = await p2;
+  assert.equal(r2.text, "Full developed brief delivered safely.");
+  assert.equal(jobSignalAborted, false);
+
+  // When every caller disconnects, the shared generator aborts cleanly.
+  let allAborted = false;
+  const job2 = createSharedBriefJob("thread-x:run-2:2", (jobSignal) => new Promise((resolve) => {
+    jobSignal.addEventListener("abort", () => {
+      allAborted = true;
+      resolve({ text: "", options: [] });
+    });
+  }));
+  const c3 = new AbortController();
+  const p3 = job2.attach(c3.signal);
+  c3.abort();
+  await p3;
+  assert.equal(allAborted, true);
+  assert.equal(job2.aborted, true);
+});
+
+test("isSlashHousekeepingCommand excludes /compact and /clear from false ignored-prompt outcomes", async () => {
+  const { isSlashHousekeepingCommand } = await import("./evaluator.mjs");
+  assert.equal(isSlashHousekeepingCommand("/compact"), true);
+  assert.equal(isSlashHousekeepingCommand("/compact $prompt-upgrade"), true);
+  assert.equal(isSlashHousekeepingCommand("/clear"), true);
+  assert.equal(isSlashHousekeepingCommand("/model claude-opus"), true);
+  assert.equal(isSlashHousekeepingCommand("Close the acceptance gap on Claude threads"), false);
+});
+
+test("reflective rubric enforces Pareto non-regression and Bradley-Terry prefers clean imperative briefs over question openers and manual handoffs", async () => {
+  const {
+    extractContextFeatures,
+    extractCandidateFeatures,
+    fitReflectiveRubric,
+    fitBradleyTerryReranker,
+    buildRubricGuidance,
+    scoreCandidateBradleyTerry,
+    evaluateOptimizersOffline,
+  } = await import("./optimizer.mjs");
+
+  const goodBrief =
+    "Close the remaining timeout gap across the 14 staging workers by wiring the shared job controller and verifying warm failover under 6s.\n\n" +
+    "Compare reference-counted job pooling against per-request isolation; the pooling route wins unless concurrent sessions leak state.\n\n" +
+    "Run a targeted Research Loop across primary implementations of singleflight deduplication and state what evidence would overturn pooling.\n\n" +
+    "Benchmark both on the same 30 production threads, hill-climb any failure, verify on an unseen second cycle, and make the pool reusable across Pro and Air.";
+  const questionBrief =
+    "How would we know whether the 14 staging workers are still timing out after the latest patch?\n\n" +
+    "What would let us compare pooling versus isolation without changing our existing worker scripts?\n\n" +
+    "Should we run an external Research Loop across primary implementations before deciding?\n\n" +
+    "Could we check the next 30 threads to see if anything else slows down?";
+  const manualBrief =
+    "I will click through Settings and finish the Air sign-in myself, and once I confirm that works you can verify the remaining 14 workers.\n\n" +
+    "Compare pooling against isolation and check the logs afterward.\n\n" +
+    "Run a Research Loop on primary sources.\n\n" +
+    "Verify across Pro and Air.";
+
+  const records = [];
+  for (let i = 0; i < 60; i++) {
+    const prov = i % 3 === 0 ? "claude" : i % 3 === 1 ? "codex" : "gemini";
+    const ctx = extractContextFeatures({ provider: prov, surface: "web", goal: "Fix staging timeouts", result: "Fixed 12 workers; 2 still pending." });
+    const at = `2026-12-20T10:${String(i).padStart(2, "0")}:00Z`;
+    records.push({
+      at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
+      ctx, cand: extractCandidateFeatures(goodBrief, ctx),
+      editRatio: 0, exact: true, accepted: true, reward: 1, failureTrace: null,
+    });
+    records.push({
+      at, provider: prov, surface: "web", askSurface: "web", turnClass: "open_strategic",
+      ctx, cand: extractCandidateFeatures(i % 2 === 0 ? questionBrief : manualBrief, ctx),
+      editRatio: 0.95, exact: false, accepted: false, reward: 0, failureTrace: i % 2 === 0 ? "question_opener_on_action" : "manual_human_handoff",
+    });
+  }
+
+  const rubric = fitReflectiveRubric(records);
+  assert.ok(rubric.admittedRules.some((r) => r.id === "no_question_opener"));
+  assert.ok(rubric.admittedRules.some((r) => r.id === "no_manual_handoff"));
+  const guidance = buildRubricGuidance({ provider: "claudeAgent", goal: "Fix staging timeouts", result: "2 still pending." }, rubric);
+  assert.ok(guidance.includes("NEVER open with a reflective question"));
+  assert.ok(guidance.includes("manual device steps"));
+
+  const bt = fitBradleyTerryReranker(records);
+  const claudeCtx = extractContextFeatures({ provider: "claudeAgent", goal: "Fix staging timeouts", result: "2 still pending." });
+  const sGood = scoreCandidateBradleyTerry(claudeCtx, extractCandidateFeatures(goodBrief, claudeCtx), bt);
+  const sQ = scoreCandidateBradleyTerry(claudeCtx, extractCandidateFeatures(questionBrief, claudeCtx), bt);
+  const sMan = scoreCandidateBradleyTerry(claudeCtx, extractCandidateFeatures(manualBrief, claudeCtx), bt);
+  assert.ok(sGood > sQ, `expected good (${sGood}) > question (${sQ})`);
+  assert.ok(sGood > sMan, `expected good (${sGood}) > manual (${sMan})`);
+
+  const offline = evaluateOptimizersOffline(records);
+  assert.ok(offline.approachA.slices.claude.auc >= 0.9);
+  assert.ok(offline.approachB.slices.claude.auc >= 0.9);
+});
+
+test("readGoEdit rejects leaked DSML and tool_call XML markup so failover triggers cleanly", async () => {
+  const { readGoEdit } = await import("./generate.mjs");
+  const mkOut = (txt) => [
+    JSON.stringify({ type: "step_start", sessionID: "s1" }),
+    JSON.stringify({ type: "text", sessionID: "s1", part: { text: txt } }),
+    JSON.stringify({ type: "step_finish", sessionID: "s1", part: { reason: "stop" } }),
+  ].join("\n");
+  assert.equal(readGoEdit(mkOut("<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\">")), null);
+  assert.equal(readGoEdit(mkOut("<tool_call>{\"name\":\"read\"}</tool_call>")), null);
+  assert.equal(readGoEdit(mkOut("Close the remaining rollout gap cleanly.")), "Close the remaining rollout gap cleanly.");
+});
+
+test("developed() accepts grounded advisory questions without demanding 4-paragraph execution loops", async () => {
+  const advisoryCtx = { goal: "Should we change the prompt rubric or keep static gates? Advice only.", advisory: true, turnKind: "question_advice" };
+  const advisoryQ =
+    "Which of the two prompt-scoring options gives us cleaner Claude acceptance without regressing Codex or Gemini on our recent threads?\n\n" +
+    "Compare the maintenance cost and overfitting risk of reflective failure-trace rules against Bradley-Terry reranking, and recommend which one we should trial first.";
+  assert.equal(developed(advisoryQ, advisoryCtx), true);
+  assert.equal(developed("Fix it now.", advisoryCtx), false);
+});

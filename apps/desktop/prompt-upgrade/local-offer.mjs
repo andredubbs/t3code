@@ -44,3 +44,89 @@ export async function resolveLocalPreload(preload, cache, identity, isCurrent) {
   }
   return { ...local, report: false };
 }
+
+// Reference-counted shared in-flight brief job decoupled from any single caller's
+// AbortSignal: an early disconnect removes only that caller and only aborts the
+// underlying generator once zero live callers remain (or the upper ceiling hits).
+export function createSharedBriefJob(key, startFn, { maxDurationMs = 45_000 } = {}) {
+  const jobController = new AbortController();
+  const waiters = new Set();
+  let settled = false;
+  let started = false;
+  let promise;
+  const deadline = setTimeout(() => {
+    if (!settled) jobController.abort(new Error("BriefJobTimeout"));
+  }, maxDurationMs);
+  deadline.unref?.();
+
+  const cleanup = () => {
+    settled = true;
+    clearTimeout(deadline);
+    for (const waiter of waiters) waiter.detach();
+    waiters.clear();
+  };
+
+  const ensureStarted = () => {
+    if (!started) {
+      started = true;
+      let raw;
+      try {
+        raw = startFn(jobController.signal);
+      } catch (err) {
+        raw = Promise.reject(err);
+      }
+      promise = Promise.resolve(raw).finally(cleanup);
+    }
+    return promise;
+  };
+
+  const attach = (callerSignal) => {
+    const empty = { text: "", options: [] };
+    if (callerSignal?.aborted) return Promise.resolve(empty);
+    const runPromise = ensureStarted();
+    if (settled) return runPromise;
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        detach() {
+          if (callerSignal) callerSignal.removeEventListener("abort", onAbort);
+        },
+      };
+      const onAbort = () => {
+        waiter.detach();
+        waiters.delete(waiter);
+        if (waiters.size === 0 && !settled) {
+          jobController.abort(callerSignal?.reason ?? new Error("AllCallersAborted"));
+        }
+        resolve(empty);
+      };
+      waiters.add(waiter);
+      if (callerSignal) callerSignal.addEventListener("abort", onAbort, { once: true });
+      runPromise.then(
+        (value) => {
+          waiter.detach();
+          waiters.delete(waiter);
+          if (!callerSignal?.aborted) resolve(value);
+        },
+        (err) => {
+          waiter.detach();
+          waiters.delete(waiter);
+          if (!callerSignal?.aborted) reject(err);
+        },
+      );
+    });
+  };
+
+  return {
+    key,
+    get promise() {
+      return ensureStarted();
+    },
+    get waiterCount() {
+      return waiters.size;
+    },
+    get aborted() {
+      return jobController.signal.aborted;
+    },
+    attach,
+  };
+}

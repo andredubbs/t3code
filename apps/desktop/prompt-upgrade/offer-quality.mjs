@@ -74,6 +74,11 @@ export function limitedBrief(input) {
 export function developed(text, input) {
   if (limitedBrief(input)) return true;
   const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim());
+  if (input?.advisory || input?.turnKind === "question_advice") {
+    return text.trim().length >= 140 &&
+      paragraphs.length >= 1 &&
+      text.includes("?");
+  }
   if (isConvergenceContext(input)) {
     return paragraphs.length >= 2 &&
       text.trim().length >= 220 &&

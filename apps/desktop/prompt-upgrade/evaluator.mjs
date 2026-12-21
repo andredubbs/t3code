@@ -18,6 +18,16 @@ export const BANDIT_STATE_FILE = NodePath.join(
 const EXPLICIT_RESEARCH_RE =
   /\b(?:research loop|superloop|external research|literature|papers?|studies|investigate .{1,40}\b(?:work|library|method|paper)|compare competing|borrow a mechanism)\b/i;
 
+const SLASH_HOUSEKEEPING_RE =
+  /^\/(?:compact|clear|reset|model|status|cost|help|context|resume|rewind|exit|quit|logout|login|mcp|memory|permissions|config|doctor|theme|vim|diff|bug)\b/i;
+
+export function isSlashHousekeepingCommand(text) {
+  const clean = String(text || "")
+    .replace(/\s*\$prompt-upgrade\b/gi, "")
+    .trim();
+  return SLASH_HOUSEKEEPING_RE.test(clean);
+}
+
 export function classifyProviderFamily(providerInstanceId) {
   const p = String(providerInstanceId || "").toLowerCase();
   if (p.includes("antigravity") || p.includes("gemini")) return "gemini";
@@ -244,6 +254,9 @@ export function collectSendOutcomes(userdataRoot, { host = "local" } = {}) {
         if (!nextRun) continue;
         const nextMsg = msgById.get(nextRun.userMessageId);
         if (!nextMsg?.text) continue;
+        // Skip slash housekeeping commands (/compact, /clear, /model, etc.) so
+        // context compaction never registers as a false "ignored prompt" failure.
+        if (isSlashHousekeepingCommand(nextMsg.text)) continue;
 
         const er = computeEditRatio(item.text, nextMsg.text);
         const exact = er === 0;

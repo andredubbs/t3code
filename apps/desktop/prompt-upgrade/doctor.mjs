@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { evaluateClientAcceptance, evaluateClientGuard } from "./client-guard.mjs";
 import { directoryHealth } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
+import { refreshOptimizerPolicy } from "./optimizer.mjs";
 import { backendStatus } from "./generate.mjs";
 import { withinScopeDetail } from "./scope.mjs";
 
@@ -981,6 +982,7 @@ async function main() {
   const uiClick = args.ui ? await runUiClickVerification() : null;
   const telemetry = summarizeTelemetry();
   const closedLoop = args.eval ? refreshBanditState().state : null;
+  const optimizer = args.eval ? refreshOptimizerPolicy().policy : null;
 
   const failed = [];
   if (!service.ok) failed.push(`service(${service.layer || "editor_service"})`);
@@ -1018,6 +1020,7 @@ async function main() {
     uiClick,
     telemetry,
     ...(closedLoop ? { closedLoop } : {}),
+    ...(optimizer ? { optimizer } : {}),
   };
 
   if (args.json) {
