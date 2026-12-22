@@ -5491,7 +5491,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           mcpSession?.capabilities?.has("preview") === true,
         ),
         mcpAvailable
-          ? 'To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.'
+          ? 'Keep working while it runs: first do every step that can go ahead without its result, using what is ready. Only when nothing else is left, call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. Never mark a wait on someone else (an invite, review or reply): leave it running and finish. Add `needsUserAction: true` only if this user must act now, such as approving a sign-in link you sent. Do not mark PRs.'
           : undefined,
       ]
         .filter((part) => part !== undefined && part.length > 0)

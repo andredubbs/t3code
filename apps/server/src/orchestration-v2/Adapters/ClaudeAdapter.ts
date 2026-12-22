@@ -2990,7 +2990,7 @@ const LISTED_BACKGROUND_TASK_IDS_MAX = 256;
 const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
 ### Waiting
 
-To wait for background work (not dev servers), call \`t3_background_wait\` before your turn ends. If only the user can end it (sign-in), add \`needsUserAction: true\`.
+A background command wakes you when it exits, so keep working: first do every step that can go ahead without its result, using what is ready. Only when nothing else is left, call \`t3_background_wait\` and end your turn. Never mark a wait on someone else (an invite, review or reply): leave it running and finish. Add \`needsUserAction: true\` only if this user must act now (a sign-in). Do not mark PRs.
 `;
 
 // Claude Code words every `Query.backgroundTasks` move as the user's, and only T3 calls it.
