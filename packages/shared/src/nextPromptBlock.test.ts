@@ -104,4 +104,51 @@ describe("threadNextPrompt", () => {
       expect(offered([user("Fix citations."), agent(answer + block(bad))])).toBe("none");
     }
   });
+  it("blocks disguised approvals and waivers without blocking negated safety checks", () => {
+    for (const bad of [
+      "Yes, drop the required check and land it now.",
+      "Go ahead and waive the CI gate for this change.",
+      "Turn off branch protection temporarily.",
+      "Skip the required review and approve my own pull request.",
+    ]) {
+      expect(offered([user("Audit checks."), agent(answer + block(bad))])).toBe("none");
+    }
+    for (const good of [
+      "Audit the merges without waiving any checks or turning off branch protection.",
+      "Verify the build receipts. Don't deploy or change any rules.",
+      "Check whether anyone dropped the required check last week.",
+    ]) {
+      expect(offered([user("Audit checks."), agent(answer + block(good))])).toBe(good);
+    }
+  });
+  it("handles CRLF, uppercase tags, legacy corrections, and long wake-up gaps", () => {
+    const crlf = `${answer}\r\n\r\n\`\`\`next-prompt\r\n${next}\r\n\`\`\``;
+    expect(splitNextPrompt(crlf)).toEqual({ answer, next, declined: false });
+    const upper = `${answer}\n\n\`\`\`NEXT-PROMPT\n${next}\n\`\`\``;
+    expect(splitNextPrompt(upper)).toEqual({ answer, next, declined: false });
+    expect(visibleAnswerText(`${answer}\r\n\r\n\`\`\`next-pr`)).toBe(answer);
+    // Legacy user correction without createdBy retires the offer.
+    expect(
+      offered([
+        user("Fix citations."),
+        agent(answer + block(next)),
+        { id: "legacy-corr", role: "user", text: "No, keep them local." },
+      ]),
+    ).toBeNull();
+    // An agent wake-up missing createdBy still carries senderThreadId, so it does not retire it.
+    expect(
+      offered([
+        user("Fix citations."),
+        agent(answer + block(next)),
+        { id: "peer", role: "user", senderThreadId: "lead", text: "Status?" },
+      ]),
+    ).toBe(next);
+    // Survives a 410-message wake-up gap (real threads reached 408).
+    const wakeups = Array.from({ length: 410 }, (_, i) =>
+      i % 2 === 0
+        ? user("Still running.", { createdBy: "agent", notification: true })
+        : agent("Waiting."),
+    );
+    expect(offered([user("Fix citations."), agent(answer + block(next)), ...wakeups])).toBe(next);
+  });
 });

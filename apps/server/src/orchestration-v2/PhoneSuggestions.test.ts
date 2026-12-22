@@ -1272,4 +1272,26 @@ describe("the next prompt written with the answer", () => {
     };
     expect(authoredFor(run, [ask, steer, answer], [run])).toBeNull();
   });
+
+  it("drops an authored offer when a correction lands in the exact same millisecond", () => {
+    const { run, ask, answer } = turn(904);
+    const active = { ...run, status: "running" as const };
+    const offer =
+      "Keep composer citations on the phone only and show which ones a provider switch lost.";
+    const frozen = Date.now();
+    const realNow = Date.now;
+    Date.now = () => frozen;
+    try {
+      expect(rememberAssignment(active, offer)).toBe(true);
+      const steer = {
+        ...ask,
+        id: MessageId.make("steer-904-same-ms"),
+        text: "Wait, stop changing it.",
+        createdAt: DateTime.makeUnsafe(frozen),
+      };
+      expect(authoredFor(run, [ask, steer, answer], [run])).toBeNull();
+    } finally {
+      Date.now = realNow;
+    }
+  });
 });

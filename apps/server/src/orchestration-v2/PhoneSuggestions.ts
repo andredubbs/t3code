@@ -21,6 +21,7 @@ import {
   threadOpportunity,
 } from "@t3tools/shared/assignmentSelection";
 import {
+  hasUnsafeSafeguardAction,
   isPersonMessage,
   threadNextPrompt,
   unsafeSuggestionAction,
@@ -85,6 +86,7 @@ function validText(text: string) {
     text.length <= MAX_SUGGESTION_CHARS &&
     !unsafe.test(text) &&
     !unsafeAction.test(text) &&
+    !hasUnsafeSafeguardAction(text) &&
     !stop.test(text) &&
     !generatorInstructions.test(text) &&
     !pressure.test(text) &&
@@ -114,7 +116,7 @@ const epochMillis = (at: unknown) =>
 
 function correctedAfter(run: OrchestrationV2Run, messages: Records["messages"], offeredAt: number) {
   return messages.some(
-    (m) => m.runId === run.id && isPersonMessage(m) && epochMillis(m.createdAt) > offeredAt,
+    (m) => m.runId === run.id && isPersonMessage(m) && epochMillis(m.createdAt) >= offeredAt,
   );
 }
 
@@ -999,7 +1001,7 @@ export function subscribePhoneSuggestions(
     if (runtime?.localOnly) {
       const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
         latestRunLimit: 8,
-        recentMessageLimit: 200,
+        recentMessageLimit: 500,
         messageRoles: ["user", "assistant"],
       });
       return records.thread.id === threadId ? { records } : null;

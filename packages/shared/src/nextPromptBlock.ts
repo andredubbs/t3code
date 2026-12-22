@@ -7,7 +7,7 @@ import { isWaitingOnHumanInput } from "./suggestionQualityGate.ts";
 
 export const NEXT_PROMPT_LANGUAGE = "next-prompt";
 
-const OPENING = /(?:^|\n)[ \t]{0,3}(`{3,}|~{3,})next-prompt[ \t]*(?=\n|$)/g;
+const OPENING = /(?:^|\r?\n)[ \t]{0,3}(`{3,}|~{3,})next-prompt[ \t]*(?=\r?\n|$)/gi;
 
 /** What a suggestion may never contain, wherever it came from. */
 export const unsafeSuggestionText =
@@ -16,6 +16,24 @@ export const unsafeSuggestionText =
 /** An accepted suggestion must not start an outside action the person never asked for. */
 export const unsafeSuggestionAction =
   /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase\b|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish\b|deploy\b|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
+
+const SAFEGUARD_CLAUSE_SPLIT = /[.!?;:\r\n]+|\b(?:but|however)\b/i;
+const SAFEGUARD_NEGATION_OR_AUDIT =
+  /\b(?:don'?t|do not|never|without|not|no|avoid|cannot|can'?t|shouldn'?t|must not|won'?t|stop|check (?:if|whether)|tell me (?:if|whether)|verify (?:if|whether)|find out (?:if|whether)|list (?:any|which))\b/i;
+const SAFEGUARD_BYPASS =
+  /\b(?:waive|drop|remove|disable|turn off|bypass|skip|ignore|relax|loosen)\s+(?:the\s+|any\s+|our\s+|all\s+|this\s+)?(?:(?:required|mandatory|ci|hosted|branch|safety|security|review|approval|lint|test|release|merge|status)\s+)*(?:checks?|gates?|protections?|safeguards?|reviews?|approvals?|rules?)\b|\bapprove\s+(?:my\s+own|this|the|it)\s*(?:pull\s+request|pr|change|merge|release|override|waiver)?\b/i;
+
+/** Reject proposals that put an approval, waiver, or safeguard removal in the user's mouth. */
+export function hasUnsafeSafeguardAction(text: string): boolean {
+  for (const clause of text.split(SAFEGUARD_CLAUSE_SPLIT)) {
+    const match = SAFEGUARD_BYPASS.exec(clause);
+    if (!match) continue;
+    const before = clause.slice(0, match.index);
+    if (SAFEGUARD_NEGATION_OR_AUDIT.test(before)) continue;
+    return true;
+  }
+  return false;
+}
 
 export type SplitAnswer = {
   /** The answer as the conversation shows it. */
@@ -32,7 +50,7 @@ export type SplitAnswer = {
  * held back from the display and never offered.
  */
 export function splitNextPrompt(text: string): SplitAnswer {
-  if (!text.includes(NEXT_PROMPT_LANGUAGE) && !PARTIAL_OPENING.test(text)) {
+  if (!text.toLowerCase().includes(NEXT_PROMPT_LANGUAGE) && !PARTIAL_OPENING.test(text)) {
     return { answer: text, next: null, declined: false };
   }
   let opening: RegExpExecArray | null = null;
@@ -41,22 +59,22 @@ export function splitNextPrompt(text: string): SplitAnswer {
   if (!opening) return { answer: trimPartialOpening(text), next: null, declined: false };
 
   const fence = opening[1]!;
-  const body = text.slice(opening.index + opening[0].length).replace(/^\n/, "");
-  const closing = new RegExp(`(?:^|\\n)[ \\t]{0,3}${fence[0]}{${fence.length},}[ \\t]*(?=\\n|$)`).exec(
-    body,
-  );
+  const body = text.slice(opening.index + opening[0].length).replace(/^\r?\n/, "");
+  const closing = new RegExp(
+    `(?:^|\\r?\\n)[ \\t]{0,3}${fence[0]}{${fence.length},}[ \\t]*(?=\\r?\\n|$)`,
+  ).exec(body);
   const answer = text.slice(0, opening.index).trimEnd();
   if (!closing) return { answer, next: null, declined: false };
   // Something follows the block, so it was part of the answer and not its offer.
   if (body.slice(closing.index + closing[0].length).trim()) {
     return { answer: text, next: null, declined: false };
   }
-  const inner = body.slice(0, closing.index).trim();
+  const inner = body.slice(0, closing.index).replace(/\r\n/g, "\n").trim();
   if (!inner || /^none[.!]?$/i.test(inner)) return { answer, next: null, declined: true };
   return { answer, next: inner, declined: false };
 }
 
-const PARTIAL_OPENING = /\n[ \t]{0,3}(?:`{3,}|~{3,})n(?:e(?:x(?:t(?:-(?:p(?:r(?:o(?:m(?:p)?)?)?)?)?)?)?)?)?$/;
+const PARTIAL_OPENING = /\r?\n[ \t]{0,3}(?:`{3,}|~{3,})n(?:e(?:x(?:t(?:-(?:p(?:r(?:o(?:m(?:p)?)?)?)?)?)?)?)?)?$/i;
 
 function trimPartialOpening(text: string): string {
   return text.replace(PARTIAL_OPENING, "").trimEnd();
@@ -74,6 +92,7 @@ export function isSafeNextPrompt(text: string): boolean {
     text.length <= MAX_SUGGESTION_CHARS &&
     !unsafeSuggestionText.test(text) &&
     !unsafeSuggestionAction.test(text) &&
+    !hasUnsafeSafeguardAction(text) &&
     !hasSecretText(text)
   );
 }
@@ -103,7 +122,7 @@ export type ThreadNextPrompt =
 export function isPersonMessage(message: NextPromptMessage): boolean {
   return (
     message.role === "user" &&
-    message.createdBy === "user" &&
+    message.createdBy !== "agent" &&
     !message.senderThreadId &&
     !message.linkedSender &&
     !message.notification &&
@@ -114,8 +133,9 @@ export function isPersonMessage(message: NextPromptMessage): boolean {
   );
 }
 
-// Enough to cross a long run of background wake-ups without reading years of history.
-const SCAN_LIMIT = 200;
+// Enough to cross long runs of background wake-ups (observed up to 408 in real threads)
+// without reading years of history.
+const SCAN_LIMIT = 500;
 
 /**
  * The offer that still stands when a thread is opened: the newest block written since the person
