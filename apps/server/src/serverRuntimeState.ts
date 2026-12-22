@@ -31,6 +31,8 @@ export const PersistedServerRuntimeState = Schema.Struct({
   serverVersion: Schema.optional(Schema.String),
   // This server obeys the machine's restart plan, so another Mac may safely pick up its threads.
   restartPlan: Schema.optional(Schema.Boolean),
+  /** This build opens the other Mac's conversations and stands down on threads it picked up. */
+  sessionMirror: Schema.optional(Schema.Boolean),
   // The managed policy this server loaded at startup, null for none; absent from older servers.
   managedPolicy: Schema.optional(
     Schema.NullOr(
@@ -91,6 +93,7 @@ export const makePersistedServerRuntimeState = (input: {
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
     serverVersion: packageJson.version,
     restartPlan: true,
+    sessionMirror: true,
     ...(input.managedPolicy === undefined ? {} : { managedPolicy: input.managedPolicy }),
   }));
 
