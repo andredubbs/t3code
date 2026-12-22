@@ -3334,6 +3334,64 @@ describe("fallback cost ceiling (Claude only from Claude)", () => {
     expect(resolution?.selection.instanceId).toBe("claude-freed");
   });
 
+  // 2026-12-21: with the Codex login empty, the user asked for everything to fall back to Sonnet.
+  const sonnet = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-sonnet-5-6",
+    options: [{ id: "effort", value: "high" }],
+  };
+
+  it("moves a Codex thread to the chosen Claude fallback ahead of a healthy sibling", () => {
+    const gmail = exhausted("codex-gmail", "codex");
+    const cornell = healthy("codex-cornell", "codex");
+    const claude = healthy("claudeAgent", "claudeAgent");
+    const providers = [gmail, cornell, claude];
+    const { resolution } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: {
+        instanceId: gmail.instanceId,
+        model: "gpt-6.2-sol",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      },
+      providers,
+      settings: { ...settingsFor(providers, []), fallbackModelSelection: sonnet },
+      now,
+    });
+    expect(resolution?.selection).toEqual(sonnet);
+  });
+
+  it("uses the next seat when the chosen Claude fallback is itself exhausted", () => {
+    const gmail = exhausted("codex-gmail", "codex");
+    const cornell = healthy("codex-cornell", "codex");
+    const claude = exhausted("claudeAgent", "claudeAgent");
+    const providers = [gmail, cornell, claude];
+    const { resolution } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: gmail.instanceId, model: "gpt-6.2-sol" },
+      providers,
+      settings: { ...settingsFor(providers, []), fallbackModelSelection: sonnet },
+      now,
+    });
+    expect(resolution?.selection.instanceId).toBe("codex-cornell");
+  });
+
+  it("does not let a chain entry reach Claude while the chosen fallback is not Claude", () => {
+    const gmail = exhausted("codex-gmail", "codex");
+    const claude = healthy("claudeAgent", "claudeAgent");
+    const providers = [gmail, claude];
+    const { resolution } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: gmail.instanceId, model: "gpt-6.2-sol" },
+      providers,
+      settings: {
+        ...settingsFor(providers, [{ instanceId: "claudeAgent", model: "claude-sonnet-5-6" }]),
+        fallbackModelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-helium",
+        },
+      },
+      now,
+    });
+    expect(resolution).toBeNull();
+  });
+
   it("classes Antigravity's Claude models as a flat subscription, not the Claude meter", () => {
     const ag = healthy("antigravity", "antigravity");
     expect(fallbackCostClass(ag, { instanceId: ag.instanceId, model: "claude-opus-5-5" })).toBe(1);

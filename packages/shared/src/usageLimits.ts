@@ -831,7 +831,8 @@ export function fallbackCostClass(
 
 /**
  * An automatic move never lands on a pricier cost class than the thread left. Claude is reachable
- * only from a thread the user put on Claude; anything else waits or steps sideways/down.
+ * only from a thread the user put on Claude, or when the user chose a Claude model as their fallback
+ * model; anything else waits or steps sideways/down.
  */
 export function isPricierFallback(input: {
   readonly current: ModelSelection;
@@ -1184,6 +1185,40 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     }
     return null;
   };
+
+  // The user's own choice: a Claude model picked as the fallback model (`fallbackModelSelection`)
+  // is where limited work goes, ahead of sibling seats and with its configured options. Only that
+  // field opts in. The chain list and bridge discovery stay behind the cost ceiling, so rewriting
+  // the chain cannot move work onto Claude. Delegated stall reroutes keep their free lanes.
+  const chosen = input.settings?.fallbackModelSelection ?? null;
+  if (chosen !== null && input.preferFreeOpenCode !== true && !excluded.has(chosen.instanceId)) {
+    const provider = input.providers.find((entry) => entry.instanceId === chosen.instanceId);
+    if (
+      provider !== undefined &&
+      fallbackCostClass(provider, chosen) === 2 &&
+      !isAboveModelFamily(chosen.model, ceilingFamily) &&
+      fallbackCandidateRejectionReason({
+        provider,
+        model: chosen.model,
+        configuredInteractive: input.lane === "interactive",
+        now: input.now,
+        settings: input.settings,
+        projectId: input.projectId,
+        bridgeBuckets: input.bridgeBuckets,
+        lane: input.lane,
+      }) === null
+    ) {
+      // Returned directly: `finish` would apply the cost ceiling and the inherited effort cap.
+      const trace: UsageLimitFallbackTrace = {
+        origin: input.current,
+        lane,
+        selectedTier: "configured",
+        selected: chosen,
+        skipped,
+      };
+      return { resolution: { selection: chosen, tier: "configured", provider, trace }, trace };
+    }
+  }
 
   // Tier 0 (opt-in): Prefer free OpenCode lanes with capacity first (e.g. delegated stall reroutes).
   if (!sameModelOnly && input.preferFreeOpenCode === true) {
