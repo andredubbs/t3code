@@ -268,7 +268,7 @@ async function resolveOffer(cache, identity, controller) {
   }
   if (!built?.text) return { ...refuseLocalOffer(reason ?? built?.state ?? saved.reason), backend: "warm-opencode" };
   return { outcome: built.state === "ready" ? "stored_offer" : "model_brief", reason: null,
-    backend: "warm-opencode", text: built.text, options: built.options, report: built.report, agentWritten: built.agentWritten };
+    backend: built.backend || "warm-opencode", text: built.text, options: built.options, report: built.report, agentWritten: built.agentWritten };
 }
 
 let lastClick = 0;
@@ -1068,16 +1068,20 @@ function serveLegacyEditor() {
       .then((m) => {
         m.primeDiscovery();
         if (typeof m.observeLiveCompletions === "function") {
+          let lastObserveBackend = "warm-opencode";
           liveObserver = m.observeLiveCompletions(
             NodePath.join(NodeOS.homedir(), ".t3/userdata"),
-            (input) => {
+            async (input) => {
+              lastObserveBackend = "warm-opencode";
               if (upgradeInFlight || briefJob || !editorConfigured() || !canGenerateDemandSuggestion()) {
-                return Promise.resolve({ text: "", options: [] });
+                return { text: "", options: [] };
               }
-              return developBrief(input, AbortSignal.timeout(45_000), false, { lowPriority: false });
+              const built = await developBrief(input, AbortSignal.timeout(45_000), false, { lowPriority: false });
+              if (built?.backend) lastObserveBackend = built.backend;
+              return built;
             },
             (outcome) => {
-              recordEvent({ endpoint: "preload", method: "observe", outcome, backend: "warm-opencode", ms: 0 });
+              recordEvent({ endpoint: "preload", method: "observe", outcome, backend: lastObserveBackend, ms: 0 });
             },
             qualifiesLocalOffer,
             () => !upgradeInFlight && !briefJob && editorConfigured() && canGenerateDemandSuggestion(),
