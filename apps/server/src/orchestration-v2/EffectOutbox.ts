@@ -37,6 +37,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { forkParked } from "../serverActivation.ts";
 import { providerPressure } from "./ProviderPressure.ts";
 import * as LaunchTuning from "./LaunchTuning.ts";
+import { readRestartPlan } from "./RestartPlan.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -465,7 +466,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     // Bound restart launches, not the lifetime of the work they start. Include
     // delegated threads so a restart cannot release a whole child tree at once.
     // A held provider or a long-lived resumed job must not starve later claims.
-    const restartCapacity = (now: DateTime.Utc) => sql`(
+    // The machine's restart plan can lower the limit, or leave a thread to the other Mac.
+    const restartCapacity = (now: DateTime.Utc, plan = readRestartPlan()) => sql`(
       candidate.effect_type != 'provider-runtime.continue'
       OR json_extract(candidate.payload_json, '$.cause') = 'provider_exit'
       -- A newer start in this thread supersedes the cancelled run. Let
@@ -487,7 +489,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
          WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
            AND requested_at > ${DateTime.formatIso(DateTime.subtract(now, { seconds: 15 }))}
            AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL)
-      ) < 4
+      ) < ${plan?.limit ?? 4}
+      AND ${plan?.holdAll ? sql`1 = 0` : sql`1 = 1`}
+      AND candidate.thread_id NOT IN (SELECT value FROM json_each(${JSON.stringify(plan?.held ?? [])}))
     )`;
     const controls = sql`candidate.effect_type IN (
   'provider-turn.interrupt', 'provider-turn.steer', 'runtime-request.respond'
@@ -985,7 +989,23 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
               AND ${pacing && pressure.backgroundStartWait(settings) > 0 ? sql`NOT ${backgroundStart}` : sql`1 = 1`}
             `;
-            const first = sql`ORDER BY ${order} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
+            // Only while threads are being restarted: other work first, then the most important thread.
+            const plan =
+              (lane === undefined || lane === "turns") && !excludeRestartContinuations
+                ? readRestartPlan()
+                : undefined;
+            const restarting =
+              plan !== undefined &&
+              (yield* sql`
+                SELECT 1 FROM orchestration_v2_effect_outbox
+                WHERE status = 'pending' AND effect_type = 'provider-runtime.continue' LIMIT 1
+              `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false))).length > 0;
+            const restartOrder = restarting
+              ? sql`CASE WHEN candidate.effect_type = 'provider-runtime.continue' THEN -COALESCE(
+                  (SELECT value FROM json_each(${JSON.stringify(plan.ranks)}) WHERE key = candidate.thread_id), 0
+                ) END,`
+              : sql``;
+            const first = sql`ORDER BY ${order} ${restartOrder} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
 
             const rows = yield* sql<EffectRow & { readonly paced?: number }>`
             UPDATE orchestration_v2_effect_outbox

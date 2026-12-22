@@ -16,6 +16,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { readRestartPlan } from "./RestartPlan.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -288,12 +289,15 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       note.work.length === 0
         ? undefined
         : restartCancelledBackgroundWorkNote(note.work, input.cause);
-    const text =
+    const resumeText =
       noteText === undefined
         ? CONTINUE_PROMPT
         : note.settled
           ? noteText
           : `${noteText}\n\n${CONTINUE_PROMPT}`;
+    // What the other Mac did with this thread while this one was down.
+    const elsewhere = readRestartPlan()?.notes[input.threadId];
+    const text = elsewhere === undefined ? resumeText : `${elsewhere}\n\n${resumeText}`;
     yield* threads
       .dispatch({
         type: "message.dispatch",

@@ -1,3 +1,7 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -258,6 +262,56 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
       yield* Fiber.join(waiter);
       yield* outbox.awaitSettled(settledId);
     }),
+  );
+
+  it.effect("restarts threads in the order, number and exceptions the restart plan gives", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "restart-plan-")), "plan.json");
+      const plan = (limit: number, hold: boolean) =>
+        fs.writeFileSync(
+          file,
+          JSON.stringify({
+            version: 1,
+            boot: Date.now() / 1_000 - os.uptime(),
+            written_at: Date.now(),
+            limit,
+            threads: {
+              "thread:plan-low": { rank: 1 },
+              "thread:plan-high": { rank: 90 },
+              "thread:plan-elsewhere": { rank: 99, hold },
+            },
+          }),
+        );
+      process.env.T3CODE_RESTART_PLAN = file;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          delete process.env.T3CODE_RESTART_PLAN;
+        }),
+      );
+      yield* outbox.enqueue(
+        ["low", "elsewhere", "high"].map((name) => ({
+          id: `effect:plan-${name}`,
+          commandId: CommandId.make(`command:plan-${name}`),
+          threadId: ThreadId.make(`thread:plan-${name}`),
+          request: {
+            type: "provider-runtime.continue" as const,
+            sourceRunId: RunId.make(`run:plan-${name}`),
+          },
+        })),
+      );
+      const claim = Effect.map(outbox.claimNext({ workerId: "plan", lane: "turns" }), (effect) =>
+        Option.isSome(effect) ? effect.value.id : null,
+      );
+      plan(1, true);
+      assert.equal(yield* claim, "effect:plan-high");
+      assert.isNull(yield* claim);
+      plan(4, true);
+      assert.equal(yield* claim, "effect:plan-low");
+      assert.isNull(yield* claim);
+      plan(4, false);
+      assert.equal(yield* claim, "effect:plan-elsewhere");
+    }).pipe(Effect.scoped, Effect.provide(layerIsolatedOutbox)),
   );
 
   it.effect("fails an effect type this build does not know from the housekeeping lane", () =>
