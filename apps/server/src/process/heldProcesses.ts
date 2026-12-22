@@ -1,4 +1,4 @@
-/* oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- a held process is a plain Node child to its adapter, and the SDK hook that takes it is synchronous */
+/* oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- a held process is a plain Node child to its adapter, and the SDK hook that takes it is synchronous */
 /**
  * Server side of the provider keeper (../providerKeeper.ts). A held process looks like any
  * child to its adapter. Before shutting down for a restart the server freezes its handles, so
@@ -178,6 +178,8 @@ export interface HeldProcesses {
   readonly live: () => ReadonlyArray<string>;
   readonly handOff: () => number;
   readonly handingOff: () => boolean;
+  /** True once, if the server before this one handed over on purpose a short while ago. */
+  readonly takeHandoffNote: () => boolean;
   /** Where state that must survive the server, such as tool tokens, can be kept. */
   readonly directory: string;
 }
@@ -268,6 +270,14 @@ const keeperSource = () => {
 
 export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
   const { directory, socket } = paths(baseDir);
+  const note = NodePath.join(directory, "handed-off");
+  // Tells an updater that restarting this server leaves these providers' turns running.
+  NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "server.json"),
+    JSON.stringify({ pid: process.pid, drivers: ["claudeAgent", "codex", "antigravity"] }),
+    { mode: 0o600 },
+  );
   const children = new Set<HeldChild>();
   const inUse = new Set<string>();
   const marks = new Map<string, HeldMark>();
@@ -419,7 +429,17 @@ export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
     handOff: () => {
       handingOff = true;
       for (const child of children) child.freeze();
+      NodeFS.writeFileSync(note, "", { mode: 0o600 });
       return children.size;
+    },
+    takeHandoffNote: () => {
+      try {
+        const written = NodeFS.statSync(note).mtimeMs;
+        NodeFS.rmSync(note);
+        return Date.now() - written < 30 * 60_000;
+      } catch {
+        return false;
+      }
     },
     handingOff: () => handingOff,
     directory,
