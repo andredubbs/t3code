@@ -838,3 +838,136 @@ test("assistant offline-only prose never trips restricted, peer wakeups resolve 
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Broder 3-word shingling unblocks genuinely fresh domain-sharing follow-ups while blocking verbatim restatements", async () => {
+  const { evaluateSuggestionQuality } = await import("../../../packages/shared/src/suggestionQualityGate.ts");
+  const { repeatsSuggestion, validSuggestionReason } = await import("./scope.mjs");
+
+  const priorSent =
+    "Make the storage-space total traceable mention by mention, starting with the four material changes already measured: the macOS 15.7.5 installer, the iOS 26.4.1 simulator runtime, Xcode's DerivedData, and the shared asset cache. Compare direct citation parsing against structured JSON provenance; falsify the parser if any reported gigabyte fails to reconcile against live APFS container output while keeping the policy file untouched.";
+  const replyText =
+    "Left the policy file untouched and added a single Reopen-only-affected-choices line on the Notion write-up page without changing any storage quotas or live cleanup scripts.";
+
+  // 1. Verbatim / clause-level restatement MUST still be blocked!
+  const restatement =
+    "Make the storage-space total traceable mention by mention, starting with the four material changes already measured: the macOS 15.7.5 installer, the iOS 26.4.1 simulator runtime, Xcode's DerivedData, and the shared asset cache.\n\n" +
+    "Compare direct citation parsing against structured JSON provenance; falsify the parser if any reported gigabyte fails to reconcile against live APFS output while keeping the policy file untouched.";
+  assert.equal(repeatsSuggestion(restatement, [priorSent]), true);
+  assert.equal(
+    evaluateSuggestionQuality(restatement, {
+      goal: priorSent,
+      reply: replyText,
+      priorSuggestions: [priorSent],
+      sentUserMessages: [priorSent],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validSuggestionReason(restatement, false, { priorSuggestions: [priorSent], sentUserMessages: [priorSent] }),
+    "repeated_across_turns",
+  );
+
+  // 2. Genuinely fresh angle sharing the same domain nouns (storage, Notion, policy file, simulator runtime) MUST pass!
+  const freshMechanism =
+    "Build a read-only audit script that reads the Notion write-up page and cross-checks every reported disk-savings number against live APFS container snapshots and Xcode simulator logs without editing the locked policy file.\n\n" +
+    "Compare structured page-block parsing against raw markdown diffing using an external Research Loop on deterministic audit trails, specifying what mismatch would overturn structured parsing, and verify on a fresh unseen weekly cleanup report.";
+  assert.equal(repeatsSuggestion(freshMechanism, [priorSent]), false);
+  assert.equal(
+    evaluateSuggestionQuality(freshMechanism, {
+      goal: priorSent,
+      reply: replyText,
+      priorSuggestions: [priorSent],
+      sentUserMessages: [priorSent],
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validSuggestionReason(freshMechanism, false, { priorSuggestions: [priorSent], sentUserMessages: [priorSent] }),
+    null,
+  );
+});
+
+test("Newman Bradley-Terry tournament beats marginal metadata synthesis on correlated decoys, computes Doubly-Robust OPE, and preserves DP accounting", async () => {
+  const {
+    solveNewmanBradleyTerry,
+    runMetadataRuleSynthesis,
+    runBradleyTerryTournament,
+    evaluateDoublyRobustOPE,
+    computeDpAccounting,
+    compareRulePromotionMechanisms,
+  } = await import("./compiler.mjs");
+  const { extractContextFeatures, extractCandidateFeatures } = await import("./optimizer.mjs");
+
+  // 1. Newman BT solver converges cleanly and orders true stronger competitor above weaker with positive LCB
+  const W = [
+    new Float64Array([0, 4, 20]),
+    new Float64Array([24, 0, 18]),
+    new Float64Array([5, 3, 0]),
+  ];
+  const solved = solveNewmanBradleyTerry(["__base__", "strong", "weak"], W, { gamma: 2.0 });
+  assert.ok(solved.iterations <= 80);
+  const strong = solved.rankings.find((r) => r.id === "strong");
+  const weak = solved.rankings.find((r) => r.id === "weak");
+  assert.ok(strong.theta > weak.theta);
+  assert.ok(strong.lcb > 0);
+  assert.ok(weak.theta < 0);
+
+  // 2. Synthetic cross-provider corpus with side-by-side offerMeta comparing Mechanism A vs Mechanism B
+  const goodText =
+    "Close the remaining timeout gap across the 14 workers by wiring the shared job controller and verifying under 6s.\n\n" +
+    "Compare shared pooling against isolated retries; pooling wins unless state leaks across turns.\n\n" +
+    "Run an external Research Loop across primary implementations of singleflight deduplication.\n\n" +
+    "Benchmark on 20 unseen runs, hill-climb failures, verify on a fresh thread, and roll out across Pro and Air.";
+  const badText = "What would a reliability engineer need to establish before trusting these 14 workers?";
+  const synth = [];
+  for (let i = 0; i < 80; i++) {
+    const prov = i % 8 === 0 ? "opencode" : i % 4 === 0 ? "claude" : i % 2 === 0 ? "codex" : "gemini";
+    const ctx = extractContextFeatures({ provider: prov, surface: "web", goal: "Fix worker timeouts", result: "2 workers pending." });
+    const at = new Date(Date.parse("2026-12-19T00:00:00Z") + i * 3600_000).toISOString();
+    const isGood = i % 3 !== 0;
+    synth.push({
+      host: i % 10 === 0 ? "air" : "pro",
+      at,
+      provider: prov,
+      surface: "web",
+      askSurface: "web",
+      turnClass: "open_strategic",
+      ctx,
+      cand: extractCandidateFeatures(isGood ? goodText : badText, ctx),
+      meta: {
+        angle: isGood ? "direct_execution" : "strategic_research",
+        modelRoute: isGood ? "deepseek-v4.1-flash-fast" : "hy4-flash",
+        candidateCount: 2,
+        policyDigest: "abcdef123456",
+      },
+      editRatio: isGood ? 0 : 0.92,
+      exact: isGood,
+      accepted: isGood,
+      reward: isGood ? 1 : 0,
+      failureTrace: isGood ? null : "rhetorical_meta_question",
+    });
+  }
+
+  const dp = computeDpAccounting(synth);
+  assert.equal(dp.perRecordSensitivityL1, 1.0);
+  assert.equal(dp.zeroRawText, true);
+  assert.equal(dp.zeroThreadIds, true);
+
+  const mechA = runMetadataRuleSynthesis(synth);
+  const mechB = runBradleyTerryTournament(synth);
+  assert.ok(mechA.promotedDirectives.length > 0);
+  assert.ok(mechB.promotedDirectives.length > 0);
+  const drB = evaluateDoublyRobustOPE(synth.slice(56), synth.slice(0, 56), mechB.scoreRecord);
+  assert.ok(drB.drValue >= 0.7, `expected strong DR-OPE value, got ${drB.drValue}`);
+
+  const cmp = compareRulePromotionMechanisms(synth, { stationaryNullTrials: 12, correlatedDecoyTrials: 10, shiftTrials: 6 });
+  assert.equal(cmp.winner, "bradley_terry_tournament");
+  assert.ok(
+    cmp.mechanismB.errors.falseSuccessCorrelatedDecoy < cmp.mechanismA.errors.falseSuccessCorrelatedDecoy,
+    "Newman BT tournament must reject correlated decoys far better than marginal metadata synthesis",
+  );
+  assert.ok(
+    cmp.mechanismB.errors.falseSuccessRate < cmp.mechanismA.errors.falseSuccessRate,
+    "Mechanism B must achieve strictly lower overall false success rate than Mechanism A",
+  );
+});

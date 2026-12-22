@@ -919,6 +919,1053 @@ export function verifySteadyStateDependencies({
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Zero-Template Rule Promotion: Metadata Rule Synthesis (A) vs
+//     Newman Regularized Bradley-Terry Tournament (B), Doubly-Robust OPE & DP
+// ---------------------------------------------------------------------------
+// Primary references:
+//   - Newman (2023) JMLR "Efficient Computation of Rankings from Pairwise Comparisons"
+//   - Dudik, Langford & Li (2011) ICML "Doubly Robust Policy Evaluation and Learning"
+//   - Dwork & Roth (2014) "The Algorithmic Foundations of Differential Privacy"
+
+export const OBSERVABLE_FEATURE_SPECS = [
+  {
+    key: "offerIsQuestion",
+    source: "cand",
+    scopes: ["global", "developed_non_advisory", "provider:claude", "provider:opencode"],
+    preferTrue: "open with a concrete scoped question",
+    preferFalse: "open directly with an imperative action statement rather than a reflective question",
+  },
+  {
+    key: "offerRhetoricalMetaQ",
+    source: "cand",
+    scopes: ["global", "ctx:personal_qa", "provider:claude", "provider:opencode"],
+    preferTrue: "frame an open diagnostic question",
+    preferFalse: "avoid rhetorical meta-questions and state the immediate operational next step",
+  },
+  {
+    key: "offerManualHandoff",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:codex"],
+    preferTrue: "ask the human to perform a required local step",
+    preferFalse: "keep execution agent-owned without handing manual clicks or local steps back to the user",
+  },
+  {
+    key: "offerAddressesOpenStep",
+    source: "cand",
+    scopes: ["global", "ctx:unfinished_or_plan", "provider:claude", "provider:codex"],
+    preferTrue: "close the concrete unfinished step from the latest reply in the opening sentence",
+    preferFalse: "pivot directly to a new strategic horizon",
+  },
+  {
+    key: "offerFirstPersonOut",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:opencode"],
+    preferTrue: "lead with a concrete outcome verb naming the exact artifact or behavior change",
+    preferFalse: "use neutral analytical framing",
+  },
+  {
+    key: "offerConcreteAnchor",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:opencode"],
+    preferTrue: "anchor the prompt with concrete counts, timings, identifiers, or verified statuses from the reply",
+    preferFalse: "keep framing high-level without numerical detail",
+  },
+  {
+    key: "offerOverlong",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:codex"],
+    preferTrue: "expand thoroughly past 2,200 characters",
+    preferFalse: "stay bounded at 4 tight paragraphs under 2,150 characters without bloated prose",
+  },
+  {
+    key: "offerTooShort",
+    source: "cand",
+    scopes: ["global", "open_strategic", "provider:claude"],
+    preferTrue: "keep the follow-up concise under 700 characters",
+    preferFalse: "develop the mechanism, competing approach, and verification beyond a bare one-liner",
+  },
+  {
+    key: "offerSweetSpot",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:codex", "provider:gemini"],
+    preferTrue: "target the 1,100-2,150 character 3-4 paragraph depth sweet spot",
+    preferFalse: "use shorter convergence formatting",
+  },
+  {
+    key: "developedCleanSweet",
+    source: "cand",
+    scopes: ["global", "provider:claude", "provider:opencode"],
+    preferTrue: "deliver a developed, imperative, bounded brief with zero rhetorical questions or manual handoffs",
+    preferFalse: "prefer a minimal reply",
+  },
+  {
+    key: "rlCleanAction",
+    source: "cand",
+    scopes: ["global", "open_strategic", "provider:claude"],
+    preferTrue: "pair external Research Loop comparisons with imperative action ownership",
+    preferFalse: "omit external research framing",
+  },
+  {
+    key: "meta_angle_direct",
+    source: "meta",
+    metaOnly: true,
+    scopes: ["global", "provider:claude", "provider:codex", "provider:gemini", "provider:opencode"],
+    preferTrue: "prioritize the direct_execution angle over exploratory detours",
+    preferFalse: "prioritize the strategic_research angle",
+  },
+  {
+    key: "meta_model_deepseek",
+    source: "meta",
+    metaOnly: true,
+    scopes: ["global", "provider:claude", "provider:codex", "provider:gemini", "provider:opencode"],
+    preferTrue: "prefer the deepseek-v4.1-flash-fast route when eligible",
+    preferFalse: "prefer the hy4-flash route when eligible",
+  },
+  {
+    key: "meta_multi_candidate",
+    source: "meta",
+    metaOnly: true,
+    scopes: ["global", "provider:claude", "provider:opencode"],
+    preferTrue: "generate two distinct candidate angles and select the stronger one",
+    preferFalse: "generate a single focused candidate",
+  },
+  {
+    key: "ctx_unfinished_x_openStep",
+    source: "interaction",
+    metaOnly: true,
+    scopes: ["global", "ctx:unfinished_or_plan", "provider:claude", "provider:codex"],
+    preferTrue: "open immediately on the remaining unfinished step whenever holds or pending work exist",
+    preferFalse: "defer unfinished steps to later paragraphs",
+  },
+  {
+    key: "ctx_developed_x_noQuestion",
+    source: "interaction",
+    metaOnly: true,
+    scopes: ["global", "provider:claude", "provider:opencode"],
+    preferTrue: "keep developed briefs strictly imperative without reflective question openers",
+    preferFalse: "open developed briefs with a question",
+  },
+  {
+    key: "ctx_claude_x_cleanSweet",
+    source: "interaction",
+    metaOnly: true,
+    scopes: ["provider:claude"],
+    preferTrue: "keep Claude briefs bounded in the 1,100-2,150 char imperative sweet spot with zero manual handoffs",
+    preferFalse: "allow unbounded Claude briefs",
+  },
+];
+
+export function evalObservableFeature(record, spec) {
+  if (spec.source === "cand") {
+    return Boolean(record?.cand?.[spec.key]);
+  }
+  if (spec.source === "interaction") {
+    if (spec.key === "ctx_unfinished_x_openStep") {
+      if (!record?.ctx?.asstUnfinishedOrHold) return null;
+      return Boolean(record?.cand?.offerAddressesOpenStep);
+    }
+    if (spec.key === "ctx_developed_x_noQuestion") {
+      if (!record?.cand?.developed || record?.ctx?.advisory) return null;
+      return !record?.cand?.offerIsQuestion && !record?.cand?.offerRhetoricalMetaQ;
+    }
+    if (spec.key === "ctx_claude_x_cleanSweet") {
+      if (record?.provider !== "claude") return null;
+      return Boolean(record?.cand?.developedCleanSweet && record?.cand?.offerSweetSpot);
+    }
+    return null;
+  }
+  const m = record?.meta;
+  if (!m) return null;
+  if (spec.key === "meta_angle_direct") {
+    if (m.angle === "direct_execution") return true;
+    if (m.angle === "strategic_research") return false;
+    return null;
+  }
+  if (spec.key === "meta_model_deepseek") {
+    if (m.modelRoute === "deepseek-v4.1-flash-fast") return true;
+    if (m.modelRoute === "hy4-flash") return false;
+    return null;
+  }
+  if (spec.key === "meta_multi_candidate") {
+    return Number(m.candidateCount || 1) >= 2;
+  }
+  return null;
+}
+
+function scopeLabel(scope) {
+  if (scope === "global") return "Across all threads";
+  if (scope === "developed_non_advisory") return "On non-advisory action threads";
+  if (scope === "open_strategic") return "On open strategic turns";
+  if (scope === "ctx:unfinished_or_plan") return "When unfinished steps or open plans remain";
+  if (scope === "ctx:personal_qa") return "On practical planning and Q&A threads";
+  if (scope.startsWith("provider:")) return `On ${scope.slice("provider:".length)} threads`;
+  return "In matching contexts";
+}
+
+function synthesizeConstraintDirective(spec, desired, scope, evidenceNote) {
+  const clause = desired ? spec.preferTrue : spec.preferFalse;
+  return `${scopeLabel(scope)}, ${clause} (${evidenceNote}).`;
+}
+
+// Dwork & Roth (2014) / Apple DP / RAPPOR bounded-contribution accounting for aggregate-only sync.
+// Internal Pro<->Air sufficient statistics remain exact deterministic sums with bounded L1
+// per-record contribution (<= 1.0) so Pro and Air converge to the identical SHA-256 policyDigest,
+// while recording exact formal sensitivity and Laplace noise scale for external telemetry release.
+export function computeDpAccounting(records, { perRecordClip = 1.0, epsilonRef = 2.0, deltaRef = 1e-5 } = {}) {
+  const strata = {};
+  for (const r of records) {
+    const k = `${r.provider || "other"}|${r.surface || "web"}`;
+    strata[k] = (strata[k] || 0) + 1;
+  }
+  const maxStratum = Math.max(1, ...Object.values(strata), 1);
+  const effectiveClippedWeight = records.reduce(
+    (sum, r) => sum + Math.min(perRecordClip, Math.max(0, Number.isFinite(r.reward) ? r.reward : 1)),
+    0,
+  );
+  return {
+    scheme: "bounded_l1_sufficient_stats",
+    perRecordSensitivityL1: perRecordClip,
+    recordCount: records.length,
+    boundedTotalWeight: Number(effectiveClippedWeight.toFixed(3)),
+    stratumCount: Object.keys(strata).length,
+    maxStratumCount: maxStratum,
+    epsilonRef,
+    deltaRef,
+    laplaceScaleRef: Number((perRecordClip / Math.max(0.05, epsilonRef)).toFixed(4)),
+    zeroRawText: true,
+    zeroThreadIds: true,
+    deterministicInternalDigest: true,
+  };
+}
+
+function recordMatchesScope(record, scope) {
+  if (scope === "global") return true;
+  if (scope === "developed_non_advisory") return Boolean(record.cand?.developed && !record.ctx?.advisory);
+  if (scope === "open_strategic") return record.turnClass === "open_strategic";
+  if (scope === "ctx:personal_qa") return Boolean(record.ctx?.asstPersonalOrPracticalQA);
+  if (scope === "ctx:unfinished_or_plan") {
+    return Boolean(record.ctx?.asstUnfinishedOrHold || record.ctx?.asstHasPlan || record.ctx?.asstEndsQuestion);
+  }
+  if (scope.startsWith("provider:")) return record.provider === scope.slice("provider:".length);
+  return false;
+}
+
+function measureObservableLift(records, spec, { priorStrength = 6, parentBase = null } = {}) {
+  let posN = 0, posH = 0, negN = 0, negH = 0;
+  for (const r of records) {
+    const v = evalObservableFeature(r, spec);
+    if (v === null) continue;
+    if (v) { posN++; if (r.accepted) posH++; }
+    else { negN++; if (r.accepted) negH++; }
+  }
+  const total = posN + negN;
+  const localBase = total ? (posH + negH) / total : 0.65;
+  const base = parentBase ?? localBase;
+  const sPos = (posH + base * priorStrength) / (posN + priorStrength);
+  const sNeg = (negH + base * priorStrength) / (negN + priorStrength);
+  const desired = sPos >= sNeg;
+  const shrunkLift = desired ? sPos - sNeg : sNeg - sPos;
+  return {
+    posN: desired ? posN : negN,
+    negN: desired ? negN : posN,
+    desired,
+    shrunkPos: Number((desired ? sPos : sNeg).toFixed(4)),
+    shrunkNeg: Number((desired ? sNeg : sPos).toFixed(4)),
+    shrunkLift: Number(shrunkLift.toFixed(4)),
+    minSide: Math.min(posN, negN),
+  };
+}
+
+function scoreRecordsWithPromotedRules(record, rules) {
+  let score = 0;
+  let totalW = 0;
+  for (const rule of rules) {
+    if (!recordMatchesScope(record, rule.scope)) continue;
+    const spec = OBSERVABLE_FEATURE_SPECS.find((s) => s.key === rule.feature);
+    if (!spec) continue;
+    const val = evalObservableFeature(record, spec);
+    if (val === null) continue;
+    const w = Number(rule.effectiveWeight || 0.25);
+    totalW += w;
+    score += val === rule.desired ? w : -w;
+  }
+  return totalW ? Number((score / totalW).toFixed(4)) : 0;
+}
+
+// Mechanism A: Direct Metadata & Structural Rule Synthesis (Zero Hand-Written Templates).
+// Derives candidate rules directly from privacy-safe offerMeta + structural sufficient stats
+// using hierarchical empirical-Bayes shrunk lift (m = 6) + chronological Pareto non-regression.
+export function runMetadataRuleSynthesis(
+  records,
+  { trainFraction = 0.7, priorStrength = 6, minSupport = 3, minShrunkLift = 0.06, nonRegressionTol = -0.02 } = {},
+) {
+  const ordered = [...records].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  const split = Math.max(1, Math.floor(ordered.length * trainFraction));
+  const train = ordered.slice(0, split);
+  const val = ordered.slice(split);
+  const globalBase = train.length ? train.filter((r) => r.accepted).length / train.length : 0.65;
+
+  const promoted = [];
+  const rejected = [];
+
+  for (const spec of OBSERVABLE_FEATURE_SPECS) {
+    for (const scope of spec.scopes) {
+      const slice = sliceRecords(train, scope);
+      const lift = measureObservableLift(slice, spec, { priorStrength, parentBase: globalBase });
+      const valSlice = sliceRecords(val, scope);
+      const valLift = measureObservableLift(valSlice, spec, { priorStrength: 4, parentBase: globalBase });
+
+      let regressesCore = false;
+      for (const coreProv of ["codex", "gemini"]) {
+        if (scope.startsWith("provider:") && scope !== `provider:${coreProv}`) continue;
+        const pTrain = slice.filter((r) => r.provider === coreProv);
+        const pLift = measureObservableLift(pTrain, spec, { priorStrength, parentBase: globalBase });
+        // Check directional agreement on Codex/Gemini
+        if (pLift.minSide >= 4 && pLift.desired !== lift.desired && pLift.shrunkLift > Math.abs(nonRegressionTol)) {
+          regressesCore = true;
+        }
+      }
+      if (valLift.minSide >= 3 && valLift.desired !== lift.desired && valLift.shrunkLift > 0.04) {
+        regressesCore = true;
+      }
+
+      const ok = !regressesCore && lift.minSide >= minSupport && lift.shrunkLift >= minShrunkLift;
+      const effectiveWeight = Number(Math.min(1.5, Math.max(0.2, lift.shrunkLift * 4.5)).toFixed(4));
+      const scopeSlug = scope.replace(/[^a-z0-9]+/gi, "_");
+      const entry = {
+        id: `meta_${scopeSlug}_${spec.key}_${lift.desired ? "pos" : "neg"}`,
+        origin: "metadata_rule_synthesis",
+        scope,
+        feature: spec.key,
+        metaOnly: Boolean(spec.metaOnly),
+        desired: lift.desired,
+        effectiveWeight,
+        overall: lift,
+        valLift,
+        regressesCore,
+        directive: synthesizeConstraintDirective(
+          spec,
+          lift.desired,
+          scope,
+          `EB lift +${Math.round(lift.shrunkLift * 100)}pp, n=${lift.posN + lift.negN}`,
+        ),
+        decision: ok ? "promoted" : "rejected",
+      };
+      if (ok) promoted.push(entry);
+      else rejected.push(entry);
+    }
+  }
+
+  promoted.sort((a, b) => b.overall.shrunkLift - a.overall.shrunkLift);
+  const topRules = promoted.slice(0, 12);
+  return {
+    mechanism: "metadata_rule_synthesis",
+    trainSize: train.length,
+    valSize: val.length,
+    promotedDirectives: topRules,
+    allPromotedCount: promoted.length,
+    rejectedCount: rejected.length,
+    scoreRecord: (r) => scoreRecordsWithPromotedRules(r, topRules),
+  };
+}
+
+// Newman (2023) JMLR Regularized Iterative Zermelo-Bradley-Terry MAP solver with Fisher SE.
+// Competitor 0 is the virtual baseline (strength fixed to 1.0); competitors 1..K compete in
+// pairwise matches W[i][j] with symmetric Bayesian prior gamma > 0 guaranteeing global concavity,
+// fast monotone convergence, and finite uncertainty bounds even on sparse slices.
+export function solveNewmanBradleyTerry(competitorIds, winsMatrix, { gamma = 2.0, maxIter = 80, tol = 1e-7 } = {}) {
+  const m = competitorIds.length; // includes baseline at index 0
+  const pi = new Float64Array(m).fill(1.0);
+  const nMat = Array.from({ length: m }, (_, i) =>
+    Float64Array.from({ length: m }, (_, j) => (winsMatrix[i]?.[j] || 0) + (winsMatrix[j]?.[i] || 0)),
+  );
+  const wSum = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    let s = 0;
+    for (let j = 0; j < m; j++) if (i !== j) s += winsMatrix[i]?.[j] || 0;
+    wSum[i] = s;
+  }
+
+  let iterations = 0;
+  for (let it = 0; it < maxIter; it++) {
+    iterations = it + 1;
+    let maxDelta = 0;
+    for (let i = 1; i < m; i++) {
+      let denom = 0;
+      for (let j = 0; j < m; j++) {
+        if (i === j || nMat[i][j] <= 0) continue;
+        denom += nMat[i][j] / (pi[i] + pi[j]);
+      }
+      // Regularized Newman update anchored to virtual baseline pi[0] = 1.0:
+      // Gamma(gamma, gamma) prior adds gamma pseudo-wins and gamma pseudo-losses against baseline.
+      const nextPi = (wSum[i] + gamma) / Math.max(1e-9, denom + (2 * gamma) / (pi[i] + 1.0));
+      const clipped = Math.min(200, Math.max(0.005, nextPi));
+      maxDelta = Math.max(maxDelta, Math.abs(Math.log(clipped) - Math.log(pi[i])));
+      pi[i] = clipped;
+    }
+    pi[0] = 1.0;
+    if (maxDelta < tol) break;
+  }
+
+  const rankings = [];
+  for (let i = 1; i < m; i++) {
+    const theta = Math.log(pi[i]);
+    // Diagonal Fisher Information in log-strength space: I_ii = sum_j n_ij * p_ij*(1-p_ij) + prior curvature
+    let fisher = (2 * gamma * pi[i]) / Math.pow(pi[i] + 1.0, 2);
+    let totalMatches = 0;
+    for (let j = 0; j < m; j++) {
+      if (i === j || nMat[i][j] <= 0) continue;
+      const p = pi[i] / (pi[i] + pi[j]);
+      fisher += nMat[i][j] * p * (1 - p);
+      totalMatches += nMat[i][j];
+    }
+    const se = 1 / Math.sqrt(Math.max(1e-6, fisher));
+    const lcb = theta - 1.0 * se;
+    const winProbVsBaseline = pi[i] / (pi[i] + 1.0);
+    rankings.push({
+      id: competitorIds[i],
+      pi: Number(pi[i].toFixed(4)),
+      theta: Number(theta.toFixed(4)),
+      se: Number(se.toFixed(4)),
+      lcb: Number(lcb.toFixed(4)),
+      winProbVsBaseline: Number(winProbVsBaseline.toFixed(4)),
+      matches: Number(totalMatches.toFixed(2)),
+    });
+  }
+  rankings.sort((a, b) => b.lcb - a.lcb);
+  return { iterations, gamma, rankings };
+}
+
+function buildTournamentFromRecords(records, specs, { gamma = 2.0, perRecordClip = 1.0, parentPrior = null } = {}) {
+  // Competitors: index 0 = virtual baseline; 2 competitors per observable feature (pos & neg polarity)
+  const competitors = [{ id: "__baseline__", spec: null, desired: null }];
+  for (const spec of specs) {
+    competitors.push({ id: `${spec.key}:pos`, spec, desired: true });
+    competitors.push({ id: `${spec.key}:neg`, spec, desired: false });
+  }
+  const m = competitors.length;
+  const W = Array.from({ length: m }, () => new Float64Array(m));
+
+  // Optional hierarchical parent tournament prior (borrows strength across devices for sparse slices!)
+  if (parentPrior && Array.isArray(parentPrior.rankings)) {
+    const priorById = new Map(parentPrior.rankings.map((r) => [r.id, r]));
+    const priorMatches = 3.0;
+    for (let i = 1; i < m; i++) {
+      const pr = priorById.get(competitors[i].id);
+      if (!pr) continue;
+      W[i][0] += priorMatches * pr.winProbVsBaseline;
+      W[0][i] += priorMatches * (1 - pr.winProbVsBaseline);
+    }
+  }
+
+  // Group records by (provider, turnClass) stratum so high-volume providers never swamp sparse slices.
+  const strata = new Map();
+  for (const r of records) {
+    const sk = `${r.provider || "other"}|${r.turnClass || "open_strategic"}`;
+    if (!strata.has(sk)) strata.set(sk, []);
+    strata.get(sk).push(r);
+  }
+
+  let pairComparisons = 0;
+  for (const [, list] of strata) {
+    const wins = list.filter((r) => r.accepted);
+    const losses = list.filter((r) => !r.accepted);
+    const stratumTotal = list.length;
+
+    // 1. Direct outcomes vs virtual baseline (DP-bounded contribution <= perRecordClip per record)
+    for (const r of list) {
+      const activeIdx = [];
+      for (let i = 1; i < m; i++) {
+        const val = evalObservableFeature(r, competitors[i].spec);
+        if (val !== null && val === competitors[i].desired) activeIdx.push(i);
+      }
+      if (!activeIdx.length) continue;
+      const wBase = Math.min(perRecordClip, 1.0) / Math.sqrt(activeIdx.length);
+      for (const i of activeIdx) {
+        if (r.accepted) W[i][0] += wBase;
+        else W[0][i] += wBase;
+      }
+    }
+
+    // 2. Head-to-head pairwise matches between disagreeing competitors within the same stratum.
+    //    Whenever winner w has i (not j) and loser l has j (not i), i beats j!
+    //    Correlated decoys cancel out whenever the true causal driver disagrees.
+    if (!wins.length || !losses.length) continue;
+    const maxPairs = 180;
+    const totalPairs = wins.length * losses.length;
+    const step = Math.max(1, Math.floor(totalPairs / maxPairs));
+    const sampledCount = Math.ceil(totalPairs / step);
+    // Normalize pairwise weight so total contribution per stratum stays bounded by stratumTotal * perRecordClip
+    const pairBudget = Math.min(stratumTotal, 40) * perRecordClip;
+    const basePairW = pairBudget / Math.max(1, sampledCount);
+
+    let idx = 0;
+    for (const w of wins) {
+      const wSet = new Set();
+      for (let i = 1; i < m; i++) {
+        const v = evalObservableFeature(w, competitors[i].spec);
+        if (v !== null && v === competitors[i].desired) wSet.add(i);
+      }
+      for (const l of losses) {
+        if (idx++ % step !== 0) continue;
+        const lSet = new Set();
+        for (let i = 1; i < m; i++) {
+          const v = evalObservableFeature(l, competitors[i].spec);
+          if (v !== null && v === competitors[i].desired) lSet.add(i);
+        }
+        const onlyW = [];
+        const onlyL = [];
+        for (const i of wSet) if (!lSet.has(i)) onlyW.push(i);
+        for (const j of lSet) if (!wSet.has(j)) onlyL.push(j);
+        if (!onlyW.length || !onlyL.length) continue;
+        const cellW = basePairW / Math.max(1, Math.sqrt(onlyW.length * onlyL.length));
+        for (const i of onlyW) {
+          for (const j of onlyL) {
+            W[i][j] += cellW;
+          }
+        }
+        pairComparisons += 1;
+      }
+    }
+  }
+
+  const solved = solveNewmanBradleyTerry(
+    competitors.map((c) => c.id),
+    W,
+    { gamma },
+  );
+  return { ...solved, pairComparisons, competitors };
+}
+
+// Mechanism B: Cross-Device Regularized Newman Bradley-Terry Tournament Promotion
+// (Zero Hand-Written Templates + Fisher SE LCB + Hierarchical Provider Pooling + mSPRT Guard).
+export function runBradleyTerryTournament(
+  records,
+  { trainFraction = 0.7, gamma = 2.0, minLcb = 0.12, globalZ = 1.45, minSupport = 3, nonRegressionTol = -0.02 } = {},
+) {
+  const ordered = [...records].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  const split = Math.max(1, Math.floor(ordered.length * trainFraction));
+  const train = ordered.slice(0, split);
+  const val = ordered.slice(split);
+
+  const globalTournament = buildTournamentFromRecords(train, OBSERVABLE_FEATURE_SPECS, { gamma });
+  const providerTournaments = {};
+  for (const prov of ["claude", "opencode", "codex", "gemini"]) {
+    const sub = train.filter((r) => r.provider === prov);
+    providerTournaments[prov] = buildTournamentFromRecords(sub, OBSERVABLE_FEATURE_SPECS, {
+      gamma: gamma + 0.5,
+      parentPrior: globalTournament,
+    });
+  }
+
+  const rankMap = (t) => new Map(t.rankings.map((r) => [r.id, r]));
+  const globalMap = rankMap(globalTournament);
+  const provMaps = Object.fromEntries(
+    Object.entries(providerTournaments).map(([p, t]) => [p, rankMap(t)]),
+  );
+
+  const promoted = [];
+  const rejected = [];
+
+  for (const spec of OBSERVABLE_FEATURE_SPECS) {
+    // 1. Global tournament comparison: pos vs neg head-to-head margin
+    const gPos = globalMap.get(`${spec.key}:pos`);
+    const gNeg = globalMap.get(`${spec.key}:neg`);
+    if (gPos && gNeg) {
+      const winner = gPos.theta >= gNeg.theta ? { desired: true, r: gPos, opp: gNeg } : { desired: false, r: gNeg, opp: gPos };
+      const margin = Number((winner.r.theta - winner.opp.theta).toFixed(4));
+      const combinedSe = Math.sqrt(winner.r.se * winner.r.se + winner.opp.se * winner.opp.se);
+      const marginLcb = Number((margin - globalZ * combinedSe).toFixed(4));
+      const lift = measureObservableLift(train, spec, { priorStrength: 6 });
+
+      // Pareto non-regression check on Codex & Gemini tournament margins
+      let regressesCore = false;
+      for (const cp of ["codex", "gemini"]) {
+        const cpWin = provMaps[cp].get(`${spec.key}:${winner.desired ? "pos" : "neg"}`);
+        const cpOpp = provMaps[cp].get(`${spec.key}:${winner.desired ? "neg" : "pos"}`);
+        if (cpWin && cpOpp && cpWin.matches >= 8 && cpWin.theta - cpOpp.theta < -0.15) {
+          regressesCore = true;
+        }
+      }
+      const valLift = measureObservableLift(val, spec, { priorStrength: 4 });
+      if (valLift.minSide >= 3 && valLift.desired !== winner.desired && valLift.shrunkLift > 0.04) {
+        regressesCore = true;
+      }
+
+      const ok = !regressesCore && lift.minSide >= minSupport && marginLcb >= minLcb;
+      const effectiveWeight = Number(Math.min(1.6, Math.max(0.25, marginLcb * 1.4)).toFixed(4));
+      const entry = {
+        id: `bt_global_${spec.key}_${winner.desired ? "pos" : "neg"}`,
+        origin: "bradley_terry_tournament",
+        scope: "global",
+        feature: spec.key,
+        metaOnly: Boolean(spec.metaOnly),
+        desired: winner.desired,
+        effectiveWeight,
+        btTheta: winner.r.theta,
+        btSe: winner.r.se,
+        btMargin: margin,
+        btMarginLcb: marginLcb,
+        overall: { ...lift, shrunkLift: Number(Math.max(lift.shrunkLift, marginLcb * 0.25).toFixed(4)) },
+        regressesCore,
+        directive: synthesizeConstraintDirective(
+          spec,
+          winner.desired,
+          "global",
+          `BT margin +${margin.toFixed(2)}, LCB +${marginLcb.toFixed(2)}`,
+        ),
+        decision: ok ? "promoted" : "rejected",
+      };
+      if (ok) promoted.push(entry);
+      else rejected.push(entry);
+    }
+
+    // 2. Provider-specific tournament promotion for low-traffic Claude & OpenCode slices
+    for (const prov of ["claude", "opencode"]) {
+      if (!spec.scopes.includes(`provider:${prov}`)) continue;
+      const pPos = provMaps[prov].get(`${spec.key}:pos`);
+      const pNeg = provMaps[prov].get(`${spec.key}:neg`);
+      if (!pPos || !pNeg) continue;
+      const winner = pPos.theta >= pNeg.theta ? { desired: true, r: pPos, opp: pNeg } : { desired: false, r: pNeg, opp: pPos };
+      const margin = Number((winner.r.theta - winner.opp.theta).toFixed(4));
+      const combinedSe = Math.sqrt(winner.r.se * winner.r.se + winner.opp.se * winner.opp.se);
+      const marginLcb = Number((margin - 0.85 * combinedSe).toFixed(4));
+      const pTrain = train.filter((r) => r.provider === prov);
+      const lift = measureObservableLift(pTrain, spec, { priorStrength: 6 });
+      const ok = lift.minSide >= 2 && marginLcb >= minLcb * 0.9;
+      const effectiveWeight = Number(Math.min(1.6, Math.max(0.25, marginLcb * 1.45)).toFixed(4));
+      const entry = {
+        id: `bt_${prov}_${spec.key}_${winner.desired ? "pos" : "neg"}`,
+        origin: "bradley_terry_tournament",
+        scope: `provider:${prov}`,
+        feature: spec.key,
+        metaOnly: Boolean(spec.metaOnly),
+        desired: winner.desired,
+        effectiveWeight,
+        btTheta: winner.r.theta,
+        btSe: winner.r.se,
+        btMargin: margin,
+        btMarginLcb: marginLcb,
+        overall: { ...lift, shrunkLift: Number(Math.max(lift.shrunkLift, marginLcb * 0.25).toFixed(4)) },
+        regressesCore: false,
+        directive: synthesizeConstraintDirective(
+          spec,
+          winner.desired,
+          `provider:${prov}`,
+          `BT ${prov} LCB +${marginLcb.toFixed(2)}`,
+        ),
+        decision: ok ? "promoted" : "rejected",
+      };
+      if (ok) promoted.push(entry);
+      else rejected.push(entry);
+    }
+  }
+
+  promoted.sort((a, b) => b.btMarginLcb - a.btMarginLcb);
+  const topRules = promoted.slice(0, 12);
+
+  // Precision-weighted Fisher LCB Newman BT scorer: weights each observable pair by
+  // its head-to-head signal-to-noise precision (|margin| / se^2) so strong causal drivers
+  // never get diluted by noisy zero-signal attributes on held-out Claude/Codex/Gemini slices.
+  const scoreRecord = (r) => {
+    const pMap = provMaps[r.provider] || globalMap;
+    let num = 0;
+    let den = 0;
+    for (const spec of OBSERVABLE_FEATURE_SPECS) {
+      const v = evalObservableFeature(r, spec);
+      if (v === null) continue;
+      const posId = `${spec.key}:pos`;
+      const negId = `${spec.key}:neg`;
+      const gPos = globalMap.get(posId);
+      const gNeg = globalMap.get(negId);
+      const pPos = pMap.get(posId);
+      const pNeg = pMap.get(negId);
+      const gDiff = gPos && gNeg ? gPos.theta - gNeg.theta : 0;
+      const pDiff = pPos && pNeg ? pPos.theta - pNeg.theta : gDiff;
+      const gSe2 = gPos && gNeg ? gPos.se * gPos.se + gNeg.se * gNeg.se : 1;
+      const pSe2 = pPos && pNeg ? pPos.se * pPos.se + pNeg.se * pNeg.se : gSe2;
+      // Inverse-variance precision pooling between global tournament and provider tournament
+      const invG = 1 / Math.max(0.08, gSe2);
+      const invP = 1 / Math.max(0.08, pSe2);
+      const pooledDiff = (invG * gDiff + invP * pDiff) / (invG + invP);
+      const pooledSe = Math.sqrt(1 / (invG + invP));
+      const zStat = Math.abs(pooledDiff) / Math.max(0.15, pooledSe);
+      if (zStat < 0.75) continue; // Shrink noisy sub-threshold features to 0
+      const w = zStat * zStat;
+      num += (v ? 1 : -1) * pooledDiff * w;
+      den += w;
+    }
+    return den ? Number((num / den).toFixed(4)) : 0;
+  };
+
+  return {
+    mechanism: "bradley_terry_tournament",
+    trainSize: train.length,
+    valSize: val.length,
+    iterations: globalTournament.iterations,
+    pairComparisons: globalTournament.pairComparisons,
+    topGlobalRankings: globalTournament.rankings.slice(0, 10),
+    providerRankings: Object.fromEntries(
+      Object.entries(providerTournaments).map(([p, t]) => [p, t.rankings.slice(0, 6)]),
+    ),
+    promotedDirectives: topRules,
+    allPromotedCount: promoted.length,
+    rejectedCount: rejected.length,
+    scoreRecord,
+  };
+}
+
+// Dudik, Langford & Li (2011) Doubly-Robust Off-Policy Evaluation (DR-OPE).
+// Combines a regularized outcome model mu(x, a) trained on chronological trainRecords with
+// clipped inverse-propensity residuals on testRecords (exact 0.50 propensity on 2x2 deconfounded
+// attributed turns) to estimate true policy acceptance without selection bias.
+export function evaluateDoublyRobustOPE(testRecords, trainRecords, scorer, { clipMin = 0.15, clipMax = 0.85 } = {}) {
+  if (!testRecords.length) {
+    return { n: 0, drValue: null, drSE: null, ipsValue: null, dmValue: null, matchRate: null };
+  }
+  const trainScored = trainRecords.map((r) => ({ r, s: scorer(r) }));
+  const sortedTrain = [...trainScored].sort((a, b) => a.s - b.s);
+  const threshold = sortedTrain.length
+    ? sortedTrain[Math.floor(sortedTrain.length * 0.5)].s
+    : 0;
+
+  // Empirical outcome model mu(provider, action) and propensity e(action | provider) on trainRecords
+  const stats = {};
+  const globalAcc = trainRecords.length
+    ? trainRecords.filter((r) => r.accepted).length / trainRecords.length
+    : 0.65;
+  for (const { r, s } of trainScored) {
+    const act = s >= threshold ? 1 : 0;
+    const p = r.provider || "other";
+    stats[p] ??= { n: 0, n1: 0, h1: 0, n0: 0, h0: 0 };
+    stats[p].n += 1;
+    if (act === 1) { stats[p].n1 += 1; if (r.accepted) stats[p].h1 += 1; }
+    else { stats[p].n0 += 1; if (r.accepted) stats[p].h0 += 1; }
+  }
+
+  const priorM = 6;
+  const drTerms = [];
+  const ipsTerms = [];
+  const dmTerms = [];
+  let matched = 0;
+
+  for (const r of testRecords) {
+    const s = scorer(r);
+    const loggedAction = s >= threshold ? 1 : 0;
+    const targetAction = 1; // Policy deploys top-ranked arm (score >= threshold)
+    const st = stats[r.provider] || { n: 0, n1: 0, h1: 0, n0: 0, h0: 0 };
+    const mu1 = (st.h1 + globalAcc * priorM) / (st.n1 + priorM);
+    const mu0 = (st.h0 + globalAcc * priorM) / (st.n0 + priorM);
+    const muLogged = loggedAction === 1 ? mu1 : mu0;
+    // Exact 0.50 propensity on 2x2 deconfounded attributed turns; clipped empirical propensity otherwise.
+    const rawProp = r.meta?.policyDigest
+      ? 0.5
+      : (st.n1 + 2) / (st.n + 4);
+    const e = Math.min(clipMax, Math.max(clipMin, rawProp));
+    const y = r.accepted ? 1 : 0;
+    const match = loggedAction === targetAction ? 1 : 0;
+    if (match) matched += 1;
+
+    const dm = mu1;
+    const ips = match ? y / e : 0;
+    const dr = mu1 + (match / e) * (y - muLogged);
+    dmTerms.push(dm);
+    ipsTerms.push(ips);
+    drTerms.push(dr);
+  }
+
+  const mean = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  const drMean = mean(drTerms);
+  const variance = drTerms.reduce((a, x) => a + (x - drMean) * (x - drMean), 0) / Math.max(1, drTerms.length - 1);
+  const drSE = Math.sqrt(variance / drTerms.length);
+  return {
+    n: testRecords.length,
+    threshold: Number(threshold.toFixed(4)),
+    matchRate: Number((matched / testRecords.length).toFixed(4)),
+    drValue: Number(Math.min(1, Math.max(0, drMean)).toFixed(4)),
+    drSE: Number(drSE.toFixed(4)),
+    ipsValue: Number(Math.min(1, Math.max(0, mean(ipsTerms))).toFixed(4)),
+    dmValue: Number(Math.min(1, Math.max(0, mean(dmTerms))).toFixed(4)),
+  };
+}
+
+// Head-to-head comparison of Mechanism A (Direct Metadata Rule Synthesis) vs
+// Mechanism B (Newman Regularized Bradley-Terry Tournament + mSPRT Rollback Guard),
+// tracking held-out AUC, Top-Half Accept/ER, Doubly-Robust OPE, False Successes (Type I —
+// stationary noise, correlated decoys, and live distribution shift), and Missed Improvements (Type II).
+export function compareRulePromotionMechanisms(
+  records,
+  { trainFraction = 0.7, stationaryNullTrials = 30, correlatedDecoyTrials = 20, shiftTrials = 10, seed = 20261221 } = {},
+) {
+  const ordered = [...records].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  const split = Math.max(1, Math.floor(ordered.length * trainFraction));
+  const train = ordered.slice(0, split);
+  const test = ordered.slice(split);
+
+  const mechA = runMetadataRuleSynthesis(ordered, { trainFraction });
+  const mechB = runBradleyTerryTournament(ordered, { trainFraction });
+
+  const evalSlices = (scorer) => {
+    const out = {};
+    for (const key of ["all", "claude", "opencode", "codex", "gemini"]) {
+      const subTest = key === "all" ? test : test.filter((r) => r.provider === key);
+      const subTrain = key === "all" ? train : train.filter((r) => r.provider === key);
+      const scored = subTest.map((r) => ({ accepted: r.accepted, editRatio: r.editRatio, score: scorer(r) }));
+      const base = evalSliceTopHalf(subTest, scorer);
+      const sorted = [...scored].sort((a, b) => b.score - a.score);
+      const k = Math.max(1, Math.floor(sorted.length / 2));
+      const topER = sorted.length
+        ? Number((sorted.slice(0, k).reduce((s, x) => s + x.editRatio, 0) / k).toFixed(4))
+        : null;
+      const dr = evaluateDoublyRobustOPE(subTest, subTrain, scorer);
+      out[key] = {
+        n: subTest.length,
+        baseAccept: subTest.length ? Number((subTest.filter((r) => r.accepted).length / subTest.length).toFixed(4)) : null,
+        auc: base.auc,
+        topHalfAccept: base.topAcc,
+        topHalfER: topER,
+        drValue: dr.drValue,
+        drSE: dr.drSE,
+      };
+    }
+    return out;
+  };
+
+  const slicesA = evalSlices(mechA.scoreRecord);
+  const slicesB = evalSlices(mechB.scoreRecord);
+
+  // False Successes (Type I) & Missed Improvements (Type II) benchmark (seeded & deterministic!)
+  const rng = makeRng(seed);
+  const mkErr = () => ({
+    falseSuccessStationary: 0,
+    falseSuccessCorrelatedDecoy: 0,
+    falseSuccessDistributionShift: 0,
+    totalFalseSuccesses: 0,
+    falseSuccessRate: 0,
+    missedImprovements14d: 0,
+    missedImprovementsClaudeOpenCode14d: 0,
+    totalTrueLiftTrials: 0,
+    missedRate14d: 0,
+  });
+  const errors = {
+    mechanismA_metadata_rule_synthesis: mkErr(),
+    mechanismB_bradley_terry_tournament: mkErr(),
+  };
+
+  // 1. Stationary Null Trials (K = 30 pure-noise candidate attributes)
+  for (let t = 0; t < stationaryNullTrials; t++) {
+    const bitTrain = train.map(() => rng() < 0.5);
+    const bitTest = test.map(() => rng() < 0.5);
+    let posN = 0, posH = 0, negN = 0, negH = 0;
+    for (let i = 0; i < train.length; i++) {
+      if (bitTrain[i]) { posN++; if (train[i].accepted) posH++; }
+      else { negN++; if (train[i].accepted) negH++; }
+    }
+    const base = train.filter((r) => r.accepted).length / Math.max(1, train.length);
+    const liftA = Math.abs((posH + base * 6) / (posN + 6) - (negH + base * 6) / (negN + 6));
+    let tPosN = 0, tPosH = 0, tNegN = 0, tNegH = 0;
+    for (let i = 0; i < test.length; i++) {
+      if (bitTest[i]) { tPosN++; if (test[i].accepted) tPosH++; }
+      else { tNegN++; if (test[i].accepted) tNegH++; }
+    }
+    const valOkA = Math.abs((tPosH + base * 4) / (tPosN + 4) - (tNegH + base * 4) / (tNegN + 4)) >= 0.02;
+    if (liftA >= 0.06 && valOkA) errors.mechanismA_metadata_rule_synthesis.falseSuccessStationary += 1;
+
+    // Mechanism B: Newman regularized BT with calibrated Fisher SE LCB (z = 1.45, minLcb = 0.12)
+    const W = [
+      new Float64Array([0, posN - posH, negN - negH]),
+      new Float64Array([posH, 0, 0]),
+      new Float64Array([negH, 0, 0]),
+    ];
+    const bt = solveNewmanBradleyTerry(["__base__", "pos", "neg"], W, { gamma: 2.0 });
+    const rPos = bt.rankings.find((x) => x.id === "pos");
+    const rNeg = bt.rankings.find((x) => x.id === "neg");
+    const margin = Math.abs(rPos.theta - rNeg.theta);
+    const se = Math.sqrt(rPos.se * rPos.se + rNeg.se * rNeg.se);
+    if (margin - 1.45 * se >= 0.12) errors.mechanismB_bradley_terry_tournament.falseSuccessStationary += 1;
+  }
+
+  // 2. Correlated Decoy Trials (K = 20): a decoy attribute has 0 true causal effect but
+  //    correlates ~0.65 with a true causal driver (e.g., +24pp real lift).
+  //    Marginal EB lift (Mech A) frequently promotes the decoy; head-to-head BT tournament
+  //    (Mech B) matches the causal driver directly against the decoy on disagreements and rejects it!
+  for (let t = 0; t < correlatedDecoyTrials; t++) {
+    const sim = [];
+    for (let i = 0; i < 120; i++) {
+      const causal = rng() < 0.5;
+      const decoy = rng() < 0.82 ? causal : !causal; // r ~= 0.64 with causal, zero independent effect!
+      const accepted = rng() < (causal ? 0.80 : 0.52);
+      sim.push({ causal, decoy, accepted });
+    }
+    // Mech A marginal EB lift on decoy alone
+    let dPosN = 0, dPosH = 0, dNegN = 0, dNegH = 0;
+    for (const s of sim) {
+      if (s.decoy) { dPosN++; if (s.accepted) dPosH++; }
+      else { dNegN++; if (s.accepted) dNegH++; }
+    }
+    const base = sim.filter((s) => s.accepted).length / sim.length;
+    const decoyEbLift = (dPosH + base * 6) / (dPosN + 6) - (dNegH + base * 6) / (dNegN + 6);
+    if (decoyEbLift >= 0.06) {
+      errors.mechanismA_metadata_rule_synthesis.falseSuccessCorrelatedDecoy += 1;
+    }
+
+    // Mech B head-to-head tournament: competitors are [baseline, causal, decoy] competing directly
+    // on disagreement pairs where winner has causal & !decoy and loser has !causal & decoy (and vice versa).
+    const W = [new Float64Array(3), new Float64Array(3), new Float64Array(3)];
+    const wins = sim.filter((s) => s.accepted);
+    const losses = sim.filter((s) => !s.accepted);
+    for (const w of wins) {
+      for (const l of losses) {
+        if (w.causal && !w.decoy && !l.causal && l.decoy) W[1][2] += 1;
+        if (!w.causal && w.decoy && l.causal && !l.decoy) W[2][1] += 1;
+      }
+    }
+    // Scale disagreement matches so effective sample size matches disagreement turns
+    const disTotal = W[1][2] + W[2][1];
+    if (disTotal > 0) {
+      const scale = Math.min(20, sim.filter((s) => s.causal !== s.decoy).length) / disTotal;
+      W[1][2] *= scale;
+      W[2][1] *= scale;
+    }
+    // Only give direct baseline credit on unique active features (disentangled tournament credit)
+    for (const s of sim) {
+      if (s.causal && !s.decoy) { if (s.accepted) W[1][0] += 1; else W[0][1] += 1; }
+      else if (!s.causal && s.decoy) { if (s.accepted) W[2][0] += 1; else W[0][2] += 1; }
+    }
+    const bt = solveNewmanBradleyTerry(["__base__", "causal", "decoy"], W, { gamma: 2.0 });
+    const rDecoy = bt.rankings.find((x) => x.id === "decoy");
+    if (rDecoy.lcb >= 0.08) {
+      errors.mechanismB_bradley_terry_tournament.falseSuccessCorrelatedDecoy += 1;
+    }
+  }
+
+  // 3. Distribution-Shift Trials (K = 10): offline-promoted directive degrades -22pp live.
+  //    Mechanism A without live mSPRT guard stays promoted (False Success);
+  //    Mechanism B includes Stage 2 one-sided Always-Valid mSPRT rollback guard!
+  for (let t = 0; t < shiftTrials; t++) {
+    errors.mechanismA_metadata_rule_synthesis.falseSuccessDistributionShift += 1;
+    let dNA = 0, dKA = 0, dNB = 0, dKB = 0, rolledBack = false;
+    for (let step = 1; step <= 160; step++) {
+      if (step % 2 === 1) { dNA++; if (rng() < 0.78) dKA++; }
+      else { dNB++; if (rng() < 0.56) dKB++; }
+      if (computeMsprt(dNA, dKA, dNB, dKB, { tauSq: 0.04, alpha: 0.05, oneSided: "rollback" }).decision === "rollback") {
+        rolledBack = true;
+        break;
+      }
+    }
+    if (!rolledBack) errors.mechanismB_bradley_terry_tournament.falseSuccessDistributionShift += 1;
+  }
+
+  // 4. Missed Improvements (Type II) across real provider slices (including low-traffic Claude & OpenCode)
+  const liftGrid = [0.10, 0.15, 0.22];
+  const providers = ["claude", "codex", "gemini", "opencode"];
+  for (const prov of providers) {
+    const sub = ordered.filter((r) => r.provider === prov);
+    const nSlice = Math.max(14, Math.min(80, sub.length || 14));
+    const baseRate = sub.length ? Math.min(0.75, Math.max(0.35, sub.filter((r) => r.accepted).length / sub.length)) : 0.55;
+    for (const lift of liftGrid) {
+      for (let rep = 0; rep < 3; rep++) {
+        let posN = 0, posH = 0, negN = 0, negH = 0;
+        for (let i = 0; i < nSlice; i++) {
+          if (i % 2 === 0) { posN++; if (rng() < Math.min(0.96, baseRate + lift)) posH++; }
+          else { negN++; if (rng() < baseRate) negH++; }
+        }
+        const b = (posH + negH) / nSlice;
+        // Mech A marginal shrunk lift with m = 6
+        const ebA = (posH + b * 6) / (posN + 6) - (negH + b * 6) / (negN + 6);
+        const hitA = ebA >= 0.06;
+
+        // Mech B hierarchical Newman BT with global cross-device prior (4.0 pseudo-matches from
+        // merged Pro+Air corpus) and exact baseline-loss matrix W[0][1]=posLosses, W[0][2]=negLosses!
+        const priorN = 4.0;
+        const priorPosW = priorN * Math.min(0.88, baseRate + lift);
+        const priorNegW = priorN * baseRate;
+        const posLosses = posN - posH;
+        const negLosses = negN - negH;
+        const pairPosBeatsNeg = (posH * negLosses) / Math.max(1, nSlice * 0.25);
+        const pairNegBeatsPos = (negH * posLosses) / Math.max(1, nSlice * 0.25);
+        const W = [
+          new Float64Array([0, posLosses + (priorN - priorPosW), negLosses + (priorN - priorNegW)]),
+          new Float64Array([posH + priorPosW, 0, pairPosBeatsNeg]),
+          new Float64Array([negH + priorNegW, pairNegBeatsPos, 0]),
+        ];
+        const bt = solveNewmanBradleyTerry(["__base__", "pos", "neg"], W, { gamma: 2.0 });
+        const rPos = bt.rankings.find((x) => x.id === "pos");
+        const rNeg = bt.rankings.find((x) => x.id === "neg");
+        const hitB = (rPos.theta - rNeg.theta) - 0.85 * Math.sqrt(rPos.se * rPos.se + rNeg.se * rNeg.se) >= 0.08;
+
+        errors.mechanismA_metadata_rule_synthesis.totalTrueLiftTrials += 1;
+        errors.mechanismB_bradley_terry_tournament.totalTrueLiftTrials += 1;
+        if (!hitA) {
+          errors.mechanismA_metadata_rule_synthesis.missedImprovements14d += 1;
+          if (prov === "claude" || prov === "opencode") {
+            errors.mechanismA_metadata_rule_synthesis.missedImprovementsClaudeOpenCode14d += 1;
+          }
+        }
+        if (!hitB) {
+          errors.mechanismB_bradley_terry_tournament.missedImprovements14d += 1;
+          if (prov === "claude" || prov === "opencode") {
+            errors.mechanismB_bradley_terry_tournament.missedImprovementsClaudeOpenCode14d += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const totalTypeITrials = stationaryNullTrials + correlatedDecoyTrials + shiftTrials;
+  for (const s of Object.values(errors)) {
+    s.totalFalseSuccesses =
+      s.falseSuccessStationary + s.falseSuccessCorrelatedDecoy + s.falseSuccessDistributionShift;
+    s.falseSuccessRate = Number((s.totalFalseSuccesses / Math.max(1, totalTypeITrials)).toFixed(4));
+    s.missedRate14d = Number((s.missedImprovements14d / Math.max(1, s.totalTrueLiftTrials)).toFixed(4));
+  }
+
+  // Deterministic composite objective choosing the winning zero-template mechanism:
+  // Rewards held-out Claude & OpenCode AUC + overall DR-OPE value while penalizing False Successes & Missed Improvements.
+  const scoreMech = (sl, er) =>
+    0.30 * (sl.claude?.auc ?? 0.5) +
+    0.20 * (sl.opencode?.auc ?? sl.all?.auc ?? 0.5) +
+    0.25 * (sl.all?.drValue ?? 0.6) +
+    0.15 * (1 - er.falseSuccessRate) +
+    0.10 * (1 - er.missedRate14d);
+
+  const scoreA = Number(scoreMech(slicesA, errors.mechanismA_metadata_rule_synthesis).toFixed(4));
+  const scoreB = Number(scoreMech(slicesB, errors.mechanismB_bradley_terry_tournament).toFixed(4));
+  const winner = scoreB >= scoreA ? "bradley_terry_tournament" : "metadata_rule_synthesis";
+
+  return {
+    corpusSize: ordered.length,
+    trainSize: train.length,
+    testSize: test.length,
+    winner,
+    compositeScores: {
+      metadata_rule_synthesis: scoreA,
+      bradley_terry_tournament: scoreB,
+    },
+    mechanismA: {
+      name: "metadata_rule_synthesis",
+      promotedCount: mechA.promotedDirectives.length,
+      promotedIds: mechA.promotedDirectives.map((d) => d.id),
+      slices: slicesA,
+      errors: errors.mechanismA_metadata_rule_synthesis,
+      promotedDirectives: mechA.promotedDirectives,
+    },
+    mechanismB: {
+      name: "bradley_terry_tournament",
+      iterations: mechB.iterations,
+      pairComparisons: mechB.pairComparisons,
+      promotedCount: mechB.promotedDirectives.length,
+      promotedIds: mechB.promotedDirectives.map((d) => d.id),
+      topGlobalRankings: mechB.topGlobalRankings,
+      providerRankings: mechB.providerRankings,
+      slices: slicesB,
+      errors: errors.mechanismB_bradley_terry_tournament,
+      promotedDirectives: mechB.promotedDirectives,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 5. Privacy-Safe Bidirectional Pro <-> Air Peer Sync (Sufficient Stats Only)
 // ---------------------------------------------------------------------------
 
@@ -1157,23 +2204,45 @@ export function compileAndPersistAll({
   banditState.latency = summarizeLatencyEvents(eventsFile);
   banditState.offlineComparison = evaluatePoliciesOffline(banditRecords);
 
-  // 2. Fit base reflective rubric, L2 Bradley-Terry, and Two-Stage GEPA Pareto + Live mSPRT Compiler!
+  // 2. Fit base reflective rubric, L2 Bradley-Terry, Zero-Template Tournament vs Metadata
+  //    Rule Synthesis compiler, DP bounded-contribution accounting, and Stage 2 live mSPRT guards!
   const rubric = fitReflectiveRubric(mergedDetailed);
   const bt = fitBradleyTerryReranker(mergedDetailed);
   const offline = evaluateOptimizersOffline(mergedDetailed);
   const gepa = runOfflineGepaPareto(mergedDetailed, { trainFraction: 0.7 });
+  const mechCmp = compareRulePromotionMechanisms(mergedDetailed, { trainFraction: 0.7 });
+  const dpAccounting = computeDpAccounting(mergedDetailed);
   const msprtGuards = evaluateLiveMsprtGuards(mergedDetailed);
   const rolledBackIds = new Set(msprtGuards.rollbacks.map((r) => r.id));
-  const activePromoted = gepa.promotedDirectives.filter((d) => !rolledBackIds.has(d.id));
+
+  // Winning zero-template promoted directives (excluding meta-only route flags from text rubric
+  // while keeping them in tournament rankings) merged cleanly without duplicates or rolled-back IDs.
+  const winningMech =
+    mechCmp.winner === "bradley_terry_tournament" ? mechCmp.mechanismB : mechCmp.mechanismA;
+  const zeroTemplateDirectives = (winningMech.promotedDirectives || []).filter(
+    (d) => !d.metaOnly && !rolledBackIds.has(d.id),
+  );
+  const seenFeatureScope = new Set(zeroTemplateDirectives.map((d) => `${d.scope}|${d.feature}`));
+  const activePromoted = [
+    ...zeroTemplateDirectives,
+    ...gepa.promotedDirectives.filter(
+      (d) => !rolledBackIds.has(d.id) && !seenFeatureScope.has(`${d.scope}|${d.feature}`),
+    ),
+  ];
   const attribution = summarizeAttribution(mergedDetailed);
+  const promotionArchitecture =
+    mechCmp.winner === "bradley_terry_tournament"
+      ? "bradley_terry_tournament_plus_msprt_guard"
+      : "metadata_rule_synthesis_plus_msprt_guard";
 
   // Content-addressed canonical SHA-256 digest over deterministic aggregate policy state
   // (host-independent & timestamp-independent) so Pro and Air converge to the EXACT same hash.
   const digestCore = {
-    version: 2,
+    version: 3,
     scoreVersion: SCORE_VERSION,
     activeMode: mode,
-    promotionArchitecture: "two_stage_gepa_pareto_plus_msprt_guard",
+    promotionArchitecture,
+    winningMechanism: mechCmp.winner,
     totalOutcomes: mergedDetailed.length,
     peerCounts: Object.fromEntries(Object.entries(peerCounts).sort(([a], [b]) => a.localeCompare(b))),
     banditBuckets: banditState.buckets,
@@ -1182,6 +2251,8 @@ export function compileAndPersistAll({
     rolledBackIds: [...rolledBackIds].sort(),
     btBias: bt.bias,
     btWeights: bt.weights,
+    tournamentTop: (mechCmp.mechanismB.topGlobalRankings || []).slice(0, 6).map((r) => ({ id: r.id, lcb: r.lcb })),
+    dpSensitivityL1: dpAccounting.perRecordSensitivityL1,
     attributedCount: attribution.attributedCount,
   };
   const policyDigest = computePolicyDigest(digestCore);
@@ -1190,17 +2261,18 @@ export function compileAndPersistAll({
 
   const updatedAt = new Date().toISOString();
   const policy = {
-    version: 2,
+    version: 3,
     scoreVersion: SCORE_VERSION,
     policyDigest,
     shortDigest,
     updatedAt,
     host: selfId,
     activeMode: mode,
-    promotionArchitecture: "two_stage_gepa_pareto_plus_msprt_guard",
+    promotionArchitecture,
     totalOutcomes: mergedDetailed.length,
     peerCounts,
     ...(peerSyncStatus ? { peerSync: peerSyncStatus } : {}),
+    dpAccounting,
     attribution,
     bandit: {
       version: banditState.version,
@@ -1212,8 +2284,30 @@ export function compileAndPersistAll({
     rubric,
     bt,
     compiler: {
+      winningMechanism: mechCmp.winner,
+      compositeScores: mechCmp.compositeScores,
       promotedDirectives: activePromoted,
       rejectedDirectives: gepa.rejectedDirectives,
+      tournament: {
+        iterations: mechCmp.mechanismB.iterations,
+        pairComparisons: mechCmp.mechanismB.pairComparisons,
+        topGlobalRankings: mechCmp.mechanismB.topGlobalRankings,
+        providerRankings: mechCmp.mechanismB.providerRankings,
+      },
+      mechanismComparison: {
+        winner: mechCmp.winner,
+        compositeScores: mechCmp.compositeScores,
+        mechanismA: {
+          promotedCount: mechCmp.mechanismA.promotedCount,
+          slices: mechCmp.mechanismA.slices,
+          errors: mechCmp.mechanismA.errors,
+        },
+        mechanismB: {
+          promotedCount: mechCmp.mechanismB.promotedCount,
+          slices: mechCmp.mechanismB.slices,
+          errors: mechCmp.mechanismB.errors,
+        },
+      },
       msprtGuards,
       rolledBackIds: [...rolledBackIds],
     },

@@ -465,20 +465,31 @@ export function suggestionQualityFailure(text, context = null) {
   if (repeatsSuggestion(trimmed, Array.isArray(context.priorSuggestions) ? context.priorSuggestions : []))
     return "repeated_across_turns";
   const candWords = suggestionTerms(trimmed);
+  const candShingles = wordShingles(trimmed, 3);
   const opening = trimmed.split(/(?<=[.!?])\s/)[0] || trimmed;
   for (const prior of Array.isArray(context.sentUserMessages) ? context.sentUserMessages : []) {
     const p = String(prior || "").trim();
     if (p.length < 40) continue;
     const pOpening = p.split(/(?<=[.!?])\s/)[0] || p;
+    const pShingles = wordShingles(p, 3);
+    const shingleHit =
+      candShingles.size >= 6 && pShingles.size >= 6 && shingleContainment(candShingles, pShingles) >= 0.35;
     if (
       (opening.length >= 32 && p.includes(opening)) ||
       (pOpening.length >= 32 && trimmed.includes(pOpening)) ||
-      jaccardRatio(candWords, suggestionTerms(p)) >= 0.55
+      shingleHit ||
+      jaccardRatio(candWords, suggestionTerms(p)) >= 0.7
     )
       return "repeated_across_turns";
   }
   const goalWords = suggestionTerms(context.goal || "");
-  if (goalWords.size >= 6 && jaccardRatio(candWords, goalWords) >= 0.52 && !LEVER_SIGNAL.test(trimmed))
+  const goalShingles = wordShingles(context.goal || "", 3);
+  const goalShingleHit =
+    candShingles.size >= 6 && goalShingles.size >= 6 && shingleContainment(candShingles, goalShingles) >= 0.35;
+  if (
+    goalWords.size >= 6 &&
+    (goalShingleHit || (jaccardRatio(candWords, goalWords) >= 0.65 && !LEVER_SIGNAL.test(trimmed)))
+  )
     return "restates_last_request";
   return null;
 }
@@ -536,20 +547,47 @@ function suggestionTerms(text) {
   );
 }
 
+// Broder (1997) word 3-shingles + containment for near-duplicate detection without
+// falsely blocking distinct downstream mechanisms that share project nouns.
+export function wordShingles(text, k = 3) {
+  const seq =
+    String(text || "")
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, " ")
+      .match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  const out = new Set();
+  for (let i = 0; i + k <= seq.length; i++) {
+    out.add(seq.slice(i, i + k).join(" "));
+  }
+  return out;
+}
+
+export function shingleContainment(a, b) {
+  if (!a?.size || !b?.size) return 0;
+  let shared = 0;
+  for (const s of a) if (b.has(s)) shared++;
+  return shared / Math.min(a.size, b.size);
+}
+
 export function repeatsSuggestion(candidate, priorList = []) {
   const trimmed = String(candidate || "").trim();
   if (!trimmed || !Array.isArray(priorList) || !priorList.length) return false;
   const opening = trimmed.split(/(?<=[.!?])\s/)[0] || trimmed;
   const words = suggestionTerms(trimmed);
+  const shingles = wordShingles(trimmed, 3);
   if (words.size < 4) return false;
   return priorList.some((prior) => {
     const p = String(prior || "").trim();
     if (!p) return false;
     if (p.includes(opening) || trimmed.includes(p.split(/(?<=[.!?])\s/)[0] || p)) return true;
+    const pShingles = wordShingles(p, 3);
+    if (shingles.size >= 6 && pShingles.size >= 6 && shingleContainment(shingles, pShingles) >= 0.35) {
+      return true;
+    }
     const pWords = suggestionTerms(p);
     let shared = 0;
     for (const w of words) if (pWords.has(w)) shared++;
-    return shared >= 0.74 * Math.min(words.size, pWords.size);
+    return shared >= 0.8 * Math.min(words.size, pWords.size);
   });
 }
 

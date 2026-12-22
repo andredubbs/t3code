@@ -987,8 +987,10 @@ function serveLegacyEditor() {
           peerCounts: doc.peerCounts,
           activeMode: doc.activeMode,
           promotionArchitecture: doc.promotionArchitecture,
+          winningMechanism: doc.compiler?.winningMechanism || null,
           promotedDirectiveIds: (doc.compiler?.promotedDirectives || []).map((d) => d.id),
           attributedCount: doc.attribution?.attributedCount ?? 0,
+          dpPrivacy: doc.dpAccounting || null,
         }),
       );
     }

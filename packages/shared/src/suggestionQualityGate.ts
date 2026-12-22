@@ -165,6 +165,21 @@ function lexicalWords(text: string): Set<string> {
   );
 }
 
+// Broder (1997) word 3-shingles preserve clause phrasing & word order so a genuinely
+// fresh mechanism sharing the same project nouns is not mistaken for a duplicate.
+function wordShingles(text: string, k = 3): Set<string> {
+  const seq =
+    text
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, " ")
+      .match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  const out = new Set<string>();
+  for (let i = 0; i + k <= seq.length; i++) {
+    out.add(seq.slice(i, i + k).join(" "));
+  }
+  return out;
+}
+
 function overlapRatio(a: Set<string>, b: Set<string>): number {
   if (!a.size || !b.size) return 0;
   let shared = 0;
@@ -239,20 +254,25 @@ export function evaluateSuggestionQuality(
     reasons.push("low_topic_grounding");
   }
 
-  // Cross-turn anti-repetition against offered (unsent) suggestions and sent user asks.
-  // Use containment/min-overlap for full suggestions, and Jaccard for sent user asks so
-  // sharing domain vocabulary with a short user message isn't mistaken for repetition.
+  // Cross-turn anti-repetition combining opening-clause match, Broder (1997) 3-word
+  // shingle containment, and high-threshold unigram overlap so true restatements stay
+  // blocked while fresh mechanisms sharing the same project nouns pass cleanly.
   const opening = trimmed.split(/(?<=[.!?])\s/)[0] ?? trimmed;
   const candWords = lexicalWords(trimmed);
+  const candShingles = wordShingles(trimmed, 3);
   let repeated = false;
   for (const prior of context.priorSuggestions ?? []) {
     const p = prior.trim();
     if (!p) continue;
     const pOpening = p.split(/(?<=[.!?])\s/)[0] ?? p;
+    const pShingles = wordShingles(p, 3);
+    const shingleHit =
+      candShingles.size >= 6 && pShingles.size >= 6 && overlapRatio(candShingles, pShingles) >= 0.35;
     if (
       (opening.length >= 24 && p.includes(opening)) ||
       (pOpening.length >= 24 && trimmed.includes(pOpening)) ||
-      overlapRatio(candWords, lexicalWords(p)) >= 0.74
+      shingleHit ||
+      overlapRatio(candWords, lexicalWords(p)) >= 0.8
     ) {
       repeated = true;
       break;
@@ -263,10 +283,14 @@ export function evaluateSuggestionQuality(
       const p = prior.trim();
       if (p.length < 40) continue;
       const pOpening = p.split(/(?<=[.!?])\s/)[0] ?? p;
+      const pShingles = wordShingles(p, 3);
+      const shingleHit =
+        candShingles.size >= 6 && pShingles.size >= 6 && overlapRatio(candShingles, pShingles) >= 0.35;
       if (
         (opening.length >= 32 && p.includes(opening)) ||
         (pOpening.length >= 32 && trimmed.includes(pOpening)) ||
-        jaccardRatio(candWords, lexicalWords(p)) >= 0.55
+        shingleHit ||
+        jaccardRatio(candWords, lexicalWords(p)) >= 0.7
       ) {
         repeated = true;
         break;

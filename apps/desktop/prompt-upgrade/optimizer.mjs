@@ -478,12 +478,13 @@ export function buildRubricGuidance(input, rubricPolicy, extraPromoted = []) {
   );
 }
 
-export function scoreCandidateWithRubric(ctx, cand, rubricPolicy) {
-  const rules = activeRubricRulesForContext(ctx, rubricPolicy);
+export function scoreCandidateWithRubric(ctx, cand, rubricPolicy, extraPromoted = []) {
+  const rules = activeRubricRulesForContext(ctx, rubricPolicy, extraPromoted);
   if (!rules.length) return 0;
   let score = 0;
   let totalW = 0;
   for (const r of rules) {
+    if (r.metaOnly || !(r.feature in cand)) continue;
     const w = r.effectiveWeight || 0.25;
     totalW += w;
     const satisfied = Boolean(cand[r.feature]) === r.desired;

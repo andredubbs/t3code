@@ -7,6 +7,7 @@ import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } fr
 import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText, humanText, stop } from "../../../packages/shared/src/strategicBrief.ts";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
+import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
 import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
 import { isCorrection } from "./outcome.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -246,9 +247,22 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const choose = set => [set.text, ...(set.options ?? []).map(o => o.text)].find(accept);
   let candidate = choose(winningAnswer);
   // Desktop Compare can accept an option the server cannot bind to this
-  // turn. Give the writer the missing link once. Do not retry abstentions.
+  // turn. Give the writer the missing link (plus the exact gate reason when
+  // rejected for repetition) once. Do not retry abstentions.
   if (!candidate && winningAnswer?.text && enabled(root) && readRun(db, threadId, visible)?.id === runId) {
-    const retried = await request({ ...input, reconnectToTurn: true });
+    const gateCheck = evaluateSuggestionQuality(winningAnswer.text, {
+      goal: context.request,
+      originalGoal: context.history.find((t) => t.length >= 24),
+      reply: context.reply,
+      turnKind: context.turnKind,
+      unfinished: context.unfinished,
+      advisory: context.advisory,
+      produced: context.produced,
+      priorSuggestions: stored.priorSuggestions,
+      sentUserMessages: context.history,
+    });
+    const retryRejectionReason = gateCheck.reasons[0] || "gate_rejected";
+    const retried = await request({ ...input, reconnectToTurn: true, retryRejectionReason });
     const retryCand = choose(retried);
     if (retryCand) {
       winningAnswer = retried;
