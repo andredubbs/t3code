@@ -18,7 +18,7 @@ it.effect(
       const work = Effect.gen(function* () {
         active += 1;
         peak = Math.max(active, peak);
-        if (active === 3) yield* Deferred.succeed(full, undefined);
+        if (active === 8) yield* Deferred.succeed(full, undefined);
         yield* Deferred.await(release);
       }).pipe(
         Effect.ensuring(
@@ -27,7 +27,7 @@ it.effect(
           }),
         ),
       );
-      const running = yield* Effect.forEach([0, 1, 2], () =>
+      const running = yield* Effect.forEach([0, 1, 2, 3, 4, 5, 6, 7], () =>
         admitSubscriptionSnapshot(server, work).pipe(Effect.forkChild),
       );
       yield* Deferred.await(full);
@@ -46,7 +46,7 @@ it.effect(
       yield* admitSubscriptionSnapshot(server, Effect.void);
       yield* Deferred.succeed(release, undefined);
       for (const f of running.slice(1)) yield* Fiber.join(f);
-      assert.equal(peak, 3);
+      assert.equal(peak, 8);
       assert.equal(active, 0);
     }),
 );
