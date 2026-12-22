@@ -4,6 +4,7 @@
  * Calls wait while no server answers, the tool session is re-opened on the new one, and a call that
  * was cut is sent again only when repeating it is safe.
  */
+import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 
 /** Tools that take `clientRequestId`: sending one twice has one effect. */
@@ -94,7 +95,8 @@ export function startRelay(upstream: () => URL | undefined) {
       const name = String(message.params?.name);
       if (DEDUPED.has(name)) {
         message.params.arguments ??= {};
-        message.params.arguments.clientRequestId ??= `held-${clientSession}-${message.id}`;
+        // Unique per call, and the same for every resend of this one.
+        message.params.arguments.clientRequestId ??= `held-${NodeCrypto.randomUUID()}`;
         body = JSON.stringify(message);
         safe = true;
       } else safe = READ_ONLY.test(name);
