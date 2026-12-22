@@ -20,6 +20,10 @@ const CHORES = [
   "Show me which tickets actually moved today because of these workers, with the proof for each.",
   "Find out what is driving the load so high, and whether it is real work or something stuck.",
   "Check that the balloon shows on threads in the phone app's list, and fix it if it doesn't.",
+  "Spot-check twenty of the moved threads against what they were actually about, and fix the filing rule wherever one landed wrong.",
+  "Once the helper fix is merged, install it on the other Mac.",
+  "Once the shared rule has merged, give a fresh agent a small web change, and show me whether it checks its own work.",
+  "When the routing is in place, send one test request from a new voice session and show me it landed.",
 ];
 const IDEAS = [
   "Make every project I create in T3 get its icon automatically, in the style of my saved pictures, so I never have to ask.",
@@ -48,6 +52,11 @@ describe("checkSuggestion", () => {
   it("rejects claiming the person did something", () => {
     expect(
       checkSuggestion("I just tried a new voice chat on my phone. Look at what it did and fix it.").failures,
+    ).toContain("invented");
+  });
+  it("rejects announcing what the person is about to do", () => {
+    expect(
+      checkSuggestion("I'm starting a new voice chat now. Afterwards, check how many calls it made.").failures,
     ).toContain("invented");
   });
   it("rejects a new auditor unless the person asked for one", () => {

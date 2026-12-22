@@ -62,7 +62,11 @@ const STOCK =
 
 // Looking at work instead of moving it: "Check whether it landed", "Show me which ones moved".
 const INSPECT =
-  /^(?:check|confirm|verify|re-?check|double-check|inspect|monitor|watch|find out|look (?:at|into|over)|track down|tell me|show me|list|flag|report|summari[sz]e|recap|pull (?:a|an|the|up|together)|run (?:another|one more|the next)|rebase|re-?run|follow up)\b/i;
+  /^(?:check|confirm|verify|re-?check|double-check|spot-check|inspect|monitor|watch|find out|look (?:at|into|over)|track down|tell me|show me|list|flag|report|summari[sz]e|recap|pull (?:a|an|the|up|together)|run (?:another|one more|the next)|rebase|re-?run|follow up)\b/i;
+// Owed delivery steps, and trying out what was just built: "give a fresh agent a task and show me".
+const DELIVER = /^(?:open (?:a|the) (?:pr|pull request)|install (?:it|the)|re-?submit|re-?land)\b/i;
+const TRYOUT =
+  /^(?:give|send|play|try|test|open|use|ask|have)\b[^.!?]{0,200}\b(?:show me|tell me|report|see|check) (?:whether|which|if|it|that|how|the (?:best|result))\b/i;
 const PAPERWORK =
   /^(?:turn|write|put|make|draft|collect|gather)\b[^.!?]{0,60}\b(?:into|up|together|a|an|one)\b[^.!?]{0,30}\b(?:checklist|summary|report|status|breakdown|recap|pass criteria)\b/i;
 // Building machinery whose only job is to look over other work.
@@ -73,7 +77,7 @@ const WATCHER =
 const RECAP = /^(?:given|based on|considering)\b/i;
 const RECAP_WORDS = 20;
 // Puts something they never did in their mouth.
-const INVENTED = /^i(?:['’]ve)? (?:just |already |have )?(?:tried|tested|used|checked|opened|looked at|ran|installed|reviewed|read)\b/i;
+const INVENTED = /^i(?:['’]ve)? (?:just |already |have )?(?:tried|tested|used|checked|opened|looked at|ran|installed|reviewed|read)\b|^i['’]m (?:just |now )?(?:starting|going to|about to|trying|testing|opening)\b/i;
 
 const recaps = (text) => {
   const first = text.split(/(?<=[.!?])\s+|\n/)[0] ?? "";
@@ -106,7 +110,7 @@ export function checkSuggestion(text, context = {}) {
   const failures = [];
   // A person may ask to finish something. Only a suggestion can be lazy.
   if (!context.ownDraft) {
-    if (!ask.endsWith("?") && (INSPECT.test(ask) || PAPERWORK.test(ask))) failures.push("leftover");
+    if (!ask.endsWith("?") && (INSPECT.test(ask) || PAPERWORK.test(ask) || DELIVER.test(ask) || TRYOUT.test(ask))) failures.push("leftover");
     if (recaps(value)) failures.push("recap");
     if (INVENTED.test(value)) failures.push("invented");
     if (WATCHER.test(ask) && !GUARD_REMOVAL.test(ask) && !ASKED_FOR_WATCHER.test(said)) failures.push("guard");
