@@ -27,6 +27,10 @@ test("only frontier models write unprompted, and an unanswered seat passes on", 
   assert.deepEqual(await complete("x", { routes }), { text: answer, backend: "b" });
   assert.deepEqual(tried, ["a", "b"]);
   assert.match(BRIEF_INSTRUCTIONS, /Never a nudge/);
+  // A plan file and a request for approval is not the message.
+  const planned = 'I wrote a short plan in [idea.md](file:///tmp/brain/idea.md). ' + 'x'.repeat(220) + ' Reply "approve".';
+  const agent = [{ name: "a", model: "a", call: async () => planned }, { name: "b", model: "b", call: async () => answer }];
+  assert.equal((await complete("x", { routes: agent })).backend, "b");
 });
 
 test("the evidence spans other threads and carries no secrets or local-only threads", () => {

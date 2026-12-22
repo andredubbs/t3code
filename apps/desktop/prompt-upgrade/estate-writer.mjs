@@ -211,7 +211,8 @@ async function antigravity(model, prompt, { effort, signal, timeout, account = "
   const dir = await mkdtemp(join(tmpdir(), "t3-brief-"));
   try {
     const brief = join(dir, "brief.txt");
-    await writeFile(brief, prompt, { mode: 0o600 });
+    await writeFile(brief, `Answer in your reply only. Do not plan, write files or ask for approval.\n\n${prompt}`,
+      { mode: 0o600 });
     const out = await run(bin("gemini-worker"), ["--cwd", dir, "--brief", brief, "--account", account,
       "--model", model, "--effort", effort, "--lean", "--timeout", String(Math.round(timeout / 1000))],
       { cwd: dir, signal, timeout: timeout + 10_000 });
@@ -241,6 +242,10 @@ async function codex(model, prompt, { effort, signal, timeout }) {
   return "";
 }
 
+// An agent harness may plan, save a file and ask to be approved instead of answering.
+const ABOUT_ITSELF =
+  /file:\/\/|\]\([^)]*\.md\)|\breply ["“']approve|\b(?:implementation )?plan artifact\b|\bI(?:'ve| have)? (?:wrote|written|saved|created|drafted) (?:a |the )?(?:short |detailed )?(?:plan|artifact|file)\b/i;
+
 // Frontier only, in order of preference. A seat that is out of quota falls to the next.
 // The Ultra seat is named because "auto" leaves it out. Writing that happens on its own
 // stays on the Google plans, so it never drains the Claude or Codex week.
@@ -262,7 +267,9 @@ export async function complete(prompt, { effort = "high", signal, timeout = 420_
     const text = clean(raw);
     if (text === NOTHING) return { text, backend: route.name };
     // A refusal, an error line or a one-liner is not a brief. Ask the next model.
-    if (text.length >= 200) return { text: text.slice(0, MAX_BRIEF_CHARS), backend: route.name };
+    if (text.length >= 200 && !ABOUT_ITSELF.test(text)) {
+      return { text: text.slice(0, MAX_BRIEF_CHARS), backend: route.name };
+    }
   }
   return null;
 }
