@@ -753,3 +753,88 @@ test("canonical server-side policyDigest is identical across Pro and Air, hierar
     "Two-stage loop must not miss more true lifts than online-only mSPRT",
   );
 });
+
+test("assistant offline-only prose never trips restricted, peer wakeups resolve to prior human goal, failed runs fall back to prior completed run, and advisory 'With ...?' passes", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { openOpportunityCache } = await import("./preload-entry.mjs");
+  const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const { turnContext } = await import("../../../packages/shared/src/strategicBrief.ts");
+  const { validSuggestionReason } = await import("./scope.mjs");
+
+  // 1. advisoryOpener accepts natural "With ...?" advisory questions
+  const advisoryText =
+    "With 97 published and 34 draft subfolders but only 95 published manifests, how much weight should we put on folder counts versus manifest parsing when auditing skill availability?";
+  assert.equal(validSuggestionReason(advisoryText, true, { turnKind: "question_advice" }), null);
+
+  // 2. turnContext resolves peer/revive/PR wakeups (createdBy=agent, creationSource=mcp/server) back to prior human request
+  const humanAsk = {
+    id: "m1", threadId: "t-wakeup", runId: "r1", role: "user", createdBy: "user", creationSource: "web",
+    text: "Fix our release checks so every settled project gets verified automatically.",
+  };
+  const agentWakeup = {
+    id: "m2", threadId: "t-wakeup", runId: "r2", role: "user", createdBy: "agent", creationSource: "mcp",
+    text: "From the revive thread (agent): Andrew asked to revive settled systems work.",
+  };
+  const finalAns = {
+    id: "m3", threadId: "t-wakeup", runId: "r2", role: "assistant", createdBy: "agent", creationSource: "provider",
+    text: "Verified 4 of 5 release checks; the Air launch verifier is still pending.", streaming: false,
+  };
+  const r1 = { id: "r1", threadId: "t-wakeup", ordinal: 1, userMessageId: "m1" };
+  const r2 = { id: "r2", threadId: "t-wakeup", ordinal: 2, userMessageId: "m2" };
+  const resolvedCtx = turnContext(r2, [humanAsk, agentWakeup, finalAns], [r1, r2]);
+  assert.ok(resolvedCtx, "expected peer/revive wakeup on human thread to resolve to prior human ask");
+  assert.match(resolvedCtx.request, /release checks/);
+  // Pure agent thread without any prior human message still returns null
+  assert.equal(turnContext(r2, [agentWakeup, finalAns], [r2]), null);
+
+  // 3. resolveStoredOffer: assistant prose mentioning "offline-only" does NOT trip restricted,
+  //    AND a failed latest run falls back cleanly to the prior completed run's stored offer!
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-blank-fixes-"));
+  const db = new DatabaseSync(NodePath.join(root, "statev2.sqlite"));
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
+  `);
+  NodeFS.writeFileSync(
+    NodePath.join(root, "settings.json"),
+    JSON.stringify({ promptSuggestionsEnabled: true, textGenerationModelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash-fast" } }),
+  );
+  try {
+    const tid = "thread-offline-prose-and-failed";
+    const run1 = { id: "run-1", threadId: tid, ordinal: 1, providerInstanceId: "claudeAgent", status: "completed", userMessageId: "u1", completedAt: "2026-12-22T00:00:00Z" };
+    const run2 = { id: "run-2", threadId: tid, ordinal: 2, providerInstanceId: "codex-gmail", status: "failed", userMessageId: "u2", completedAt: "2026-12-22T00:05:00Z" };
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)").run(
+      tid, "Policy Digest Rollout", JSON.stringify({ id: tid, title: "Policy Digest Rollout", createdBy: "user" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed', ?, ?)").run(tid, "run-1", run1.completedAt, JSON.stringify(run1));
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 2, 'failed', ?, ?)").run(tid, "run-2", run2.completedAt, JSON.stringify(run2));
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', '2026-12-22T00:00:00Z', ?)").run(
+      tid, JSON.stringify({ id: "u1", threadId: tid, runId: "run-1", role: "user", createdBy: "user", creationSource: "web", text: "Fix the broken policy digest rollout so preloaded prompts stay live across Pro and Air.", createdAt: "2026-12-22T00:00:00Z" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'assistant', '2026-12-22T00:01:00Z', ?)").run(
+      tid, JSON.stringify({ id: "a1", threadId: tid, runId: "run-1", role: "assistant", createdBy: "agent", text: "Rolled out digest 002fe70b4e89 across Pro and Air. Loop 3 caught 9/10 shifts vs 0/10 for offline-only Loop 1, while one open thread still waits for background backfill.", createdAt: "2026-12-22T00:01:00Z" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', '2026-12-22T00:05:00Z', ?)").run(
+      tid, JSON.stringify({ id: "u2", threadId: tid, runId: "run-2", role: "user", createdBy: "user", creationSource: "web", text: "Verify the remaining open thread too.", createdAt: "2026-12-22T00:05:00Z" }),
+    );
+    const savedBrief =
+      "Eliminate the remaining background backfill delay on open threads by expanding observer coverage and verifying policy digest 002fe70b4e89 across Pro and Air.\n\n" +
+      "Verify live on the next cycle that every completed thread surfaces its stored preloaded prompt in under 50ms with zero blank composers.";
+    await persistOpportunity(root, run1, savedBrief);
+
+    const cache = openOpportunityCache(root);
+    try {
+      const rk2 = `${tid}:run-2:2`;
+      assert.equal(cache.isCurrentRun({ threadId: tid, runKey: rk2, byRun: true }), true);
+      const res = await cache.resolveStoredOffer(tid, rk2);
+      assert.equal(res?.kind, "stored", `expected stored fallback from prior completed run, got ${JSON.stringify(res)}`);
+      assert.equal(res?.text, savedBrief);
+    } finally {
+      cache.close();
+    }
+  } finally {
+    db.close();
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});

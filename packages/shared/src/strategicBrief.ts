@@ -307,9 +307,10 @@ export function turnContext(
   let ask = messages.findLast(
     (m) => m.id === origin.userMessageId && m.threadId === run.threadId && m.role === "user",
   );
-  // A background task or delegated subagent completion wakes the parent human thread
-  // to deliver the final answer to the user's preceding request. Resolve back to that
-  // human request (without crossing a /clear freshContext boundary or scheduled jobs).
+  // A background task, delegated subagent completion, or peer/revive/PR update wakes
+  // the parent human thread to deliver an updated answer to the user's preceding request.
+  // Resolve back to that human request (without crossing a /clear freshContext boundary,
+  // scheduled jobs, or cross-thread senderThreadId/linkedSender injections).
   const isBackgroundWakeup =
     !!ask &&
     !run.delegatedTaskId &&
@@ -317,9 +318,13 @@ export function turnContext(
     !ask.scheduledTaskId &&
     !ask.workflowScript &&
     !ask.idleCompaction &&
+    !ask.senderThreadId &&
+    !ask.linkedSender &&
     (Boolean(ask.delegatedCompletion) ||
       (typeof origin.userMessageId === "string" &&
         origin.userMessageId.startsWith("limit-fallback:")) ||
+      (ask.createdBy === "agent" &&
+        ["mcp", "server", "provider"].includes(String(ask.creationSource ?? ""))) ||
       (ask.notification !== undefined &&
         typeof ask.notification === "object" &&
         ask.notification !== null &&

@@ -506,7 +506,7 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   if (advisory) {
     if (
       (!context?.turnKind || context.turnKind === "question_advice") &&
-      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|with|since|for|considering|between|looking at|across|after|as\b|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
         trimmed,
       )
     )
@@ -549,7 +549,7 @@ export function repeatsSuggestion(candidate, priorList = []) {
     const pWords = suggestionTerms(p);
     let shared = 0;
     for (const w of words) if (pWords.has(w)) shared++;
-    return shared >= 0.68 * Math.min(words.size, pWords.size);
+    return shared >= 0.74 * Math.min(words.size, pWords.size);
   });
 }
 

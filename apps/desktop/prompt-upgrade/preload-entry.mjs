@@ -119,9 +119,48 @@ export function quotedFeedback(past, threadId) {
   return chosen;
 }
 
+function hasSubstantiveAnswer(run, messages) {
+  const ans = messages.findLast(
+    (m) => m.runId === run.id && m.role === "assistant" && !m.streaming && m.text?.trim(),
+  );
+  if (!ans) return false;
+  const trimmed = ans.text.trim();
+  // Ignore trivial no-op acknowledgments on agent/background/PR wakeups (e.g. "Standing by.")
+  const ask = messages.findLast((m) => m.role === "user" && m.id === run.userMessageId);
+  if (ask && ask.createdBy === "agent" && trimmed.length < 60 && /^(?:standing by|noted|acknowledged|ok|got it|no action needed)[.! ]*$/i.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveTargetRun(latestRun, runs, messages) {
+  if (!latestRun || latestRun.delegatedTaskId) return null;
+  if (latestRun.status === "completed" && hasSubstantiveAnswer(latestRun, messages)) return latestRun;
+  if (latestRun.status === "failed" && opportunityContext(latestRun, messages, runs)) return latestRun;
+  if (!latestRun.freshContext) {
+    return (
+      runs.findLast(
+        (r) =>
+          r.threadId === latestRun.threadId &&
+          r.status === "completed" &&
+          !r.delegatedTaskId &&
+          r.ordinal < latestRun.ordinal &&
+          hasSubstantiveAnswer(r, messages),
+      ) ?? null
+    );
+  }
+  return null;
+}
+
 export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false) {
-  const run = readRun(db, threadId, visible);
-  if (!enabled(root) || run?.id !== runId || run.status !== "completed" || run.delegatedTaskId) return "stale";
+  const latestRun = readRun(db, threadId, visible);
+  if (
+    !enabled(root) ||
+    latestRun?.id !== runId ||
+    (latestRun.status !== "completed" && latestRun.status !== "failed") ||
+    latestRun.delegatedTaskId
+  )
+    return "stale";
   const parse = row => JSON.parse(row.payload_json);
   const runs = db.prepare(`SELECT payload_json FROM orchestration_v2_projection_runs
     WHERE thread_id=? ORDER BY ordinal DESC LIMIT 128`).all(threadId).reverse().map(parse);
@@ -130,8 +169,11 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     .all(threadId).reverse().map(parse);
   // Match the server's completed-turn view. Progress is not a separate answer.
   const messages = completedAnswers(projected);
+  const run = resolveTargetRun(latestRun, runs, messages);
+  if (!run) return "skip";
+  const targetRunId = run.id;
   const ask = messages.findLast(m => m.role === "user" && m.id === run.userMessageId);
-  const finalAnswer = messages.findLast(m => m.runId === runId && m.role === "assistant" && !m.streaming);
+  const finalAnswer = messages.findLast(m => m.runId === targetRunId && m.role === "assistant" && !m.streaming);
   if (!finalAnswer || !ask || ask.scheduledTaskId || ask.workflowScript || ask.idleCompaction) return "skip";
   let context = opportunityContext(run, messages, runs);
   let report = false;
@@ -150,10 +192,12 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     if (prior && stop.test(prior.text)) return "skip";
     const title = db.prepare("SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=?").get(threadId)?.title?.trim();
     const reply = finalAnswer.text?.trim();
-    if (!title || !reply || blocksCloudSuggestions(title) || blocksCloudSuggestions(reply) ||
-        hasSecretText(title) || hasSecretText(reply)) return "skip";
+    // Assistant prose mentioning "offline-only" or cloud rules must never suppress a report;
+    // keep secret/credential guards strictly enforced on both title and reply.
+    if (!title || !reply || blocksCloudSuggestions(title) ||
+        hasSecretText(title) || hasSecretText(reply) || matchCredential(reply)) return "skip";
     report = true;
-    context = { request: title, reply, history: [], recent: [finalAnswer], advisory: true,
+    context = { request: title, reply, history: [title], recent: [finalAnswer], advisory: true,
       turnKind: "question_advice", unfinished: true, resolved: false };
   }
   if (!context || (!visible && !messages.some(m => m.role === "user" &&
@@ -167,7 +211,14 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const accept = text => text && !canned(text) && qualifies(text, input) &&
     authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const raw = JSON.stringify(input);
-  if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return "private";
+  if (matchCredential(raw) || hasSecretText(raw)) return "private";
+  const userOnlyText = [
+    input.goal,
+    input.originalGoal,
+    ...(input.threadArc ?? []).filter(m => m.role === "user").map(m => m.text),
+    ...(input.quotedFeedback ?? []),
+  ].filter(Boolean).join("\n");
+  if (matchCloudBan(userOnlyText)) return "private";
   if (readRun(db, threadId, visible)?.id !== runId || !enabled(root)) return "stale";
   if (learn && stored.priorSuggestions.length) learn(feedbackFor(messages, stored.priorSuggestions));
   const offer = text => {
@@ -175,7 +226,7 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     const preview = previewInput(text, projected);
     if (preview) onReady(preview, () => {
       const latest = readRun(db, threadId, visible);
-      return latest?.id === runId && latest.status === "completed" && enabled(root);
+      return latest?.id === runId && (latest.status === "completed" || latest.status === "failed") && enabled(root);
     });
   };
   const kept = stored.agentWritten
@@ -208,7 +259,12 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   // Do not clobber a new turn or a better proposal saved while generating.
   const current = await loadOpportunity(root, run);
   const latest = readRun(db, threadId, visible);
-  if (latest?.id !== runId || latest.status !== "completed" || !enabled(root)) return "stale";
+  if (
+    latest?.id !== runId ||
+    (latest.status !== "completed" && latest.status !== "failed") ||
+    !enabled(root)
+  )
+    return "stale";
   if (current.agentWritten || accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
     onStored?.(input, current.current, accept, current.agentWritten);
     offer(current.current);
@@ -287,7 +343,11 @@ export function openOpportunityCache(root) {
     isCurrentRun(payload) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];
       const run = readRun(db, threadId, payload.byRun === true);
-      return run?.status === "completed" && payload.runKey === threadId + ":" + run.id + ":" + run.ordinal;
+      return (
+        (run?.status === "completed" || run?.status === "failed") &&
+        !run.delegatedTaskId &&
+        payload.runKey === threadId + ":" + run.id + ":" + run.ordinal
+      );
     },
     // The Upgrade button names its run by id, the composer by the full key.
     identify(threadId, runKey) {
@@ -301,9 +361,14 @@ export function openOpportunityCache(root) {
     // click from the same saved offer, so preview == insert.
     async resolveStoredOffer(threadId, runKey) {
       if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
-      const run = readRun(db, threadId, true);
-      if (!run || run.status !== "completed" || run.delegatedTaskId) return null;
-      if (runKey && runKey !== `${threadId}:${run.id}:${run.ordinal}`) return null;
+      const latestRun = readRun(db, threadId, true);
+      if (
+        !latestRun ||
+        (latestRun.status !== "completed" && latestRun.status !== "failed") ||
+        latestRun.delegatedTaskId
+      )
+        return null;
+      if (runKey && runKey !== `${threadId}:${latestRun.id}:${latestRun.ordinal}`) return null;
       const parse = (row) => JSON.parse(row.payload_json);
       const runs = db
         .prepare(
@@ -322,6 +387,8 @@ export function openOpportunityCache(root) {
         .reverse()
         .map(parse);
       const messages = completedAnswers(projected);
+      const run = resolveTargetRun(latestRun, runs, messages);
+      if (!run) return null;
       const human = messages.filter(
         (m) =>
           !m.streaming &&
@@ -336,11 +403,14 @@ export function openOpportunityCache(root) {
       );
       const latestUser = human.findLast((m) => m.role === "user");
       const latestAssistant = human.findLast((m) => m.role === "assistant");
+      // Only the user can ban cloud models; assistant prose explaining rules or
+      // discussing offline loops must never poison a thread with "restricted".
       if (
         human.some(
           (m) =>
-            blocksCloudSuggestions(m.text) ||
-            matchCloudBan(m.text) ||
+            (m.role === "user" &&
+              m.createdBy === "user" &&
+              (blocksCloudSuggestions(m.text) || matchCloudBan(m.text))) ||
             matchCredential(m.text) ||
             hasSecretText(m.text),
         )
@@ -621,7 +691,7 @@ export function observeLiveCompletions(
   report = () => {},
   qualifies = () => true,
   canRun = () => true,
-  { maxStartupOpen = 30, recentWindowMs = 72 * 3600_000 } = {},
+  { maxStartupOpen = 80, recentWindowMs = 72 * 3600_000 } = {},
 ) {
   const file = "statev2.sqlite";
   const db = new DatabaseSync(join(root, file), { readOnly: true });
@@ -635,6 +705,37 @@ export function observeLiveCompletions(
   let timer;
   let yieldTimer;
   let stopped = false;
+
+  // Cover all open non-delegated human AND human-facing mcp:launch threads (including
+  // failed runs that can recover from their prior completed run) so clicking any open
+  // sidebar thread hits an already-persisted offer instead of waiting or seeing blank.
+  function recentOpenForObserver(since) {
+    return db
+      .prepare(
+        `SELECT r.thread_id, r.run_id, r.completed_at,
+            json_extract(t.payload_json,'$.createdBy') AS created_by
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_runs r
+            ON r.thread_id = t.thread_id
+           AND r.ordinal = (SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id)
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND json_extract(t.payload_json,'$.settledAt') IS NULL
+            AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'') <= ?
+            AND r.status IN ('completed','failed')
+            AND json_extract(r.payload_json,'$.delegatedTaskId') IS NULL
+            AND t.thread_id NOT LIKE 'thread:delegated-task:%'
+            AND (
+              json_extract(t.payload_json,'$.createdBy') = 'user'
+              OR (json_extract(t.payload_json,'$.createdBy') = 'agent'
+                  AND json_extract(t.payload_json,'$.creationSource') = 'mcp')
+            )
+            AND coalesce(r.completed_at, json_extract(r.payload_json,'$.requestedAt')) >= ?
+          ORDER BY coalesce(r.completed_at, json_extract(r.payload_json,'$.requestedAt')) DESC
+          LIMIT ?`,
+      )
+      .all(new Date().toISOString(), since, maxStartupOpen);
+  }
 
   function scheduleDrain(ms = 1000) {
     if (stopped || yieldTimer) return;
@@ -658,14 +759,16 @@ export function observeLiveCompletions(
       return;
     }
     const jobs = liveQueue.size ? liveQueue : recentQueue;
-    const [threadId, runId] = jobs.entries().next().value;
+    const [threadId, entry] = jobs.entries().next().value;
     jobs.delete(threadId);
+    const runId = typeof entry === "string" ? entry : entry.runId;
+    const allowReport = typeof entry === "object" && entry.allowReport === true;
     if (running.has(runId)) {
       setImmediate(drain);
       return;
     }
     running.add(runId);
-    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, false)
+    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, allowReport)
       .catch(() => "deferred")
       .then((outcome) => {
         const attempts = (attempted.get(runId)?.count ?? 0) + 1;
@@ -698,12 +801,10 @@ export function observeLiveCompletions(
       }
       const now = Date.now();
       const since = new Date(now - recentWindowMs).toISOString();
-      const rows = recentCompletions(db, since)
-        .filter((row) => !row.settled && row.completed_at >= since)
-        .slice(0, maxStartupOpen);
+      const rows = recentOpenForObserver(since);
       const current = new Set(rows.map((row) => row.run_id));
       for (const key of attempted.keys()) {
-        if (!current.has(key) && !running.has(key) && attempted.size > 64) attempted.delete(key);
+        if (!current.has(key) && !running.has(key) && attempted.size > 128) attempted.delete(key);
       }
       recentQueue.clear();
       for (const row of rows) {
@@ -711,7 +812,10 @@ export function observeLiveCompletions(
         if (running.has(row.run_id) || liveQueue.has(row.thread_id) || (last?.after ?? 0) > now) {
           continue;
         }
-        recentQueue.set(row.thread_id, row.run_id);
+        recentQueue.set(row.thread_id, {
+          runId: row.run_id,
+          allowReport: row.created_by === "agent",
+        });
       }
       drain();
     } catch {
@@ -726,10 +830,12 @@ export function observeLiveCompletions(
       const now = new Map(active.all().map((row) => [row.run_id, row.thread_id]));
       for (const [runId, threadId] of previous) {
         if (now.has(runId)) continue;
-        const latest = readRun(db, threadId);
-        if (latest?.id !== runId || latest.status !== "completed") continue;
+        if (threadId.startsWith("thread:delegated-task:")) continue;
+        const latest = readRun(db, threadId, true);
+        if (latest?.id !== runId || (latest.status !== "completed" && latest.status !== "failed") || latest.delegatedTaskId) continue;
+        const isHuman = Boolean(readRun(db, threadId, false));
         recentQueue.delete(threadId);
-        liveQueue.set(threadId, runId);
+        liveQueue.set(threadId, { runId, allowReport: !isHuman });
       }
       previous = now;
       drain();

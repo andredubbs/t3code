@@ -252,7 +252,7 @@ export function evaluateSuggestionQuality(
     if (
       (opening.length >= 24 && p.includes(opening)) ||
       (pOpening.length >= 24 && trimmed.includes(pOpening)) ||
-      overlapRatio(candWords, lexicalWords(p)) >= 0.62
+      overlapRatio(candWords, lexicalWords(p)) >= 0.74
     ) {
       repeated = true;
       break;

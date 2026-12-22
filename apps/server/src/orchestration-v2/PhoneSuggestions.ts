@@ -161,7 +161,7 @@ export function authoredFor(
   if (
     ctx.advisory &&
     ((ctx.turnKind === "question_advice" &&
-      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
+      !/^(?:who|how|why|what|could|would|should|if|when|where|is|are|can|compare|explain|recommend|evaluate|which|assess|before|now that|based on|given|with|since|for|considering|between|looking at|across|after|as\b|tell me|walk me through|break down|map out|trace|diagnose|outline|focus on|separate|clarify|quantify|estimate|confirm|reconcile|verify|check|let['’]s (?:compare|evaluate|weigh|check|look)|show me|help me (?:decide|understand|compare)|give me (?:a |your )?(?:recommendation|comparison|estimate|analysis)|i want (?:to know|a recommendation|to understand))\b/i.test(
         entry.text,
       )) ||
       /(?:^|[.!?;]\s+)(?:please\s+)?(?:build|install|implement|ship|deploy|publish|modify|run|execute|create|write|change|replace|start|enable|remove|fix|patch|edit)\s+(?:the|a|an|this|that|it|our|my)\b|\b(?:then|and|please)\s+(?:build|install|implement|ship|deploy|publish|modify|execute|create|write|replace|enable|remove)\s+(?:the|a|an|this|that|it|our|my)\b/i.test(
@@ -844,7 +844,7 @@ const suggestions = (records: Records | null, runtime?: Runtime, routing?: Sugge
   const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
   if (!run) return Stream.succeed(null);
   if (runtime.localOnly) {
-    if (run.status !== "completed") return Stream.succeed(null);
+    if (run.status !== "completed" && run.status !== "failed") return Stream.succeed(null);
     return Stream.fromEffect(Effect.promise(() => resolveRunBrief(runtime.stateDir, run).catch(() => null)));
   }
   if (!routing) return Stream.succeed(null);
