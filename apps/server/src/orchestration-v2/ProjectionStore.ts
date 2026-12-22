@@ -249,7 +249,11 @@ export type ProjectionRecoveryKind =
   | "restart-continuations"
   | "subagent-results"
   | "delegated-completions"
-  | "unread-steers";
+  | "unread-steers"
+  /** Threads with work listed as still running. */
+  | "open-waits"
+  /** Threads whose awaited work a restart ended in the last day. */
+  | "restart-waits";
 
 export type ProjectionLimitRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
@@ -8064,6 +8068,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         // The outer IN deduplicates candidates before ordering threads for recovery.
         const candidates = (() => {
           switch (kind) {
+            case "open-waits":
+              return sql`
+                SELECT thread_id FROM orchestration_v2_projection_provider_threads
+                  INDEXED BY orchestration_v2_projection_provider_threads_pending_tasks_idx
+                WHERE ${providerThreadHasPendingBackgroundTasks} AND thread_id IS NOT NULL
+                UNION ALL
+                SELECT thread_id FROM orchestration_v2_projection_turn_items
+                  INDEXED BY orchestration_v2_projection_turn_items_recovery_idx
+                WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+                  AND status IN ('pending', 'running', 'waiting')
+              `;
+            case "restart-waits":
+              return sql`
+                SELECT thread_id FROM orchestration_v2_projection_runs
+                WHERE requested_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_type(payload_json, '$.restartCancelledBackgroundWork') = 'array'
+                    ELSE 0 END
+              `;
             case "queued-runs":
               return sql`
                 SELECT thread_id FROM (${recoveryRuns}) AS queued

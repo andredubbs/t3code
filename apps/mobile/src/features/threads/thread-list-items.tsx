@@ -1637,9 +1637,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
                 : null;
   const statusEntry =
     baseStatusEntry && detailLabel ? { ...baseStatusEntry, label: detailLabel } : baseStatusEntry;
+  // The server's reason says more than the generic word, and arrives already worded.
+  const waitReason = detail === null ? undefined : thread.waitReason;
   const statusLabel = statusEntry && {
     ...statusEntry,
-    label: statusEntry.label === null ? null : m(statusEntry.label),
+    label: waitReason ?? (statusEntry.label === null ? null : m(statusEntry.label)),
   };
   const recede = shouldRecedeThreadListRow({
     status,

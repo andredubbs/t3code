@@ -244,6 +244,7 @@ export interface EnvironmentThreadShell {
     NonNullable<OrchestrationV2ThreadShell["pendingBackgroundTasks"]>[number]
   >;
   readonly runningSubagentCount?: number;
+  readonly waitReason?: string;
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
@@ -437,6 +438,7 @@ export function presentThreadShell(
     runningSubagentCount:
       thread.runningSubagentCount ??
       (thread.pendingBackgroundTasks ?? []).filter((task) => task.kind === "subagent").length,
+    ...(thread.waitReason === undefined ? {} : { waitReason: thread.waitReason }),
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,

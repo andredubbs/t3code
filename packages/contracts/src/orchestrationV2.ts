@@ -2892,6 +2892,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   ),
   /** Active subagents currently running on this thread, including during an active run. Absent when 0 with no pending subagent tasks, or from older servers. */
   runningSubagentCount: Schema.optional(NonNegativeInt),
+  /** One line on why an idle thread is still waiting. Derived while serving; never stored. */
+  waitReason: Schema.optional(Schema.String),
   providerInstanceHistory: Schema.optional(Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -2987,6 +2989,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   ),
   pendingBackgroundTasks: Schema.optionalKey(Schema.Array(OrchestrationV2PendingBackgroundTask)),
   runningSubagentCount: OrchestrationV2ThreadShell.fields.runningSubagentCount,
+  waitReason: OrchestrationV2ThreadShell.fields.waitReason,
   providerInstanceHistory: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   goal: OrchestrationV2ThreadShell.fields.goal,
   itemCount: Schema.optionalKey(OrchestrationV2ThreadShell.fields.itemCount),
@@ -4482,6 +4485,13 @@ const OrchestrationV2InternalCommand = Schema.Union([
         }),
       }),
     ),
+  }),
+  /** Drops waits the server proved can never report; see WaitLivenessService. */
+  Schema.Struct({
+    type: Schema.Literal("thread.background-work.close"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    taskIds: Schema.Array(Schema.String),
   }),
   /**
    * Internal so no client can mark a request saved without the value being

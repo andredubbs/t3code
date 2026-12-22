@@ -182,6 +182,8 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { WaitReasonBoard } from "./orchestration-v2/WaitReasonBoard.ts";
+import { annotateShellItem, plainRename } from "./orchestration-v2/WaitReasonStream.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import { admitSubscriptionSnapshot } from "./orchestration-v2/ThreadSnapshotAdmission.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
@@ -1850,19 +1852,27 @@ const shellReads = new WeakMap<
   ShellRead
 >();
 
+/** `phone` is the native mobile app, whose released builds draw only a thread's title. */
+export const ShellViewer = Context.Reference<{ readonly phone: boolean }>("t3/ws/ShellViewer", {
+  defaultValue: () => ({ phone: false }),
+});
+
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
-  function* (input: {
-    readonly afterSequence?: number;
-    readonly eventLogId?: string;
-    readonly httpSnapshotFallback?: true;
-    readonly knownProjectIdentities?: string;
-    readonly requestCompletionMarker?: boolean;
-    readonly omitIdleSubagents?: boolean;
-    readonly omitOlderSettled?: boolean;
-    readonly compactShell?: boolean;
-    readonly compactIds?: boolean;
-    readonly acceptShellDeltas?: boolean;
-  }) {
+  function* (
+    input: {
+      readonly afterSequence?: number;
+      readonly eventLogId?: string;
+      readonly httpSnapshotFallback?: true;
+      readonly knownProjectIdentities?: string;
+      readonly requestCompletionMarker?: boolean;
+      readonly omitIdleSubagents?: boolean;
+      readonly omitOlderSettled?: boolean;
+      readonly compactShell?: boolean;
+      readonly compactIds?: boolean;
+      readonly acceptShellDeltas?: boolean;
+    },
+    viewer: { readonly phone: boolean } = { phone: false },
+  ) {
     const sql = yield* SqlClient.SqlClient;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -2045,6 +2055,38 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ),
     );
 
+    // A reason changes without any stored event, so its rows are re-sent when the sweep says so.
+    const waitReasons = yield* WaitReasonBoard;
+    const waitReasonRefreshes = Stream.concat(
+      Stream.suspend(() => Stream.make(waitReasons.threadIds())),
+      waitReasons.changes,
+    ).pipe(
+      Stream.mapEffect((threadIds) =>
+        Effect.gen(function* () {
+          const sequence = yield* applicationEvents.latestApplicationSequence;
+          const shells = yield* Effect.forEach(threadIds, (threadId) =>
+            threadManagement.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null)),
+          );
+          return shells.flatMap((shell) =>
+            shell === null ||
+            shell.archivedAt !== null ||
+            (input.omitIdleSubagents === true && subagentThreadIds.has(shell.id))
+              ? []
+              : [
+                  {
+                    kind: "thread.updated" as const,
+                    sequence,
+                    location: "active" as const,
+                    thread: shell,
+                  },
+                ],
+          );
+        }),
+      ),
+      Stream.flatMap(Stream.fromIterable),
+    );
+    const outOfBand = Stream.merge(enrichmentRefreshes, waitReasonRefreshes);
+
     // Subscribe before loading for racing enrichments; initial refresh covers pre-subscription completions and cold HTTP snapshots.
     const completionMarker = (throughSequence?: number) =>
       input.requestCompletionMarker === true
@@ -2102,7 +2144,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         return composeShellStreamWithEnrichment({
           initial: initialSnapshotItems(loaded),
           tail: completionThenLive(loaded.snapshot.snapshotSequence),
-          enrichment: enrichmentRefreshes,
+          enrichment: outOfBand,
         });
       }
 
@@ -2117,7 +2159,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return composeShellStreamWithEnrichment({
                 initial: initialSnapshotItems(loaded),
                 tail: completionThenLive(loaded.snapshot.snapshotSequence),
-                enrichment: enrichmentRefreshes,
+                enrichment: outOfBand,
               });
             });
       const resume = yield* planShellResume(
@@ -2175,7 +2217,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           }),
         }),
         tail: completionThenLive(highWater, replayed),
-        enrichment: enrichmentRefreshes,
+        enrichment: outOfBand,
       });
     }).pipe(
       Effect.mapError(
@@ -2202,8 +2244,18 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             ),
           )
         : stream;
+    // One stream type, since `map` cannot be applied over the two-branch union.
+    const rows = guarded as Stream.Stream<
+      Stream.Success<typeof guarded>,
+      Stream.Error<typeof guarded>,
+      Stream.Services<typeof guarded>
+    >;
+    // Before the unchanged-row filter, so a reason that changed alone still gets sent.
+    const annotated = rows.pipe(
+      Stream.map((item) => annotateShellItem(item, waitReasons, viewer.phone)),
+    );
     const deduped = (
-      input.acceptShellDeltas === true ? guarded : skipUnchangedThreadShells(guarded)
+      input.acceptShellDeltas === true ? annotated : skipUnchangedThreadShells(annotated)
     ).pipe(dedupeShellEnrichment);
     return applyShellStreamWireOptions(deduped, {
       compactShell: input.compactShell === true,
@@ -3099,6 +3151,7 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
 
 export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
   Effect.gen(function* () {
+    const viewer = yield* ShellViewer;
     const sql = yield* SqlClient.SqlClient;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -3245,7 +3298,7 @@ export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
         );
       },
       [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
-        Stream.unwrap(subscribeOrchestrationV2Shell(input)),
+        Stream.unwrap(subscribeOrchestrationV2Shell(input, viewer)),
       [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
         Stream.unwrap(
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3298,6 +3351,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
           { discard: true },
         ).pipe(Effect.ignore);
       };
+      const waitReasons = yield* WaitReasonBoard;
       return OrchestrationDispatchWsRpcGroup.of({
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
@@ -3326,12 +3380,15 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
                     : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
+                        ThreadManagementService.withCreationProvenance(
+                          plainRename(waitReasons, command),
+                          {
+                            createdBy: "user",
+                            creationSource:
+                              ("creationSource" in command ? command.creationSource : undefined) ??
+                              "web",
+                          },
+                        ),
                         {
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
@@ -3463,7 +3520,12 @@ const layerWsRpc = (
     }),
     layerServerLifecycleAndTelemetryWsRpc(currentSession.sessionId),
     layerAuthAccessWsRpc(currentSession.sessionId),
-    layerOrchestrationReadWsRpc,
+    // Fresh per socket, so each one reads its own viewer.
+    Layer.fresh(layerOrchestrationReadWsRpc).pipe(
+      Layer.provide(
+        Layer.succeed(ShellViewer, { phone: clientAnalyticsProps.surface === "mobile" }),
+      ),
+    ),
     layerOrchestrationDispatchWsRpc({
       currentSession,
       clientAnalyticsProps,

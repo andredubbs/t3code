@@ -4479,6 +4479,90 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
 
+  it.effect("moves a turn held for a limited provider once the thread has left it", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-held-queue-follows-thread");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("limited", "user", true);
+      yield* thread.send("wake", "agent", false);
+      const limited = yield* thread.runFor("limited");
+      assert.isNotNull(limited.rootNodeId);
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:limit-error`),
+            type: "turn-item.updated",
+            threadId,
+            runId: limited.id,
+            nodeId: limited.rootNodeId,
+            providerInstanceId: limited.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${threadId}:limit-error`),
+              type: "error",
+              threadId,
+              runId: limited.id,
+              nodeId: limited.rootNodeId,
+              providerThreadId: limited.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "failed",
+              title: "Usage limit reached",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                code: "usageLimitExceeded",
+                retryable: null,
+                resetAt: DateTime.formatIso(DateTime.add(now, { days: 4 })),
+              },
+            },
+          },
+          {
+            id: EventId.make(`${threadId}:limit-failed`),
+            type: "run.updated",
+            threadId,
+            runId: limited.id,
+            nodeId: limited.rootNodeId,
+            providerInstanceId: limited.providerInstanceId,
+            occurredAt: now,
+            payload: { ...limited, status: "failed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* thread.runFor("wake")).status, "queued");
+
+      // The thread moves to another account; the held turn follows it.
+      const { thread: stored } = yield* orchestrator.getThreadProjection(threadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:moved`),
+            type: "thread.metadata-updated",
+            threadId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...stored,
+              modelSelection: { instanceId: alternateInstanceId, model: modelSelection.model },
+            },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const moved = yield* thread.runFor("wake");
+      assert.equal(moved.providerInstanceId, alternateInstanceId);
+      assert.notEqual(moved.status, "queued");
+    }),
+  );
+
   it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

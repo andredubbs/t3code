@@ -876,8 +876,11 @@ export function resolveSidebarThreadStatus(
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
   const detail = status === "working" || status === "preparing" ? activeRunDetail(thread) : null;
-  const detailLabel =
-    detail === "checks"
+  // The server's reason says more than the generic word, and arrives already worded.
+  const waitReason = detail === null ? undefined : thread.waitReason;
+  const detailLabel = waitReason
+    ? waitReason
+    : detail === "checks"
       ? gt`Checks`
       : detail === "agents"
         ? gt`Agents`

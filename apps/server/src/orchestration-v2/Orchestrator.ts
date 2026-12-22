@@ -902,6 +902,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "checkpoint.rollback":
     case "checkpoint.rollback.fail":
     case "thread.background-work.settle":
+    case "thread.background-work.close":
     case "thread.interrupt.unresponsive":
     case "thread.stop":
     case "thread.handoff.update":
@@ -3160,7 +3161,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      let modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      // Holding for a limited provider the thread has since left would block its queue for good.
+      const current = projection.thread.modelSelection;
+      if (current.instanceId !== modelSelection.instanceId) {
+        const now = yield* DateTime.now;
+        if (
+          usageLimitHoldsQueue(projection, modelSelection.instanceId, now) &&
+          !usageLimitHoldsQueue(projection, current.instanceId, now)
+        ) {
+          modelSelection = current;
+        }
+      }
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -16518,6 +16530,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchBackgroundWorkClose = Effect.fn("Orchestrator.dispatchBackgroundWorkClose")(
+    function* (
+      command: Extract<
+        OrchestrationV2InternalCommand,
+        { readonly type: "thread.background-work.close" }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const projection = yield* loadProjectionForCommand(
+        command,
+        ["turnItems", "providerThreads"],
+        {
+          turnItemTypes: ["command_execution", "dynamic_tool"],
+          turnItemStatuses: ["pending", "running", "waiting"],
+        },
+      );
+      const emitEvent = emit(events, command);
+      const closing = new Set(command.taskIds);
+      const now = yield* DateTime.now;
+      for (const providerThread of projection.providerThreads) {
+        const listed = providerThread.pendingBackgroundTasks ?? [];
+        const kept = listed.filter((task) => !closing.has(task.taskId));
+        if (kept.length === listed.length) continue;
+        yield* emitEvent({
+          type: "provider-thread.updated",
+          threadId: command.threadId,
+          driver: providerThread.driver,
+          providerInstanceId: providerThread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...providerThread, pendingBackgroundTasks: kept, updatedAt: now },
+        });
+      }
+      for (const item of projection.turnItems) {
+        if (!closing.has(item.nativeItemRef?.nativeId || String(item.id))) continue;
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, status: "interrupted", completedAt: now, updatedAt: now },
+        });
+      }
+    },
+  );
+
   const dispatchBackgroundWorkSettle = Effect.fn("Orchestrator.dispatchBackgroundWorkSettle")(
     function* (
       command: Extract<
@@ -19887,6 +19945,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.background-work.settle":
         cancelUnsettledEffects = yield* dispatchBackgroundWorkSettle(command, events, effects);
         break;
+      case "thread.background-work.close":
+        yield* dispatchBackgroundWorkClose(command, events);
+        break;
       case "thread.interrupt.unresponsive":
         yield* dispatchInterruptUnresponsive(command, events);
         break;
@@ -20121,6 +20182,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
+          // The wait may already have reported between the sweep and this command.
+          command.type === "thread.background-work.close" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
