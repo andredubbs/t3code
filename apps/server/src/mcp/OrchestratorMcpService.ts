@@ -1683,6 +1683,9 @@ function timelineItem(input: {
       message === undefined ? null : idleCompactionOf(message) ? "system" : message.createdBy,
     creationSource: message?.creationSource ?? null,
     ...(message?.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+    ...(message?.context?.suggestion === undefined
+      ? {}
+      : { suggestedByT3Code: true, typedByUser: message.context.suggestion.typed }),
     type: input.row.item.type,
     ...(operation === undefined ? {} : { fileOperation: operation }),
     status: input.row.item.status,

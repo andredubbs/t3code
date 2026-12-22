@@ -254,7 +254,9 @@ export const readForkHistoryItems = Effect.fn(
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
     case "user_message":
-      return `- User: ${compactText(item.text)}`;
+      return item.context?.suggestion === undefined
+        ? `- User: ${compactText(item.text)}`
+        : `- User, sending a message T3 Code suggested${item.context.suggestion.typed === "" ? "" : ` (typed only: ${compactText(item.context.suggestion.typed)})`}: ${compactText(item.text)}`;
     case "assistant_message":
       return `- Assistant: ${compactText(item.text)}`;
     case "command_execution":

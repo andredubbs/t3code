@@ -1157,6 +1157,18 @@ function UserTimelineRow({
           <T>Sent by T3 Code</T>
         </p>
       ) : null}
+      {row.message.context?.suggestion !== undefined ? (
+        <p
+          className="me-1 text-2xs text-muted-foreground/70"
+          data-user-message-attribution="suggestion"
+        >
+          {row.message.context.suggestion.typed === "" ? (
+            <T>Suggested by T3 Code</T>
+          ) : (
+            <T>Suggested by T3 Code, with your additions</T>
+          )}
+        </p>
+      ) : null}
       {/* The row's heading already names the guest for screen readers. */}
       {userMessage.guestName !== undefined ? (
         <div aria-hidden>

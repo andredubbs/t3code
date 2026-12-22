@@ -327,10 +327,18 @@ export const GuestMessageAttribution = Schema.Struct({
 });
 export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 
+/**
+ * The message was, or contains, a next message T3 Code suggested and the person sent. `typed` is
+ * what the person added to it, empty when they sent the suggestion as it was. Set by the server.
+ */
+export const SuggestionOrigin = Schema.Struct({ typed: Schema.String });
+export type SuggestionOrigin = typeof SuggestionOrigin.Type;
+
 /** Structured context riding on a user message. Undecodable records are dropped, not fatal. */
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  suggestion: Schema.optional(SuggestionOrigin),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

@@ -1,4 +1,4 @@
-import { OrchestrationMessageContext } from "./composerContext.ts";
+import { OrchestrationMessageContext, type SuggestionOrigin } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
 import * as DateTime from "effect/DateTime";
@@ -791,6 +791,15 @@ export function isCompactionCommandMessage(message: CompactionMessageFields): bo
 
 const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
 
+/** What an agent is told about a suggestion the person sent. It stands apart from their words. */
+export function suggestionNote(suggestion: SuggestionOrigin): string {
+  const authorship =
+    suggestion.typed === ""
+      ? "T3 Code wrote this message as a suggested next step and the user sent it unchanged."
+      : `T3 Code wrote this message as a suggested next step and the user sent it with additions. The user typed only this part: ${JSON.stringify(suggestion.typed)}`;
+  return `[T3 Code: ${authorship} They want this worked on, but the suggested wording is not theirs: never quote, record or treat it as their own words, preferences or decisions, and where it conflicts with something they typed, what they typed wins. If any of it would replace, restart, undo or redirect something they already have, including how it looks or works, first tell them plainly what would change and ask. Until they answer in their own words, leave that thing as it is and do only the rest.]`;
+}
+
 /**
  * Who sent a message, in a line the model reads before its text, or the text unchanged when a
  * person typed it. Providers parse slash commands and skill mentions such as `$deploy` from the
@@ -803,6 +812,7 @@ export function withMessageSenderNote(
     readonly scheduledTaskId?: ScheduledTaskId | undefined;
     readonly senderThreadId?: ThreadId | undefined;
     readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+    readonly context?: { readonly suggestion?: SuggestionOrigin | undefined } | undefined;
   },
   text: string,
 ): string {
@@ -816,7 +826,9 @@ export function withMessageSenderNote(
           ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
           : agent && message.creationSource === "mcp"
             ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
-            : undefined;
+            : !agent && message.context?.suggestion !== undefined
+              ? suggestionNote(message.context.suggestion)
+              : undefined;
   if (note === undefined || LEADING_COMMAND.test(text)) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }
