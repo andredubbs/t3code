@@ -803,7 +803,7 @@ function openCodeFreeModelFallback(input: {
   return candidates[0] ?? null;
 }
 
-function isFreeOpenCodeBackstop(candidate: ModelSelection): boolean {
+function isFreeOpenCodeBackstop(candidate: { readonly model: string }): boolean {
   return (
     candidate.model.startsWith("opencode/") ||
     (candidate.model.startsWith("opencode-go/") && /-(free|contributor)$/i.test(candidate.model))
@@ -817,9 +817,11 @@ function isFreeOpenCodeBackstop(candidate: ModelSelection): boolean {
  */
 export function fallbackCostClass(
   provider: Pick<ServerProvider, "driver" | "instanceId"> | undefined,
-  selection: ModelSelection,
+  selection: { readonly instanceId: string; readonly model: string },
 ): 0 | 1 | 2 {
   if (provider?.driver === "claudeAgent") return 2;
+  // The built-in Claude instance, even before its provider has loaded.
+  if (provider === undefined && selection.instanceId === "claudeAgent") return 2;
   if (provider?.driver === "acpRegistry" && /(^|[-_])claude([-_]|$)/i.test(selection.instanceId)) {
     return 2;
   }

@@ -4412,9 +4412,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       defaults: {
         readonly project: ScheduledTask["modelSelection"] | null;
         readonly environment?: ScheduledTask["modelSelection"];
+        readonly providers?: ReadonlyArray<ReturnType<typeof providerSnapshot>>;
       } = { project: existing.modelSelection },
     ) =>
       layerOrchestratorMcp({
+        ...(defaults.providers === undefined ? {} : { providers: [...defaults.providers] }),
         settings:
           defaults.environment === undefined ? {} : { defaultModelSelection: defaults.environment },
         wrapGit: (real) => GitVcsDriver.GitVcsDriver.of({ ...real, ...git }),
@@ -4496,8 +4498,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     it.effect("uses the environment's default model when the project inherits it", () =>
       Effect.gen(function* () {
         const environmentDefault = {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-sonnet-5-5",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-helium",
         };
         const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
@@ -4514,6 +4516,48 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         assert.deepEqual(
           (yield* Ref.get(inputs)).map((input) => input.modelSelection),
           [environmentDefault],
+        );
+      }),
+    );
+
+    // Andrew, 2026-12-20: Claude only for threads he marks. A schedule inheriting the Claude
+    // default steps to a flat-subscription workhorse instead.
+    it.effect("moves an inherited Claude default onto a flat-subscription workhorse", () =>
+      Effect.gen(function* () {
+        const claude = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-5-5",
+        };
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(
+              masterRepository,
+              yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+              inputs,
+              {
+                project: null,
+                environment: claude,
+                providers: [
+                  providerSnapshot({
+                    instanceId: claude.instanceId,
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    model: "claude-sonnet-5-5",
+                  }),
+                  providerSnapshot({
+                    instanceId: ProviderInstanceId.make("antigravity"),
+                    driver: ProviderDriverKind.make("antigravity"),
+                    model: "gemini-helium",
+                  }),
+                ],
+              },
+            ),
+          ),
+        );
+        yield* mcp.scheduleTask(client, { projectId, prompt: "Check the build", schedule });
+        assert.deepEqual(
+          (yield* Ref.get(inputs)).map((input) => input.modelSelection),
+          [{ instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-helium" }],
         );
       }),
     );

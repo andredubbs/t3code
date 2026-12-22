@@ -2234,21 +2234,26 @@ const make = Effect.gen(function* () {
     }
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-    // Automatic picks (pool recommendations, tier step-down) reach the Claude subscription only
-    // when the parent is on Claude or the caller named Claude; otherwise a child of a Gemini or
-    // Codex thread would quietly spend the scarce Claude weekly meter.
-    const parentSelection = input.parent.thread.modelSelection;
+    // Andrew, 2026-12-20: a thread reaches Claude "only if I've marked that thread for Claude".
+    // Agent-launched work (delegated children, created threads, schedules) is never marked by him,
+    // so it lands on Claude only when the caller names Claude; inheriting a Claude parent or the
+    // Claude default model is not enough (2026-12-21: $417 in 6 hours from drain children).
+    const requestedProvider =
+      requestedInstanceId === undefined
+        ? undefined
+        : input.providers.find((candidate) => candidate.instanceId === requestedInstanceId);
     const claudeAutoPickAllowed =
       requestedDriver === "claudeAgent" ||
       (requestedInstanceId !== undefined &&
-        fallbackCostClass(
-          input.providers.find((candidate) => candidate.instanceId === requestedInstanceId),
-          { instanceId: requestedInstanceId, model: input.target?.model ?? "" },
-        ) === 2) ||
-      fallbackCostClass(
-        input.providers.find((candidate) => candidate.instanceId === parentSelection.instanceId),
-        parentSelection,
-      ) === 2;
+        fallbackCostClass(requestedProvider, {
+          instanceId: requestedInstanceId,
+          model: input.target?.model ?? "",
+        }) === 2) ||
+      (requestedInstanceId === undefined &&
+        requestedDriver === undefined &&
+        /^claude-/.test(input.target?.model ?? "")) ||
+      // A deliberate frontier request carries a logged reason (tier-routing): keep it reachable.
+      tierCeiling === "frontier";
     const isClaudeAutoPick = (candidate: ServerProvider, model: string) =>
       !claudeAutoPickAllowed &&
       fallbackCostClass(candidate, { instanceId: candidate.instanceId, model }) === 2;
@@ -2414,6 +2419,17 @@ const make = Effect.gen(function* () {
       }
     }
     instanceId ??= input.parent.thread.modelSelection.instanceId;
+    // Inherited (not named) Claude: step down to the same tier on a flat subscription instead.
+    const inheritedClaude =
+      requestedInstanceId === undefined &&
+      requestedDriver === undefined &&
+      input.skipProjectEnablementFilter !== true &&
+      (input.delegation !== undefined || input.applyTier === true) &&
+      !claudeAutoPickAllowed &&
+      fallbackCostClass(
+        input.providers.find((candidate) => candidate.instanceId === instanceId),
+        { instanceId, model: input.parent.thread.modelSelection.model },
+      ) === 2;
 
     const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
     if (provider === undefined) {
@@ -2455,7 +2471,7 @@ const make = Effect.gen(function* () {
     if (
       tierCeiling !== undefined &&
       requestedModel === undefined &&
-      (model === undefined || isAboveModelFamily(model, tierCeiling))
+      (model === undefined || isAboveModelFamily(model, tierCeiling) || inheritedClaude)
     ) {
       // The inherited or default model would climb above the child's tier (an Opus parent, or a
       // starred frontier default). Pick a model in the tier instead: the chosen provider first,
@@ -3231,10 +3247,24 @@ const make = Effect.gen(function* () {
         parentSelection !== undefined && !isAboveModelFamily(parentSelection.model, tierPlan.tier)
           ? parentSelection
           : projectDefault;
-      if (isAboveModelFamily(modelSelection.model, tierPlan.tier)) {
+      // A schedule is never Andrew marking a thread for Claude: an inherited or default Claude
+      // selection steps to a flat-subscription model in the same tier.
+      const scheduleProviders = yield* loadProviders;
+      const isClaudeSelection = (selection: { instanceId: string; model: string }) =>
+        fallbackCostClass(
+          scheduleProviders.find((candidate) => candidate.instanceId === selection.instanceId),
+          selection,
+        ) === 2;
+      const avoidClaude = tierPlan.tier !== "frontier" && isClaudeSelection(modelSelection);
+      if (isAboveModelFamily(modelSelection.model, tierPlan.tier) || avoidClaude) {
         // The default itself is above the tier: run on that provider's model in the tier, else
         // the first provider that has one. Never refuse a schedule just because a default is big.
-        const providers = yield* loadProviders;
+        const providers = avoidClaude
+          ? scheduleProviders.filter(
+              (candidate) =>
+                fallbackCostClass(candidate, { instanceId: candidate.instanceId, model: "" }) !== 2,
+            )
+          : scheduleProviders;
         const current = modelSelection;
         const ordered = [...providers].sort(
           (left, right) =>
@@ -3266,7 +3296,9 @@ const make = Effect.gen(function* () {
         why:
           modelSelection === parentSelection
             ? "creating thread's model is within the tier"
-            : "creating thread is above the tier; project default used",
+            : avoidClaude
+              ? "inherited Claude selection stepped to a flat subscription in the tier"
+              : "creating thread is above the tier; project default used",
       });
       const derivedTitle = promptTitle(input.prompt);
       const title =
