@@ -67,6 +67,18 @@ elif not standalone and not stage_only:
             if frontend.parent != (root / "frontends").resolve() or not (frontend / "index.html").is_file():
                 raise SystemExit("Expected a managed desktop asset directory")
 
+# The live prompt writer has one owner: t3-train builds it from every handed-in module and locks it.
+# Installing from a checkout would drop whatever that checkout does not have.
+if (app / install_guard.MANIFEST_NAME).is_file() and not os.environ.get("T3_TRAIN_OWNER"):
+    if "deny" in subprocess.run(["/bin/ls", "-le", str(app / install_guard.MANIFEST_NAME)],
+                                capture_output=True, text=True).stdout:
+        raise SystemExit(
+            "The prompt writer is installed only by t3-train, from every handed-in change.\n"
+            "Hand yours in, then ship it in minutes:\n"
+            "  t3-train hand-in --id NAME --branch BRANCH --from CHECKOUT --description \"What it does\"\n"
+            "  t3-train helper"
+        )
+
 root.mkdir(parents=True, mode=0o700, exist_ok=True)
 app.mkdir(parents=True, mode=0o700, exist_ok=True)
 source = Path(__file__).resolve().parent
