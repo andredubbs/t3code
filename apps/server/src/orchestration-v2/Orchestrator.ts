@@ -1,5 +1,6 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 import { canResumeTransport, recoveryPrefix } from "./TransportRecovery.ts";
+import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
 import {
   type GuestShareId,
   type ProjectId,
@@ -594,8 +595,8 @@ export interface OrchestratorV2Shape {
     childThreadId: ThreadId,
   ) => Effect.Effect<void, OrchestratorV2Error>;
   readonly searchThreadStream: (
-input: OrchestrationV2SearchThreadInput,
-) => Stream.Stream<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
+    input: OrchestrationV2SearchThreadInput,
+  ) => Stream.Stream<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
   readonly searchThread: (
     input: OrchestrationV2SearchThreadInput,
   ) => Effect.Effect<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
@@ -8927,17 +8928,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
       const failure = latestRootProviderFailure(source ?? null, projection.turnItems);
-      // Automatic quota continuations are selected before this dispatch acquires the thread lock.
-      const automaticQuotaContinuation =
+      // Automatic fallback continuations are selected before this dispatch acquires the thread lock.
+      const serverAuthored = command.createdBy === "agent" && command.creationSource === "server";
+      // Refusals that are not a spent quota, but that another account can still serve.
+      const seatRefusal =
+        serverAuthored &&
         source !== undefined &&
-        failure?.class === "usage_limit" &&
-        command.createdBy === "agent" &&
-        command.creationSource === "server";
+        (isRetryablePoolRefusal(failure) ||
+          (failure?.code === "model_unavailable" &&
+            source.manualContinuationOfRunId !== undefined));
+      const automaticFallbackContinuation =
+        source !== undefined && serverAuthored && (failure?.class === "usage_limit" || seatRefusal);
       if (
         command.dispatchMode.type !== "start_immediately" ||
         source === undefined ||
         (source.status !== "interrupted" &&
           failure?.class !== "usage_limit" &&
+          !seatRefusal &&
           failure?.code !== WORKSPACE_MISSING_ERROR_CODE &&
           !(
             command.creationSource === "server" &&
@@ -8948,7 +8955,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !(yield* stopReachedRun(command, command.threadId, source.id))
           )) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
-        (automaticQuotaContinuation &&
+        (automaticFallbackContinuation &&
           (projection.thread.settledOverride === "settled" ||
             !modelSelectionsEqual(projection.thread.modelSelection, source.modelSelection) ||
             (projection.thread.limitRecovery?.runId === source.id &&

@@ -15,6 +15,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -34,6 +35,11 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("pool-test-account");
@@ -251,9 +257,13 @@ const driver = ProviderDriverKind.make("codex");
 const modelSelection = { instanceId, model: "fake-model" };
 type ProviderResult = "completed" | "limited" | "reject" | "wait";
 
-function fakeAdapter(result: ProviderResult, starts: ProviderAdapter.ProviderAdapterTurnInput[]) {
+function fakeAdapter(
+  result: ProviderResult,
+  starts: ProviderAdapter.ProviderAdapterTurnInput[],
+  account: typeof instanceId = instanceId,
+) {
   const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
-    instanceId,
+    instanceId: account,
     driver,
     getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
@@ -263,13 +273,13 @@ function fakeAdapter(result: ProviderResult, starts: ProviderAdapter.ProviderAda
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const providerSessionId = session.providerSessionId;
         return {
-          instanceId,
+          instanceId: account,
           driver,
           providerSessionId,
           providerSession: {
             id: providerSessionId,
             driver,
-            providerInstanceId: instanceId,
+            providerInstanceId: account,
             status: "ready",
             cwd: session.runtimePolicy.cwd ?? tmpdir(),
             model: modelSelection.model,
@@ -283,7 +293,7 @@ function fakeAdapter(result: ProviderResult, starts: ProviderAdapter.ProviderAda
             Effect.succeed({
               id: ProviderThreadId.make(`native:${threadId}`),
               driver,
-              providerInstanceId: instanceId,
+              providerInstanceId: account,
               providerSessionId,
               appThreadId: threadId,
               ownerNodeId: null,
@@ -783,7 +793,8 @@ it("consumes an explicit quota verdict with its reset time from the shared contr
       ok: false,
       reason: "exact_target_ineligible",
       target: "antigravity-stunkcandy",
-      message: "No eligible capacity for this turn — antigravity-stunkcandy:gemini: quota exhausted.",
+      message:
+        "No eligible capacity for this turn — antigravity-stunkcandy:gemini: quota exhausted.",
       resetAt: "2026-12-22T00:31:00.000Z",
       contractVersion: 1,
       classification: {
@@ -884,4 +895,102 @@ it("names an unconfigured pinned target instead of calling every refusal a usage
       "No eligible capacity for this turn — claude-main:fable: that seat is not configured for routing.",
     resetAt: null,
   });
+});
+
+// 2026-12-22: three turns refused while the account awaited a quota reading. The refusal is not a
+// usage limit, so automatic fallback skipped it and the thread sat failed with fallbacks configured.
+it("moves a turn the pool refuses without a spent quota to the fallback account", async () => {
+  const fallbackInstanceId = ProviderInstanceId.make("pool-test-fallback");
+  await using bridge = await fakeBridge((body) =>
+    body.exactTarget === instanceId
+      ? {
+          status: 503,
+          body: {
+            reason: "exact_target_ineligible",
+            message:
+              "No eligible capacity for this turn — pool-test-account: awaiting post-reset observation.",
+          },
+        }
+      : acquired(body.attemptId, String(body.exactTarget)),
+  );
+  const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+  const fallbackSelection = { instanceId: fallbackInstanceId, model: "fake-model" };
+  const settings = {
+    autoFallbackLimitedThreads: true,
+    fallbackModelSelection: fallbackSelection,
+    providerInstances: {
+      [instanceId]: { driver, enabled: true, config: {} },
+      [fallbackInstanceId]: { driver, enabled: true, config: {} },
+    },
+  };
+  const runtime = ProviderReplayHarness.layerWithRegistry(
+    { name: "provider-pool-refusal-fallback" },
+    ProviderAdapterRegistry.layerFromAdapters([
+      fakeAdapter("wait", starts),
+      fakeAdapter("completed", starts, fallbackInstanceId),
+    ]),
+    { runEffectWorker: false, providerPool: bridge.layer(), settings },
+  );
+  const account = (id: typeof instanceId): ServerProvider => ({
+    instanceId: id,
+    driver,
+    displayName: id,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-22T15:00:00.000Z",
+    models: [{ slug: "fake-model", name: "Fake", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  });
+  let sweep: Effect.Effect<void> = Effect.die("sweep not registered");
+  const recovery = UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(Scheduler.Scheduler, {
+          register: <E, R>(_name: string, work: Effect.Effect<void, E, R>) =>
+            Effect.gen(function* () {
+              const context = yield* Effect.context<R>();
+              sweep = work.pipe(Effect.provideContext(context), Effect.orDie);
+            }),
+        }),
+        Layer.effect(
+          ThreadManagement.ThreadManagementService,
+          Effect.map(Orchestrator.OrchestratorV2, (orchestrator) =>
+            ThreadManagement.ThreadManagementService.of({
+              dispatch: orchestrator.dispatch,
+            } as never),
+          ),
+        ),
+        ServerSettings.layerTest(settings),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([account(instanceId), account(fallbackInstanceId)]),
+        }),
+      ),
+    ),
+  );
+  const projection = await Effect.runPromise(
+    Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* dispatch();
+      yield* worker.drain();
+      yield* Effect.gen(function* () {
+        yield* sweep;
+        yield* worker.drain();
+      }).pipe(Effect.provide(recovery));
+      return yield* orchestrator.getThreadProjection(threadId);
+    }).pipe(Effect.provide(runtime)),
+  );
+  expect(projection.runs.map((run) => run.providerInstanceId)).toEqual([
+    instanceId,
+    fallbackInstanceId,
+  ]);
+  expect(projection.runs[1]?.manualContinuationOfRunId).toBe(projection.runs[0]?.id);
+  // The refused request reaches the fallback account; nobody has to type it again.
+  expect(starts.map((turn) => turn.message.text)).toEqual([
+    expect.stringContaining("Test a provider turn"),
+  ]);
 });

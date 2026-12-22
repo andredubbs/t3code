@@ -43,6 +43,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -309,7 +310,9 @@ export function limitFallbackDecision(input: {
   if (
     !settings.autoFallbackLimitedThreads ||
     thread.status !== "failed" ||
-    (thread.lastErrorClass !== "usage_limit" && thread.seatUnavailable !== true) ||
+    (thread.lastErrorClass !== "usage_limit" &&
+      thread.seatUnavailable !== true &&
+      thread.poolRefused !== true) ||
     !thread.latestRunId ||
     !thread.modelSelection ||
     thread.archivedAt !== null ||
@@ -394,7 +397,7 @@ export function limitFallbackDecision(input: {
         source: { kind: "system" },
         outcome: "updated",
         summary:
-          thread.seatUnavailable === true
+          thread.seatUnavailable === true || thread.poolRefused === true
             ? `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} could not serve ${thread.modelSelection.model}`
             : `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
       },
@@ -528,12 +531,25 @@ const makeSweep = Effect.gen(function* () {
     return chain;
   });
   const due = DueHint.make();
+  // Refusals seen on the event stream, by thread, until they are too old to act on.
+  const poolRefusalsSeenAt = new Map<ThreadId, number>();
+  let poolRefusalsSeeded = false;
   const beginPass = recoveryPacing();
   // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
   const noFallbackRunIds = new Set<string>();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamReactorEvents("withTurnItems"), (event) =>
-      affectsLimitRecovery(event) ? due.invalidate : Effect.void,
+      Effect.gen(function* () {
+        if (
+          event.type === "turn-item.updated" &&
+          event.payload.type === "error" &&
+          isRetryablePoolRefusal(event.payload.failure)
+        ) {
+          const seenAt = DateTime.toEpochMillis(yield* DateTime.now);
+          poolRefusalsSeenAt.set(event.payload.threadId, seenAt);
+        }
+        if (affectsLimitRecovery(event)) yield* due.invalidate;
+      }),
     ),
   );
   yield* forkParked(
@@ -548,6 +564,9 @@ const makeSweep = Effect.gen(function* () {
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
     const autoFallback = preferences.autoFallbackLimitedThreads === true;
+    for (const [threadId, seenAt] of poolRefusalsSeenAt) {
+      if (nowMs - seenAt > MAX_AUTO_FALLBACK_AGE_MS) poolRefusalsSeenAt.delete(threadId);
+    }
     // The quota wait queue owns limited turns when it is on; deciding here too would race it.
     const candidates =
       preferences.quotaWaitQueue === true
@@ -561,9 +580,29 @@ const makeSweep = Effect.gen(function* () {
                   autoFallback: true,
                   // Threads the router moved: a seat that then refuses the model continues the chain.
                   seatUnavailableThreadIds: [...pendingFallbackReturns.keys()],
+                  poolRefusals: {
+                    threadIds: [...poolRefusalsSeenAt.keys()],
+                    ...(poolRefusalsSeeded
+                      ? {}
+                      : {
+                          since: DateTime.makeUnsafe(nowMs - MAX_AUTO_FALLBACK_AGE_MS),
+                        }),
+                  },
                 }
               : {}),
           });
+    if (autoFallback && preferences.quotaWaitQueue !== true) {
+      poolRefusalsSeeded = true;
+      // A paced or provider-less sweep must still find these on the next one.
+      for (const thread of candidates) {
+        if (thread.poolRefused === true && !poolRefusalsSeenAt.has(thread.id)) {
+          poolRefusalsSeenAt.set(
+            thread.id,
+            DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt),
+          );
+        }
+      }
+    }
     let providersCache: readonly ServerProvider[] | undefined;
     let bridgeBucketsCache: readonly BridgePoolBucketStatus[] | null | undefined;
     const loadProviders = () =>

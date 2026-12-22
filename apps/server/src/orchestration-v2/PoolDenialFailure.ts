@@ -53,3 +53,24 @@ export function classifyPoolDenialFailure(denial: PoolDenialInput): PoolDenialVe
   }
   return { class: "provider_error", retryable: true, message: denial.message };
 }
+
+/**
+ * A turn the pool turned away before any work. It is not a spent quota, so it
+ * keeps its own label, but another account can still serve it.
+ */
+export function isRetryablePoolRefusal(
+  failure:
+    | {
+        readonly class?: string | null | undefined;
+        readonly retryable?: boolean | null | undefined;
+        readonly message: string;
+      }
+    | null
+    | undefined,
+): boolean {
+  return (
+    failure?.class === "provider_error" &&
+    failure.retryable === true &&
+    failure.message.toLowerCase().includes("no eligible capacity")
+  );
+}

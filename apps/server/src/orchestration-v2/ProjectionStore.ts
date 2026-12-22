@@ -101,6 +101,7 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
 } from "@t3tools/shared/orchestrationV2ThreadError";
+import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
   anchorsModelSwitch,
@@ -279,6 +280,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
    * (failure code `model_unavailable`): the seat is the problem, so the chain may go on.
    */
   readonly seatUnavailable?: true;
+  /** Set when the account pool turned the latest run away without a spent quota. */
+  readonly poolRefused?: true;
 } & Partial<Pick<OrchestrationV2AppThread, "projectId" | "modelSelection">>;
 
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
@@ -1138,6 +1141,14 @@ export interface ProjectionStoreV2Shape {
      * seat refused the model, which keeps the scan off every other thread's errors.
      */
     readonly seatUnavailableThreadIds?: ReadonlyArray<ThreadId>;
+    /**
+     * Threads automatic fallback should check for a pool refusal. `since` also reads them from the
+     * runs table, a full scan meant only for the first sweep after a start.
+     */
+    readonly poolRefusals?: {
+      readonly threadIds: ReadonlyArray<ThreadId>;
+      readonly since?: DateTime.Utc;
+    };
   }) => Effect.Effect<ReadonlyArray<LimitRecoveryRow>, ProjectionStoreV2Error>;
   /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
   readonly getLimitRecoveryWakeAt: (
@@ -7593,6 +7604,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           options.autoFallback === true && options.activeLimitsOnly !== true
             ? [...(options.seatUnavailableThreadIds ?? [])]
             : [];
+        const poolRefusals =
+          options.autoFallback === true && options.activeLimitsOnly !== true
+            ? options.poolRefusals
+            : undefined;
+        const poolRefusedIds = [...(poolRefusals?.threadIds ?? [])];
         const rows = yield* sql<{
           readonly payload_json: string;
           readonly updated_at: string;
@@ -7666,6 +7682,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     ELSE 0 END
               )
               ${seatUnavailableIds.length === 0 ? sql`` : sql`OR t.thread_id IN ${sql.in(seatUnavailableIds)}`}
+              ${poolRefusedIds.length === 0 ? sql`` : sql`OR t.thread_id IN ${sql.in(poolRefusedIds)}`}
+              ${
+                poolRefusals?.since === undefined
+                  ? sql``
+                  : sql`OR t.thread_id IN (
+                    SELECT refused.thread_id FROM orchestration_v2_projection_runs refused
+                    WHERE refused.status = 'failed'
+                      AND julianday(refused.completed_at) >= julianday(${DateTime.formatIso(poolRefusals.since)})
+                  )`
+              }
             )
             AND json_valid(item.payload_json)
             AND (
@@ -7677,6 +7703,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     t.thread_id IN ${sql.in(seatUnavailableIds)}
                     AND json_extract(item.payload_json, '$.failure.code') = 'model_unavailable'
                     AND json_extract(r.payload_json, '$.manualContinuationOfRunId') IS NOT NULL
+                  )`
+              }
+              ${
+                poolRefusals === undefined
+                  ? sql``
+                  : sql`OR (
+                    json_extract(item.payload_json, '$.failure.class') = 'provider_error'
+                    AND json_extract(item.payload_json, '$.failure.retryable') = 1
+                    AND json_extract(item.payload_json, '$.failure.message') LIKE '%no eligible capacity%'
                   )`
               }
             )
@@ -7768,7 +7803,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             item.type === "error" &&
             item.failure?.code === "model_unavailable" &&
             seatUnavailableIds.includes(thread.id);
-          if (summary.lastErrorClass !== "usage_limit" && !seatUnavailable) continue;
+          const poolRefused =
+            poolRefusals !== undefined &&
+            item.type === "error" &&
+            isRetryablePoolRefusal(item.failure);
+          if (summary.lastErrorClass !== "usage_limit" && !seatUnavailable && !poolRefused)
+            continue;
           const refusedSource =
             !options.activeLimitsOnly && row.refusals > 0 ? row.continuation_of_run_id : null;
           candidates.push({
@@ -7789,6 +7829,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ? {}
               : { refusedContinuationOfRunId: RunId.make(refusedSource) }),
             ...(seatUnavailable ? { seatUnavailable: true as const } : {}),
+            ...(poolRefused ? { poolRefused: true as const } : {}),
             latestRunId: RunId.make(row.run_id),
             ...(row.completed_at === null
               ? { latestRunRequestedAt: DateTime.makeUnsafe(row.requested_at) }
