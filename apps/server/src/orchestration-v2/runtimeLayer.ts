@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
+import * as ThreadOutcomeWorker from "./ThreadOutcomeWorker.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as QuotaWaitQueueWorker from "./QuotaWaitQueueWorker.ts";
 import * as StallWatchdogWorker from "./StallWatchdogWorker.ts";
@@ -476,6 +477,11 @@ export const layerProduction = Layer.mergeAll(
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(layerThreadManagementProvided, layerOrchestratorProvided, layerProviderPool),
+    ),
+  ),
+  ThreadOutcomeWorker.layer.pipe(
     Layer.provide(
       Layer.mergeAll(layerThreadManagementProvided, layerOrchestratorProvided, layerProviderPool),
     ),

@@ -26,6 +26,7 @@ import {
   resolveUsageLimitFallbackSelectionWithTrace,
 } from "@t3tools/shared/usageLimits";
 import { routineSpan } from "@t3tools/shared/observability";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -82,6 +83,11 @@ const decodeOriginRecords = Schema.decodeUnknownEffect(
   Schema.fromJsonString(AutoFallbackOriginList),
 );
 const encodeOriginRecords = Schema.encodeEffect(Schema.fromJsonString(AutoFallbackOriginList));
+
+/** Moves another recovery made, for this worker to return once the original account recovers. */
+export const ReportedFallbackMoves = Context.Reference<
+  Array<Omit<Parameters<typeof autoFallbackReturnRecord>[0], "existing">>
+>("t3/orchestration-v2/ReportedFallbackMoves", { defaultValue: () => [] });
 
 export type FallbackReturnDecision =
   | { readonly action: "drop" }
@@ -485,6 +491,7 @@ const makeSweep = Effect.gen(function* () {
             ),
       ),
     );
+  const reportedMoves = yield* ReportedFallbackMoves;
   const pendingFallbackReturns = new Map<ThreadId, AutoFallbackOriginRecord>();
   if (fs !== undefined && originStateFile !== undefined) {
     const loaded = yield* fs.readFileString(originStateFile).pipe(
@@ -560,6 +567,19 @@ const makeSweep = Effect.gen(function* () {
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
+    if (reportedMoves.length > 0) {
+      for (const move of reportedMoves.splice(0)) {
+        pendingFallbackReturns.set(
+          move.threadId,
+          autoFallbackReturnRecord({
+            ...move,
+            existing: pendingFallbackReturns.get(move.threadId),
+          }),
+        );
+      }
+      yield* persistFallbackReturns();
+      yield* due.invalidate;
+    }
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;

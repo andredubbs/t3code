@@ -1,0 +1,250 @@
+/**
+ * What happens next to a thread whose work did not finish.
+ *
+ * A thread is open until its latest run completes or a person stops it, and an open thread always
+ * has one next action: a continuation now, a dated retry, or one thing only the user can do.
+ * Failures are retried whatever they are called; their kind only picks which account goes next.
+ */
+import type {
+  ModelSelection,
+  OrchestrationV2ProviderFailure,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+
+import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/** Faster recovery (account fallback, stall nudge) gets this long before this one steps in. */
+export const OUTCOME_GRACE_MS = 2 * MINUTE;
+/** Restart continuations start four at a time, so a cut-off run waits longer. */
+export const OUTCOME_CUT_OFF_GRACE_MS = 10 * MINUTE;
+/** Stops older than this when the worker first ran are listed, never restarted. */
+export const OUTCOME_BACKLOG_MS = HOUR;
+export const OUTCOME_BACKLOG_LISTED_MS = 7 * 24 * HOUR;
+export const OUTCOME_RETRY_DELAYS_MS = [MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOUR, 6 * HOUR];
+export const OUTCOME_ACCOUNT_COOLDOWN_MS = 15 * MINUTE;
+/** Long enough to sign in; after it the account is tried again. */
+export const OUTCOME_SIGN_IN_COOLDOWN_MS = HOUR;
+/** Automatic tries on one request before it stops and asks. */
+export const OUTCOME_MAX_RETRIES = 6;
+export const OUTCOME_ASK_AFTER_MS = 24 * HOUR;
+/** Retries that reached a model and still failed: a limit can move on, anything else asks. */
+export const OUTCOME_PAID_LIMIT_HOPS = 4;
+export const OUTCOME_PAID_RETRIES = 1;
+
+export const isStallInterrupt = (message: string | undefined) =>
+  message?.startsWith("Interrupted idle run") === true;
+
+export const outcomeCommandPrefix = (runId: RunId) => `thread-outcome:${runId}:`;
+export const outcomeMessageId = (runId: RunId) => `thread-outcome:${runId}`;
+
+/** Runs started by recovery, not by a person or an agent asking for something. */
+export const isRecoveryMessageId = (messageId: string) =>
+  /^(thread-outcome:|limit-fallback:|limit-resume|message:restart-continuation|stall-|provider-reconnect:)/.test(
+    messageId,
+  );
+
+export interface OutcomeRun {
+  readonly id: RunId;
+  readonly status: "failed" | "interrupted" | "cancelled";
+  readonly endedAtMs: number;
+  readonly selection: ModelSelection | null;
+  readonly recovery: boolean;
+  readonly reachedModel: boolean;
+  readonly failure: OrchestrationV2ProviderFailure | null;
+  /** `meant`: a person or an agent asked it to stop. */
+  readonly stop: "meant" | "watchdog" | null;
+}
+
+export interface OutcomeThread {
+  readonly id: ThreadId;
+  readonly selection: ModelSelection;
+  readonly createdByUser: boolean;
+  /** A person settled it after it stopped. */
+  readonly dismissed: boolean;
+  readonly snoozedUntilMs: number | null;
+  readonly waitingOnInput: boolean;
+  readonly armedResumeAtMs: number | null;
+  /** A delegated child whose parent already has the result. */
+  readonly parentTold: boolean;
+  /** The unfinished runs since the last completed one, newest first. */
+  readonly runs: ReadonlyArray<OutcomeRun>;
+}
+
+export type ThreadOutcomePlan =
+  | { readonly kind: "none" }
+  | { readonly kind: "wait"; readonly untilMs: number; readonly line: string | null }
+  | { readonly kind: "continue"; readonly selection: ModelSelection }
+  /** `pin` names what is needed, so one pinned thread stands for every thread needing it. */
+  | { readonly kind: "ask"; readonly line: string; readonly pin: string | null };
+
+type FailureKind = "limit" | "seat" | "signin" | "other";
+
+const SIGN_IN =
+  /\b(sign[- ]?in|signed out|log ?in|logged in|\/login|unauthenticated|unauthori[sz]ed|authentication credentials|oauth|api[ _-]?key)\b/i;
+
+export function failureKind(failure: OrchestrationV2ProviderFailure | null): FailureKind {
+  if (failure === null) return "other";
+  if (failure.class === "usage_limit") return "limit";
+  if (
+    isRetryablePoolRefusal(failure) ||
+    failure.code === "model_unavailable" ||
+    failure.code === "exact_target_not_configured"
+  ) {
+    return "seat";
+  }
+  // "Sign-in is in progress" clears by itself.
+  if (SIGN_IN.test(failure.message) && !/in progress/i.test(failure.message)) return "signin";
+  return "other";
+}
+
+const NONE: ThreadOutcomePlan = { kind: "none" };
+
+const resetAtMs = (run: OutcomeRun): number => {
+  const value = run.failure?.resetAt;
+  return value == null ? Number.NaN : Date.parse(value);
+};
+
+const format = (ms: number, options: Intl.DateTimeFormatOptions) =>
+  DateTime.formatLocal(DateTime.makeUnsafe(ms), { locale: "en-US", ...options });
+
+export function formatWhen(ms: number, nowMs: number): string {
+  const day = { month: "short", day: "numeric" } as const;
+  const time = format(ms, { hour: "numeric", minute: "2-digit" });
+  return format(ms, day) === format(nowMs, day) ? time : `${format(ms, day)} ${time}`;
+}
+
+export function planThreadOutcome(input: {
+  readonly thread: OutcomeThread;
+  readonly nowMs: number;
+  /** When this server first ran the worker. */
+  readonly sinceMs: number;
+  /** The best account outside `excluded` that can take work now, or null. */
+  readonly pickAccount: (excluded: ReadonlySet<string>) => ModelSelection | null;
+  readonly accountName: (instanceId: string) => string;
+}): ThreadOutcomePlan {
+  const { thread, nowMs, sinceMs } = input;
+  const latest = thread.runs[0];
+  if (
+    latest === undefined ||
+    latest.stop === "meant" ||
+    thread.dismissed ||
+    thread.waitingOnInput ||
+    thread.parentTold ||
+    (thread.snoozedUntilMs !== null && thread.snoozedUntilMs > nowMs)
+  ) {
+    return NONE;
+  }
+  if (thread.armedResumeAtMs !== null && thread.armedResumeAtMs > nowMs) {
+    return {
+      kind: "wait",
+      untilMs: thread.armedResumeAtMs,
+      line: `Retrying ${formatWhen(thread.armedResumeAtMs, nowMs)}`,
+    };
+  }
+  const grace = latest.status === "failed" ? OUTCOME_GRACE_MS : OUTCOME_CUT_OFF_GRACE_MS;
+  if (nowMs - latest.endedAtMs < grace) {
+    return { kind: "wait", untilMs: latest.endedAtMs + grace, line: null };
+  }
+
+  const firstRequest = thread.runs.findIndex((run) => !run.recovery);
+  const retries = firstRequest < 0 ? thread.runs : thread.runs.slice(0, firstRequest);
+  const kind = latest.status === "failed" ? failureKind(latest.failure) : "other";
+  const futureResets = thread.runs.map(resetAtMs).filter((reset) => reset > nowMs);
+  const reset = futureResets.length === 0 ? null : Math.min(...futureResets);
+
+  // Restarting old stops would spend limits on work that may be long dead. Nothing this worker
+  // started can be older than itself, so earlier recoveries count as old too.
+  if (latest.endedAtMs < sinceMs - OUTCOME_BACKLOG_MS && reset === null) {
+    return latest.endedAtMs >= sinceMs - OUTCOME_BACKLOG_LISTED_MS && thread.createdByUser
+      ? {
+          kind: "ask",
+          line: `Needs you: unfinished since ${format(latest.endedAtMs, { month: "short", day: "numeric" })}`,
+          pin: null,
+        }
+      : NONE;
+  }
+
+  const paid = retries.filter((run) => run.reachedModel).length;
+  if (paid >= (kind === "limit" ? OUTCOME_PAID_LIMIT_HOPS : OUTCOME_PAID_RETRIES)) {
+    return {
+      kind: "ask",
+      line: "Needs you: failed again after a retry",
+      pin: `failed:${thread.id}`,
+    };
+  }
+
+  if (retries.length >= OUTCOME_MAX_RETRIES) {
+    return {
+      kind: "ask",
+      line: `Needs you: still failing after ${retries.length} tries`,
+      pin: `stuck:${thread.id}`,
+    };
+  }
+
+  const seatBound = kind !== "other";
+  // An account problem moves straight to another account; anything else first retries in place.
+  const delayIndex = seatBound ? retries.length - 1 : retries.length;
+  const delay =
+    delayIndex < 0
+      ? 0
+      : OUTCOME_RETRY_DELAYS_MS[Math.min(delayIndex, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
+  const due = latest.endedAtMs + delay;
+  if (nowMs < due) {
+    return { kind: "wait", untilMs: due, line: `Retrying ${formatWhen(due, nowMs)}` };
+  }
+
+  const excluded = new Set<string>();
+  for (const run of thread.runs) {
+    const runKind = failureKind(run.failure);
+    if (run.selection === null || run.status !== "failed" || runKind === "other") continue;
+    const cooldown =
+      runKind === "signin" ? OUTCOME_SIGN_IN_COOLDOWN_MS : OUTCOME_ACCOUNT_COOLDOWN_MS;
+    if (resetAtMs(run) > nowMs || nowMs - run.endedAtMs < cooldown) {
+      excluded.add(run.selection.instanceId);
+    }
+  }
+  const changedByUser =
+    latest.selection !== null &&
+    (latest.selection.instanceId !== thread.selection.instanceId ||
+      latest.selection.model !== thread.selection.model);
+  // The same account gets one more try unless the fault is the account's. A changed selection is
+  // followed, but not back to an account that just refused: the return-to-origin also changes it.
+  const inPlace =
+    (changedByUser && !excluded.has(thread.selection.instanceId)) ||
+    (!seatBound && retries.length === 0);
+  if (!inPlace && !seatBound && latest.selection !== null) {
+    excluded.add(latest.selection.instanceId);
+  }
+  const selection = inPlace ? thread.selection : input.pickAccount(excluded);
+  if (selection !== null) return { kind: "continue", selection };
+
+  if (kind === "signin" && latest.selection !== null) {
+    const instanceId = latest.selection.instanceId;
+    return {
+      kind: "ask",
+      line: `Needs you: sign in to ${input.accountName(instanceId)}`,
+      pin: `signin:${instanceId}`,
+    };
+  }
+  if (reset !== null) {
+    return {
+      kind: "wait",
+      untilMs: reset,
+      line: `Retrying ${formatWhen(reset, nowMs)} when limits reset`,
+    };
+  }
+  const oldest = thread.runs.at(-1)!;
+  if (nowMs - oldest.endedAtMs >= OUTCOME_ASK_AFTER_MS) {
+    return {
+      kind: "ask",
+      line: `Needs you: every account has refused since ${formatWhen(oldest.endedAtMs, nowMs)}`,
+      pin: "every-account-refused",
+    };
+  }
+  return { kind: "wait", untilMs: nowMs + MINUTE, line: "Retrying when an account frees up" };
+}

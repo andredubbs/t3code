@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -36,8 +37,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ThreadOutcomeWorker from "./ThreadOutcomeWorker.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -257,8 +261,23 @@ const driver = ProviderDriverKind.make("codex");
 const modelSelection = { instanceId, model: "fake-model" };
 type ProviderResult = "completed" | "limited" | "reject" | "wait";
 
+const account = (id: typeof instanceId): ServerProvider => ({
+  instanceId: id,
+  driver,
+  displayName: id,
+  enabled: true,
+  installed: true,
+  version: null,
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-12-22T15:00:00.000Z",
+  models: [{ slug: "fake-model", name: "Fake", isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
+});
+
 function fakeAdapter(
-  result: ProviderResult,
+  results: ProviderResult | ((turn: number) => ProviderResult),
   starts: ProviderAdapter.ProviderAdapterTurnInput[],
   account: typeof instanceId = instanceId,
 ) {
@@ -311,6 +330,7 @@ function fakeAdapter(
           startTurn: (turn) =>
             Effect.gen(function* () {
               starts.push(turn);
+              const result = typeof results === "function" ? results(starts.length) : results;
               if (result === "reject") {
                 return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver,
@@ -931,20 +951,6 @@ it("moves a turn the pool refuses without a spent quota to the fallback account"
     ]),
     { runEffectWorker: false, providerPool: bridge.layer(), settings },
   );
-  const account = (id: typeof instanceId): ServerProvider => ({
-    instanceId: id,
-    driver,
-    displayName: id,
-    enabled: true,
-    installed: true,
-    version: null,
-    status: "ready",
-    auth: { status: "authenticated" },
-    checkedAt: "2026-12-22T15:00:00.000Z",
-    models: [{ slug: "fake-model", name: "Fake", isCustom: false, capabilities: null }],
-    slashCommands: [],
-    skills: [],
-  });
   let sweep: Effect.Effect<void> = Effect.die("sweep not registered");
   const recovery = UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(
@@ -994,3 +1000,205 @@ it("moves a turn the pool refuses without a spent quota to the fallback account"
     expect.stringContaining("Test a provider turn"),
   ]);
 });
+
+const fallbackInstanceId = ProviderInstanceId.make("pool-test-fallback");
+const outcomeSettings = {
+  autoFallbackLimitedThreads: true,
+  fallbackModelSelection: { instanceId: fallbackInstanceId, model: "fake-model" },
+  providerInstances: {
+    [instanceId]: { driver, enabled: true, config: {} },
+    [fallbackInstanceId]: { driver, enabled: true, config: {} },
+  },
+};
+// One database, shared by the runtime and the worker that reads it.
+const outcomeRuntime = (
+  name: string,
+  adapters: Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0],
+  pool: ReturnType<Awaited<ReturnType<typeof fakeBridge>>["layer"]>,
+) => {
+  const database = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+  return Layer.mergeAll(
+    ProviderReplayHarness.layerWithRegistry(
+      { name },
+      ProviderAdapterRegistry.layerFromAdapters(adapters),
+      {
+        runEffectWorker: false,
+        providerPool: pool,
+        settings: outcomeSettings,
+        databaseLayer: database,
+      },
+    ),
+    database,
+  );
+};
+const outcomeServices = Layer.mergeAll(
+  ServerSettings.layerTest(outcomeSettings),
+  Layer.effect(
+    ThreadManagement.ThreadManagementService,
+    Effect.map(Orchestrator.OrchestratorV2, (orchestrator) =>
+      ThreadManagement.ThreadManagementService.of({ dispatch: orchestrator.dispatch } as never),
+    ),
+  ),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({
+    getProviders: Effect.succeed([account(instanceId), account(fallbackInstanceId)]),
+  }),
+);
+const minutesFromNow = (minutes: number) =>
+  Effect.map(DateTime.now, (now) => DateTime.toEpochMillis(now) + minutes * 60_000);
+
+// The outcome check acts on state, whatever a failure is called: the last refusal from every
+// account used to leave the thread failed with nobody acting on it.
+it("dates a retry when every account refuses, and finishes once one frees up", async () => {
+  let open = false;
+  await using bridge = await fakeBridge((body) =>
+    open
+      ? acquired(body.attemptId, String(body.exactTarget))
+      : {
+          status: 503,
+          body: {
+            reason: "exact_target_ineligible",
+            message: "No eligible capacity for this turn — account: awaiting observation.",
+          },
+        },
+  );
+  const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+  const runtime = outcomeRuntime(
+    "thread-outcome-all-refused",
+    [fakeAdapter("completed", starts), fakeAdapter("completed", starts, fallbackInstanceId)],
+    bridge.layer(),
+  );
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const board = yield* WaitReasonBoard;
+      yield* dispatch();
+      yield* worker.drain();
+      const sweep = yield* ThreadOutcomeWorker.makeSweep;
+      const at = (minutes: number) =>
+        minutesFromNow(minutes).pipe(
+          Effect.flatMap(sweep),
+          Effect.andThen(worker.drain()),
+          Effect.andThen(orchestrator.getThreadProjection(threadId)),
+        );
+      // The other account is tried, and refuses too.
+      expect((yield* at(3)).runs.map((run) => run.providerInstanceId)).toEqual([
+        instanceId,
+        fallbackInstanceId,
+      ]);
+      expect((yield* at(4)).runs).toHaveLength(2);
+      expect(board.outcome(threadId)).toBe("Retrying when an account frees up");
+      // Going back to the first account does not make it any less refused.
+      yield* orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: CommandId.make("return-to-origin"),
+        threadId,
+        modelSelection,
+      });
+      expect((yield* at(5)).runs).toHaveLength(2);
+      open = true;
+      yield* at(20);
+      const sink = yield* EventSink.EventSinkV2;
+      // The third run finishes on the ingestion fiber, after the drain returns.
+      yield* sink.stream({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          (stored) =>
+            stored.event.type === "run.updated" &&
+            stored.event.payload.ordinal === 3 &&
+            stored.event.payload.status === "completed",
+        ),
+        Stream.runHead,
+      );
+      yield* at(21);
+      expect(board.outcome(threadId)).toBeUndefined();
+    }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+  );
+  expect(starts.map((turn) => turn.message.text)).toEqual([
+    expect.stringContaining("Test a provider turn"),
+  ]);
+});
+
+it("continues a run the stall watchdog stopped, and leaves a stopped one alone", async () => {
+  await using bridge = await fakeBridge();
+  for (const [reason, runs] of [
+    ["Interrupted idle run (20m without output) for stall nudge.", 2],
+    ["Stopped by user", 1],
+  ] as const) {
+    const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+    const runtime = outcomeRuntime(
+      `thread-outcome-stop-${runs}`,
+      [fakeAdapter("wait", starts), fakeAdapter("wait", starts, fallbackInstanceId)],
+      bridge.layer(),
+    );
+    const projection = await Effect.runPromise(
+      Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* dispatch();
+        yield* worker.drain();
+        const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("interrupt-pool-run"),
+          threadId,
+          runId: run!.id,
+          reason,
+        });
+        yield* worker.drain();
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.stream({ threadId, eventType: "run.updated" }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" && stored.event.payload.status === "interrupted",
+          ),
+          Stream.runHead,
+        );
+        const sweep = yield* ThreadOutcomeWorker.makeSweep;
+        yield* minutesFromNow(11).pipe(Effect.flatMap(sweep));
+        yield* worker.drain();
+        return yield* orchestrator.getThreadProjection(threadId);
+      }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+    );
+    expect(projection.runs).toHaveLength(runs);
+  }
+});
+
+it.each([
+  { closedBy: "an agent", commandId: "mcp:close-out", runs: 2 },
+  { closedBy: "the user", commandId: "0f8c2b51-6f0e-4d0e-9a11-6a3f3f0b7d10", runs: 1 },
+])(
+  "retries a failure no label matches on a thread $closedBy settled: $runs runs",
+  async ({ commandId, runs }) => {
+    await using bridge = await fakeBridge((body) =>
+      acquired(body.attemptId, String(body.exactTarget)),
+    );
+    const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+    const runtime = outcomeRuntime(
+      `thread-outcome-settled-${runs}`,
+      [
+        fakeAdapter((turn) => (turn === 1 ? "reject" : "completed"), starts),
+        fakeAdapter("completed", starts, fallbackInstanceId),
+      ],
+      bridge.layer(),
+    );
+    const projection = await Effect.runPromise(
+      Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* dispatch();
+        yield* worker.drain();
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make(commandId),
+          threadId,
+        });
+        const sweep = yield* ThreadOutcomeWorker.makeSweep;
+        yield* minutesFromNow(3).pipe(Effect.flatMap(sweep));
+        yield* worker.drain();
+        return yield* orchestrator.getThreadProjection(threadId);
+      }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+    );
+    expect(projection.runs).toHaveLength(runs);
+    expect(projection.thread.settledOverride === "settled").toBe(runs === 1);
+  },
+);

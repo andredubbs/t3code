@@ -15,9 +15,13 @@ export function withWaitReason(
   board: WaitReasonBoardShape,
   phone: boolean,
 ): OrchestrationV2ThreadShell {
-  const reason = board.get(shell.id);
   // A running or put-away thread is not waiting; a line from the last sweep would be stale.
-  if (reason === undefined || shell.activeRunId !== null || shell.settledAt !== null) return shell;
+  if (shell.activeRunId !== null || shell.settledAt !== null) return shell;
+  // A retry date or an ask leads the title, the one place every client draws.
+  const outcome = board.outcome(shell.id);
+  if (outcome !== undefined) return { ...shell, title: `${outcome} - ${shell.title}` };
+  const reason = board.get(shell.id);
+  if (reason === undefined) return shell;
   return {
     ...shell,
     waitReason: reason,

@@ -1,6 +1,7 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 import { canResumeTransport, recoveryPrefix } from "./TransportRecovery.ts";
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
+import { outcomeCommandPrefix } from "./ThreadOutcome.ts";
 import {
   type GuestShareId,
   type ProjectId,
@@ -8939,12 +8940,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (isRetryablePoolRefusal(failure) ||
           (failure?.code === "model_unavailable" &&
             source.manualContinuationOfRunId !== undefined));
+      // The outcome worker retries any run its thread is still waiting on, whatever ended it.
+      const outcomeContinuation =
+        serverAuthored &&
+        source !== undefined &&
+        command.commandId.startsWith(outcomeCommandPrefix(source.id)) &&
+        (source.status === "failed" ||
+          source.status === "interrupted" ||
+          source.status === "cancelled");
       const automaticFallbackContinuation =
         source !== undefined && serverAuthored && (failure?.class === "usage_limit" || seatRefusal);
       if (
         command.dispatchMode.type !== "start_immediately" ||
         source === undefined ||
         (source.status !== "interrupted" &&
+          !outcomeContinuation &&
           failure?.class !== "usage_limit" &&
           !seatRefusal &&
           failure?.code !== WORKSPACE_MISSING_ERROR_CODE &&
@@ -8957,15 +8967,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !(yield* stopReachedRun(command, command.threadId, source.id))
           )) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
-        (automaticFallbackContinuation &&
+        ((automaticFallbackContinuation || outcomeContinuation) &&
           (projection.thread.settledOverride === "settled" ||
-            !modelSelectionsEqual(projection.thread.modelSelection, source.modelSelection) ||
+            // A retry follows the thread's current model; a fallback must not override a change.
+            (!outcomeContinuation &&
+              !modelSelectionsEqual(projection.thread.modelSelection, source.modelSelection)) ||
             (projection.thread.limitRecovery?.runId === source.id &&
               !projection.thread.limitRecovery.autoResume) ||
             (projection.thread.snoozedUntil != null &&
               DateTime.toEpochMillis(projection.thread.snoozedUntil) >
                 DateTime.toEpochMillis(yield* DateTime.now)) ||
-            (yield* stopReachedRun(command, command.threadId, source.id)))) ||
+            // The outcome worker reads stop requests itself, to tell a watchdog's from a Stop.
+            (!outcomeContinuation &&
+              (yield* stopReachedRun(command, command.threadId, source.id))))) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.runtimeRequests.some((request) => request.status === "pending")
