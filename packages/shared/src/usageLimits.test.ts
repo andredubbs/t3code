@@ -16,6 +16,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  windowLimitsModel,
   paceOf,
   paceRemainingPercent,
   usageLimitDisplayPercent,
@@ -3488,5 +3489,82 @@ describe("failover from a seat that cannot serve the model keeps the tier ceilin
     // The thread was switched up to Opus after it was created as workhorse work.
     const { resolution } = resolve(opus, { tierIntent: "workhorse" });
     expect(resolution?.selection.model).not.toBe("claude-opus-5-5");
+  });
+});
+
+describe("windowLimitsModel", () => {
+  it.each([
+    ["five_hour", null, true],
+    ["five_hour", "claude-opus-5-5", true],
+    ["seven_day_opus", null, false],
+    ["seven_day_opus", "claude-opus-5-5", true],
+    ["seven_day_opus", "claude-sonnet-5-5", false],
+    ["3p-5h", null, false],
+    ["3p-5h", "claude-opus-5-5", true],
+    ["3p-5h", "claude-sonnet-5-5", true],
+    ["3p-5h", "gpt-6.3-astra", true],
+    ["3p-5h", "gemini-4-neon", false],
+    ["3p-5h", "gemini-4-carbon", false],
+    ["3p-5h", "gemini-helium", false],
+    ["3p-5h", "antigravity-default", false],
+    ["3p-weekly", null, false],
+    ["3p-weekly", "claude-opus-5-5", true],
+    ["3p-weekly", "gemini-4-neon", false],
+    ["3p-quota", null, false],
+    ["3p-quota", "claude-sonnet-5-5", true],
+    ["3p-quota", "gemini-4-neon", false],
+    ["antigravity-quota-summary-3p-5h", null, false],
+    ["antigravity-quota-summary-3p-5h", "claude-opus-5-5", true],
+    ["antigravity-quota-summary-3p-5h", "gemini-4-neon", false],
+    ["gemini-5h", null, false],
+    ["gemini-5h", "gemini-4-neon", true],
+    ["gemini-5h", "gemini-helium", true],
+    ["gemini-5h", "claude-opus-5-5", false],
+    ["gemini-5h", "gpt-6.3-astra", false],
+    ["antigravity-quota-summary-gemini-5h", null, false],
+    ["antigravity-quota-summary-gemini-5h", "gemini-4-neon", true],
+    ["antigravity-quota-summary-gemini-5h", "claude-opus-5-5", false],
+  ] as const)("window %s limits model %s => %s", (id, model, expected) => {
+    expect(windowLimitsModel({ id }, model)).toBe(expected);
+  });
+
+  it("keeps prefixed Antigravity bridge windows pool-scoped when checking account exhaustion", () => {
+    const base: ServerProvider = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      status: "ready",
+      enabled: true,
+      installed: true,
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-09-03T12:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-09-03T12:00:00.000Z",
+        windows: [
+          { ...window, id: "antigravity-quota-summary-3p-5h", usedPercent: 100 },
+          { ...window, id: "antigravity-quota-summary-gemini-5h", usedPercent: 20 },
+        ],
+      },
+    };
+    expect(exhaustedUsageWindow(base, now, null)).toBeUndefined();
+    expect(
+      exhaustedUsageWindow(
+        {
+          ...base,
+          usageLimits: {
+            checkedAt: "2026-09-03T12:00:00.000Z",
+            windows: [
+              { ...window, id: "antigravity-quota-summary-3p-5h", usedPercent: 100 },
+              { ...window, id: "antigravity-quota-summary-gemini-5h", usedPercent: 100 },
+            ],
+          },
+        },
+        now,
+        null,
+      ),
+    ).toBeDefined();
   });
 });
