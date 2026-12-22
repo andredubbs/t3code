@@ -1,4 +1,6 @@
 export declare const MAX_READABLE_CHARS: number;
+/** The one description of a good suggestion. Every author builds its instruction from it. */
+export declare const SUGGESTION_STANDARD: string;
 
 export interface SuggestionContractContext {
   readonly goal?: string | undefined;

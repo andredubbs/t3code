@@ -1195,7 +1195,7 @@ it("persists and preserves sanitized side-by-side offerMeta next to the offer di
 });
 
 describe("the next prompt written with the answer", () => {
-  const next = "Check the composer keeps the same search after a provider switch and count lost citations.";
+  const next = "Make the composer carry one search and its citations across every provider, so switching never costs me anything.";
   const written = `${reply}\n\n\`\`\`next-prompt\n${next}\n\`\`\``;
   const fromAnotherThread = { createdBy: "agent", creationSource: "mcp", senderThreadId: ThreadId.make("lead") } as const;
   const phone = <A>(records: unknown, stateDir: string) =>

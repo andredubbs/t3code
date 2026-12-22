@@ -1,3 +1,4 @@
+import { SUGGESTION_STANDARD } from "@t3tools/shared/suggestionContract";
 import {
   isCompactionCommandMessage,
   isDelegatedAppThread,
@@ -44,8 +45,7 @@ export function canSuggestPrompt(turn: {
 }
 
 /** Instruction for providers that predict the next prompt by sampling a throwaway turn. */
-export const PROMPT_SUGGESTION_INSTRUCTION =
-  "Write one ready-to-send next prompt in the user's voice grounded in the thread's unfinished outcome—not a narrow test, not a repeat of earlier turns, and never mimicking automatic notifications. Carry the goal past the next step, remove a recurring manual step, or verify at the real destination. If no strong move exists, reply with nothing. Output only the message. Do not use tools.";
+export const PROMPT_SUGGESTION_INSTRUCTION = `Write one ready-to-send next prompt in the user's voice, grounded in this thread. Not a repeat of earlier turns, and never an imitation of an automatic notification. ${SUGGESTION_STANDARD} If no strong move exists, reply with nothing. Output only the message. Do not use tools.`;
 
 const ATTACHMENT_PLACEHOLDER_OPENING = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.slice(
   0,

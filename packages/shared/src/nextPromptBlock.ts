@@ -3,6 +3,7 @@
 // the thread is opened. No second model call, no separate cache, nothing to rebuild.
 import { MAX_SUGGESTION_CHARS } from "./promptUpgradeGuard.js";
 import { hasSecretText, stop } from "./strategicBrief.ts";
+import { checkSuggestion } from "./suggestionContract.js";
 import { isWaitingOnHumanInput } from "./suggestionQualityGate.ts";
 
 export const NEXT_PROMPT_LANGUAGE = "next-prompt";
@@ -97,6 +98,14 @@ export function isSafeNextPrompt(text: string): boolean {
   );
 }
 
+/**
+ * Whether a block is worth showing: safe, and held to the same standard as every other author.
+ * A chore is treated as if the agent wrote no block, so the background writer takes its place.
+ */
+export function isUsableNextPrompt(text: string, goal = ""): boolean {
+  return isSafeNextPrompt(text) && checkSuggestion(text, { goal }).ok;
+}
+
 export type NextPromptMessage = {
   readonly id: string;
   readonly role: string;
@@ -115,7 +124,7 @@ export type NextPromptMessage = {
 
 export type ThreadNextPrompt =
   | { readonly kind: "offer"; readonly text: string; readonly runId: string | null; readonly messageId: string }
-  /** The agent wrote a block and there is nothing to show: stay quiet, ask no one else. */
+  /** The agent chose silence, was told to stop or awaits a decision: ask no one else. */
   | { readonly kind: "none" };
 
 /** Something the person typed, as opposed to a wake-up, another thread or a schedule. */
@@ -141,30 +150,38 @@ const SCAN_LIMIT = 500;
  * The offer that still stands when a thread is opened: the newest block written since the person
  * last spoke. Anything the person says retires it at once, including a correction sent while the
  * answer is being written. Wake-ups and messages from other threads do not retire it, so a thread
- * they prompted last still shows what was saved. Returns null when no answer carries a block,
- * which leaves older threads and older agents on their previous behavior.
+ * they prompted last still shows what was saved. Returns null when no answer carries a usable
+ * block, so a chore, an unsafe line or an older agent all fall through to the background writer.
  */
 export function threadNextPrompt(
   messages: ReadonlyArray<NextPromptMessage>,
 ): ThreadNextPrompt | null {
-  let wroteBlock = false;
+  // The newest block decides whether silence was meant. A rejected one never means silence.
+  let quiet: boolean | null = null;
+  const goal = messages.findLast(isPersonMessage)?.text ?? "";
   const floor = Math.max(0, messages.length - SCAN_LIMIT);
   for (let index = messages.length - 1; index >= floor; index -= 1) {
     const message = messages[index]!;
     if (isPersonMessage(message)) {
       // A stop means stop: no suggestion from the answer that acknowledged it.
-      return wroteBlock ? { kind: "none" } : null;
+      return quiet ? { kind: "none" } : null;
     }
     if (message.role !== "assistant" || message.streaming) continue;
     const split = splitNextPrompt(message.text);
     if (split.declined) {
-      wroteBlock = true;
+      quiet ??= true;
       continue;
     }
     if (split.next === null) continue;
-    wroteBlock = true;
-    if (!isSafeNextPrompt(split.next) || isWaitingOnHumanInput(split.answer)) continue;
     if (stoppedSince(messages, index)) return { kind: "none" };
+    if (isWaitingOnHumanInput(split.answer)) {
+      quiet ??= true;
+      continue;
+    }
+    if (!isUsableNextPrompt(split.next, goal)) {
+      quiet ??= false;
+      continue;
+    }
     return {
       kind: "offer",
       text: split.next,
@@ -172,7 +189,7 @@ export function threadNextPrompt(
       messageId: message.id,
     };
   }
-  return wroteBlock ? { kind: "none" } : null;
+  return quiet ? { kind: "none" } : null;
 }
 
 /** The person's latest words were a stop: whatever follows them is not an invitation. */

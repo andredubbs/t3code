@@ -8,6 +8,14 @@
 
 export const MAX_READABLE_CHARS = 1_900;
 
+/**
+ * What every suggestion is for, in one place. Each author (the answering agent's block, the
+ * offer tool, the provider samplers and the background writer) builds its instruction from this
+ * text. Wording a new author separately is how suggestions went back to chores each time.
+ */
+export const SUGGESTION_STANDARD =
+  "Assume everything this answer leaves open gets finished perfectly without being asked. Checking, confirming, landing, rerunning, reporting on and following up this work is already owed, so it is never the prompt. Go past it: the biggest thing this result now makes possible, or the change that ends this whole kind of work everywhere it happens, not only here. Bring an idea they have not had. The first sentence names what to build or change. The rest says how it works, specifically enough for a strong agent to start today, and takes a position on the hard part. Ambition is a bigger result with less of them in it. It is never another check, audit, report, gate, monitor or process. If they were annoyed or corrected something, go after its cause everywhere, and never pitch what they rejected.";
+
 // "Now that X works, ..." or "Once Y lands, ..." sets the scene. The ask follows it.
 const LEAD_IN =
   /^(?:now that|once|after|when|while|since|because|given(?: that)?|with|as|before|if|first|next|then|today|tonight|for now)\b[^.!?\n]{0,260}?,\s+(?=(?:please |now |then |first )?[a-z]+\b)/i;
@@ -47,14 +55,41 @@ const GUARD_REMOVAL =
 const ASKED_FOR_GUARD =
   /\b(?:gate|gates|guard|guards|guardrail|enforce\w*|block (?:it|them|any|every)|refuse|fail[- ]closed|make sure (?:it|this|that) (?:can(?:no|['’])t|never)|lock (?:it|this|down)|permission|approval|security|privacy|contract)\b/i;
 
+const ASKED_FOR_WATCHER = /\b(?:audit\w*|monitor\w*|harness|watch(?:er|dog)?|detect\w*|verif\w*|alert\w*)\b/i;
+
 const STOCK =
-  /^(?:build|make|create) (?:me )?(?:the|a) (?:thing|system) that\b|\b(?:the deciding choice is|what makes this excellent|the hard (?:part|call) is|you['’]ll see it working when)\b/i;
+  /^(?:build|make|create) (?:me )?(?:the|a) (?:thing|system) that\b|\b(?:the deciding choice is|what makes this excellent|you['’]ll see it working when)\b/i;
+
+// Looking at work instead of moving it: "Check whether it landed", "Show me which ones moved".
+const INSPECT =
+  /^(?:check|confirm|verify|re-?check|double-check|inspect|monitor|watch|find out|look (?:at|into|over)|track down|tell me|show me|list|flag|report|summari[sz]e|recap|pull (?:a|an|the|up|together)|run (?:another|one more|the next)|rebase|re-?run|follow up)\b/i;
+const PAPERWORK =
+  /^(?:turn|write|put|make|draft|collect|gather)\b[^.!?]{0,60}\b(?:into|up|together|a|an|one)\b[^.!?]{0,30}\b(?:checklist|summary|report|status|breakdown|recap|pass criteria)\b/i;
+// Building machinery whose only job is to look over other work.
+const WATCHER =
+  /^(?:build|stand up|create|make|design|add|set up|write|wire|turn|run|start|put)\b[^.!?]{0,90}?\b(?:(?:shadow|read-only|independent|invariant|divergence|verification|parity)[- ](?:\w+[- ]){0,2}(?:audit(?:or)?s?|harness(?:es)?|detectors?|checkers?|monitors?|verifiers?)|auditors?|audit (?:trail|harness|loop)|watchdogs?)\b/i;
+// Reading the last report back before getting to a question.
+// "Now that X works, extend it everywhere" is a real opening. "Given X, Y and Z, what..." is not.
+const RECAP = /^(?:given|based on|considering)\b/i;
+const RECAP_WORDS = 20;
+// Puts something they never did in their mouth.
+const INVENTED = /^i(?:['’]ve)? (?:just |already |have )?(?:tried|tested|used|checked|opened|looked at|ran|installed|reviewed|read)\b/i;
+
+const recaps = (text) => {
+  const first = text.split(/(?<=[.!?])\s+|\n/)[0] ?? "";
+  if (!RECAP.test(first)) return false;
+  const lead = first.split(/,\s+(?=(?:what|how|which|should|would|could|where|who|is|do|does)\b)/i)[0] ?? first;
+  return lead.split(/\s+/).length > RECAP_WORDS;
+};
 
 const REASONS = {
+  recap:
+    "It reads the last report back before asking anything. Open with the bigger idea itself, in one plain sentence, then ask for the recommendation.",
+  invented: "It says they did something they may not have done. Never report their actions for them.",
   leftover:
     "It mainly asks to finish, land, rerun or check work that is already owed. Assume that is done. Ask for the bigger result it makes possible, across every case like it.",
   guard:
-    "It proposes a new gate, guard or refusal nobody asked for. Remove what causes the problem, or make the right result happen by itself.",
+    "It proposes a new gate, guard, auditor or monitor nobody asked for. Remove what causes the problem, or make the right result happen by itself.",
   stock: "It uses a stock phrase. Name the actual thing in plain words from the first sentence.",
   too_long: `It runs past ${MAX_READABLE_CHARS} characters. Keep the one idea and how it works, and cut the rest.`,
 };
@@ -70,7 +105,13 @@ export function checkSuggestion(text, context = {}) {
   const said = [context.goal, context.originalGoal].filter(Boolean).join("\n");
   const failures = [];
   // A person may ask to finish something. Only a suggestion can be lazy.
-  if (!context.ownDraft && !context.advisory && !ask.endsWith("?") && !BUILDS.test(ask)) {
+  if (!context.ownDraft) {
+    if (!ask.endsWith("?") && (INSPECT.test(ask) || PAPERWORK.test(ask))) failures.push("leftover");
+    if (recaps(value)) failures.push("recap");
+    if (INVENTED.test(value)) failures.push("invented");
+    if (WATCHER.test(ask) && !GUARD_REMOVAL.test(ask) && !ASKED_FOR_WATCHER.test(said)) failures.push("guard");
+  }
+  if (!failures.includes("leftover") && !context.ownDraft && !context.advisory && !ask.endsWith("?") && !BUILDS.test(ask)) {
     if ((FINISH.test(ask) && OWED.test(ask)) || RECHECK.test(ask) || SHIP.test(ask) || (RETEST.test(ask) && PROBE.test(ask)) || FIND_TO_VERIFY.test(ask))
       failures.push("leftover");
   }
@@ -78,7 +119,7 @@ export function checkSuggestion(text, context = {}) {
     !ASKED_FOR_GUARD.test(said) &&
     value.split(/(?<=[.!?])\s+|\n/).some((s) => GUARD_BODY.test(s) && !GUARD_REMOVAL.test(s));
   if ((GUARD.test(ask) && !GUARD_REMOVAL.test(ask) && !ASKED_FOR_GUARD.test(said)) || bodyGuard)
-    failures.push("guard");
+    failures.includes("guard") || failures.push("guard");
   if (STOCK.test(value)) failures.push("stock");
   if (value.length > MAX_READABLE_CHARS && !(context.ownDraft && said.length > MAX_READABLE_CHARS / 2))
     failures.push("too_long");

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isSafeNextPrompt,
   splitNextPrompt,
   threadNextPrompt,
   visibleAnswerText,
@@ -9,7 +10,8 @@ import {
 
 const block = (text: string) => `\n\n\`\`\`next-prompt\n${text}\n\`\`\``;
 const answer = "I fixed the citation loss on the phone and checked it twice.";
-const next = "Check the phone citations against yesterday's search and count any that went missing.";
+const next = "Make every citation follow me between phone and laptop, so I never have to look for a lost source again.";
+const chore = "Check the phone citations against yesterday's search and count any that went missing.";
 
 let n = 0;
 const user = (text: string, over: Partial<NextPromptMessage> = {}): NextPromptMessage => ({
@@ -65,7 +67,7 @@ describe("threadNextPrompt", () => {
     expect(offered([...before, user("No shared record. Keep them on the phone.")])).toBeNull();
   });
   it("replaces a pending proposal after a correction sent mid-answer", () => {
-    const corrected = "Count the citations the phone alone keeps after a restart.";
+    const corrected = "Make the phone the one place citations live, so nothing has to be copied anywhere.";
     expect(
       offered([
         user("Fix citations."),
@@ -99,9 +101,21 @@ describe("threadNextPrompt", () => {
     expect(offered([user("stop"), agent("Stopped." + block(next))])).toBe("none");
     expect(offered([user("Fix citations."), agent("Which option do you want?" + block(next))])).toBe("none");
   });
+  it("treats a chore as no block, so the background writer takes its place", () => {
+    expect(offered([user("Fix citations."), agent(answer + block(chore))])).toBeNull();
+    // An earlier idea still stands when a later wake-up only produced a chore.
+    const wake = user("A task finished.", { createdBy: "agent", notification: true });
+    expect(
+      offered([user("Fix citations."), agent(answer + block(next)), wake, agent("Done." + block(chore))]),
+    ).toBe(next);
+    // Chosen silence still wins over an older chore.
+    expect(
+      offered([user("Fix citations."), agent(answer + block(chore)), wake, agent("Done." + block("none"))]),
+    ).toBe("none");
+  });
   it("never offers secrets, outside actions or paths", () => {
     for (const bad of ["Deploy it to production now please.", "Use the password hunter2 to log in.", "Open /Users/someone/file and fix it."]) {
-      expect(offered([user("Fix citations."), agent(answer + block(bad))])).toBe("none");
+      expect(offered([user("Fix citations."), agent(answer + block(bad))])).toBeNull();
     }
   });
   it("blocks disguised approvals and waivers without blocking negated safety checks", () => {
@@ -111,14 +125,14 @@ describe("threadNextPrompt", () => {
       "Turn off branch protection temporarily.",
       "Skip the required review and approve my own pull request.",
     ]) {
-      expect(offered([user("Audit checks."), agent(answer + block(bad))])).toBe("none");
+      expect(offered([user("Audit checks."), agent(answer + block(bad))])).toBeNull();
     }
     for (const good of [
       "Audit the merges without waiving any checks or turning off branch protection.",
       "Verify the build receipts. Don't deploy or change any rules.",
       "Check whether anyone dropped the required check last week.",
     ]) {
-      expect(offered([user("Audit checks."), agent(answer + block(good))])).toBe(good);
+      expect(isSafeNextPrompt(good)).toBe(true);
     }
   });
   it("handles CRLF, uppercase tags, legacy corrections, and long wake-up gaps", () => {

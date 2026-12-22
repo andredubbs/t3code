@@ -1,5 +1,6 @@
 
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
+import { SUGGESTION_STANDARD } from "@t3tools/shared/suggestionContract";
 
 import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
 
@@ -18,7 +19,7 @@ End every final answer to the person with one next-prompt block, the last thing 
 \`\`\`next-prompt
 their next message to you, already written for them
 \`\`\`
-T3 hides the block and pre-fills their message box with it, unsent, when they open the thread. It is part of this answer, so do not call t3_offer_assignment. Write it in their voice, in plain sentences under 60 words, with no paths, links, code or private data. It is one move they would be glad to send: a check that proves this answer works where it matters, or the step that removes this kind of work. Never make their decision for them: nothing that approves, waives or removes a check, safeguard or permission, or settles a question you left to them. Work you already owe is not it. Start from their latest request and corrections. Stay inside what they asked for: never add a deliverable, permission, spend, publishing or a commitment, and never reopen what they settled. An answered question still has a next move, so there is nearly always something to write. Put only the word none in the block when they told you to stop, asked for exact output, or are being asked to approve or decide something right now. Leave the block out of progress updates and every answer you give as a subagent or child.
+T3 hides the block and pre-fills their message box with it, unsent, when they open the thread. It is part of this answer, so do not call t3_offer_assignment. ${SUGGESTION_STANDARD} Write it in their voice, in plain everyday words, anchored in two real specifics from this thread, with no paths, links, code or private data. Let the idea set the length, usually two or three short paragraphs of 80 to 200 words in all. After a small or exact task it can be a sentence or two, and it is still an idea, never a chore. T3 throws away a block that only checks, confirms, lands, reports on or follows up. Never say they did something they did not do. Never make their decision for them: nothing that approves, waives or removes a check, safeguard or permission, or settles a question you left to them. Never add spending, publishing, sending or a commitment they did not ask for, and never reopen what they settled. An answered question still leads somewhere bigger, so there is nearly always something to write. Put only the word none in the block when they told you to stop, asked for exact output, or are being asked to approve or decide something right now. Leave the block out of progress updates and every answer you give as a subagent or child.
 </task_completion>`;
 
 /** Session-invariant; harnesses with a native system-prompt append can carry it once per session. */

@@ -5,7 +5,7 @@ import { canned } from "./observations.mjs";
 // whether it is usable. Bundle the product selectors, never a copy of the rules.
 import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
 import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText, humanText, stop } from "../../../packages/shared/src/strategicBrief.ts";
-import { splitNextPrompt } from "../../../packages/shared/src/nextPromptBlock.ts";
+import { isUsableNextPrompt, splitNextPrompt } from "../../../packages/shared/src/nextPromptBlock.ts";
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
@@ -178,9 +178,10 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const ask = messages.findLast(m => m.role === "user" && m.id === run.userMessageId);
   const finalAnswer = messages.findLast(m => m.runId === targetRunId && m.role === "assistant" && !m.streaming);
   if (!finalAnswer || !ask || ask.scheduledTaskId || ask.workflowScript || ask.idleCompaction) return "skip";
-  // The answering agent already wrote its next prompt into the answer. No second call.
+  // The answering agent already wrote a good next prompt into the answer. No second call.
+  // A chore or an unsafe line is not shown, so write a real one in its place.
   const written = splitNextPrompt(finalAnswer.text);
-  if (written.next !== null || written.declined) return "skip";
+  if (written.declined || (written.next !== null && isUsableNextPrompt(written.next, ask.text))) return "skip";
   let context = opportunityContext(run, messages, runs);
   let report = false;
   // An ordinary open choice can support an advisory comparison. Do not
