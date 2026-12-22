@@ -352,7 +352,9 @@ const failedWith = (
 const endsReadTransaction = (sql: string) => /^\s*ROLLBACK\b|^\s*COMMIT\b/i.test(sql);
 
 // WAL readers run concurrently; one worker serialized every read behind the slowest transaction.
-const READER_POOL_SIZE = 4;
+// Each lookup queues behind every busy reader, and a thread open makes several. Four readers kept
+// opens waiting for seconds on a loaded machine. An idle slot never starts its worker.
+const READER_POOL_SIZE = 12;
 const READER_STARTUP_TIMEOUT = Duration.seconds(10);
 const READER_RETRY_DELAY = Duration.seconds(1);
 const READER_RETRY_MAX_DELAY = Duration.minutes(1);
