@@ -16,6 +16,7 @@ import type {
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
+  type ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -186,6 +187,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  /** With it, the thread's process may be held outside this server and survive a restart. */
+  readonly instanceId?: ProviderInstanceId;
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
 }

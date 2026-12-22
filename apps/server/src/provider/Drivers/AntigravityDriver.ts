@@ -60,6 +60,7 @@ import {
 } from "../acp/AntigravityConfig.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import * as HeldProcesses from "../../process/heldProcesses.ts";
 import { isLauncherExecutable } from "../localBinaryProbe.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
@@ -408,6 +409,7 @@ export const AntigravityDriver: ProviderDriver<
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const held = yield* HeldProcesses.HeldProcesses;
     const host = yield* ProviderHost.ProviderHost;
     const selfInvocation = yield* resolveSelfInvocation();
     const driverScope = yield* Effect.scope;
@@ -782,7 +784,10 @@ export const AntigravityDriver: ProviderDriver<
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
-        childProcessSpawner: spawner,
+        childProcessSpawner:
+          held === undefined
+            ? spawner
+            : HeldProcesses.holdSpawner(held, spawner, { family: "acp", instanceId }),
         spawn,
         profileMcpNames,
       });

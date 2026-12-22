@@ -32,6 +32,7 @@ import * as Struct from "effect/Struct";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
+import * as HeldProcesses from "./process/heldProcesses.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
@@ -541,6 +542,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const devices = yield* DeviceService.DeviceService;
+  const heldProcesses = yield* HeldProcesses.HeldProcesses;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
   const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -567,6 +569,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
       }
+      // First: nothing the rest of the teardown does may reach a held provider process.
+      const handedOff = heldProcesses?.handOff() ?? 0;
+      if (handedOff > 0) yield* Effect.logInfo("Leaving provider processes running", { handedOff });
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );

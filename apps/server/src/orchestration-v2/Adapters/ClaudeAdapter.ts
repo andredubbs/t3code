@@ -112,6 +112,7 @@ import {
 } from "@t3tools/shared/mcpApp";
 import { AgentScope, createScopeStopper } from "@t3tools/shared/AgentScope";
 import * as LaunchedChild from "../../process/launchedChild.ts";
+import * as HeldProcesses from "../../process/heldProcesses.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1762,6 +1763,7 @@ export const makeClaudeQueryRunner = (
     const catalogDirectory = state && path.join(state.stateDir, "mcp-catalogs");
     const agentScope = yield* AgentScope;
     const providerProcesses = yield* ProviderProcesses.ProviderProcesses;
+    const held = yield* HeldProcesses.HeldProcesses;
     const platform = yield* HostProcess.Platform;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     // On Linux the server's spawner is the process launcher, so the CLI never forks the server.
@@ -2019,6 +2021,21 @@ export const makeClaudeQueryRunner = (
       const spawnProcess =
         options.spawnClaudeCodeProcess ??
         ((spawnOptions: ClaudeSpawnOptions) => {
+          if (held !== undefined && !input.untracked && input.instanceId !== undefined) {
+            const child = held.spawn({
+              key: `claude:${input.instanceId}:${input.threadId}`,
+              protocol: "claude",
+              command: spawnOptions.command,
+              args: spawnOptions.args,
+              cwd: spawnOptions.cwd,
+              env: spawnOptions.env,
+            });
+            stderrClosed = new Promise((resolve) => child.stderr.once("close", resolve));
+            child.stderr.setEncoding("utf8").on("data", appendStderr);
+            child.once("exit", () => stopScope?.());
+            spawnOptions.signal.addEventListener("abort", () => void child.kill(), { once: true });
+            return child as unknown as ReturnType<typeof spawnClaudeProcessGroup>;
+          }
           if (platform !== "win32") {
             // Node can report "exit" before it has read the stderr the CLI wrote.
             let stderrDone = () => {};
@@ -16895,6 +16912,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 .open({
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
+                  instanceId: adapterOptions.instanceId,
                   options: queryOptions,
                   mcpSession,
                   ...(canRetryMcp &&

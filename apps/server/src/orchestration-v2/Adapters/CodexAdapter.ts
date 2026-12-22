@@ -159,6 +159,7 @@ import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironm
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as HeldProcesses from "../../process/heldProcesses.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   codexSoundDeliveryFailure,
@@ -2449,7 +2450,17 @@ export const openCodexAppServerClient: (
   }).pipe(Effect.provideService(AgentScope, agentScope));
   // Finalizers run in reverse order: reap detached work after terminating the app-server.
   if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
-  const handle = yield* spawner.spawn(command).pipe(
+  const held = yield* HeldProcesses.HeldProcesses;
+  const agentSpawner =
+    held === undefined
+      ? spawner
+      : HeldProcesses.holdSpawner(held, spawner, {
+          family: "codex",
+          instanceId: input.instanceId,
+          // One app-server serves every Codex thread of an instance.
+          threadId: "shared",
+        });
+  const handle = yield* agentSpawner.spawn(command).pipe(
     Effect.provideService(Scope.Scope, scope),
     Effect.mapError(
       (cause) =>

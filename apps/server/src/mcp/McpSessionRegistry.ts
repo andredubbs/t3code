@@ -1,3 +1,7 @@
+/* oxlint-disable effecttsgo/node-builtin-import -- tokens are saved synchronously so a restart right after cannot lose one */
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
@@ -12,6 +16,7 @@ import * as NetAddress from "effect/net/NetAddress";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as HeldProcesses from "../process/heldProcesses.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -74,6 +79,35 @@ export interface McpSessionRegistryOptions {
  */
 const DEFAULT_LIVENESS_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
+const writeCredentials = (file: string, records: ReadonlyMap<string, CredentialRecord>) => {
+  const body = [...records.values()].map((record) => ({
+    ...record,
+    scope: { ...record.scope, capabilities: [...record.scope.capabilities] },
+  }));
+  NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(`${file}.new`, JSON.stringify(body), { mode: 0o600 });
+  NodeFS.renameSync(`${file}.new`, file);
+};
+
+// The idle clock restarts at `now`: the stored monotonic reading belonged to the previous process.
+const readCredentials = (file: string, now: AliveMark): ReadonlyMap<string, CredentialRecord> => {
+  try {
+    const body = JSON.parse(NodeFS.readFileSync(file, "utf8")) as Array<any>;
+    return new Map(
+      body.map((record) => [
+        record.tokenHash,
+        {
+          ...record,
+          lastAlive: now,
+          scope: { ...record.scope, capabilities: new Set(record.scope.capabilities) },
+        } as CredentialRecord,
+      ]),
+    );
+  } catch {
+    return new Map();
+  }
+};
+
 const bytesToHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -102,7 +136,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
-  const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
+  const held = yield* HeldProcesses.HeldProcesses;
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
     ? Effect.sync(() => {
@@ -115,10 +149,32 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           Effect.map((nanos) => Number(nanos / 1_000_000n)),
         ),
       });
+  // A held provider process keeps the token it was started with, so the next server must honour it.
+  const store = held && NodePath.join(held.directory, "tool-tokens.json");
+  const state = yield* SynchronizedRef.make<RegistryState>({
+    records: store ? readCredentials(store, yield* currentAliveMark) : new Map(),
+  });
+  const keep = SynchronizedRef.get(state).pipe(
+    Effect.flatMap(({ records }) =>
+      Effect.sync(() => {
+        // Sessions close while handing over; those are not revocations.
+        if (store && !held.handingOff()) writeCredentials(store, records);
+      }),
+    ),
+  );
   const livenessWindowMs = options.livenessWindowMs ?? DEFAULT_LIVENESS_WINDOW_MS;
   const endpoint = NetAddress.isInetAddress(httpServer.address)
     ? `http://${getHttpMcpEndpointHost(httpServer.address.address)}:${httpServer.address.port}/mcp`
     : "http://127.0.0.1/mcp";
+
+  // Held agents outlive this server, so they reach its tools by way of the keeper.
+  const relay = held
+    ? yield* Effect.promise(() => held.relay(endpoint).catch(() => undefined))
+    : undefined;
+  if (held && relay === undefined) {
+    yield* Effect.logWarning("No tool relay; held agents will lose tools across a restart");
+  }
+  const relayed = relay ?? endpoint;
 
   const hashToken = (token: string) =>
     digest
@@ -156,13 +212,14 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
         return { records: next };
       });
+      yield* keep;
       return {
         config: {
           environmentId,
           threadId: scope.thread.threadId,
           providerSessionId,
           providerInstanceId: scope.thread.providerInstanceId,
-          endpoint,
+          endpoint: relayed,
           authorizationHeader: `Bearer ${rawToken}`,
           browserToolsAvailable: scope.capabilities.has("preview"),
           capabilities: scope.capabilities,
@@ -217,7 +274,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const revokeWhere = (predicate: (record: CredentialRecord) => boolean) =>
     SynchronizedRef.update(state, ({ records }) => ({
       records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
-    }));
+    })).pipe(Effect.andThen(keep));
 
   return McpSessionRegistry.of({
     issue,

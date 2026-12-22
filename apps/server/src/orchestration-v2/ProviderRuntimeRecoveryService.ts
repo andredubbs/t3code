@@ -30,6 +30,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { adoptStepTurn } from "../workflows/WorkflowStore.ts";
+import * as HeldProcesses from "../process/heldProcesses.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -95,6 +96,23 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
   }
 >()("t3/orchestration-v2/ProviderRuntimeRecoveryService") {}
+
+/** Shared keys serving a thread: its live turn, or its background work, is on that instance. */
+function sharedKeysFor(
+  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+  shared: ReadonlyArray<string>,
+) {
+  if (shared.length === 0) return [];
+  const instances = new Set<string>([
+    ...projection.runs.flatMap((run) =>
+      run.status === "running" || run.status === "starting" ? [run.providerInstanceId] : [],
+    ),
+    ...projection.providerThreads.flatMap((thread) =>
+      (thread.pendingBackgroundTasks?.length ?? 0) > 0 ? [thread.providerInstanceId] : [],
+    ),
+  ]);
+  return shared.filter((key) => instances.has(HeldProcesses.parseKey(key)!.instanceId));
+}
 
 function nonterminalRuns(projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
   return projection.runs.filter((run) => {
@@ -189,6 +207,7 @@ export const make = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const sql = yield* SqlClient.SqlClient;
+  const held = yield* HeldProcesses.HeldProcesses;
   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
   const sessionsLiveAtStart = (
@@ -1231,6 +1250,103 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  /**
+   * A thread whose provider process is still running under the keeper. Its records stay as they
+   * are; a running turn is only put back to "starting" so the normal start path attaches to it.
+   */
+  const takeBack = Effect.fn("ProviderRuntimeRecoveryService.takeBack")(function* (
+    projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+    keys: ReadonlyArray<string>,
+  ) {
+    const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+    const run = projection.runs.find(
+      (candidate) =>
+        (candidate.status === "running" || candidate.status === "starting") &&
+        candidate.activeAttemptId !== null,
+    );
+    const background = projection.providerThreads.some(
+      (candidate) => (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+    );
+    const owned = keys.filter(
+      (key) =>
+        run !== undefined && HeldProcesses.parseKey(key)?.instanceId === run.providerInstanceId,
+    );
+    const native = projection.providerThreads.find(
+      (candidate) => candidate.id === run?.providerThreadId,
+    )?.nativeThreadRef?.nativeId;
+    for (const key of keys) {
+      // A shared process stays for its other threads; a thread's own process has no other use.
+      const shared = HeldProcesses.parseKey(key)?.threadId === "shared";
+      if (owned.includes(key)) {
+        held!.mark(key, { adopt: shared ? (native ? [native] : []) : ["*"] });
+      } else if (run === undefined && background) held!.mark(key, { adopt: [] });
+      else if (!shared) yield* Effect.promise(() => held!.kill(key));
+    }
+    if (run === undefined) return { effects, handled: background };
+    if (owned.length === 0) return { effects, handled: false };
+    const now = yield* DateTime.now;
+    const commandId = CommandId.make(`command:restart-adopt:${run.id}:${DateTime.formatIso(now)}`);
+    const eventId = () => ids.allocate.event({ threadId: projection.thread.id, commandId });
+    const base = {
+      threadId: projection.thread.id,
+      runId: run.id,
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+    };
+    const events: Array<OrchestrationV2DomainEvent> = [
+      {
+        ...base,
+        id: yield* eventId(),
+        type: "run.updated",
+        payload: { ...run, status: "starting", startedAt: null },
+      },
+    ];
+    for (const attempt of projection.attempts.filter((value) => value.id === run.activeAttemptId)) {
+      events.push({
+        ...base,
+        id: yield* eventId(),
+        type: "run-attempt.updated",
+        nodeId: attempt.rootNodeId,
+        payload: { ...attempt, status: "pending", startedAt: null },
+      });
+    }
+    for (const node of projection.nodes.filter((value) => value.id === run.rootNodeId)) {
+      events.push({
+        ...base,
+        id: yield* eventId(),
+        type: "node.updated",
+        nodeId: node.id,
+        payload: { ...node, status: "pending", startedAt: null },
+      });
+    }
+    yield* eventSink.writeWithEffects({ commandId, events, effects: [] });
+    effects.push({
+      id: `effect:restart-adopt:${run.id}:${DateTime.formatIso(now)}`,
+      commandId,
+      threadId: projection.thread.id,
+      request: { type: "provider-turn.start", runId: run.id },
+    });
+    yield* Effect.logInfo("Taking back a turn whose provider process kept running", {
+      threadId: projection.thread.id,
+      runId: run.id,
+    });
+    return { effects, handled: true };
+  });
+
+  /**
+   * Keys with a process under the keeper. It holds some this server never attached to, such as
+   * an idle thread's background work, and those are just as much still running.
+   */
+  const heldKeys = Effect.suspend(() =>
+    held === undefined
+      ? Effect.succeed([] as ReadonlyArray<string>)
+      : Effect.promise(() => held.list()).pipe(
+          Effect.map((listed) => [
+            ...new Set([...held.live(), ...listed.map((entry) => entry.key)]),
+          ]),
+        ),
+  );
+
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
@@ -1265,6 +1381,16 @@ export const make = Effect.gen(function* () {
           (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
         ),
       );
+    // What is still running under the keeper: this server's own handles, or an earlier server's.
+    const running = yield* heldKeys;
+    const heldByThread = Map.groupBy(
+      running.filter((key) => HeldProcesses.parseKey(key) !== undefined),
+      (key) => HeldProcesses.parseKey(key)!.threadId,
+    );
+    // Processes that serve every thread of an instance, so no one thread owns them.
+    const shared = heldByThread.get("shared") ?? [];
+    heldByThread.delete("shared");
+    const claimed = new Set<string>();
     let terminalizedRuns = 0;
     let stoppedSessions = 0;
     let closedRequests = 0;
@@ -1288,6 +1414,21 @@ export const make = Effect.gen(function* () {
                 }),
             ),
           );
+          const keys = [
+            ...(heldByThread.get(threadId) ?? []),
+            ...sharedKeysFor(projection, shared),
+          ];
+          heldByThread.delete(threadId);
+          if (keys.length > 0) {
+            // Shutting down for a restart: the process keeps working, so nothing is over.
+            if (trigger === "shutdown") continue;
+            const taken = yield* takeBack(projection, keys);
+            resends.push(...taken.effects);
+            if (taken.handled) {
+              for (const key of keys) claimed.add(key);
+              continue;
+            }
+          }
           const enabled =
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
@@ -1322,6 +1463,14 @@ export const make = Effect.gen(function* () {
         Effect.catch((cause) =>
           Effect.logWarning("Failed to end the provider work of deleted threads", { cause }),
         ),
+      );
+    }
+    // A process no thread is waiting on has nothing to come back to.
+    if (trigger === "startup" && held !== undefined) {
+      yield* Effect.forEach(
+        [...heldByThread.values(), shared.filter((key) => !claimed.has(key))].flat(),
+        (key) => Effect.promise(() => held.kill(key)),
+        { discard: true },
       );
     }
     const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
@@ -1364,8 +1513,11 @@ export const make = Effect.gen(function* () {
         ? { exclude: disabledProjects }
         : { include: enabledProjects },
     );
+    const running = yield* heldKeys;
+    const stillRunning = new Set(running.map((key) => HeldProcesses.parseKey(key)?.threadId));
+    const shared = running.filter((key) => HeldProcesses.parseKey(key)?.threadId === "shared");
     yield* Effect.forEach(
-      threadIds,
+      threadIds.filter((threadId) => !stillRunning.has(threadId)),
       (threadId) =>
         Effect.gen(function* () {
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
@@ -1374,6 +1526,7 @@ export const make = Effect.gen(function* () {
               .continueThreadsAfterServerUpdate
           )
             return;
+          if (sharedKeysFor(projection, shared).length > 0) return;
           const run = restartContinuationRun(
             yield* rewindUnacceptedRuns(projection),
             yield* DateTime.now,

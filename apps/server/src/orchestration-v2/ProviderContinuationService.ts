@@ -1,4 +1,9 @@
-import { CommandId, type MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  type MessageId,
+  ThreadId,
+  type ProviderThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -6,6 +11,7 @@ import type {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
@@ -14,6 +20,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
+import * as HeldProcesses from "../process/heldProcesses.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -295,9 +302,67 @@ export const layer = Layer.effectDiscard(
       },
     );
 
+    // A held process that resumes work on its own is a wake like any other: start a turn for it.
+    const held = yield* HeldProcesses.HeldProcesses;
+    // Attaching also lets the adapter notice the wake; its own request would be a second turn.
+    const heldWoken = new Set<ProviderThreadId>();
+    const underWay = ["queued", "preparing", "starting", "running", "waiting"];
+    if (held !== undefined) {
+      const wakes = yield* Queue.unbounded<string>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => held.watch((key) => void Queue.offerUnsafe(wakes, key))),
+        (stop) => Effect.sync(stop),
+      );
+      yield* Queue.take(wakes).pipe(
+        Effect.flatMap((key) =>
+          Effect.gen(function* () {
+            const parsed = HeldProcesses.parseKey(key);
+            if (parsed === undefined) return;
+            const threadId = ThreadId.make(parsed.threadId);
+            const projection = yield* threads.getThreadRecords(threadId, [
+              "runs",
+              "providerThreads",
+            ]);
+            // A turn under way takes the process over through its own start.
+            const busy = projection.runs.some((run) => underWay.includes(run.status));
+            const providerThread = projection.providerThreads.findLast(
+              (candidate) => candidate.providerInstanceId === parsed.instanceId,
+            );
+            if (busy || providerThread === undefined) return;
+            held.mark(key, { adopt: [] });
+            heldWoken.add(providerThread.id);
+            yield* dispatchContinuation({
+              threadId,
+              providerThreadId: providerThread.id,
+              driver: providerThread.driver,
+              detail: null,
+            });
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestration-v2.provider-continuation.held-wake-failed", {
+                key,
+                cause,
+              }),
+            ),
+          ),
+        ),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
+
     yield* requests.take.pipe(
       Effect.flatMap(({ request, release, settle }) =>
-        dispatchContinuation(request).pipe(
+        Effect.gen(function* () {
+          if (
+            request.delegatedCompletion === undefined &&
+            heldWoken.delete(request.providerThreadId)
+          ) {
+            const projection = yield* threads.getThreadRecords(request.threadId, ["runs"]);
+            if (projection.runs.some((run) => underWay.includes(run.status))) return;
+          }
+          yield* dispatchContinuation(request);
+        }).pipe(
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
