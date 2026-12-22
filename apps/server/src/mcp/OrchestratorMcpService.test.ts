@@ -5351,6 +5351,31 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
     }).pipe(Effect.provide(service)),
   );
 
+  it.effect("dates a failed thread by when its run ended, not by its last edit", () => {
+    const failed: OrchestrationV2ThreadShell = {
+      ...shell("thread:d-failed", "project:d", false),
+      status: "failed",
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-01-02T00:00:00Z"),
+      updatedAt: DateTime.makeUnsafe("2026-02-01T00:00:00Z"),
+    };
+    const only = layerOrchestratorMcp({
+      wrapThreads: (real) =>
+        ThreadManagementService.ThreadManagementService.of({
+          ...real,
+          listProjectThreads: () => Effect.succeed([failed]),
+          getShellSnapshot: () => Effect.succeed(makeShellSnapshot([failed])),
+        }),
+    });
+    return Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const listed = yield* mcp.listThreads(client, { allProjects: true, statuses: ["failed"] });
+      assert.deepStrictEqual(
+        listed.threads.map((thread) => [thread.latestRunCompletedAt, thread.updatedAt]),
+        [["2026-01-02T00:00:00.000Z", "2026-02-01T00:00:00.000Z"]],
+      );
+    }).pipe(Effect.provide(only));
+  });
+
   it.effect("lists archived threads only when asked", () =>
     Effect.gen(function* () {
       const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;

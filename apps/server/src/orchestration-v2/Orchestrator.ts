@@ -6455,7 +6455,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             projectId: command.projectId,
             worktreePath: command.worktreePath,
-            ...(workspaceChanged ? { branch: null, branchPullRequest: null, updatedAt: now } : {}),
+            // Filing a thread is not activity: `updatedAt` stays, so a bulk move cannot make
+            // old threads read as if they just ran.
+            ...(workspaceChanged ? { branch: null, branchPullRequest: null } : {}),
           };
         case "thread.metadata.update": {
           const previousRecovery =
@@ -7395,7 +7397,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       providerInstanceId: thread.providerInstanceId,
       occurredAt: now,
-      payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
+      payload: { ...thread, projectId: command.projectId, worktreePath: null },
     });
   });
 

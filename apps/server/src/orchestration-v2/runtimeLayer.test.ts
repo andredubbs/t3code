@@ -5672,8 +5672,13 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
       assert.equal((yield* shellOf(threadId))?.projectId, SCRATCH_PROJECT_ID);
       yield* tracker.failWorkspace(threadId, "Worktree creation failed.");
       yield* release;
+      const activeAt = (yield* shellOf(threadId))?.updatedAt;
+      // Short of the bound schedule's minute, so it does not start a run here.
+      yield* TestClock.adjust("1 second");
       const moved = yield* workspace.moveWorkspace({ threadId, target });
       assert.equal((yield* shellOf(sideId))?.projectId, SCRATCH_PROJECT_ID);
+      // Filing is not activity.
+      assert.deepEqual((yield* shellOf(threadId))?.updatedAt, activeAt);
       assert.deepEqual(moved, { projectId: newProjectId, cwd: destination });
       const shell = yield* shellOf(threadId);
       assert.equal(shell?.id, threadId);

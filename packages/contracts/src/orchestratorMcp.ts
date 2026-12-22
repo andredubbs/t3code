@@ -536,6 +536,11 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   itemCount: NonNegativeInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  /**
+   * When the latest run ended, so a failure can be dated: `updatedAt` also moves on edits
+   * that run nothing. Null while it has not. Absent from linked environments that predate it.
+   */
+  latestRunCompletedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
 });
 export type OrchestratorMcpThreadListItem = typeof OrchestratorMcpThreadListItem.Type;
 
