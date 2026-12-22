@@ -221,16 +221,16 @@ test("a run without a saved offer stays empty, a saved one is returned as writte
       "May I proceed with deploying the staging package now?",
       "Waiting for your confirmation before pushing.",
     );
-    const cache = openOpportunityCache(root);
+    const cache = openOpportunityCache(root, { write: async () => null });
     // Nothing is stitched together when no one has written an offer.
     const none = { text: "", options: [] };
     assert.equal(await cache.resolveStoredOffer("thread-repair", repairRk), null);
     assert.equal((await cache.brief({ threadId: "thread-repair", runKey: repairRk }, async () => none, qualifiesLocalOffer)).text, "");
 
-    // The working agent's own offer: one plain paragraph, no research vocabulary.
+    // The estate writer's message: returned as saved, with no other generator involved.
     const offer = "Get the Air host reading the same preview cache as the Pro, then open the same thread on both and show me the upgrade button answering in a few seconds on each.";
-    const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
-    await persistOpportunity(root, { id: "run:thread-repair:1", threadId: "thread-repair" }, offer);
+    const { persistBrief } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+    await persistBrief(root, { id: "run:thread-repair:1", threadId: "thread-repair" }, offer, "test");
     let calls = 0;
     const kept = await cache.brief({ threadId: "thread-repair", runKey: repairRk }, async () => { calls += 1; return none; }, qualifiesLocalOffer);
     assert.equal(kept.text, offer);
@@ -242,7 +242,7 @@ test("a run without a saved offer stays empty, a saved one is returned as writte
     assert.equal(cache.identify("thread-repair", repairRk).runKey, repairRk);
     assert.equal(cache.identify("thread-repair", "run:thread-repair:0"), null);
     assert.deepEqual(await cache.resolveStoredOffer("thread-repair", repairRk), { kind: "stored", text: offer, agentWritten: true });
-    assert.deepEqual(await cache.resolveStoredOffer("thread-pending", pendingRk), { kind: "refuse", reason: "pending_decision" });
+    assert.equal(await cache.resolveStoredOffer("thread-pending", pendingRk), null);
   } finally {
     db.close();
     NodeFS.rmSync(root, { recursive: true, force: true });
@@ -252,7 +252,7 @@ test("a run without a saved offer stays empty, a saved one is returned as writte
 test("observeLiveCompletions persists validated briefs into composer-opportunities and yields while busy", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { observeLiveCompletions } = await import("./preload-entry.mjs");
-  const { loadOpportunity, authoredFor } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const { loadOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-live-observer-"));
   const dbPath = NodePath.join(root, "statev2.sqlite");
   const db = new DatabaseSync(dbPath);
@@ -327,13 +327,11 @@ test("observeLiveCompletions persists validated briefs into composer-opportuniti
   const outcomes = [];
   const observer = observeLiveCompletions(
     root,
-    async () => {
-      calls += 1;
-      return { text: generatedBrief, options: [] };
-    },
+    async () => ({ text: "", options: [] }),
     (outcome) => outcomes.push(outcome),
     qualifiesLocalOffer,
     () => !busy,
+    { settleMs: 0, write: async () => { calls += 1; return { text: generatedBrief, backend: "test" }; } },
   );
   try {
     await new Promise((r) => setTimeout(r, 150));
@@ -347,7 +345,7 @@ test("observeLiveCompletions persists validated briefs into composer-opportuniti
     assert.ok(outcomes.includes("prepared"), `expected prepared outcome, got ${JSON.stringify(outcomes)}`);
     const stored = await loadOpportunity(root, run);
     assert.equal(stored.current, generatedBrief);
-    assert.ok(authoredFor(run, [userMsg, assistantMsg], [run], stored.current));
+    assert.equal(stored.writer, "estate-1");
   } finally {
     observer.stop();
     db.close();
@@ -757,7 +755,7 @@ test("canonical server-side policyDigest is identical across Pro and Air, hierar
 test("assistant offline-only prose never trips restricted, peer wakeups resolve to prior human goal, failed runs fall back to prior completed run, and advisory 'With ...?' passes", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { openOpportunityCache } = await import("./preload-entry.mjs");
-  const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const { persistBrief } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
   const { turnContext } = await import("../../../packages/shared/src/strategicBrief.ts");
   const { validSuggestionReason } = await import("./scope.mjs");
 
@@ -821,7 +819,7 @@ test("assistant offline-only prose never trips restricted, peer wakeups resolve 
     const savedBrief =
       "Eliminate the remaining background backfill delay on open threads by expanding observer coverage and verifying policy digest 002fe70b4e89 across Pro and Air.\n\n" +
       "Verify live on the next cycle that every completed thread surfaces its stored preloaded prompt in under 50ms with zero blank composers.";
-    await persistOpportunity(root, run1, savedBrief);
+    await persistBrief(root, run1, savedBrief, "test");
 
     const cache = openOpportunityCache(root);
     try {
@@ -975,7 +973,7 @@ test("Newman Bradley-Terry tournament beats marginal metadata synthesis on corre
 test("assistant offline-only prose never trips restricted, peer wakeups resolve to prior human goal, failed runs fall back to prior completed run, and advisory 'With ...?' passes", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { openOpportunityCache } = await import("./preload-entry.mjs");
-  const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const { persistBrief } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
   const { turnContext } = await import("../../../packages/shared/src/strategicBrief.ts");
   const { validSuggestionReason } = await import("./scope.mjs");
 
@@ -1039,7 +1037,7 @@ test("assistant offline-only prose never trips restricted, peer wakeups resolve 
     const savedBrief =
       "Eliminate the remaining background backfill delay on open threads by expanding observer coverage and verifying policy digest 002fe70b4e89 across Pro and Air.\n\n" +
       "Verify live on the next cycle that every completed thread surfaces its stored preloaded prompt in under 50ms with zero blank composers.";
-    await persistOpportunity(root, run1, savedBrief);
+    await persistBrief(root, run1, savedBrief, "test");
 
     const cache = openOpportunityCache(root);
     try {

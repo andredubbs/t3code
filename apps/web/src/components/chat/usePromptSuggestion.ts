@@ -1,4 +1,3 @@
-import { threadNextPrompt } from "@t3tools/shared/nextPromptBlock";
 import { MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
@@ -191,7 +190,8 @@ function parseDesktopResponse(raw: string): DesktopSuggestionEntry {
         }
       }
       const primary =
-        typeof parsed.text === "string" && validProposal(parsed.text, 70)
+        typeof parsed.text === "string" &&
+        (parsed.agentWritten === true || validProposal(parsed.text, 70))
           ? parsed.text.trim()
           : (options[0]?.text ?? null);
       return {
@@ -268,7 +268,8 @@ export function rankPromptSuggestions(input: {
   localOptions: readonly Assignment[];
   qualityCtx: SuggestionQualityContext | null;
 }) {
-  const { active, authored, agentWritten, desktopEntry, localFallback, localOptions, qualityCtx } = input;
+  const { active, authored, agentWritten, desktopEntry, localFallback, localOptions, qualityCtx } =
+    input;
   let firstRejectedRule: string | null = null;
   const checkQuality = (candidate: string | null | undefined): string | null => {
     if (!candidate) return null;
@@ -288,7 +289,10 @@ export function rankPromptSuggestions(input: {
   // The working agent's own offer passed the safety checks. Show it as written.
   const gatedAuthored = agentWritten ? authored : checkQuality(authored);
   const desktopOptions = (desktopEntry?.options ?? []).filter((item) => checkQuality(item.text));
-  const desktopIdea = (desktopEntry?.agentWritten ? desktopEntry.text : checkQuality(desktopEntry?.text)) ?? desktopOptions[0]?.text ?? null;
+  const desktopIdea =
+    (desktopEntry?.agentWritten ? desktopEntry.text : checkQuality(desktopEntry?.text)) ??
+    desktopOptions[0]?.text ??
+    null;
   const localChoices = localOptions.filter((item) => checkQuality(item.text));
   const mergedOptions = [...desktopOptions];
   for (const fallback of localChoices) {
@@ -349,17 +353,11 @@ export function usePromptSuggestion(
       (candidate.status === "completed" || candidate.status === "failed"),
   );
 
-  // The answer's own next prompt is already in the loaded messages: no request, cache or model.
-  // Keyed on the conversation only, so typing never recomputes it.
-  const written = useMemo(
-    () => (runId && messages ? threadNextPrompt(messages) : null),
-    [runId, messages],
-  );
   const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   // Completed local runs use the on-device offer regardless of provider settings.
   const localEditor = desktopActive && localEnvironment && run?.status === "completed";
   const { data } = useEnvironmentQuery(
-    !written && canRequest && active && run && threadId
+    canRequest && active && run && threadId
       ? orchestrationEnvironment.v2.promptSuggestion({ environmentId, input: { threadId } })
       : null,
   );
@@ -367,7 +365,8 @@ export function usePromptSuggestion(
   // guarded run-bound proposal can replace the immediate on-device choice.
   const proposal = data?.authored === true && data.runId === runId ? data.text : null;
   const authored = useMemo(
-    () => (proposal && validProposal(proposal) ? proposal.trim() : null),
+    // The estate writer's message is shown as written, whatever its words or length.
+    () => (proposal && proposal.length <= MAX_SUGGESTION_CHARS ? proposal.trim() : null),
     [proposal],
   );
 
@@ -375,83 +374,72 @@ export function usePromptSuggestion(
   // Memoize explicitly: React Compiler leaves these calls unmemoized around the
   // module-level desktop flag/cache reads, causing full-history tokenization on
   // every keystroke when ChatComposer re-renders.
-  const {
-    gatedAuthored,
-    suggestion,
-    suggestionOption,
-    mergedOptions,
-    firstRejectedRule,
-  } = useMemo(() => {
-    if (written) {
-      const text = active && written.kind === "offer" ? written.text : null;
-      return {
-        gatedAuthored: text,
-        suggestion: text,
-        suggestionOption: null,
-        mergedOptions: [] as Assignment[],
-        firstRejectedRule: null,
-      };
-    }
-    const needsValidation = active && (!desktopActive || authored !== null || !!desktopEntry);
-    const priorOffered = needsValidation && tKey && runId ? priorOfferedForThread(tKey, runId) : [];
-    const oppCtx = needsValidation && run && messages ? opportunityContext(run, messages, runs) : null;
-    // For a completed worker report the signed local service uses the
-    // thread title and final answer, never a peer message as the user's ask.
-    const report = desktopEntry?.report && run && messages?.findLast(
-      m => m.runId === run.id && m.role === "assistant" && !m.streaming,
-    );
-    const qualityCtx: SuggestionQualityContext | null = oppCtx
-      ? {
-          goal: oppCtx.request,
-          originalGoal: oppCtx.history.find((t) => t.length >= 24),
-          reply: oppCtx.reply,
-          turnKind: oppCtx.turnKind,
-          unfinished: oppCtx.unfinished,
-          advisory: oppCtx.advisory,
-          produced: oppCtx.produced,
-          priorProduced: priorSuggestionResults(oppCtx),
-          priorSuggestions: priorOffered,
-          sentUserMessages: oppCtx.history,
-        }
-      : report && threadTitle ? {
-          goal: threadTitle,
-          reply: report.text,
-          turnKind: "question_advice",
-          advisory: true,
-          priorSuggestions: priorOffered,
-        } : null;
+  const { gatedAuthored, suggestion, suggestionOption, mergedOptions, firstRejectedRule } =
+    useMemo(() => {
+      const needsValidation = active && (!desktopActive || authored !== null || !!desktopEntry);
+      const priorOffered =
+        needsValidation && tKey && runId ? priorOfferedForThread(tKey, runId) : [];
+      const oppCtx =
+        needsValidation && run && messages ? opportunityContext(run, messages, runs) : null;
+      // For a completed worker report the signed local service uses the
+      // thread title and final answer, never a peer message as the user's ask.
+      const report =
+        desktopEntry?.report &&
+        run &&
+        messages?.findLast((m) => m.runId === run.id && m.role === "assistant" && !m.streaming);
+      const qualityCtx: SuggestionQualityContext | null = oppCtx
+        ? {
+            goal: oppCtx.request,
+            originalGoal: oppCtx.history.find((t) => t.length >= 24),
+            reply: oppCtx.reply,
+            turnKind: oppCtx.turnKind,
+            unfinished: oppCtx.unfinished,
+            advisory: oppCtx.advisory,
+            produced: oppCtx.produced,
+            priorProduced: priorSuggestionResults(oppCtx),
+            priorSuggestions: priorOffered,
+            sentUserMessages: oppCtx.history,
+          }
+        : report && threadTitle
+          ? {
+              goal: threadTitle,
+              reply: report.text,
+              turnKind: "question_advice",
+              advisory: true,
+              priorSuggestions: priorOffered,
+            }
+          : null;
 
-    // Desktop never offers the browser's local templates. Don't rank them against its history.
-    const localOptions =
-      !desktopActive && active && run && threadTitle !== undefined && messages
-        ? assignmentsForTurn(threadTitle, run, messages, runs)
-        : [];
-    const localFallback =
-      !desktopActive && active && run && messages ? threadOpportunity(run, messages, runs) : null;
-    return rankPromptSuggestions({
+      // Desktop never offers the browser's local templates. Don't rank them against its history.
+      const localOptions =
+        !desktopActive && active && run && threadTitle !== undefined && messages
+          ? assignmentsForTurn(threadTitle, run, messages, runs)
+          : [];
+      const localFallback =
+        !desktopActive && active && run && messages ? threadOpportunity(run, messages, runs) : null;
+      return rankPromptSuggestions({
+        active,
+        authored,
+        agentWritten: data?.agentWritten === true,
+        desktopEntry,
+        localFallback,
+        localOptions,
+        qualityCtx,
+      });
+    }, [
       active,
       authored,
-      agentWritten: data?.agentWritten === true,
+      canRequest,
+      data?.agentWritten,
+      desktopActive,
       desktopEntry,
-      localFallback,
-      localOptions,
-      qualityCtx,
-    });
-  }, [
-    active,
-    authored,
-    canRequest,
-    data?.agentWritten,
-    desktopActive,
-    desktopEntry,
-    messages,
-    run,
-    runId,
-    runs,
-    tKey,
-    threadTitle,
-    written,
-  ]);
+      messages,
+      run,
+      runId,
+      runs,
+      tKey,
+      threadTitle,
+    ]);
 
   // The server checks the shared offer before the local editor can start. Only
   // a miss needs a generation payload. Remote threads stay on their own server.
@@ -459,10 +447,14 @@ export function usePromptSuggestion(
   // generating (pending=true), allow one follow-up fetch to pick up the ready brief.
   const waitingForFullBrief = desktopEntry?.pending === true;
   const fallbackKey =
-    active && !written && localEditor && !gatedAuthored && (!desktopEntry || waitingForFullBrief)
+    active && localEditor && !gatedAuthored && (!desktopEntry || waitingForFullBrief)
       ? `${key}\u0000${waitingForFullBrief ? "refresh" : "initial"}`
       : null;
-  const request = useRef<{ controller: AbortController; attempted: boolean; refreshCount: number } | null>(null);
+  const request = useRef<{
+    controller: AbortController;
+    attempted: boolean;
+    refreshCount: number;
+  } | null>(null);
   const startFallback = useEffectEvent((controller: AbortController) => {
     if (!key || !threadId || !run || !messages || hasDraft || desktopInFlight.has(key)) return;
     if (request.current?.attempted) return;
@@ -545,12 +537,11 @@ export function usePromptSuggestion(
   return {
     suggestion,
     suggestionOption,
-    /** True when the suggestion came with the answer, so Upgrade can insert it at once. */
-    writtenByAnswer: written?.kind === "offer" && suggestion !== null,
+    /** The visible message is already written, so Upgrade can insert it at once. */
+    writtenByAnswer: suggestion !== null,
     activeRunKey: run ? `${run.threadId}:${run.id}:${run.ordinal}` : undefined,
-    previewRunKey: desktopActive && suggestion && run
-      ? `${run.threadId}:${run.id}:${run.ordinal}`
-      : undefined,
+    previewRunKey:
+      desktopActive && suggestion && run ? `${run.threadId}:${run.id}:${run.ordinal}` : undefined,
     options: mergedOptions,
     accept: (
       acceptedText: string,

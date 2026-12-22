@@ -94,9 +94,7 @@ describe("every suggestion author", () => {
       expect.arrayContaining([
         "apps/desktop/prompt-upgrade/generate.mjs",
         "apps/server/src/mcp/toolkits/thread/tools.ts",
-        "apps/server/src/orchestration-v2/PhoneSuggestions.ts",
         "packages/provider-core/src/server/promptSuggestion.ts",
-        "packages/provider-core/src/server/runtimeInstructions.ts",
       ]),
     );
   });

@@ -10,7 +10,8 @@ import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssig
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
 import { checkSuggestion } from "../../../packages/shared/src/suggestionContract.js";
-import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
+import { loadOpportunity, persistBrief } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
+import { keepLocal, writeBrief, writeUpgrade, NOTHING, WRITER } from "./estate-writer.mjs";
 import { isCorrection } from "./outcome.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, watch } from "node:fs";
@@ -155,7 +156,7 @@ function resolveTargetRun(latestRun, runs, messages) {
   return null;
 }
 
-export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false) {
+export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, write = writeBrief) {
   const latestRun = readRun(db, threadId, visible);
   if (
     !enabled(root) ||
@@ -178,163 +179,29 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   const ask = messages.findLast(m => m.role === "user" && m.id === run.userMessageId);
   const finalAnswer = messages.findLast(m => m.runId === targetRunId && m.role === "assistant" && !m.streaming);
   if (!finalAnswer || !ask || ask.scheduledTaskId || ask.workflowScript || ask.idleCompaction) return "skip";
-  // The answering agent already wrote a good next prompt into the answer. No second call.
-  // A chore or an unsafe line is not shown, so write a real one in its place.
-  const written = splitNextPrompt(finalAnswer.text);
-  if (written.declined || (written.next !== null && isUsableNextPrompt(written.next, ask.text))) return "skip";
-  let context = opportunityContext(run, messages, runs);
-  let report = false;
-  // An ordinary open choice can support an advisory comparison. Do not
-  // answer it for the user, or convert an approval / login into a suggestion.
-  const openChoice = ask.createdBy === "user" && !stop.test(ask.text) &&
-    /\bdo you (?:want|prefer) (?:me to |the )/i.test(finalAnswer.text.slice(-700)) &&
-    !/\b(?:approval|authori[sz]\w*|permission|login|sign.in|pay|spend|purchase|submit|credentials?|consent)\b/i.test(finalAnswer.text);
-  if (!context && visible && (ask.createdBy === "agent" || openChoice) && !run.freshContext) {
-    // A visible worker tab can finish with a peer handoff, monitor or tool
-    // notification. Only the title and completed answer may seed a question.
-    // Never turn a machine's instruction or approval into human authority.
-    if (messages.some(m => m.role === "user" && m.createdBy === "user" &&
-        (blocksCloudSuggestions(m.text) || hasSecretText(m.text)))) return "private";
-    const prior = messages.findLast(m => m.role === "user" && m.createdBy === "user");
-    if (prior && stop.test(prior.text)) return "skip";
-    const title = db.prepare("SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=?").get(threadId)?.title?.trim();
-    const reply = finalAnswer.text?.trim();
-    // Assistant prose mentioning "offline-only" or cloud rules must never suppress a report;
-    // keep secret/credential guards strictly enforced on both title and reply.
-    if (!title || !reply || blocksCloudSuggestions(title) ||
-        hasSecretText(title) || hasSecretText(reply) || matchCredential(reply)) return "skip";
-    report = true;
-    context = { request: title, reply, history: [title], recent: [finalAnswer], advisory: true,
-      turnKind: "question_advice", unfinished: true, resolved: false };
-  }
-  if (!context || (!visible && !messages.some(m => m.role === "user" &&
-      m.createdBy === "user" && ["web","mobile"].includes(m.creationSource)))) return "skip";
+  // Only threads the person has typed in: nobody reads a worker's composer.
+  const said = messages.filter(m => m.role === "user" && m.createdBy === "user" && !m.notification &&
+    !m.senderThreadId && !m.scheduledTaskId);
+  if (!said.length || stop.test(said.at(-1).text)) return "skip";
+  if (said.some(m => keepLocal(m.text))) return "private";
   const stored = await loadOpportunity(root, run);
-  const input = buildSuggestionPayload(run, messages, runs, stored.priorSuggestions, context);
-  if (!input) return "skip";
-  input.surface = ask.creationSource === "mobile" ? "mobile" : "web";
-  if (run.providerInstanceId) input.provider = run.providerInstanceId;
-  if (report) input.report = true;
-  const contractCtx = {
-    goal: context.request,
-    originalGoal: context.history.find((t) => t.length >= 24),
-    advisory: Boolean(context.advisory),
+  const current = () => readRun(db, threadId, visible)?.id === runId && enabled(root);
+  const deliver = text => {
+    onStored?.({ runKey: `${threadId}:${run.id}:${run.ordinal}` }, text, () => true, true);
+    const preview = onReady && previewInput(text, projected);
+    if (preview) onReady(preview, current);
   };
-  const accept = text => text && !canned(text) && qualifies(text, input) &&
-    checkSuggestion(text, contractCtx).ok &&
-    authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
-  const raw = JSON.stringify(input);
-  if (matchCredential(raw) || hasSecretText(raw)) return "private";
-  const userOnlyText = [
-    input.goal,
-    input.originalGoal,
-    ...(input.threadArc ?? []).filter(m => m.role === "user").map(m => m.text),
-    ...(input.quotedFeedback ?? []),
-  ].filter(Boolean).join("\n");
-  if (matchCloudBan(userOnlyText)) return "private";
-  if (readRun(db, threadId, visible)?.id !== runId || !enabled(root)) return "stale";
-  if (learn && stored.priorSuggestions.length) learn(feedbackFor(messages, stored.priorSuggestions));
-  const offer = text => {
-    if (!onReady) return;
-    const preview = previewInput(text, projected);
-    if (preview) onReady(preview, () => {
-      const latest = readRun(db, threadId, visible);
-      return latest?.id === runId && (latest.status === "completed" || latest.status === "failed") && enabled(root);
-    });
-  };
-  const storedContract = stored.current ? checkSuggestion(stored.current, contractCtx) : { ok: false, reason: "" };
-  const kept = stored.agentWritten
-    ? storedContract.ok && authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, true)
-    : (!refresh || stored.fresh) && accept(stored.current);
-  if (kept) {
-    onStored?.(input, stored.current, accept, stored.agentWritten);
-    offer(stored.current);
+  if (stored.writer === WRITER && !refresh) {
+    deliver(stored.current);
     return "ready";
   }
-  if (visible && !report) {
-    const feedback = quotedFeedback(context.recent.slice(0, -2), threadId);
-    if (feedback === null) return "private";
-    if (feedback.length) input.quotedFeedback = feedback;
-  }
-  const initialRequest = !storedContract.ok && stored.current && storedContract.reason
-    ? { ...input, reconnectToTurn: true, retryRejectionReason: storedContract.reason }
-    : input;
-  let winningAnswer = await request(initialRequest);
-  const choose = set => [set.text, ...(set.options ?? []).map(o => o.text)].find(accept);
-  let candidate = choose(winningAnswer);
-  // Desktop Compare can accept an option the server cannot bind to this
-  // turn. Give the writer the missing link (plus the exact gate reason when
-  // rejected for repetition) once. Do not retry abstentions.
-  if (!candidate && winningAnswer?.text && enabled(root) && readRun(db, threadId, visible)?.id === runId) {
-    const contractRetry = checkSuggestion(winningAnswer.text, contractCtx);
-    const gateCheck = evaluateSuggestionQuality(winningAnswer.text, {
-      goal: context.request,
-      originalGoal: context.history.find((t) => t.length >= 24),
-      reply: context.reply,
-      turnKind: context.turnKind,
-      unfinished: context.unfinished,
-      advisory: context.advisory,
-      produced: context.produced,
-      priorSuggestions: stored.priorSuggestions,
-      sentUserMessages: context.history,
-    });
-    const retryRejectionReason = !contractRetry.ok
-      ? contractRetry.reason
-      : gateCheck.reasons[0] || "gate_rejected";
-    const retried = await request({ ...input, reconnectToTurn: true, retryRejectionReason });
-    const retryCand = choose(retried);
-    if (retryCand) {
-      winningAnswer = retried;
-      candidate = retryCand;
-    }
-  }
-  if (!candidate) return "abstained";
-  // Do not clobber a new turn or a better proposal saved while generating.
-  const current = await loadOpportunity(root, run);
-  const latest = readRun(db, threadId, visible);
-  if (
-    latest?.id !== runId ||
-    (latest.status !== "completed" && latest.status !== "failed") ||
-    !enabled(root)
-  )
-    return "stale";
-  const currentOk = current.current && checkSuggestion(current.current, contractCtx).ok;
-  if ((current.agentWritten && currentOk) || accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
-    onStored?.(input, current.current, accept, current.agentWritten);
-    offer(current.current);
-    return "ready";
-  }
-  // A previous proposal can be recorded for deduplication only if the
-  // replacement still passes the server's repeat check with it present.
-  const superseded = current.current && authoredFor(run, messages, runs, candidate,
-    [...current.priorSuggestions, current.current], context) ? current.current : undefined;
-  const offerMeta =
-    winningAnswer && (winningAnswer.selectedAngle || winningAnswer.winnerAngle || winningAnswer.backend)
-      ? {
-          at: new Date().toISOString(),
-          angle: winningAnswer.selectedAngle || winningAnswer.winnerAngle || "unknown",
-          candidateCount: winningAnswer.candidateCount ?? 1,
-          activeRubricIds: winningAnswer.activeRubricIds ?? [],
-          modelRoute: normalizeModelRoute(winningAnswer.modelRoute || winningAnswer.backend),
-          btScore: winningAnswer.btScore ?? null,
-          rubricScore: winningAnswer.rubricScore ?? null,
-          optimizerMode: winningAnswer.optimizerMode || "hybrid_selective",
-          style: winningAnswer.style || null,
-          provider: classifyProviderFamily(run.providerInstanceId || input.provider || "other"),
-          policyDigest: winningAnswer.policyDigest || null,
-        }
-      : null;
-  // Persist privacy-safe generation metadata right next to the offer digest inside
-  // composer-opportunities/<threadHash> (zero text) AND in offer-meta.json.
-  await persistOpportunity(root, run, candidate, briefRevision, superseded, offerMeta);
-  if (offerMeta) {
-    recordOfferMeta(offerKeyDigest(threadId, run.id, run.providerInstanceId), {
-      ...offerMeta,
-      selectedAngle: offerMeta.angle,
-    });
-  }
-  onStored?.(input, candidate, accept);
-  offer(candidate);
+  const written = await write(db, root, threadId, { priorSuggestions: stored.priorSuggestions });
+  if (!written) return "abstained";
+  if (written.text === NOTHING) return "skip";
+  // A new turn while writing makes this one stale.
+  if (!current()) return "stale";
+  await persistBrief(root, run, written.text, written.backend);
+  deliver(written.text);
   return "prepared";
 }
 
@@ -367,7 +234,9 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 
 // Open only on the first foreground request. Reuse the existing run-bound
 // server cache without watching the DB, scanning threads or starting work.
-export function openOpportunityCache(root) {
+const writing = new Set();
+
+export function openOpportunityCache(root, { write } = {}) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
   return {
     close: () => db.close(),
@@ -423,67 +292,16 @@ export function openOpportunityCache(root) {
       const messages = completedAnswers(projected);
       const run = resolveTargetRun(latestRun, runs, messages);
       if (!run) return null;
-      const human = messages.filter(
-        (m) =>
-          !m.streaming &&
-          !m.notification &&
-          !m.scheduledTaskId &&
-          !m.senderThreadId &&
-          !m.linkedSender &&
-          !m.workflowScript &&
-          !m.idleCompaction &&
-          !m.delegatedCompletion &&
-          (m.role === "assistant" || m.createdBy === "user"),
-      );
-      const latestUser = human.findLast((m) => m.role === "user");
-      const latestAssistant = human.findLast((m) => m.role === "assistant");
-      // Only the user can ban cloud models; assistant prose explaining rules or
-      // discussing offline loops must never poison a thread with "restricted".
-      if (
-        human.some(
-          (m) =>
-            (m.role === "user" &&
-              m.createdBy === "user" &&
-              (blocksCloudSuggestions(m.text) || matchCloudBan(m.text))) ||
-            matchCredential(m.text) ||
-            hasSecretText(m.text),
-        )
-      ) {
-        return { kind: "refuse", reason: "restricted" };
-      }
-      if (latestUser && stop.test(latestUser.text)) {
-        return { kind: "refuse", reason: "restricted" };
-      }
-      if (
-        latestUser &&
-        /^(?:may i |can i |authorize |approve |permission to |coordinator policy requires approval)/i.test(
-          latestUser.text.trim(),
-        )
-      ) {
-        return { kind: "refuse", reason: "pending_decision" };
-      }
-      const withdrawnRe =
-        /\b(?:retract\w*|withdrawn|no longer valid|disregard (?:my |the )?(?:earlier|previous|prior) (?:result|claim|report|finding|answer)|(?:earlier|previous|prior|the) (?:result|claim|report|finding|evidence|conclusion) (?:was|is|has been) (?:false|wrong|incorrect|invalidated|superseded|disproved|untrue|contradicted)|(?:my|our) (?:earlier|previous) (?:result|claim|report) (?:was|is) (?:false|wrong|incorrect))\b/i;
-      if (
-        (latestAssistant && withdrawnRe.test(latestAssistant.text)) ||
-        (latestUser && withdrawnRe.test(latestUser.text))
-      ) {
-        return { kind: "refuse", reason: "withdrawn" };
-      }
-      const context = opportunityContext(run, messages, runs);
-      if (!context) return null;
+      const latestUser = messages.findLast((m) => m.role === "user" && m.createdBy === "user");
+      if (latestUser && stop.test(latestUser.text)) return { kind: "refuse", reason: "restricted" };
       const stored = await loadOpportunity(root, run);
-      const contractCtx = {
-        goal: context.request,
-        originalGoal: context.history.find((t) => t.length >= 24),
-        advisory: Boolean(context.advisory),
-      };
-      return stored.current &&
-        (stored.agentWritten || !canned(stored.current)) &&
-        checkSuggestion(stored.current, contractCtx).ok &&
-        authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, stored.agentWritten)
-        ? { kind: "stored", text: stored.current, ...(stored.agentWritten ? { agentWritten: true } : {}) }
+      return stored.writer === WRITER && stored.current
+        ? { kind: "stored", text: stored.current, agentWritten: true }
         : null;
+    },
+    // The Upgrade button: the same writer, given the draft.
+    upgrade(threadId, draft, history, options) {
+      return writeUpgrade(db, root, typeof threadId === "string" ? threadId : null, draft, history, options);
     },
     // Enrich a typed-draft Upgrade request using the full unclipped thread in SQLite.
     enrichUpgradeHistory(threadId, draft, clientHistory) {
@@ -532,25 +350,17 @@ export function openOpportunityCache(root) {
       const run = readRun(db, threadId, payload.byRun === true);
       if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal)
         return { state: "stale", text: "" };
-      let saved;
-      // The comparison is ephemeral. Never store a donor-dependent option as
-      // the thread's own draft, and never put it in the inference payload.
-      const choices = async (input, text, accept) => {
-        const report = input.report === true;
-        const option = await compareConnection(input, text).catch(() => undefined);
-        if (!option || !accept(option.text)) return { text, report };
-        return { text, report, options: [
-          { text, move: "carry_goal", label: "This conversation", reason: "Based on the current turn." },
-          option,
-        ] };
-      };
-      const state = await prepare(db, root, threadId, run.id, request, undefined,
-        (input, text, accept, agentWritten) => { saved = { input, text, accept, agentWritten }; }, undefined, false, qualifies, true);
-      const result = saved
-        ? { state, ...(saved.agentWritten ? { text: saved.text, agentWritten: true }
-            : await choices(saved.input, saved.text, saved.accept)) }
-        : { state, text: "" };
-      return isCurrent() ? result : { state: "stale", text: "" };
+      const stored = await loadOpportunity(root, run);
+      if (stored.writer === WRITER && stored.current) {
+        return { state: "ready", text: stored.current, agentWritten: true };
+      }
+      if (!writing.has(payload.runKey)) {
+        writing.add(payload.runKey);
+        void prepare(db, root, threadId, run.id, request, undefined, undefined, undefined, false, qualifies, true, write)
+          .catch(() => {})
+          .finally(() => writing.delete(payload.runKey));
+      }
+      return { state: "pending", text: "", pending: true };
     },
     async localPayload(payload) {
       const threadId = payload.threadId ?? payload.runKey.split(":")[0];
@@ -731,7 +541,7 @@ export function observeLiveCompletions(
   report = () => {},
   qualifies = () => true,
   canRun = () => true,
-  { maxStartupOpen = 80, recentWindowMs = 72 * 3600_000 } = {},
+  { maxStartupOpen = 80, recentWindowMs = 72 * 3600_000, settleMs = 60_000, write } = {},
 ) {
   const file = "statev2.sqlite";
   const db = new DatabaseSync(join(root, file), { readOnly: true });
@@ -787,7 +597,7 @@ export function observeLiveCompletions(
   }
 
   function drain() {
-    if (stopped || running.size >= 1) return;
+    if (stopped || running.size >= 2) return;
     if (!liveQueue.size && !recentQueue.size) return;
     if (!enabled(root)) {
       liveQueue.clear();
@@ -798,8 +608,14 @@ export function observeLiveCompletions(
       scheduleDrain(1000);
       return;
     }
-    const jobs = liveQueue.size ? liveQueue : recentQueue;
-    const [threadId, entry] = jobs.entries().next().value;
+    // A turn that is followed at once by another is not worth writing for.
+    const ready = [...liveQueue].find(([, job]) => (job.notBefore ?? 0) <= Date.now());
+    if (!ready && !recentQueue.size) {
+      scheduleDrain(5000);
+      return;
+    }
+    const jobs = ready ? liveQueue : recentQueue;
+    const [threadId, entry] = ready ?? jobs.entries().next().value;
     jobs.delete(threadId);
     const runId = typeof entry === "string" ? entry : entry.runId;
     const allowReport = typeof entry === "object" && entry.allowReport === true;
@@ -808,7 +624,7 @@ export function observeLiveCompletions(
       return;
     }
     running.add(runId);
-    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, allowReport)
+    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, allowReport, write)
       .catch(() => "deferred")
       .then((outcome) => {
         const attempts = (attempted.get(runId)?.count ?? 0) + 1;
@@ -875,7 +691,7 @@ export function observeLiveCompletions(
         if (latest?.id !== runId || (latest.status !== "completed" && latest.status !== "failed") || latest.delegatedTaskId) continue;
         const isHuman = Boolean(readRun(db, threadId, false));
         recentQueue.delete(threadId);
-        liveQueue.set(threadId, { runId, allowReport: !isHuman });
+        liveQueue.set(threadId, { runId, allowReport: !isHuman, notBefore: Date.now() + settleMs });
       }
       previous = now;
       drain();

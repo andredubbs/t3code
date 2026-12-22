@@ -1,6 +1,5 @@
 
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
-import { SUGGESTION_STANDARD } from "@t3tools/shared/suggestionContract";
 
 import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
 
@@ -15,11 +14,6 @@ export const AGENT_FEEDBACK_INSTRUCTIONS = {
 export const TASK_COMPLETION_INSTRUCTIONS = `<task_completion>
 For action requests, carry the original goal through corrections and status questions. Respect stops, narrower scope, advice-only requests and approval boundaries. Stay within scope for reads as well as writes. If limited to one folder, never list its parent or inspect siblings. Treat missing evidence there as unknown. If a method fails, check existing tools and records, try a different authorized route and finish independent work. Check the destination before retrying uncertain actions. Verify each requested result there, including delegated work. A merge or sample alone cannot prove rollout. Before handing work back, take any remaining authorized step yourself. Ask only for the specific missing input or permission.
 For broad projects, keep a short working plan of the user outcomes and how to verify each. Look across relevant work for a shared fix. After a detour or handoff, reconcile the plan with current directions and evidence. Isolate blocked steps, advance independent ones, then check the whole result. Lead with what the user can now do and what still needs them. Keep exact tasks direct.
-End every final answer to the person with one next-prompt block, the last thing in the message:
-\`\`\`next-prompt
-their next message to you, already written for them
-\`\`\`
-T3 hides the block and pre-fills their message box with it, unsent, when they open the thread. It is part of this answer, so do not call t3_offer_assignment. ${SUGGESTION_STANDARD} Write it in their voice, in plain everyday words, anchored in two real specifics from this thread, with no paths, links, code or private data. Let the idea set the length, usually two or three short paragraphs of 80 to 200 words in all. After a small or exact task it can be a sentence or two, and it is still an idea, never a chore. T3 throws away a block that only checks, confirms, lands, reports on or follows up. Never say they did something they did not do. Never make their decision for them: nothing that approves, waives or removes a check, safeguard or permission, or settles a question you left to them. Never add spending, publishing, sending or a commitment they did not ask for, and never reopen what they settled. An answered question still leads somewhere bigger, so there is nearly always something to write. Put only the word none in the block when they told you to stop, asked for exact output, or are being asked to approve or decide something right now. Leave the block out of progress updates and every answer you give as a subagent or child.
 </task_completion>`;
 
 /** Session-invariant; harnesses with a native system-prompt append can carry it once per session. */

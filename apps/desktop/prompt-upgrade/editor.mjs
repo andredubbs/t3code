@@ -3,7 +3,7 @@ import { createSharedBriefJob, qualifiesLocalOffer, refuseLocalOffer, resolveLoc
 import { directoryDigest } from "./directory.mjs";
 import { refreshBanditState } from "./evaluator.mjs";
 import { refreshOptimizerPolicy } from "./optimizer.mjs";
-import { compileAndPersistAll, loadPolicyDigest, refreshCompilerAndSync } from "./compiler.mjs";
+import { loadPolicyDigest } from "./compiler.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
 import { checkSuggestion } from "./suggestion-contract.mjs";
@@ -15,7 +15,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, enableWarmOpenCode, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
+import { backendStatus, canGenerateDemandSuggestion, classifyRedirect, detectPivot, developBrief, filterPivotedSuggestions, generateDetailed, openUpgrade, learnFromFollowups, prioritizeRecurringWork, recordClientFollowup, stopWarm } from "./generate.mjs";
 
 // Privacy-safe structured event log (metadata and rejection rule names only—
 // never draft text, history text, or rewrites) so silent failures are diagnosable.
@@ -256,8 +256,7 @@ function createBriefRunner(cache, identity, signal) {
 // offer for the run, otherwise one written by the model, otherwise nothing.
 async function resolveOffer(cache, identity, controller) {
   const saved = await resolveLocalPreload(cache, identity, () => cache.isCurrent(identity));
-  if (saved.text || HARD_PRELOAD_REFUSALS.has(saved.reason) || once || !editorConfigured() ||
-      !canGenerateDemandSuggestion() || controller.signal.aborted) return saved;
+  if (saved.text || HARD_PRELOAD_REFUSALS.has(saved.reason) || once || controller.signal.aborted) return saved;
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
   let built = null;
   let reason = null;
@@ -849,15 +848,25 @@ async function edit(endpoint, body, proof, controller, reply) {
     upgradeInFlight += 1;
     owns = true;
     recordEvent({ endpoint: "editor", method, outcome: "started", draftChars, historyCount });
-    let effectiveHistory = history;
-    if (threadId) {
-      const cache = await sharedOpportunities();
-      if (cache?.enrichUpgradeHistory) {
-        effectiveHistory = cache.enrichUpgradeHistory(threadId, draft, history);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]);
+    const cacheForWriter = await sharedOpportunities();
+    if (method === "rewrite" || method === "repair") {
+      const written = await cacheForWriter?.upgrade(threadId, draft, history, { signal, timeout: 60_000 });
+      if (written) {
+        recordEvent({ endpoint: "/upgrade", method, httpStatus: 200, outcome: "rewritten", rule: null,
+          ms: Date.now() - t0, backend: written.backend, draftChars, historyCount, historyChars,
+          outputChars: written.text.length });
+        return end(200, written.text);
       }
+      recordEvent({ endpoint: "/upgrade", method, httpStatus: 503, outcome: "error", rule: "no_writer",
+        ms: Date.now() - t0, draftChars, historyCount, historyChars, outputChars: 0 });
+      return endError(503, "quota_exhausted", "No frontier model answered. Your draft is unchanged.");
+    }
+    let effectiveHistory = history;
+    if (threadId && cacheForWriter?.enrichUpgradeHistory) {
+      effectiveHistory = cacheForWriter.enrichUpgradeHistory(threadId, draft, history);
     }
     const input = { draft, history: effectiveHistory, acceptedSuggestion: acceptedSuggestion === true };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(openUpgrade(draft, input.acceptedSuggestion) ? 56_000 : 45_000)]);
     const { text, warmUsed, fallbackCold, backend, fallbackReason, directoryLensIds = [], scopeRejection, modelNoChange, usage } =
       await generateDetailed(input, method, signal, null, true);
     if (backend === "none") {
@@ -1047,44 +1056,17 @@ function serveLegacyEditor() {
   });
   server.requestTimeout = 10000;
   server.listen(port, host, () => {
-    // Warm public methods, verified capabilities, and persistent OpenCode server.
-    enableWarmOpenCode();
-    try {
-      compileAndPersistAll();
-      void refreshCompilerAndSync().catch(() => {});
-    } catch {
-      /* Compiler startup refresh and peer sync are best-effort. */
-    }
-    const banditTimer = setInterval(() => {
-      void refreshCompilerAndSync().catch(() => {
-        try {
-          refreshBanditState();
-          refreshOptimizerPolicy();
-        } catch {}
-      });
-    }, 10 * 60_000);
-    banditTimer.unref?.();
     void import("./preload.mjs")
       .then((m) => {
-        m.primeDiscovery();
         if (typeof m.observeLiveCompletions === "function") {
-          let lastObserveBackend = "warm-opencode";
           liveObserver = m.observeLiveCompletions(
             NodePath.join(NodeOS.homedir(), ".t3/userdata"),
-            async (input) => {
-              lastObserveBackend = "warm-opencode";
-              if (upgradeInFlight || briefJob || !editorConfigured() || !canGenerateDemandSuggestion()) {
-                return { text: "", options: [] };
-              }
-              const built = await developBrief(input, AbortSignal.timeout(45_000), false, { lowPriority: false });
-              if (built?.backend) lastObserveBackend = built.backend;
-              return built;
-            },
+            async () => ({ text: "", options: [] }),
             (outcome) => {
-              recordEvent({ endpoint: "preload", method: "observe", outcome, backend: lastObserveBackend, ms: 0 });
+              recordEvent({ endpoint: "preload", method: "observe", outcome, backend: "estate-writer", ms: 0 });
             },
             qualifiesLocalOffer,
-            () => !upgradeInFlight && !briefJob && editorConfigured() && canGenerateDemandSuggestion(),
+            () => true,
           );
         }
       })
