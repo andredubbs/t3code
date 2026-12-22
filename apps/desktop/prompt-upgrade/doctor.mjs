@@ -967,9 +967,42 @@ async function main() {
     process.exit(diag.ok ? 0 : 1);
   }
 
+  function manifestHealth() {
+    const path = NodePath.join(MOD_DIR, "install-manifest.json");
+    if (!NodeFS.existsSync(path)) {
+      return { ok: true, present: false, commit: null, branch: null, fileCount: 0, drifted: [] };
+    }
+    try {
+      const doc = JSON.parse(NodeFS.readFileSync(path, "utf8"));
+      const drifted = [];
+      for (const [name, expected] of Object.entries(doc.files || {})) {
+        const target = NodePath.join(MOD_DIR, name);
+        if (!NodeFS.existsSync(target)) {
+          drifted.push(`missing:${name}`);
+        } else {
+          const actual = NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(target)).digest("hex");
+          if (actual !== expected) drifted.push(`modified:${name}`);
+        }
+      }
+      return {
+        ok: drifted.length === 0,
+        present: true,
+        commit: doc.commit || null,
+        branch: doc.branch || null,
+        fileCount: doc.fileCount || 0,
+        installedAt: doc.installedAt || null,
+        peerParity: doc.peerParity || "unknown",
+        drifted,
+      };
+    } catch (err) {
+      return { ok: false, present: true, error: String(err?.message || err), drifted: [] };
+    }
+  }
+
   const service = checkServiceAndWarm();
   const backends = backendStatus();
   const directory = directoryHealth();
+  const manifest = manifestHealth();
   const config = checkSettingsAndFrontend();
   const handshake =
     config.port && config.key
@@ -990,6 +1023,7 @@ async function main() {
 
   const failed = [];
   if (!service.ok) failed.push(`service(${service.layer || "editor_service"})`);
+  if (!manifest.ok) failed.push(`manifest(${manifest.drifted?.length ? "live_disk_drift" : "invalid_manifest"})`);
   if (!config.ok) failed.push(`config(${[...new Set(config.issues.map((i) => i.layer))].join("+")})`);
   if (!handshake.ok) failed.push("handshake(editor_service)");
   if (!corpus.ok) failed.push("corpus(filter_regression)");
@@ -1010,6 +1044,7 @@ async function main() {
     service,
     backends,
     directory,
+    manifest,
     config: {
       ok: config.ok,
       deliveryMode: config.deliveryMode,
@@ -1049,7 +1084,7 @@ async function main() {
     if (uiClick) extras.push(`UI click ok (${uiClick.allowCase.ms}ms rewrite, genuine stop held)`);
     const extraStr = extras.length ? " | " + extras.join(" | ") : "";
     console.log(
-      `OK: t3-upgrade-doctor passed (pid=${service.pid}, warm=${service.warmChildren}, mode=${config.deliveryMode}, port=${config.port}, corpus=${corpus.passed}/${corpus.total}, logged=${telemetry.totalLogged})${extraStr}`,
+      `OK: t3-upgrade-doctor passed (pid=${service.pid}, warm=${service.warmChildren}, mode=${config.deliveryMode}, port=${config.port}, corpus=${corpus.passed}/${corpus.total}, logged=${telemetry.totalLogged}${manifest.present ? `, commit=${(manifest.commit || "none").slice(0, 11)}, manifest=${manifest.ok ? "ok" : "drift"}` : ""})${extraStr}`,
     );
     if (Object.keys(telemetry.scopeRejectionsByRule).length) {
       console.log("  Recent scope rejections by rule:", JSON.stringify(telemetry.scopeRejectionsByRule));
@@ -1060,6 +1095,9 @@ async function main() {
   } else {
     console.error(`T3 UPGRADE DOCTOR FAILED (${failed.join(", ")}):`);
     if (!service.ok) console.error(`  - [${service.layer}] ${service.error}`);
+    if (!manifest.ok) {
+      console.error(`  - [manifest] ${manifest.error || `drifted files: ${manifest.drifted.join(", ")}`}`);
+    }
     if (telemetry.outage?.detected && (!canary || !canary.ok)) {
       console.error(
         `  - [backend_outage] ${telemetry.outage.consecutiveErrors} consecutive recent 5xx errors (latest rule: ${telemetry.outage.latestRule})`,
