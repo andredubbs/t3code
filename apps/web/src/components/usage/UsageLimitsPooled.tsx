@@ -86,8 +86,6 @@ export function AccountChip({ email }: { readonly email: string }) {
   );
 }
 
-type LimitPresentations = Parameters<typeof collectLimitAccounts>[0];
-
 /** The model picker's initials for the instance that names this account. */
 function pickerInitials(account: LimitAccount, presentations: LimitPresentations) {
   if (!account.namedBy) return undefined;
