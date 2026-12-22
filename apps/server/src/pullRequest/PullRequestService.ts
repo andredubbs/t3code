@@ -96,6 +96,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import type * as SourceControlProviderCore from "@t3tools/source-control-core/server/SourceControlProvider";
 import type { SourceControlProviderContext } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
@@ -1012,6 +1013,18 @@ const make = Effect.gen(function* () {
       readonly context: SourceControlProviderContext;
     };
     const candidatesByKey = new Map<string, Candidate[]>();
+    const providersByKind = new Map<
+      SourceControlProviderKind,
+      SourceControlProviderCore.SourceControlProvider["Service"] | null
+    >();
+    const providerOf = Effect.fnUntraced(function* (kind: SourceControlProviderKind) {
+      if (providersByKind.has(kind)) return providersByKind.get(kind) ?? null;
+      const provider = yield* sourceControlProviders
+        .get(kind)
+        .pipe(Effect.orElseSucceed(() => null));
+      providersByKind.set(kind, provider);
+      return provider;
+    });
     for (const project of projects) {
       if (filter.projectId !== undefined && project.id !== filter.projectId) continue;
       const identity = project.repositoryIdentity;
@@ -1022,9 +1035,7 @@ const make = Effect.gen(function* () {
       )
         continue;
       if (identity.provider !== "unknown") {
-        const provider = yield* sourceControlProviders
-          .get(identity.provider)
-          .pipe(Effect.orElseSucceed(() => null));
+        const provider = yield* providerOf(identity.provider);
         if (provider?.resolveRemoteWebHost === undefined) continue;
       }
       const host = sourceControlDefinitions.changeRequestHost(identity, "unknown");
@@ -1079,10 +1090,10 @@ const make = Effect.gen(function* () {
         Effect.flatMap((found) =>
           found === null
             ? Effect.succeed(null)
-            : sourceControlProviders.get(found.context.provider.kind).pipe(
+            : providerOf(found.context.provider.kind).pipe(
                 Effect.flatMap(
                   (provider) =>
-                    provider.resolveRemoteWebHost?.({
+                    provider?.resolveRemoteWebHost?.({
                       cwd: project.workspaceRoot,
                       context: found.context,
                       // A remote discovery just placed is not looked up a second time.
@@ -1233,6 +1244,16 @@ const make = Effect.gen(function* () {
   const readWorkspaceProjects = Effect.fn("PullRequestService.readWorkspaceProjects")(function* (
     filter: Pick<PullRequestListInput, "projectId" | "projectIds" | "host">,
   ): Effect.fn.Return<WorkspaceProjects, PullRequestError> {
+    const pullRequestProviders = new Map<
+      SourceControlProviderKind,
+      PullRequestProviderApi | null
+    >();
+    const pullRequestProviderOf = Effect.fnUntraced(function* (kind: SourceControlProviderKind) {
+      if (pullRequestProviders.has(kind)) return pullRequestProviders.get(kind) ?? null;
+      const provider = yield* registry.get(kind);
+      pullRequestProviders.set(kind, provider);
+      return provider;
+    });
     const topologyBefore = yield* projects.topologyRevision;
     syncTopologyRevision(topologyBefore);
     const rawShells = yield* (
@@ -1320,7 +1341,7 @@ const make = Effect.gen(function* () {
         if (projectIds === undefined) refinedProjectIdsByHost.set(host, [project.id]);
         else projectIds.push(project.id);
       }
-      const registered = yield* registry.get(kind);
+      const registered = yield* pullRequestProviderOf(kind);
       const api = registered?.servesHost?.(host) === false ? null : registered;
       if (api !== null) {
         const roots = viewerRoots.get(host);

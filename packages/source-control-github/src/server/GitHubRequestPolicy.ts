@@ -1,10 +1,12 @@
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -440,11 +442,53 @@ export const make = Effect.gen(function* () {
       })),
     );
 
-  const credentialScope: GitHubRequestPolicy["Service"]["credentialScope"] = (host, repository) =>
-    credential(host, { repository }).pipe(
-      Effect.map((held) => held.fingerprint),
-      Effect.orElseSucceed(() => ""),
+  const cachedScopes = yield* Cache.makeWith(
+    (key: string) => {
+      const [host = "", repository = ""] = key.split("\u0000");
+      return choose(host, false, repository).pipe(
+        Effect.map((held) => ({ scope: held.fingerprint, ok: true })),
+        Effect.result,
+        Effect.map((result) =>
+          Result.isSuccess(result) ? result.success : { scope: "", ok: false },
+        ),
+      );
+    },
+    {
+      capacity: 2_048,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit)
+          ? exit.value.ok
+            ? Duration.minutes(5)
+            : Duration.seconds(10)
+          : Duration.zero,
+    },
+  );
+  const invalidateScopes = (host: string) =>
+    Cache.keys(cachedScopes).pipe(
+      Effect.flatMap((keys) =>
+        Effect.forEach(
+          [...keys].filter((key) => key === host || key.startsWith(`${host}\u0000`)),
+          (key) => Cache.invalidate(cachedScopes, key),
+          { discard: true },
+        ),
+      ),
     );
+
+  const credentialScope: GitHubRequestPolicy["Service"]["credentialScope"] = (host, repository) => {
+    const normalized = normalizeHost(host);
+    return Effect.gen(function* () {
+      if ((yield* PinnedGitHubCredential) !== null) {
+        return yield* choose(normalized, false, repository).pipe(
+          Effect.map((held) => held.fingerprint),
+          Effect.orElseSucceed(() => ""),
+        );
+      }
+      const selection = yield* credentials.settingsKey(normalized);
+      const key = `${normalized}\u0000${repository.trim().toLowerCase()}\u0000${selection}`;
+      const cached = yield* Cache.get(cachedScopes, key);
+      return cached.scope;
+    });
+  };
 
   // Sends nothing, so it adds no span of its own.
   const admitsRead: GitHubRequestPolicy["Service"]["admitsRead"] = Effect.fnUntraced(
@@ -538,6 +582,7 @@ export const make = Effect.gen(function* () {
           // The source may hold a newer token than the one that was refused.
           yield* appSignIn.invalidate(host, Redacted.value(held.token));
           yield* credentials.invalidate(host);
+          yield* invalidateScopes(host);
           return yield* new GitHubApiAuthenticationError(context);
         case "NotFound":
           return yield* new GitHubApiNotFoundError({

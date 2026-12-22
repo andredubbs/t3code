@@ -44,6 +44,7 @@ function harness(
           fingerprint: `${host}:secret`,
         }),
       saved: () => Effect.succeedNone,
+      settingsKey: () => Effect.succeed(""),
       fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
       invalidate: () =>
         Effect.sync(() => {
@@ -162,6 +163,7 @@ describe("GitHubGraphQlAuth", () => {
                   ...(repository === "acme/web" ? { ruled: true } : {}),
                 }),
               saved: () => Effect.succeedNone,
+              settingsKey: () => Effect.succeed(""),
               fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
               invalidate: () => Effect.void,
             }),

@@ -232,6 +232,7 @@ function harness(input: {
                 fingerprint: `${host}:token`,
               })),
           saved: () => Effect.succeedNone,
+          settingsKey: () => Effect.succeed(""),
           fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
           invalidate: () => Effect.void,
         }),

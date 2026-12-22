@@ -13,6 +13,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { routineSpan } from "@t3tools/shared/observability";
 
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import {
@@ -171,6 +172,8 @@ export class GitHubCredentials extends Context.Service<
       Option.Option<GitHubCredential>,
       GitHubHostDisabledError | GitHubNotSignedInError | SettingsSecretUnresolvedError
     >;
+    /** Fingerprint of the settings that choose credentials for `host`. */
+    readonly settingsKey: (host: string) => Effect.Effect<string>;
     readonly fingerprint: (host: string, token: string) => Effect.Effect<string>;
     readonly invalidate: (host: string) => Effect.Effect<void>;
   }
@@ -307,6 +310,15 @@ export const make = Effect.gen(function* () {
       settings.sourceControlHosts[GitHubClient.definition.kind],
     );
 
+  const savedSelection = (settings: ServerSettings, host: string) => {
+    const current = readSettings(settings);
+    return JSON.stringify([
+      current.hosts[host] ?? null,
+      current.tokens[host] ?? null,
+      settings.secretProviders,
+    ]);
+  };
+
   const hostChoice = (host: string) =>
     sourceControlHost.settings.get.pipe(
       Effect.map((settings) => readSettings(settings).hosts[host]),
@@ -369,52 +381,88 @@ export const make = Effect.gen(function* () {
           : MISSING_TTL,
   });
 
-  const saved = Effect.fn("GitHubCredentials.saved")(function* (rawHost: string) {
+  const savedCache = yield* Cache.makeWith(
+    Effect.fn("GitHubCredentials.savedLookup")(function* (key: string) {
+      const [host = key] = key.split("\u0000");
+      if ((yield* hostChoice(host))?.enabled === false) {
+        return yield* new GitHubHostDisabledError({ host });
+      }
+      const token = yield* savedToken(host);
+      if (token === null) return Option.none<GitHubCredential>();
+      return Option.some<GitHubCredential>({
+        host,
+        token: Redacted.make(token),
+        source: "settings",
+        fingerprint: yield* fingerprintOf(host, token),
+      });
+    }),
+    {
+      capacity: 32,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit)
+          ? Option.isSome(exit.value)
+            ? TOKEN_TTL
+            : MISSING_TTL
+          : Duration.zero,
+    },
+  );
+
+  const settingsKey = Effect.fn("GitHubCredentials.settingsKey", { attributes: routineSpan })(
+    function* (rawHost: string) {
+      const host = normalizeHost(rawHost);
+      return yield* sourceControlHost.settings.get.pipe(
+        Effect.map((settings) => savedSelection(settings, host)),
+        Effect.orElseSucceed(() => ""),
+      );
+    },
+  );
+
+  const saved = Effect.fn("GitHubCredentials.saved", { attributes: routineSpan })(function* (
+    rawHost: string,
+  ) {
     const host = normalizeHost(rawHost);
     if (!isGitHubHost(host)) return yield* new GitHubNotSignedInError({ host });
-    if ((yield* hostChoice(host))?.enabled === false) {
-      return yield* new GitHubHostDisabledError({ host });
-    }
-    const token = yield* savedToken(host);
-    if (token === null) return Option.none<GitHubCredential>();
-    return Option.some<GitHubCredential>({
-      host,
-      token: Redacted.make(token),
-      source: "settings",
-      fingerprint: yield* fingerprintOf(host, token),
-    });
+    const selection = yield* settingsKey(host);
+    return yield* Cache.get(savedCache, `${host}\u0000${selection}`);
   });
 
-  return GitHubCredentials.of({
-    get: Effect.fn("GitHubCredentials.get")(function* (rawHost, repository) {
-      const host = normalizeHost(rawHost);
-      const fromSettings = yield* saved(host);
-      if (Option.isSome(fromSettings)) return fromSettings.value;
-      const choice = yield* hostChoice(host);
-      const credential = yield* Cache.get(
-        cache,
-        cacheKey(host, hostAccountsFor(choice, repository)),
-      );
-      const { account: _hostAccount, ...rules } = choice ?? {};
-      return credential.source === "gh" &&
-        credential.account !== undefined &&
-        hostAccountsFor({ enabled: true, ...rules }, repository).includes(credential.account)
-        ? { ...credential, ruled: true }
-        : credential;
-    }),
-    saved,
-    fingerprint: fingerprintOf,
-    invalidate: Effect.fn("GitHubCredentials.invalidate")(function (rawHost) {
-      const host = normalizeHost(rawHost);
-      return Cache.keys(cache).pipe(
-        Effect.flatMap((keys) =>
-          Effect.forEach(
-            [...keys].filter((key) => key === host || key.startsWith(`${host}\u0000`)),
-            (key) => Cache.invalidate(cache, key),
-            { discard: true },
-          ),
+  const invalidateKeys = <V, E>(target: Cache.Cache<string, V, E>, host: string) =>
+    Cache.keys(target).pipe(
+      Effect.flatMap((keys) =>
+        Effect.forEach(
+          [...keys].filter((key) => key === host || key.startsWith(`${host}\u0000`)),
+          (key) => Cache.invalidate(target, key),
+          { discard: true },
         ),
-      );
+      ),
+    );
+
+  return GitHubCredentials.of({
+    get: Effect.fn("GitHubCredentials.get", { attributes: routineSpan })(
+      function* (rawHost, repository) {
+        const host = normalizeHost(rawHost);
+        const fromSettings = yield* saved(host);
+        if (Option.isSome(fromSettings)) return fromSettings.value;
+        const choice = yield* hostChoice(host);
+        const credential = yield* Cache.get(
+          cache,
+          cacheKey(host, hostAccountsFor(choice, repository)),
+        );
+        const { account: _hostAccount, ...rules } = choice ?? {};
+        return credential.source === "gh" &&
+          credential.account !== undefined &&
+          hostAccountsFor({ enabled: true, ...rules }, repository).includes(credential.account)
+          ? { ...credential, ruled: true }
+          : credential;
+      },
+    ),
+    saved,
+    settingsKey,
+    fingerprint: fingerprintOf,
+    invalidate: Effect.fn("GitHubCredentials.invalidate")(function* (rawHost) {
+      const host = normalizeHost(rawHost);
+      yield* invalidateKeys(savedCache, host);
+      yield* invalidateKeys(cache, host);
     }),
   });
 });

@@ -60,6 +60,7 @@ const forCheckout = (input: {
           GitHubCredentials.GitHubCredentials.of({
             get: (host) => Effect.succeed({ host, fingerprint: "fp", ...input.credential }),
             saved: () => Effect.succeedNone,
+            settingsKey: () => Effect.succeed(""),
             fingerprint: () => Effect.succeed("fp"),
             invalidate: () => Effect.void,
           }),
