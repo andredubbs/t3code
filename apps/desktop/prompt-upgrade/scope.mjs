@@ -1,4 +1,5 @@
 import { MAX_DRAFT_CHARS, MAX_SUGGESTION_CHARS, addedRestriction, isolatedBatch, switchesObjective } from "./client-guard.mjs";
+import { unquotedLimit } from "./limits.mjs";
 // A question can sit next to an explicit instruction. A restriction on
 // spending or launch is not a restriction on all independent delivery.
 function requestsDelivery(draft) {
@@ -224,7 +225,8 @@ export function withinScopeDetail(draft, text, said = "", { reviewed = false } =
       (draft.includes("?") && !text.includes("?")))) {
     return { rule: "changedFeedback", matched: "(changed the words or question in feedback)" };
   }
-  return null;
+  const limit = unquotedLimit(text, draft);
+  return limit ? { rule: "unquoted_limit", matched: limit.slice(0, 160) } : null;
 }
 
 export function withinScopeReason(draft, text, said = "", options) {
@@ -531,7 +533,7 @@ export function validSuggestionReason(text, advisory = false, context = null) {
   }
   const qFail = suggestionQualityFailure(trimmed, context);
   if (qFail) return qFail;
-  return null;
+  return unquotedLimit(trimmed, context?.goal) ? "unquoted_limit" : null;
 }
 
 export function validSuggestion(text, advisory = false, context = null) {

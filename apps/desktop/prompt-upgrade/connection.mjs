@@ -106,7 +106,7 @@ export function connection(input, baseline, catalog, now = Date.now()) {
     const fact = observations(input.result).find(s => m.evidence.test(s) && /\d|now|found|verified|available|ready|used|works|learned|built|installed/i.test(s));
     if (!fact || /\b(?:no longer|failed|unavailable|unverified|not yet|doesn.t|cannot|couldn.t)\b/i.test(fact)) continue;
     const text = [m.opening, fact + " " + m.idea,
-      m.research, m.trial, m.repeat + " Keep private material local and respect all existing holds."].join("\n\n");
+      m.research, m.trial, m.repeat].join("\n\n");
     const gain = valueFor(text, input, m) - valueFor(baseline, input, m);
     if (gain <= margin) continue;
     margin = gain;

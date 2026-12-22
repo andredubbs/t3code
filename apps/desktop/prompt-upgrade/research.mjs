@@ -10,7 +10,7 @@ const methods = [
     /paused|disconnected|offline|idle|unavailable|without/i,
     "Basiri’s steady-state experiments on dependencies",
     "Which result survives when the supporting machine disconnects? Separate what already works on its own from what still needs a live dependency.",
-    "Compare a replay with every dependency present against the same work with one unavailable. Preserve existing holds. Which observed result would disprove independence?"],
+    "Compare a replay with every dependency present against the same work with one unavailable. Which observed result would disprove independence?"],
   ["research:research-that-changes-decisions",
     /\b(?:laws?|statute|legislation|regulation|bill)\b/i,
     /scope of the provision/i,

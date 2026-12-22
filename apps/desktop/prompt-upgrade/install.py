@@ -85,6 +85,7 @@ files_to_copy = [
     (source / "generate.mjs", app / "generate.mjs"),
     (source / "directory.mjs", app / "directory.mjs"),
     (source / "scope.mjs", app / "scope.mjs"),
+    (source / "limits.mjs", app / "limits.mjs"),
     (source / "frontend.mjs", app / "frontend.mjs"),
     (source / "doctor.mjs", app / "doctor.mjs"),
     (source / "regression-corpus.json", app / "regression-corpus.json"),
