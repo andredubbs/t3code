@@ -80,6 +80,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
+import * as HeldProcesses from "../process/heldProcesses.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
@@ -555,6 +556,7 @@ export const layerWithOptions = (
       const fileSystem = yield* FileSystem.FileSystem;
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
+      const held = yield* HeldProcesses.HeldProcesses;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       const agentPullRequestEnds = yield* AgentPullRequestEnds.AgentPullRequestEnds;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
@@ -965,14 +967,18 @@ export const layerWithOptions = (
             }
             // The old bearer's gateway routes end with it, before routing the new one can be
             // interrupted, so its open relays don't outlive the revocation.
-            yield* mcpSessionRegistry
-              .revokeThread(threadId)
-              .pipe(
-                Effect.andThen(
-                  Option.isSome(mcpGateway) ? mcpGateway.value.forgetThread(threadId) : Effect.void,
-                ),
-                Effect.uninterruptible,
-              );
+            if (!(held?.claimsTools(threadId) ?? false)) {
+              yield* mcpSessionRegistry
+                .revokeThread(threadId)
+                .pipe(
+                  Effect.andThen(
+                    Option.isSome(mcpGateway)
+                      ? mcpGateway.value.forgetThread(threadId)
+                      : Effect.void,
+                  ),
+                  Effect.uninterruptible,
+                );
+            }
             const credential = yield* mcpSessionRegistry.issue({
               threadId,
               providerInstanceId,

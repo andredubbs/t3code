@@ -17,6 +17,9 @@ const DEDUPED = new Set([
 ]);
 const READ_ONLY = /(?:_read|_list|_status|_search|_wait|_capabilities)$|^(?:list_|read_)/;
 const RETRY_MS = 500;
+/** T3 says this of a call it did nothing with, such as one from a turn it has yet to record. */
+const NOT_DISPATCHED = "Tool not dispatched";
+const NOT_DISPATCHED_TRIES = 20;
 const GIVE_UP_MS = 10 * 60_000;
 
 interface Session {
@@ -117,6 +120,11 @@ export function startRelay(upstream: () => URL | undefined) {
       );
     };
     const started = Date.now();
+    let refusals = 0;
+    const retryRefusal = (text: string) =>
+      message?.method === "tools/call" &&
+      text.includes(NOT_DISPATCHED) &&
+      refusals++ < NOT_DISPATCHED_TRIES;
     while (Date.now() - started < GIVE_UP_MS && !response.destroyed) {
       const headers = {
         ...request.headers,
@@ -157,6 +165,10 @@ export function startRelay(upstream: () => URL | undefined) {
       if (!stream) {
         try {
           const text = await read(answer);
+          if (retryRefusal(text)) {
+            await pause();
+            continue;
+          }
           response.writeHead(answer.statusCode ?? 200, forwarded).end(text);
           return;
         } catch {
@@ -173,21 +185,38 @@ export function startRelay(upstream: () => URL | undefined) {
         answer.pipe(response);
         return;
       }
-      let seen = "";
-      const answered = await new Promise<boolean>((resolve) => {
-        const complete = () =>
-          seen.includes(`"id":${JSON.stringify(message?.id)}`) && /"(?:result|error)":/.test(seen);
+      // A server shutting down ends a stream cleanly, so only the reply itself means answered.
+      const outcome = await new Promise<"answered" | "refused" | "cut">((resolve) => {
+        let pending = "";
+        let outcome: "answered" | "refused" | "cut" = "cut";
+        const forward = (event: string) => {
+          if (
+            message?.id !== undefined &&
+            event.includes(`"id":${JSON.stringify(message.id)}`) &&
+            /"(?:result|error)":/.test(event)
+          ) {
+            outcome = retryRefusal(event) ? "refused" : "answered";
+            if (outcome === "refused") return;
+          }
+          response.write(event);
+        };
         answer.setEncoding("utf8");
         answer.on("data", (chunk: string) => {
-          seen = (seen + chunk).slice(-4_000_000);
-          response.write(chunk);
+          const events = (pending + chunk).split("\n\n");
+          pending = events.pop()!;
+          for (const event of events) forward(`${event}\n\n`);
         });
-        answer.on("end", () => resolve(answer.complete || complete()));
-        answer.on("error", () => resolve(complete()));
-        answer.on("aborted", () => resolve(complete()));
+        const done = () => {
+          if (pending) forward(pending);
+          pending = "";
+          resolve(outcome);
+        };
+        answer.on("end", done);
+        answer.on("error", done);
+        answer.on("aborted", done);
       });
-      if (answered || message?.id === undefined) return void response.end();
-      if (!safe) return fail();
+      if (outcome === "answered" || message?.id === undefined) return void response.end();
+      if (outcome === "cut" && !safe) return fail();
       await pause();
     }
     fail();

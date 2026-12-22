@@ -1,10 +1,13 @@
-/* oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- drives the standalone keeper process over its socket */
+/* oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- drives the standalone keeper process over its socket and its relay over HTTP */
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+
+import { startRelay } from "./providerKeeperRelay.ts";
 
 /** A scripted agent. It answers like Claude or a JSON-RPC agent and counts the prompts it gets. */
 const AGENT = `
@@ -48,12 +51,8 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
 });
 
-const until = async (condition: () => boolean) => {
-  for (let tries = 0; !condition(); tries++) {
-    if (tries > 200) throw new Error("timed out");
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-};
+const until = (condition: () => boolean) =>
+  expect.poll(condition, { timeout: 5_000, interval: 25 }).toBe(true);
 
 const startKeeper = async () => {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3k-"));
@@ -148,5 +147,41 @@ describe("providerKeeper", () => {
     ]);
     expect(second.received.find((message) => message.id === 9).result.stopReason).toBe("end_turn");
     expect(NodeFS.readFileSync(prompts, "utf8")).toBe("prompt\n");
+  });
+
+  it("answers a tool call the server ended without a reply, then refused, on the third try", async () => {
+    const calls: Array<any> = [];
+    const upstream = NodeHttp.createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        const call = JSON.parse(body);
+        calls.push(call);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        // A stopping server ends the stream cleanly; a starting one may not know the turn yet.
+        if (calls.length === 1) return response.end(": bye\n\n");
+        const result = calls.length === 2 ? "Tool not dispatched." : "done";
+        response.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: call.id, result })}\n\n`);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => void upstream.close());
+    const address = upstream.address() as { port: number };
+    const port = await startRelay(() => new URL(`http://127.0.0.1:${address.port}/mcp`));
+
+    const answer = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "delegate_task", arguments: {} },
+      }),
+    }).then((response) => response.text());
+
+    expect(answer).toContain('"result":"done"');
+    expect(answer).not.toContain("not dispatched");
+    const ids = new Set(calls.map((call) => call.params.arguments.clientRequestId));
+    expect([calls.length, ids.size]).toEqual([3, 1]);
   });
 });

@@ -330,6 +330,7 @@ export const layer = Layer.effectDiscard(
             );
             if (busy || providerThread === undefined) return;
             held.mark(key, { adopt: [] });
+            held.keepTools(threadId);
             heldWoken.add(providerThread.id);
             yield* dispatchContinuation({
               threadId,

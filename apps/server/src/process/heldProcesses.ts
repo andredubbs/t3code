@@ -179,6 +179,10 @@ export interface HeldProcesses {
   readonly live: () => ReadonlyArray<string>;
   readonly handOff: () => number;
   readonly handingOff: () => boolean;
+  /** A surviving agent still holds its old tool token, so reopening its session must not revoke it. */
+  readonly keepTools: (threadId: string) => void;
+  /** True once for a thread named to `keepTools`. */
+  readonly claimsTools: (threadId: string) => boolean;
   /** True once, if the server before this one handed over on purpose a short while ago. */
   readonly takeHandoffNote: () => boolean;
   /** Where state that must survive the server, such as tool tokens, can be kept. */
@@ -296,6 +300,7 @@ export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
   const children = new Set<HeldChild>();
   const inUse = new Set<string>();
   const marks = new Map<string, HeldMark>();
+  const keptTools = new Set<string>();
   let starting: Promise<void> | undefined;
   let handingOff = false;
 
@@ -451,6 +456,8 @@ export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
       }
     },
     handingOff: () => handingOff,
+    keepTools: (threadId) => void keptTools.add(threadId),
+    claimsTools: (threadId) => keptTools.delete(threadId),
     directory,
   };
 };

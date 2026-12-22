@@ -1285,8 +1285,12 @@ export const make = Effect.gen(function* () {
       } else if (run === undefined && background) held!.mark(key, { adopt: [] });
       else if (!shared) yield* Effect.promise(() => held!.kill(key));
     }
-    if (run === undefined) return { effects, handled: background };
+    if (run === undefined) {
+      if (background) held!.keepTools(projection.thread.id);
+      return { effects, handled: background };
+    }
     if (owned.length === 0) return { effects, handled: false };
+    held!.keepTools(projection.thread.id);
     const now = yield* DateTime.now;
     const commandId = CommandId.make(`command:restart-adopt:${run.id}:${DateTime.formatIso(now)}`);
     const eventId = () => ids.allocate.event({ threadId: projection.thread.id, commandId });
