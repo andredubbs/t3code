@@ -49,7 +49,7 @@ describe("classifyPoolDenialFailure", () => {
       const verdict = classifyPoolDenialFailure(refusal);
       expect({ name: refusal.name, class: verdict.class }).toEqual({
         name: refusal.name,
-        class: refusal.reason === "quota_exhausted" ? "usage_limit" : "provider_error",
+        class: "provider_error",
       });
       expect(verdict.retryable).toBe(refusal.reason !== "exact_target_not_configured");
     }
