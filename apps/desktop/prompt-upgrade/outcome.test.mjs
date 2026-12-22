@@ -14,7 +14,7 @@ test("a correction is the person's own words, not a quote, a continuation or a n
   for (const text of [
     "fix it", "So let's fix it and make it far better", "What are you waiting on?", "Stop asking me",
     "It still doesn't open on my phone", "why are you using the old logo", "I hate the big text", "wtf is this?",
-    "No, you missed the point", "Start over",
+    "No, you missed the point", "Start over", "Adding another label to fix the labels is insane", "This has gotten lazy",
   ]) assert.equal(isCorrection(text), true, text);
   for (const text of [
     "continue", "Let's do it, go go go", "Nice, now do the same for the south greenhouse",

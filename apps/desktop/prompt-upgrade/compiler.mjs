@@ -275,17 +275,6 @@ const MUTATION_TEMPLATES = [
     directive:
       "Anchor the assignment in at least two concrete counts, timings, statuses, or named artifacts from the latest reply rather than generic verbs.",
   },
-  {
-    id: "mut_codex_unfinished_direct_close",
-    origin: "gepa_mutation",
-    scope: "provider:codex",
-    feature: "offerAddressesOpenStep",
-    desired: true,
-    triggerTrace: "premature_stop_over_abstract",
-    weight: 0.95,
-    directive:
-      "When a Codex run leaves pending or unverified items, open sentence one by closing that concrete open step before proposing broader follow-ups.",
-  },
 ];
 
 function sliceRecords(records, scope) {
@@ -323,30 +312,6 @@ export function mutateCandidateDirectives(records, baseRubric) {
       : (traceCounts[tpl.triggerTrace] || 0);
     if (traceHits < 2 || scopeSlice.length < 4) continue;
     candidates.push({ ...tpl, traceHits, sliceN: scopeSlice.length });
-  }
-
-  // Also mine live per-angle attribution deltas to emit dynamic angle-priority directives when backed by >= 8 live outcomes.
-  const attr = summarizeAttribution(records);
-  for (const prov of ["claude", "codex", "gemini", "opencode"]) {
-    const direct = attr.byProviderAngle[`${prov}|direct_execution`];
-    const research = attr.byProviderAngle[`${prov}|strategic_research`];
-    if (direct && research && direct.n >= 5 && research.n >= 5) {
-      const delta = direct.winRate - research.winRate;
-      if (delta >= 0.12) {
-        candidates.push({
-          id: `mut_${prov}_prefer_direct_angle`,
-          origin: "attribution_mutation",
-          scope: `provider:${prov}`,
-          feature: "offerAddressesOpenStep",
-          desired: true,
-          triggerTrace: "live_angle_attribution",
-          weight: 1.0,
-          traceHits: direct.n + research.n,
-          sliceN: direct.n + research.n,
-          directive: `On ${prov} threads, prioritize closing the concrete remaining step directly before expanding scope (live angle delta +${Math.round(delta * 100)}pp).`,
-        });
-      }
-    }
   }
 
   return candidates;

@@ -24,7 +24,7 @@ const CORRECTION_RE = new RegExp(
     String.raw`\bwhy (?:(?:are|did|do|would|have|is|does|did)(?:n['’]?t)?) (?:you|y['’]?all|it|this|that)\b`,
     String.raw`\bwhat (?:are|is|was) (?:you|it|this) (?:even )?(?:waiting|doing|working)\b|\bwhat do you mean\b|\bwhere is your\b`,
     String.raw`\bdoes not rely on me\b|\btalking about (?:it|this) for (?:days|weeks|hours)\b`,
-    String.raw`\b(?:idiot|stupid|at+rocious|terrible|awful|garbage|ridiculous|unacceptable|useless|makes? no sense)\b`,
+    String.raw`\b(?:idiot|stupid|insane|obnoxious|annoying|at+rocious|terrible|awful|garbage|ridiculous|unacceptable|useless|makes? no sense)\b`,
   ].join("|"),
   "i",
 );

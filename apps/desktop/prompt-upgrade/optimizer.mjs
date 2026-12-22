@@ -309,15 +309,6 @@ export const RUBRIC_CATALOG = [
     directive:
       "Open in direct imperative or first-person outcome voice ('Fix...', 'Build...', 'Close...', 'Make...') anchored to the user's real goal and latest result.",
   },
-  {
-    id: "unfinished_close_open_step",
-    scope: "ctx:unfinished_or_plan",
-    feature: "offerAddressesOpenStep",
-    desired: true,
-    weight: 0.95,
-    directive:
-      "When the latest reply left unfinished work, a hold, a plan, or an open question, start sentence one by closing or executing that exact open step rather than drifting into an abstract detour.",
-  },
 ];
 
 function shrunkRate(hits, n, priorMean = 0.6, priorStrength = 4) {
