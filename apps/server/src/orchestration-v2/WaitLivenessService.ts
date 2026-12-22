@@ -65,6 +65,31 @@ const TASKS_END_WITH_SESSION = new Set(["claudeAgent", "antigravity", "codex"]);
 /** Shorter command text matches unrelated processes. */
 const PROBE_MIN_LENGTH = 12;
 
+/**
+ * The wait ledger (agent-tools `wait-ledger`) checks each wait against its own job and
+ * publishes what it found. This view obeys it: a live wait is never dropped, a settled one
+ * is closed whichever provider thread lists it. A board it stopped refreshing is ignored.
+ */
+const LEDGER_STALE_MS = 5 * 60 * 1000;
+const LedgerBoard = Schema.fromJsonString(
+  Schema.Struct({
+    generatedAt: Schema.Number,
+    threads: Schema.Record(
+      Schema.String,
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          state: Schema.Literals(["live", "done", "failed", "reaped"]),
+          at: Schema.Number,
+          reason: Schema.NullOr(Schema.String),
+        }),
+      ),
+    ),
+  }),
+);
+const decodeLedgerBoard = Schema.decodeEffect(LedgerBoard);
+type LedgerThread = (typeof LedgerBoard.Type)["threads"][string];
+
 type Projection = OrchestrationV2ThreadProjection;
 type ProviderThread = Projection["providerThreads"][number];
 
@@ -263,12 +288,23 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  const ledgerPath = yield* Config.String("T3CODE_WAIT_LEDGER").pipe(
+    Config.withDefault(path.join(home, ".local/state/wait-ledger/verdicts.json")),
+  );
+  const ledgerThreads = (now: number) =>
+    fileSystem.readFileString(ledgerPath).pipe(
+      Effect.flatMap(decodeLedgerBoard),
+      Effect.map((board) => (now - board.generatedAt <= LEDGER_STALE_MS ? board.threads : {})),
+      Effect.orElseSucceed((): Record<string, LedgerThread> => ({})),
+    );
+
   const sweepThread = Effect.fnUntraced(function* (
     threadId: ThreadId,
     now: number,
     landing: LandingPlace | null,
     commandLines: ReadonlyArray<string> | null,
     budget: { wakes: number },
+    ledger: LedgerThread | undefined,
   ) {
     const projection = yield* projections.getThreadRecords(
       threadId,
@@ -352,7 +388,16 @@ export const make = Effect.gen(function* () {
       }),
     );
     const lastTurnAt = latest ? DateTime.toEpochMillis(latest.requestedAt) : null;
-    let plan = planWaits({ waits: evidence, now, expectsWake, lastTurnAt });
+    // The ledger outranks what was inferred above.
+    const ruled = evidence.map((wait): WaitEvidence => {
+      const verdict = ledger?.[wait.taskId];
+      if (verdict === undefined) return wait;
+      if (verdict.state === "live") {
+        return { ...wait, exitedAt: null, sessionEndedAt: null, verifiable: true };
+      }
+      return { ...wait, exitedAt: verdict.at, note: verdict.reason ?? undefined };
+    });
+    let plan = planWaits({ waits: ruled, now, expectsWake, lastTurnAt });
     // Out of turns for this sweep: keep the waits listed so the next one still sees them.
     if (plan.wake !== null && budget.wakes <= 0) plan = { close: [], wake: null };
     if (plan.wake !== null) {
@@ -369,6 +414,14 @@ export const make = Effect.gen(function* () {
         commandId: CommandId.make(`wait-close:${threadId}:${now}`),
         threadId,
         taskIds: [...plan.close],
+        outcomes: Object.fromEntries(
+          plan.close.flatMap((taskId) => {
+            const state = ledger?.[taskId]?.state;
+            return state === "done" || state === "failed"
+              ? [[taskId, state === "done" ? ("completed" as const) : ("failed" as const)]]
+              : [];
+          }),
+        ),
       });
     }
 
@@ -446,6 +499,7 @@ export const make = Effect.gen(function* () {
     const commandLines = yield* runningCommands.pipe(Effect.orElseSucceed(() => null));
     const reasons = new Map<ThreadId, string>();
     const budget = { wakes: WAKES_PER_SWEEP };
+    const ledger = yield* ledgerThreads(now);
     for (const threadId of candidates) {
       const reason = yield* sweepThread(
         threadId,
@@ -453,6 +507,7 @@ export const make = Effect.gen(function* () {
         landing.get(threadId) ?? null,
         commandLines,
         budget,
+        ledger[threadId],
       ).pipe(
         // The landing queue is shared by every T3 on this machine, so it can name a stranger.
         Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),

@@ -21,14 +21,16 @@ export interface WaitEvidence {
   /** False when nothing can tell whether it still runs. */
   readonly verifiable: boolean;
   readonly startedAt: number | null;
+  /** Why the wait ledger closed it, in place of the generic wording. */
+  readonly note?: string | undefined;
 }
 
 export type WaitVerdict = "live" | "exited" | "session-ended" | "unverifiable";
 
 export function judgeWait(wait: WaitEvidence, now: number): WaitVerdict {
+  if (wait.exitedAt !== null && now - wait.exitedAt >= WAIT_SETTLE_GRACE_MS) return "exited";
   // A child thread outlives its parent's session and reports through its own delivery.
   if (wait.kind === "subagent") return "live";
-  if (wait.exitedAt !== null && now - wait.exitedAt >= WAIT_SETTLE_GRACE_MS) return "exited";
   if (wait.sessionEndedAt !== null && now - wait.sessionEndedAt >= WAIT_SETTLE_GRACE_MS) {
     return "session-ended";
   }
@@ -80,7 +82,9 @@ export function planWaits(input: {
   const close = [...gone, ...checkIns.map((entry) => entry.wait.taskId)];
   const lines = owed.map(({ wait, verdict }) => {
     const name = shortText(wait.description, 120);
-    if (verdict === "exited") return `- ${name}: it ended and its result never reached you.`;
+    if (verdict === "exited") {
+      return `- ${name}: ${wait.note ?? "it ended and its result never reached you"}.`;
+    }
     if (verdict === "session-ended") {
       return `- ${name}: the provider session running it ended, so it will never report.`;
     }

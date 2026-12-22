@@ -4492,6 +4492,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     taskIds: Schema.Array(Schema.String),
+    /** What each job actually did, where the wait ledger established it. */
+    outcomes: Schema.optional(Schema.Record(Schema.String, Schema.Literals(["completed", "failed"]))),
   }),
   /**
    * Internal so no client can mark a request saved without the value being

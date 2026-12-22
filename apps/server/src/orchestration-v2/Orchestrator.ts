@@ -16542,7 +16542,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command,
         ["turnItems", "providerThreads"],
         {
-          turnItemTypes: ["command_execution", "dynamic_tool"],
+          turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
           turnItemStatuses: ["pending", "running", "waiting"],
         },
       );
@@ -16563,14 +16563,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       for (const item of projection.turnItems) {
-        if (!closing.has(item.nativeItemRef?.nativeId || String(item.id))) continue;
+        const taskId =
+          item.type === "subagent" && item.origin === "app_owned" && item.subagentId
+            ? item.subagentId
+            : item.nativeItemRef?.nativeId || String(item.id);
+        // A child agent is closed only on a known outcome; its own delivery handles the rest.
+        const outcome = command.outcomes?.[taskId];
+        if (!closing.has(taskId) || (item.type === "subagent" && outcome === undefined)) continue;
         yield* emitEvent({
           type: "turn-item.updated",
           threadId: command.threadId,
           ...(item.runId === null ? {} : { runId: item.runId }),
           ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
           occurredAt: now,
-          payload: { ...item, status: "interrupted", completedAt: now, updatedAt: now },
+          payload: {
+            ...item,
+            status: outcome ?? "interrupted",
+            completedAt: now,
+            updatedAt: now,
+          },
         });
       }
     },

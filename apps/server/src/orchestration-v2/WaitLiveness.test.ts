@@ -72,6 +72,13 @@ describe("planWaits", () => {
     });
   });
 
+  it("closes a child agent whose outcome is established, and says why", () => {
+    const ended = wait({ kind: "subagent", exitedAt: 0, note: "the child agent failed" });
+    const result = plan([ended]);
+    expect(result.close).toEqual(["task-1"]);
+    expect(result.wake?.text).toContain("Watch my merge queue entry: the child agent failed.");
+  });
+
   it("checks in once on a quiet wait nothing can verify", () => {
     const quiet = wait({ verifiable: false, startedAt: now - UNVERIFIABLE_WAIT_MS });
     expect(plan([quiet]).close).toEqual(["task-1"]);
