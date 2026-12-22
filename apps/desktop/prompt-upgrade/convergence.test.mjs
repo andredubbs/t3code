@@ -321,8 +321,8 @@ test("observeLiveCompletions persists validated briefs into composer-opportuniti
   let busy = true;
   let calls = 0;
   const generatedBrief = [
-    "Verify that every newly completed Gemini, Claude, and Codex conversation automatically persists its validated preloaded prompt into composer-opportunities within six seconds so iPhone subscriptions and Pro Desktop both populate without restarting the server.",
-    "Run a live end-to-end check across the newest open threads on Pro Desktop, iPhone, and Air confirming cache hits return in under 50 milliseconds and zero threads fall back to blank missing_evidence responses on the next cycle.",
+    "Persist every newly completed Gemini, Claude, and Codex conversation's validated preloaded prompt into composer-opportunities within six seconds so iPhone subscriptions and Pro Desktop both populate without restarting the server.",
+    "Make open threads on Pro Desktop, iPhone, and Air read those saved prompts in under 50 milliseconds with zero blank missing_evidence responses on the next cycle.",
   ].join("\n\n");
   const outcomes = [];
   const observer = observeLiveCompletions(
@@ -751,6 +751,224 @@ test("canonical server-side policyDigest is identical across Pro and Air, hierar
     cmp.loops.loop3_two_stage_gepa_plus_msprt.missedImprovements14d <=
       cmp.loops.loop2_online_msprt_thompson.missedImprovements14d,
     "Two-stage loop must not miss more true lifts than online-only mSPRT",
+  );
+});
+
+test("assistant offline-only prose never trips restricted, peer wakeups resolve to prior human goal, failed runs fall back to prior completed run, and advisory 'With ...?' passes", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { openOpportunityCache } = await import("./preload-entry.mjs");
+  const { persistOpportunity } = await import("../../server/src/orchestration-v2/PhoneSuggestions.ts");
+  const { turnContext } = await import("../../../packages/shared/src/strategicBrief.ts");
+  const { validSuggestionReason } = await import("./scope.mjs");
+
+  // 1. advisoryOpener accepts natural "With ...?" advisory questions
+  const advisoryText =
+    "With 97 published and 34 draft subfolders but only 95 published manifests, how much weight should we put on folder counts versus manifest parsing when auditing skill availability?";
+  assert.equal(validSuggestionReason(advisoryText, true, { turnKind: "question_advice" }), null);
+
+  // 2. turnContext resolves peer/revive/PR wakeups (createdBy=agent, creationSource=mcp/server) back to prior human request
+  const humanAsk = {
+    id: "m1", threadId: "t-wakeup", runId: "r1", role: "user", createdBy: "user", creationSource: "web",
+    text: "Fix our release checks so every settled project gets verified automatically.",
+  };
+  const agentWakeup = {
+    id: "m2", threadId: "t-wakeup", runId: "r2", role: "user", createdBy: "agent", creationSource: "mcp",
+    text: "From the revive thread (agent): Andrew asked to revive settled systems work.",
+  };
+  const finalAns = {
+    id: "m3", threadId: "t-wakeup", runId: "r2", role: "assistant", createdBy: "agent", creationSource: "provider",
+    text: "Verified 4 of 5 release checks; the Air launch verifier is still pending.", streaming: false,
+  };
+  const r1 = { id: "r1", threadId: "t-wakeup", ordinal: 1, userMessageId: "m1" };
+  const r2 = { id: "r2", threadId: "t-wakeup", ordinal: 2, userMessageId: "m2" };
+  const resolvedCtx = turnContext(r2, [humanAsk, agentWakeup, finalAns], [r1, r2]);
+  assert.ok(resolvedCtx, "expected peer/revive wakeup on human thread to resolve to prior human ask");
+  assert.match(resolvedCtx.request, /release checks/);
+  // Pure agent thread without any prior human message still returns null
+  assert.equal(turnContext(r2, [agentWakeup, finalAns], [r2]), null);
+
+  // 3. resolveEmptyUpgrade: assistant prose mentioning "offline-only" does NOT trip restricted,
+  //    AND a failed latest run falls back cleanly to the prior completed run's stored offer!
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-blank-fixes-"));
+  const db = new DatabaseSync(NodePath.join(root, "statev2.sqlite"));
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
+  `);
+  NodeFS.writeFileSync(
+    NodePath.join(root, "settings.json"),
+    JSON.stringify({ promptSuggestionsEnabled: true, textGenerationModelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash-fast" } }),
+  );
+  try {
+    const tid = "thread-offline-prose-and-failed";
+    const run1 = { id: "run-1", threadId: tid, ordinal: 1, providerInstanceId: "claudeAgent", status: "completed", userMessageId: "u1", completedAt: "2026-12-22T00:00:00Z" };
+    const run2 = { id: "run-2", threadId: tid, ordinal: 2, providerInstanceId: "codex-gmail", status: "failed", userMessageId: "u2", completedAt: "2026-12-22T00:05:00Z" };
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)").run(
+      tid, "Policy Digest Rollout", JSON.stringify({ id: tid, title: "Policy Digest Rollout", createdBy: "user" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed', ?, ?)").run(tid, "run-1", run1.completedAt, JSON.stringify(run1));
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 2, 'failed', ?, ?)").run(tid, "run-2", run2.completedAt, JSON.stringify(run2));
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', '2026-12-22T00:00:00Z', ?)").run(
+      tid, JSON.stringify({ id: "u1", threadId: tid, runId: "run-1", role: "user", createdBy: "user", creationSource: "web", text: "Fix the broken policy digest rollout so preloaded prompts stay live across Pro and Air.", createdAt: "2026-12-22T00:00:00Z" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'assistant', '2026-12-22T00:01:00Z', ?)").run(
+      tid, JSON.stringify({ id: "a1", threadId: tid, runId: "run-1", role: "assistant", createdBy: "agent", text: "Rolled out digest 002fe70b4e89 across Pro and Air. Loop 3 caught 9/10 shifts vs 0/10 for offline-only Loop 1, while one open thread still waits for background backfill.", createdAt: "2026-12-22T00:01:00Z" }),
+    );
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', '2026-12-22T00:05:00Z', ?)").run(
+      tid, JSON.stringify({ id: "u2", threadId: tid, runId: "run-2", role: "user", createdBy: "user", creationSource: "web", text: "Verify the remaining open thread too.", createdAt: "2026-12-22T00:05:00Z" }),
+    );
+    const savedBrief =
+      "Eliminate the remaining background backfill delay on open threads by expanding observer coverage and verifying policy digest 002fe70b4e89 across Pro and Air.\n\n" +
+      "Verify live on the next cycle that every completed thread surfaces its stored preloaded prompt in under 50ms with zero blank composers.";
+    await persistOpportunity(root, run1, savedBrief);
+
+    const cache = openOpportunityCache(root);
+    try {
+      const rk2 = `${tid}:run-2:2`;
+      assert.equal(cache.isCurrentRun({ threadId: tid, runKey: rk2, byRun: true }), true);
+      const res = await cache.resolveStoredOffer(tid, rk2);
+      assert.equal(res?.kind, "stored", `expected stored fallback from prior completed run, got ${JSON.stringify(res)}`);
+      assert.equal(res?.text, savedBrief);
+    } finally {
+      cache.close();
+    }
+  } finally {
+    db.close();
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Broder 3-word shingling unblocks genuinely fresh domain-sharing follow-ups while blocking verbatim restatements", async () => {
+  const { evaluateSuggestionQuality } = await import("../../../packages/shared/src/suggestionQualityGate.ts");
+  const { repeatsSuggestion, validSuggestionReason } = await import("./scope.mjs");
+
+  const priorSent =
+    "Make the storage-space total traceable mention by mention, starting with the four material changes already measured: the macOS 15.7.5 installer, the iOS 26.4.1 simulator runtime, Xcode's DerivedData, and the shared asset cache. Compare direct citation parsing against structured JSON provenance; falsify the parser if any reported gigabyte fails to reconcile against live APFS container output while keeping the policy file untouched.";
+  const replyText =
+    "Left the policy file untouched and added a single Reopen-only-affected-choices line on the Notion write-up page without changing any storage quotas or live cleanup scripts.";
+
+  // 1. Verbatim / clause-level restatement MUST still be blocked!
+  const restatement =
+    "Make the storage-space total traceable mention by mention, starting with the four material changes already measured: the macOS 15.7.5 installer, the iOS 26.4.1 simulator runtime, Xcode's DerivedData, and the shared asset cache.\n\n" +
+    "Compare direct citation parsing against structured JSON provenance; falsify the parser if any reported gigabyte fails to reconcile against live APFS output while keeping the policy file untouched.";
+  assert.equal(repeatsSuggestion(restatement, [priorSent]), true);
+  assert.equal(
+    evaluateSuggestionQuality(restatement, {
+      goal: priorSent,
+      reply: replyText,
+      priorSuggestions: [priorSent],
+      sentUserMessages: [priorSent],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validSuggestionReason(restatement, false, { priorSuggestions: [priorSent], sentUserMessages: [priorSent] }),
+    "repeated_across_turns",
+  );
+
+  // 2. Genuinely fresh angle sharing the same domain nouns (storage, Notion, policy file, simulator runtime) MUST pass!
+  const freshMechanism =
+    "Build a read-only audit script that reads the Notion write-up page and cross-checks every reported disk-savings number against live APFS container snapshots and Xcode simulator logs without editing the locked policy file.\n\n" +
+    "Compare structured page-block parsing against raw markdown diffing using an external Research Loop on deterministic audit trails, specifying what mismatch would overturn structured parsing, and verify on a fresh unseen weekly cleanup report.";
+  assert.equal(repeatsSuggestion(freshMechanism, [priorSent]), false);
+  assert.equal(
+    evaluateSuggestionQuality(freshMechanism, {
+      goal: priorSent,
+      reply: replyText,
+      priorSuggestions: [priorSent],
+      sentUserMessages: [priorSent],
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validSuggestionReason(freshMechanism, false, { priorSuggestions: [priorSent], sentUserMessages: [priorSent] }),
+    null,
+  );
+});
+
+test("Newman Bradley-Terry tournament beats marginal metadata synthesis on correlated decoys, computes Doubly-Robust OPE, and preserves DP accounting", async () => {
+  const {
+    solveNewmanBradleyTerry,
+    runMetadataRuleSynthesis,
+    runBradleyTerryTournament,
+    evaluateDoublyRobustOPE,
+    computeDpAccounting,
+    compareRulePromotionMechanisms,
+  } = await import("./compiler.mjs");
+  const { extractContextFeatures, extractCandidateFeatures } = await import("./optimizer.mjs");
+
+  // 1. Newman BT solver converges cleanly and orders true stronger competitor above weaker with positive LCB
+  const W = [
+    new Float64Array([0, 4, 20]),
+    new Float64Array([24, 0, 18]),
+    new Float64Array([5, 3, 0]),
+  ];
+  const solved = solveNewmanBradleyTerry(["__base__", "strong", "weak"], W, { gamma: 2.0 });
+  assert.ok(solved.iterations <= 80);
+  const strong = solved.rankings.find((r) => r.id === "strong");
+  const weak = solved.rankings.find((r) => r.id === "weak");
+  assert.ok(strong.theta > weak.theta);
+  assert.ok(strong.lcb > 0);
+  assert.ok(weak.theta < 0);
+
+  // 2. Synthetic cross-provider corpus with side-by-side offerMeta comparing Mechanism A vs Mechanism B
+  const goodText =
+    "Close the remaining timeout gap across the 14 workers by wiring the shared job controller and verifying under 6s.\n\n" +
+    "Compare shared pooling against isolated retries; pooling wins unless state leaks across turns.\n\n" +
+    "Run an external Research Loop across primary implementations of singleflight deduplication.\n\n" +
+    "Benchmark on 20 unseen runs, hill-climb failures, verify on a fresh thread, and roll out across Pro and Air.";
+  const badText = "What would a reliability engineer need to establish before trusting these 14 workers?";
+  const synth = [];
+  for (let i = 0; i < 80; i++) {
+    const prov = i % 8 === 0 ? "opencode" : i % 4 === 0 ? "claude" : i % 2 === 0 ? "codex" : "gemini";
+    const ctx = extractContextFeatures({ provider: prov, surface: "web", goal: "Fix worker timeouts", result: "2 workers pending." });
+    const at = new Date(Date.parse("2026-12-19T00:00:00Z") + i * 3600_000).toISOString();
+    const isGood = i % 3 !== 0;
+    synth.push({
+      host: i % 10 === 0 ? "air" : "pro",
+      at,
+      provider: prov,
+      surface: "web",
+      askSurface: "web",
+      turnClass: "open_strategic",
+      ctx,
+      cand: extractCandidateFeatures(isGood ? goodText : badText, ctx),
+      meta: {
+        angle: isGood ? "direct_execution" : "strategic_research",
+        modelRoute: isGood ? "deepseek-v4.1-flash-fast" : "hy4-flash",
+        candidateCount: 2,
+        policyDigest: "abcdef123456",
+      },
+      editRatio: isGood ? 0 : 0.92,
+      exact: isGood,
+      accepted: isGood,
+      reward: isGood ? 1 : 0,
+      failureTrace: isGood ? null : "rhetorical_meta_question",
+    });
+  }
+
+  const dp = computeDpAccounting(synth);
+  assert.equal(dp.perRecordSensitivityL1, 1.0);
+  assert.equal(dp.zeroRawText, true);
+  assert.equal(dp.zeroThreadIds, true);
+
+  const mechA = runMetadataRuleSynthesis(synth);
+  const mechB = runBradleyTerryTournament(synth);
+  assert.ok(mechA.promotedDirectives.length > 0);
+  assert.ok(mechB.promotedDirectives.length > 0);
+  const drB = evaluateDoublyRobustOPE(synth.slice(56), synth.slice(0, 56), mechB.scoreRecord);
+  assert.ok(drB.drValue >= 0.7, `expected strong DR-OPE value, got ${drB.drValue}`);
+
+  const cmp = compareRulePromotionMechanisms(synth, { stationaryNullTrials: 12, correlatedDecoyTrials: 10, shiftTrials: 6 });
+  assert.equal(cmp.winner, "bradley_terry_tournament");
+  assert.ok(
+    cmp.mechanismB.errors.falseSuccessCorrelatedDecoy < cmp.mechanismA.errors.falseSuccessCorrelatedDecoy,
+    "Newman BT tournament must reject correlated decoys far better than marginal metadata synthesis",
+  );
+  assert.ok(
+    cmp.mechanismB.errors.falseSuccessRate < cmp.mechanismA.errors.falseSuccessRate,
+    "Mechanism B must achieve strictly lower overall false success rate than Mechanism A",
   );
 });
 

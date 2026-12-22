@@ -24,6 +24,7 @@ import {
   evaluateSuggestionQuality,
   isWaitingOnHumanInput,
 } from "@t3tools/shared/suggestionQualityGate";
+import { checkSuggestion } from "@t3tools/shared/suggestionContract";
 import {
   completedAnswers,
   echoes,
@@ -117,7 +118,13 @@ export function authoredFor(
   // privacy were checked above, and a stopped thread has no context. Its wording
   // is not ours to grade. Only skip what was already sent, offered or is waiting.
   if (agentWritten) {
+    const contract = checkSuggestion(entry.text, {
+      goal: ctx?.request,
+      originalGoal: ctx?.history.find((t) => t.length >= 24),
+      advisory: Boolean(ctx?.advisory),
+    });
     return !ctx ||
+      !contract.ok ||
       ctx.recent.some((m) => m.text.includes(entry.text)) ||
       priorSuggestions.includes(entry.text) ||
       isWaitingOnHumanInput(ctx.reply)
@@ -138,6 +145,12 @@ export function authoredFor(
     return null;
   const { request, reply } = ctx;
   if (isWaitingOnHumanInput(reply)) return null;
+  const contract = checkSuggestion(entry.text, {
+    goal: request,
+    originalGoal: ctx.history.find((t) => t.length >= 24),
+    advisory: Boolean(ctx.advisory),
+  });
+  if (!contract.ok) return null;
   const quality = evaluateSuggestionQuality(entry.text, {
     goal: request,
     originalGoal: ctx.history.find((t) => t.length >= 24),
@@ -797,6 +810,11 @@ function generation(
     // When the quality/scope gate rejects a non-empty draft, regenerate ONCE with the exact
     // rejection reasons so the thread gets an ambitious, compliant suggestion instead of nothing.
     if (!idea && rawFirst && !isWaitingOnHumanInput(ctx.reply)) {
+      const contractVerdict = checkSuggestion(rawFirst, {
+        goal: ctx.request,
+        originalGoal: ctx.history.find((t) => t.length >= 24),
+        advisory: Boolean(ctx.advisory),
+      });
       const verdict = evaluateSuggestionQuality(rawFirst, {
         goal: ctx.request,
         originalGoal: ctx.history.find((t) => t.length >= 24),
@@ -815,9 +833,14 @@ function generation(
         JSON.stringify({
           ...payloadObj,
           repairFeedback: {
-            rejectedFor: verdict.reasons.length ? verdict.reasons : ["scope_or_grounding_gate"],
-            instruction:
-              "Your previous draft was rejected for the listed reasons. Regenerate one natural, genuinely useful, thread-specific next assignment anchored in at least two concrete specifics from this thread. Avoid filesystem paths, URLs, stock templates, lifted quotes, repetition, paranoid failure-boilerplate ('This fails if...', 'I'd reject this if...', 'even if activity looks good'), and unauthorized deploy/publish/merge/send directives.",
+            rejectedFor: !contractVerdict.ok
+              ? contractVerdict.failures
+              : verdict.reasons.length
+                ? verdict.reasons
+                : ["scope_or_grounding_gate"],
+            instruction: !contractVerdict.ok
+              ? `${contractVerdict.reason} Regenerate one natural, thread-specific next assignment anchored in at least two concrete specifics from this thread.`
+              : "Your previous draft was rejected for the listed reasons. Regenerate one natural, genuinely useful, thread-specific next assignment anchored in at least two concrete specifics from this thread. Avoid filesystem paths, URLs, stock templates, lifted quotes, repetition, paranoid failure-boilerplate ('This fails if...', 'I'd reject this if...', 'even if activity looks good'), and unauthorized deploy/publish/merge/send directives.",
           },
         });
       const retryResult = yield* runModel(retryPrompt, firstResult.candidate);

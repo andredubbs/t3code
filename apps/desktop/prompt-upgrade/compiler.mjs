@@ -974,8 +974,8 @@ export const OBSERVABLE_FEATURE_SPECS = [
     key: "offerOverlong",
     source: "cand",
     scopes: ["global", "provider:claude", "provider:codex"],
-    preferTrue: "expand thoroughly past 2,200 characters",
-    preferFalse: "stay bounded at 4 tight paragraphs under 2,150 characters without bloated prose",
+    preferTrue: "expand past 1,900 characters",
+    preferFalse: "stay concise under 1,900 characters without filler or recap",
   },
   {
     key: "offerTooShort",
@@ -988,8 +988,8 @@ export const OBSERVABLE_FEATURE_SPECS = [
     key: "offerSweetSpot",
     source: "cand",
     scopes: ["global", "provider:claude", "provider:codex", "provider:gemini"],
-    preferTrue: "target the 1,100-2,150 character 3-4 paragraph depth sweet spot",
-    preferFalse: "use shorter convergence formatting",
+    preferTrue: "keep the idea sharp and concise, never over 1,900 characters",
+    preferFalse: "give the idea enough room to explain what changes and how it works",
   },
   {
     key: "developedCleanSweet",
@@ -1002,8 +1002,8 @@ export const OBSERVABLE_FEATURE_SPECS = [
     key: "rlCleanAction",
     source: "cand",
     scopes: ["global", "open_strategic", "provider:claude"],
-    preferTrue: "pair external Research Loop comparisons with imperative action ownership",
-    preferFalse: "omit external research framing",
+    preferTrue: "ask for outside research only when it changes a named choice",
+    preferFalse: "skip outside research when it does not change the choice",
   },
   {
     key: "meta_angle_direct",

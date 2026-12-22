@@ -43,6 +43,7 @@ import {
   persistOpportunity,
   rememberAssignment,
 } from "../../../orchestration-v2/PhoneSuggestions.ts";
+import { checkSuggestion } from "@t3tools/shared/suggestionContract";
 import { ThreadToolkit } from "./tools.ts";
 
 function cutQueuedText(text: string, limit: number) {
@@ -428,6 +429,18 @@ const makeHandlers = (
         credential.environmentId !== scope.environmentId
       )
         return { offered: false };
+      const msgRecords = yield* threads
+        .getThreadRecords(identity.threadId, ["messages"])
+        .pipe(Effect.mapError(unavailable));
+      const userMessages = msgRecords.messages.filter((m) => m.role === "user");
+      const latestUserText = userMessages.findLast((m) => m.createdBy === "user")?.text ?? "";
+      const originalGoal = userMessages.find((m) => m.createdBy === "user" && m.text.length >= 24)?.text;
+      const contract = checkSuggestion(input.text, {
+        goal: latestUserText,
+        originalGoal,
+        advisory: false,
+      });
+      if (!contract.ok) return { offered: false, reason: contract.reason };
       const offered = rememberAssignment(run, input.text);
       if (offered && stateDir)
         yield* Effect.promise(() =>

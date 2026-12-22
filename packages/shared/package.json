@@ -8,6 +8,10 @@
       "types": "./src/promptUpgradeGuard.d.ts",
       "import": "./src/promptUpgradeGuard.js"
     },
+    "./suggestionContract": {
+      "types": "./src/suggestionContract.d.ts",
+      "import": "./src/suggestionContract.js"
+    },
     "./assignmentEvidence": "./src/assignmentEvidence.ts",
     "./assignmentSelection": "./src/assignmentSelection.ts",
     "./suggestionQualityGate": "./src/suggestionQualityGate.ts",

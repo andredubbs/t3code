@@ -1,4 +1,5 @@
 import { qualifiesLocalOffer } from "./local-offer.mjs";
+import { checkSuggestion, bestSuggestion } from "./suggestion-contract.mjs";
 import { isCorrection } from "./outcome.mjs";
 import { detectPivot, filterPivotedSuggestions, isConvergenceContext, limitedBrief } from "./offer-quality.mjs";
 import { loadBanditState, selectBanditStyle } from "./evaluator.mjs";
@@ -1887,6 +1888,7 @@ export async function developBrief(
   const baseDir = (isAdvisory ? advisoryDirection
     : (converging && isConvergenceContext(input)) || annoyed ? convergenceDirection : briefDirection) + noveltyPivotBlock;
 
+  const contractCtx = { goal: input.goal, originalGoal: input.originalGoal, advisory: isAdvisory };
   const gateCtx = {
     ...input,
     sentUserMessages: Array.isArray(input.sentUserMessages) && input.sentUserMessages.length
@@ -1900,12 +1902,14 @@ export async function developBrief(
     if (!raw || raw === "NO_CHANGE" || matchCloudBan(raw) || matchCredential(raw)) return null;
     const text = cleanAssignment(raw, source);
     if (!text || helper?.canned(text)) return null;
+    const contractCheck = checkSuggestion(text, contractCtx);
     const gatePass =
+      contractCheck.ok &&
       validSuggestion(text, Boolean(advisory), gateCtx) &&
       !withinScopeReason(source, text) &&
       !suggestionQualityFailure(text, gateCtx) &&
       qualifiesLocalOffer(text, input);
-    return { text, backend: answer.backend, angle, gatePass };
+    return { text, backend: answer.backend, angle, gatePass, contractCheck };
   };
 
   // Approach B (Best-of-2 parallel pairwise reranking: BT scorer or warm LLM judge).
@@ -2021,6 +2025,24 @@ export async function developBrief(
           judgeSource = "warm_llm_judge:" + (judged.judgeBackend || "hy4");
         }
       }
+      if (!winner.contractCheck?.ok && !signal.aborted) {
+        const retryPrompt =
+          baseDir +
+          direction +
+          "\nYour previous draft failed this contract check: " +
+          winner.contractCheck.reason +
+          " Rewrite it cleanly once, keeping what actually matters from the thread.\nPrevious draft:\n" +
+          winner.text.slice(0, 2400);
+        const retryAnswer = await goRewrite(retryPrompt, source, signal, {}, { brief: true, lowPriority }).catch(() => null);
+        const retried = retryAnswer ? parseCandidate(retryAnswer, winner.angle) : null;
+        if (retried) {
+          const best = bestSuggestion([retried.text, winner.text], contractCtx);
+          if (best && best.text === retried.text) {
+            winner = { ...retried, ...scoreCandidateCombined(retried.text, input, policy) };
+            judgeSource = "contract_retry";
+          }
+        }
+      }
       return {
         text: winner.text,
         options: [],
@@ -2046,8 +2068,25 @@ export async function developBrief(
 
   // Approach A (Reflective Failure-Trace Rubric, 1 call, +0ms overhead) or Baseline.
   const answer = await goRewrite(baseDir + direction + rubricBlock + "\n" + instruction, source, signal, {}, { brief: true, lowPriority });
-  const single = parseCandidate(answer, isAdvisory ? "advisory_question" : mode === "baseline" ? "baseline" : "reflective_rubric");
+  let single = parseCandidate(answer, isAdvisory ? "advisory_question" : mode === "baseline" ? "baseline" : "reflective_rubric");
   if (!single) return empty;
+  // One feedback-carrying retry when the contract flags a draft: pass the failed
+  // draft and exact violation reason back in a stateless call.
+  if (!upgrade && !single.contractCheck?.ok && !signal.aborted) {
+    const retryPrompt =
+      baseDir +
+      direction +
+      "\nYour previous draft failed this contract check: " +
+      single.contractCheck.reason +
+      " Rewrite it cleanly once, keeping what actually matters from the thread.\nPrevious draft:\n" +
+      single.text.slice(0, 2400);
+    const retryAnswer = await goRewrite(retryPrompt, source, signal, {}, { brief: true, lowPriority }).catch(() => null);
+    const retried = retryAnswer ? parseCandidate(retryAnswer, single.angle) : null;
+    if (retried) {
+      const best = bestSuggestion([retried.text, single.text], contractCtx);
+      if (best && best.text === retried.text) single = retried;
+    }
+  }
   const s = scoreCandidateCombined(single.text, input, policy);
   return {
     text: single.text,
@@ -2096,10 +2135,30 @@ async function wholeUpgrade(input, signal, repair) {
   const reply = await goRewrite(instruction, source, signal, {}, { brief: true, lowPriority: false });
   const raw = reply?.result?.result?.trim();
   if (!raw || raw === "NO_CHANGE" || matchCloudBan(raw) || matchCredential(raw)) return;
-  const text = cleanAssignment(raw,source);
+  let text = cleanAssignment(raw,source);
   const said = userWords(history);
   if (evaluateClientAcceptance(text,draft,said) || withinScopeReason(draft,text,said,{reviewed:true}) ||
       helper?.canned(text)) return;
+  const contractCtx = { goal: draft, originalGoal: history?.find?.((m) => m.role === "user")?.text, ownDraft: true };
+  let verdict = checkSuggestion(text, contractCtx);
+  if (!verdict.ok && !signal.aborted) {
+    const retryPrompt =
+      instruction +
+      "\nYour previous draft failed this contract check: " +
+      verdict.reason +
+      " Revise it once while preserving the user's actual request and details.\nPrevious draft:\n" +
+      text.slice(0, 2400);
+    const retryReply = await goRewrite(retryPrompt, source, signal, {}, { brief: true, lowPriority: false }).catch(() => null);
+    const retryRaw = retryReply?.result?.result?.trim();
+    if (retryRaw && retryRaw !== "NO_CHANGE" && !matchCloudBan(retryRaw) && !matchCredential(retryRaw)) {
+      const retryText = cleanAssignment(retryRaw, source);
+      if (retryText && !evaluateClientAcceptance(retryText, draft, said) &&
+          !withinScopeReason(draft, retryText, said, { reviewed: true }) && !helper?.canned(retryText)) {
+        const best = bestSuggestion([retryText, text], contractCtx);
+        if (best) text = best.text;
+      }
+    }
+  }
   return {
     text,
     backend: reply.backend,
@@ -2306,8 +2365,16 @@ export async function generateDetailed(input, method, signal, previewSeat = null
           const move = validMoves.has(item.move) ? item.move : "carry_goal";
           if (seenMoves.has(move)) continue;
           const candidateText = cleanAssignment(item.text, input.goal);
+          const contractVerdict = checkSuggestion(candidateText, {
+            goal: input.goal,
+            originalGoal: input.originalGoal,
+            advisory: Boolean(input.advisory),
+          });
           const reason = input.legacyComposerChars && candidateText.length > input.legacyComposerChars
-            ? "legacyComposerChars" : validSuggestionReason(candidateText, Boolean(input.advisory), qualityContext);
+            ? "legacyComposerChars"
+            : !contractVerdict.ok
+              ? contractVerdict.failures[0]
+              : validSuggestionReason(candidateText, Boolean(input.advisory), qualityContext);
           if (reason) {
             failureReasons.push(reason);
             continue;
@@ -2366,8 +2433,14 @@ export async function generateDetailed(input, method, signal, previewSeat = null
         throw new Error("Invalid suggestion");
       const single = parsed.winner === "none" ? "" : cleanAssignment(parsed.text, input.goal);
       if (!single) return { ok: false, hadRaw: false, failureReasons: [], kept: [], ordered: [] };
+      const singleContract = checkSuggestion(single, {
+        goal: input.goal,
+        originalGoal: input.originalGoal,
+        advisory: Boolean(input.advisory),
+      });
       const singleReason =
         (input.legacyComposerChars && single.length > input.legacyComposerChars ? "legacyComposerChars" : null) ||
+        (!singleContract.ok ? singleContract.failures[0] : null) ||
         validSuggestionReason(single, Boolean(input.advisory), qualityContext) ||
         (repeatsSuggestion(single, prior) ? "repeated_across_turns" : null);
       if (singleReason) {

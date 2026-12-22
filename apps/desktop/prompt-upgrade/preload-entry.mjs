@@ -8,6 +8,7 @@ import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText,
 import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
 import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
 import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
+import { checkSuggestion } from "../../../packages/shared/src/suggestionContract.js";
 import { authoredFor, briefRevision, loadOpportunity, persistOpportunity } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
 import { isCorrection } from "./outcome.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -209,7 +210,13 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
   input.surface = ask.creationSource === "mobile" ? "mobile" : "web";
   if (run.providerInstanceId) input.provider = run.providerInstanceId;
   if (report) input.report = true;
+  const contractCtx = {
+    goal: context.request,
+    originalGoal: context.history.find((t) => t.length >= 24),
+    advisory: Boolean(context.advisory),
+  };
   const accept = text => text && !canned(text) && qualifies(text, input) &&
+    checkSuggestion(text, contractCtx).ok &&
     authoredFor(run, messages, runs, text, stored.priorSuggestions, context);
   const raw = JSON.stringify(input);
   if (matchCredential(raw) || hasSecretText(raw)) return "private";
@@ -230,8 +237,9 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       return latest?.id === runId && (latest.status === "completed" || latest.status === "failed") && enabled(root);
     });
   };
+  const storedContract = stored.current ? checkSuggestion(stored.current, contractCtx) : { ok: false, reason: "" };
   const kept = stored.agentWritten
-    ? authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, true)
+    ? storedContract.ok && authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, true)
     : (!refresh || stored.fresh) && accept(stored.current);
   if (kept) {
     onStored?.(input, stored.current, accept, stored.agentWritten);
@@ -243,13 +251,17 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     if (feedback === null) return "private";
     if (feedback.length) input.quotedFeedback = feedback;
   }
-  let winningAnswer = await request(input);
+  const initialRequest = !storedContract.ok && stored.current && storedContract.reason
+    ? { ...input, reconnectToTurn: true, retryRejectionReason: storedContract.reason }
+    : input;
+  let winningAnswer = await request(initialRequest);
   const choose = set => [set.text, ...(set.options ?? []).map(o => o.text)].find(accept);
   let candidate = choose(winningAnswer);
   // Desktop Compare can accept an option the server cannot bind to this
   // turn. Give the writer the missing link (plus the exact gate reason when
   // rejected for repetition) once. Do not retry abstentions.
   if (!candidate && winningAnswer?.text && enabled(root) && readRun(db, threadId, visible)?.id === runId) {
+    const contractRetry = checkSuggestion(winningAnswer.text, contractCtx);
     const gateCheck = evaluateSuggestionQuality(winningAnswer.text, {
       goal: context.request,
       originalGoal: context.history.find((t) => t.length >= 24),
@@ -261,7 +273,9 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
       priorSuggestions: stored.priorSuggestions,
       sentUserMessages: context.history,
     });
-    const retryRejectionReason = gateCheck.reasons[0] || "gate_rejected";
+    const retryRejectionReason = !contractRetry.ok
+      ? contractRetry.reason
+      : gateCheck.reasons[0] || "gate_rejected";
     const retried = await request({ ...input, reconnectToTurn: true, retryRejectionReason });
     const retryCand = choose(retried);
     if (retryCand) {
@@ -279,7 +293,8 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     !enabled(root)
   )
     return "stale";
-  if (current.agentWritten || accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
+  const currentOk = current.current && checkSuggestion(current.current, contractCtx).ok;
+  if ((current.agentWritten && currentOk) || accept(current.current) && (!refresh || current.fresh || current.current !== stored.current)) {
     onStored?.(input, current.current, accept, current.agentWritten);
     offer(current.current);
     return "ready";
@@ -453,8 +468,14 @@ export function openOpportunityCache(root) {
       const context = opportunityContext(run, messages, runs);
       if (!context) return null;
       const stored = await loadOpportunity(root, run);
+      const contractCtx = {
+        goal: context.request,
+        originalGoal: context.history.find((t) => t.length >= 24),
+        advisory: Boolean(context.advisory),
+      };
       return stored.current &&
         (stored.agentWritten || !canned(stored.current)) &&
+        checkSuggestion(stored.current, contractCtx).ok &&
         authoredFor(run, messages, runs, stored.current, stored.priorSuggestions, context, stored.agentWritten)
         ? { kind: "stored", text: stored.current, ...(stored.agentWritten ? { agentWritten: true } : {}) }
         : null;

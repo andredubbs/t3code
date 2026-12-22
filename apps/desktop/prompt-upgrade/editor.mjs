@@ -6,6 +6,7 @@ import { refreshOptimizerPolicy } from "./optimizer.mjs";
 import { compileAndPersistAll, loadPolicyDigest, refreshCompilerAndSync } from "./compiler.mjs";
 import { followFrontend } from "./frontend.mjs";
 import { suggestionQualityFailure, userWords, validSuggestion, withinScopeReason } from "./scope.mjs";
+import { checkSuggestion } from "./suggestion-contract.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -534,11 +535,19 @@ async function edit(endpoint, body, proof, controller, reply) {
             cached: true,
           });
         }
+        const cacheContractCtx = {
+          goal: qualityContext.goal,
+          originalGoal: qualityContext.originalGoal,
+          advisory: Boolean(advisory),
+        };
         const validOptions = prioritizeRecurringWork(pivotSafeOptions.filter((item) =>
+          checkSuggestion(item.text, cacheContractCtx).ok &&
           validSuggestion(item.text, advisory, qualityContext),
         ), qualityContext);
         const validText =
-          pivotSafeCachedText && validSuggestion(pivotSafeCachedText, advisory, qualityContext)
+          pivotSafeCachedText &&
+          checkSuggestion(pivotSafeCachedText, cacheContractCtx).ok &&
+          validSuggestion(pivotSafeCachedText, advisory, qualityContext)
             ? pivotSafeCachedText
             : validOptions[0]?.text ?? "";
         if (!validText && pivotSafeCachedText) {
@@ -566,6 +575,11 @@ async function edit(endpoint, body, proof, controller, reply) {
       if (opportunities && !reconnectToTurn) {
         const text = await opportunities.lookup(scopedPayload).catch(() => undefined);
         const pivotOk = !text || filterPivotedSuggestions([{ text }], pivotState).length > 0;
+        const contractOk = !text || checkSuggestion(text, {
+          goal: qualityContext.goal,
+          originalGoal: qualityContext.originalGoal,
+          advisory: Boolean(advisory),
+        }).ok;
         if (text && !pivotOk) {
           recordEvent({
             endpoint: "preload",
@@ -575,7 +589,7 @@ async function edit(endpoint, body, proof, controller, reply) {
             ms: Date.now() - receivedAt,
           });
         }
-        if (text && pivotOk && validSuggestion(text, advisory, qualityContext) &&
+        if (text && pivotOk && contractOk && validSuggestion(text, advisory, qualityContext) &&
             (!once || opportunities.isCurrent(scopedPayload))) {
           recordEvent({
             endpoint: "preload",
@@ -670,11 +684,17 @@ async function edit(endpoint, body, proof, controller, reply) {
               deferSuggestion(cacheId);
               return { text: "", options: [] };
             }
+            const contractCtx = {
+              goal: qualityContext.goal,
+              originalGoal: qualityContext.originalGoal,
+              advisory: Boolean(advisory),
+            };
             const validOptions = options.filter((item) =>
+              checkSuggestion(item.text, contractCtx).ok &&
               validSuggestion(item.text, advisory, qualityContext),
             );
             const validText =
-              text && validSuggestion(text, advisory, qualityContext)
+              text && checkSuggestion(text, contractCtx).ok && validSuggestion(text, advisory, qualityContext)
                 ? text
                 : (validOptions[0]?.text ?? "");
             const entry = { text: validText, options: validText ? validOptions : [] };

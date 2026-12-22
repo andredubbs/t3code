@@ -51,6 +51,7 @@ root.mkdir(parents=True, mode=0o700, exist_ok=True)
 app.mkdir(parents=True, mode=0o700, exist_ok=True)
 source = Path(__file__).resolve().parent
 shared_guard = source.parents[2] / "packages/shared/src/promptUpgradeGuard.js"
+shared_contract = source.parents[2] / "packages/shared/src/suggestionContract.js"
 
 files_to_copy = [
     (source / "editor.mjs", app / "editor.mjs"),
@@ -68,6 +69,7 @@ files_to_copy = [
     (source / "doctor.mjs", app / "doctor.mjs"),
     (source / "regression-corpus.json", app / "regression-corpus.json"),
     (shared_guard, app / "client-guard.mjs"),
+    (shared_contract, app / "suggestion-contract.mjs"),
     (source / "demand.mjs", app / "demand.mjs"),
 ]
 # Bundle the same TypeScript selectors the server uses, so the private

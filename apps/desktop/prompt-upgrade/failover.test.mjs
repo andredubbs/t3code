@@ -111,9 +111,9 @@ process.stdin.on("end", () => {
         move: "remove_recurrence",
         future: "reusable_capability",
         builtFrom: "Codex fallback",
-        label: "Guard failover automatically",
+        label: "Reuse failover routing automatically",
         reason: "Keeps prompt upgrades working across weekly limit resets.",
-        text: "Turn the Codex failover and quota guard into a reusable pre-flight check across all local helpers so hitting a weekly limit on Claude Main automatically switches to an eligible subscription seat without touching paid credits. Borrow circuit-breaker hysteresis from service meshes and verify on a simulated 429 and after reset—if a helper still falls back to an exhausted paid-credit seat or stays stuck off Claude after reset, treat the check as failed."
+        text: "Turn the Codex failover and quota routing into a reusable helper across all local tools so hitting a weekly limit on Claude Main automatically switches to an eligible subscription seat without touching paid credits. Borrow circuit-breaker hysteresis from service meshes and verify on a simulated 429 and after reset—if a helper still falls back to an exhausted paid-credit seat or stays stuck off Claude after reset, treat the routing as failed."
       }]
     }));
   } else {

@@ -297,7 +297,10 @@ const OfferAssignment = Tool.make("t3_offer_assignment", {
   parameters: Schema.Struct({
     text: Schema.String.check(Schema.isMinLength(70), Schema.isMaxLength(MAX_SUGGESTION_CHARS)),
   }),
-  success: Schema.Struct({ offered: Schema.Boolean }),
+  success: Schema.Struct({
+    offered: Schema.Boolean,
+    reason: Schema.optional(Schema.String),
+  }),
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
