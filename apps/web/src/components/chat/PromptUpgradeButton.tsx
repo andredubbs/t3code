@@ -52,6 +52,7 @@ export function PromptUpgradeButton({
   prompt,
   messages,
   suggestedPrompt,
+  instantPrompt,
   threadId,
   runKey,
   children,
@@ -61,6 +62,8 @@ export function PromptUpgradeButton({
   readonly children: React.ReactNode;
   readonly messages: readonly Message[] | undefined;
   readonly suggestedPrompt?: string | null;
+  /** The next prompt the last answer wrote. An empty Upgrade inserts it with no request. */
+  readonly instantPrompt?: string | null;
   readonly threadId?: string | null;
   readonly runKey?: string | null;
   readonly onReplace: (expected: string, replacement: string) => boolean;
@@ -292,6 +295,14 @@ export function PromptUpgradeButton({
     const plain = prompt.replace(reference, "").trim();
     const marker = /(?:^|\s)\$prompt-upgrade$/i.test(plain);
     const draft = marker ? plain.replace(/\$prompt-upgrade$/i, "").trim() : plain;
+    if (!draft && !marker && !refs.length && instantPrompt) {
+      if (onReplace(prompt, instantPrompt)) {
+        setKept(null);
+        setHoldUp(null);
+        setRevision({ original: prompt, upgraded: instantPrompt });
+      }
+      return;
+    }
     const human = (messages ?? []).filter(
       (m) =>
         !m.streaming &&

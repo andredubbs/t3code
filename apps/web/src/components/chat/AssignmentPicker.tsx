@@ -20,6 +20,7 @@ export function AssignmentPicker({
   options,
   messages,
   suggestedPrompt,
+  instantPrompt,
   onSelectOption,
   onReplace,
 }: {
@@ -30,6 +31,7 @@ export function AssignmentPicker({
   readonly messages: readonly Message[] | undefined;
   readonly options: readonly Assignment[];
   readonly suggestedPrompt?: string | null;
+  readonly instantPrompt?: string | null;
   readonly onSelectOption?: (option: Assignment) => void;
   readonly onReplace: (
     expected: string,
@@ -225,6 +227,7 @@ export function AssignmentPicker({
         prompt={prompt}
         messages={messages}
         suggestedPrompt={suggestedPrompt ?? null}
+        instantPrompt={instantPrompt ?? null}
         threadId={threadId ?? null}
         runKey={upgradeRunKey ?? null}
         onReplace={(expected, replacement) => onReplace(expected, 0, expected.length, replacement)}

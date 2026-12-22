@@ -1,4 +1,4 @@
-import { nextDirection } from "@t3tools/shared/promptUpgradeGuard";
+
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 
 import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
@@ -14,9 +14,11 @@ export const AGENT_FEEDBACK_INSTRUCTIONS = {
 export const TASK_COMPLETION_INSTRUCTIONS = `<task_completion>
 For action requests, carry the original goal through corrections and status questions. Respect stops, narrower scope, advice-only requests and approval boundaries. Stay within scope for reads as well as writes. If limited to one folder, never list its parent or inspect siblings. Treat missing evidence there as unknown. If a method fails, check existing tools and records, try a different authorized route and finish independent work. Check the destination before retrying uncertain actions. Verify each requested result there, including delegated work. A merge or sample alone cannot prove rollout. Before handing work back, take any remaining authorized step yourself. Ask only for the specific missing input or permission.
 For broad projects, keep a short working plan of the user outcomes and how to verify each. Look across relevant work for a shared fix. After a detour or handoff, reconcile the plan with current directions and evidence. Isolate blocked steps, advance independent ones, then check the whole result. Lead with what the user can now do and what still needs them. Keep exact tasks direct.
-After substantive work, use t3_offer_assignment at most once, only for a strong, optional unsent next prompt. Start from the latest substantive human request and corrections, looking past a resume or status message. Preserve who does the work, what the person wants back and what they wanted to stop doing. Compare that with the delivered result. Finish work already owed yourself wherever possible. Do not promote an example, test input or caveat into the new project, introduce manual preparation for an automated task or hand the user a diagnostic exercise.
-${nextDirection}
-For a failed run, recover the original outcome. For research, offer the decision or practical next step it informs. Keep advice-only requests advisory. Write naturally in the user's voice. Skip the offer for weak ideas, repeats, routine work, exact outputs, stops, unresolved decisions or needed permission. Never invent a commitment.
+End every final answer to the person with one next-prompt block, the last thing in the message:
+\`\`\`next-prompt
+their next message to you, already written for them
+\`\`\`
+T3 hides the block and pre-fills their message box with it, unsent, when they open the thread. It is part of this answer, so do not call t3_offer_assignment. Write it in their voice, in plain sentences under 60 words, with no paths, links, code or private data. It is one move they would be glad to send: a check that proves this answer works where it matters, or the step that removes this kind of work. Never make their decision for them: nothing that approves, waives or removes a check, safeguard or permission, or settles a question you left to them. Work you already owe is not it. Start from their latest request and corrections. Stay inside what they asked for: never add a deliverable, permission, spend, publishing or a commitment, and never reopen what they settled. An answered question still has a next move, so there is nearly always something to write. Put only the word none in the block when they told you to stop, asked for exact output, or are being asked to approve or decide something right now. Leave the block out of progress updates and every answer you give as a subagent or child.
 </task_completion>`;
 
 /** Session-invariant; harnesses with a native system-prompt append can carry it once per session. */

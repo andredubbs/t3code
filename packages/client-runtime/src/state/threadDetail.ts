@@ -1,4 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadProjection,
@@ -1003,7 +1004,9 @@ export function createEnvironmentThreadDetailAtoms<E>(
           index = rows.findIndex((visibleItem) => visibleItem.item.id === itemId);
         }
         const item = rows[index]?.item;
-        return item?.type === type ? item.text : null;
+        if (item?.type !== type) return null;
+        // An answer's next-prompt block is held back while it streams, on every app.
+        return type === "assistant_message" ? visibleAnswerText(item.text) : item.text;
       }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${labelPrefix}:${key}`));
     });
 

@@ -1193,3 +1193,83 @@ it("persists and preserves sanitized side-by-side offerMeta next to the offer di
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+describe("the next prompt written with the answer", () => {
+  const next = "Check the composer keeps the same search after a provider switch and count lost citations.";
+  const written = `${reply}\n\n\`\`\`next-prompt\n${next}\n\`\`\``;
+  const fromAnotherThread = { createdBy: "agent", creationSource: "mcp", senderThreadId: ThreadId.make("lead") } as const;
+  const phone = <A>(records: unknown, stateDir: string) =>
+    Stream.runCollect(
+      subscribePhoneSuggestions(
+        thread.id,
+        { getThreadRecords: () => Effect.succeed(records) } as unknown as Parameters<typeof subscribePhoneSuggestions>[1],
+        { latestApplicationSequence: Effect.succeed(1), streamProjectedApplicationEvents: () => Stream.empty },
+        {
+          getSettings: Effect.succeed({ ...DEFAULT_SERVER_SETTINGS, promptSuggestionsEnabled: true }),
+          subscribeChanges: Effect.succeed(Stream.empty),
+        },
+        { stateDir, localOnly: true },
+      ),
+    );
+
+  it.effect("reaches the phone with no cache or model, whoever asked last", () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "block-test-"));
+      try {
+        const { run, ask, answer } = turn(901);
+        for (const asked of [ask, { ...ask, ...fromAnotherThread }]) {
+          const records = { thread, runs: [run], messages: [asked, { ...answer, text: written }] };
+          const offer = { runId: run.id, text: next, authored: true, agentWritten: true };
+          expect(Array.from(yield* phone(records, stateDir)).at(-1)).toEqual(offer);
+          expect(phoneSuggestion(records as never)).toEqual(offer);
+        }
+        // Anything the person says retires it, even before the next answer exists.
+        const correction = { ...ask, id: MessageId.make("correction"), text: "No shared record." };
+        const records = { thread, runs: [run], messages: [ask, { ...answer, text: written }, correction] };
+        expect(Array.from(yield* phone(records, stateDir)).at(-1)).toBeNull();
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("still shows saved text when another thread had the last word", () =>
+    Effect.gen(function* () {
+      const stateDir = mkdtempSync(join(tmpdir(), "block-test-"));
+      try {
+        const { run, ask, answer } = turn(902);
+        const saved = "Compare the composer search after a provider switch and measure how many citations survive.";
+        yield* Effect.promise(() => persistOpportunity(stateDir, run, saved));
+        const records = { thread, runs: [run], messages: [{ ...ask, ...fromAnotherThread }, answer] };
+        expect(Array.from(yield* phone(records, stateDir)).at(-1)).toMatchObject({ text: saved, agentWritten: true });
+        const stopped = { ...ask, id: MessageId.make("stop"), text: "stop" };
+        expect(
+          Array.from(yield* phone({ ...records, messages: [stopped, ...records.messages] }, stateDir)).at(-1),
+        ).toBeNull();
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it("lets a correction replace a pending offer, and drops one it did not replace", () => {
+    const { run, ask, answer } = turn(903);
+    const active = { ...run, status: "running" as const };
+    const first =
+      "Carry one shared evidence record across providers so the composer keeps citations after a switch.";
+    const second =
+      "Keep composer citations on the phone only and show the researcher which ones a switch lost.";
+    expect(rememberAssignment(active, first)).toBe(true);
+    expect(rememberAssignment(active, first)).toBe(false);
+    expect(rememberAssignment(active, second)).toBe(true);
+    const data = { thread, runs: [run], messages: [ask, answer] };
+    expect(phoneSuggestion(data)?.text).toBe(second);
+    const steer = {
+      ...ask,
+      id: MessageId.make("steer-903"),
+      text: "Only measure the loss, change nothing.",
+      createdAt: DateTime.makeUnsafe("2099-01-01T00:00:00Z"),
+    };
+    expect(authoredFor(run, [ask, steer, answer], [run])).toBeNull();
+  });
+});

@@ -57,6 +57,7 @@ import {
   type T3McpToolLogo,
   type T3McpToolPresentation,
 } from "@t3tools/shared/t3McpToolPresentation";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 import { resolveT3McpToolPresentation } from "@t3tools/shared/t3McpToolPresentationCopy";
 import {
   type EnvironmentId,
@@ -892,8 +893,9 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
         msg`${{ completed: item.steps.filter((step) => step.status === "completed").length }}/${{ total: item.steps.length }} completed`,
       );
     case "user_message":
-    case "assistant_message":
       return item.text || null;
+    case "assistant_message":
+      return visibleAnswerText(item.text) || null;
   }
 }
 
@@ -3674,7 +3676,8 @@ export function buildThreadFeed(
         message: {
           id: item.messageId,
           role: item.type === "user_message" ? "user" : "assistant",
-          text: item.text,
+          // The next-prompt block belongs to the composer, not the conversation.
+          text: item.type === "user_message" ? item.text : visibleAnswerText(item.text),
           ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
           attachments: item.attachments ?? [],
           ...(item.type === "assistant_message" && item.mediaSizes

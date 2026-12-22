@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./strategicBrief": "./src/strategicBrief.ts",
+    "./nextPromptBlock": "./src/nextPromptBlock.ts",
     "./promptUpgradeGuard": {
       "types": "./src/promptUpgradeGuard.d.ts",
       "import": "./src/promptUpgradeGuard.js"

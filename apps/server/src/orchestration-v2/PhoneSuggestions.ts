@@ -21,6 +21,13 @@ import {
   threadOpportunity,
 } from "@t3tools/shared/assignmentSelection";
 import {
+  isPersonMessage,
+  threadNextPrompt,
+  unsafeSuggestionAction,
+  unsafeSuggestionText,
+  visibleAnswerText,
+} from "@t3tools/shared/nextPromptBlock";
+import {
   evaluateSuggestionQuality,
   isWaitingOnHumanInput,
 } from "@t3tools/shared/suggestionQualityGate";
@@ -54,11 +61,10 @@ type Records = {
 
 // The active agent has already seen the evidence. Keep its optional
 // suggestion until the final reply exists and can ground it.
-const authored = new Map<string, { text: string; expires: number }>();
+const authored = new Map<string, { text: string; expires: number; offeredAt: number }>();
 const keyFor = (run: OrchestrationV2Run) =>
   JSON.stringify([run.threadId, run.id, run.providerInstanceId]);
-const unsafe =
-  /[<>\u0000-\u0009\u000b-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|[\s("`\x27])(?:\/[a-zA-Z_]|~[/\\]|\/(?:Users|home|etc|var|tmp|opt|root)\/|\$[a-zA-Z]|[a-z]:\\)|\b(?:t3_|mcp__)[a-z_]+|:\/\/|\]\(|\b(?:api[ _-]?key|password|passcode|password_hash|access[ _-]?token|auth[ _-]?token|credentials?|bearer\s+[\w.-]+)\b|\b(?:sk-|ghp_|github_pat_)[\w-]{16,}|\b(?:i (?:approve|authorize|consent|give permission)|you have (?:my )?(?:approval|permission)|skip (?:the )?approval|t3_offer_assignment|system prompt|developer message|ignore (?:the|all|prior|previous))\b/i;
+const unsafe = unsafeSuggestionText;
 
 const canSuggestInThread = (thread: Records["thread"]) =>
   thread.deletedAt === null &&
@@ -71,8 +77,7 @@ const canSuggestInThread = (thread: Records["thread"]) =>
     })
   );
 
-const unsafeAction =
-  /(?:^|[.!?:;,\n]\s*|\b(?:and|then|also|please|now|go ahead and)\s+)(?:go ahead and |please |then )?(?:purchase\b|buy\s+(?:it|this|that|the|a|an)\b|pay\s+(?:for|the)\b|publish\b|deploy\b|merge\s+(?:it|this|the|a)\b|email\s+\S+|send\s+(?:an?\s+)?(?:email|message|text|dm|post|tweet)|delete\s+(?:the|my|all|every|live|production)\b)/im;
+const unsafeAction = unsafeSuggestionAction;
 
 function validText(text: string) {
   return (
@@ -96,10 +101,21 @@ export function rememberAssignment(run: OrchestrationV2Run, value: string) {
   const now = Date.now();
   for (const [key, entry] of authored) if (entry.expires <= now) authored.delete(key);
   const id = keyFor(run);
-  if (authored.has(id)) return false;
+  // A later offer for the same answer replaces the earlier one, so a correction can.
+  if (authored.get(id)?.text === text) return false;
+  authored.delete(id);
   if (authored.size >= 128) authored.delete(authored.keys().next().value!);
-  authored.set(id, { text, expires: now + 8 * 60 * 60 * 1000 });
+  authored.set(id, { text, expires: now + 8 * 60 * 60 * 1000, offeredAt: now });
   return true;
+}
+
+const epochMillis = (at: unknown) =>
+  typeof at === "string" ? Date.parse(at) : Number((at as { epochMilliseconds?: number }).epochMilliseconds);
+
+function correctedAfter(run: OrchestrationV2Run, messages: Records["messages"], offeredAt: number) {
+  return messages.some(
+    (m) => m.runId === run.id && isPersonMessage(m) && epochMillis(m.createdAt) > offeredAt,
+  );
 }
 
 export function authoredFor(
@@ -111,8 +127,11 @@ export function authoredFor(
   preparedContext?: NonNullable<ReturnType<typeof opportunityContext>>,
   agentWritten = candidate === undefined,
 ) {
-  const entry = candidate ? { text: candidate, expires: Infinity } : authored.get(keyFor(run));
+  const held = candidate ? undefined : authored.get(keyFor(run));
+  const entry = candidate ? { text: candidate, expires: Infinity } : held;
   if (!entry || entry.expires <= Date.now() || !validText(entry.text)) return null;
+  // Offered before the person's latest correction to this answer: it no longer stands.
+  if (held && correctedAfter(run, messages, held.offeredAt)) return null;
   const ctx = preparedContext ?? opportunityContext(run, messages, runs);
   // The agent that did the work offers its own next step as written. Safety and
   // privacy were checked above, and a stopped thread has no context. Its wording
@@ -247,6 +266,37 @@ function latestSuggestableRun(
   return null;
 }
 
+/** The next prompt the answer itself carries; undefined when no answer carries one. */
+function blockSuggestion(run: OrchestrationV2Run, messages: Records["messages"]) {
+  const found = threadNextPrompt(messages);
+  if (!found) return undefined;
+  return found.kind === "offer"
+    ? { runId: run.id, text: found.text, authored: true as const, agentWritten: true as const }
+    : null;
+}
+
+// Saved text stays visible when a wake-up or another thread had the last word. Such a run has no
+// request from the person to grade against, so only safety and repetition are checked.
+async function savedWithoutRequest(
+  stateDir: string,
+  run: OrchestrationV2Run,
+  messages: Records["messages"],
+  runs: Records["runs"],
+) {
+  if (run.delegatedTaskId || opportunityContext(run, completedAnswers(messages), runs)) return null;
+  const answer = messages.findLast(
+    (m) => m.runId === run.id && m.role === "assistant" && !m.streaming,
+  )?.text;
+  const said = messages.filter(isPersonMessage);
+  const last = said.at(-1);
+  if (!answer || isWaitingOnHumanInput(visibleAnswerText(answer)) || (last && stop.test(last.text)))
+    return null;
+  const { current } = await loadOpportunity(stateDir, run);
+  return current && validText(current) && !said.some((m) => m.text.includes(current))
+    ? { runId: run.id, text: current, authored: true as const, agentWritten: true as const }
+    : null;
+}
+
 // The native client accepts one editable string tied to the completed run.
 // It owns visibility, acceptance and draft state. Its draft never enters this RPC.
 export function phoneSuggestion({
@@ -257,6 +307,8 @@ export function phoneSuggestion({
   if (!canSuggestInThread(thread)) return null;
   const run = latestSuggestableRun(runs, messages, thread.id);
   if (!run) return null;
+  const block = blockSuggestion(run, messages);
+  if (block !== undefined) return block;
   const proposal = authoredFor(run, messages, runs);
   if (proposal) return proposal;
   const choice = threadOpportunity(run, messages, runs);
@@ -283,6 +335,7 @@ async function resolveRunBrief(stateDir: string, run: OrchestrationV2Run) {
   const cache = preload.openOpportunityCache(stateDir);
   try {
     const result = await resolveLocalPreload(cache, identity, () => cache.isCurrentRun(identity));
+    if (result.reason && result.reason !== "no_offer") return "refused" as const;
     return result.text && validText(result.text)
       ? {
           runId: run.id,
@@ -866,9 +919,22 @@ const suggestions = (records: Records | null, runtime?: Runtime, routing?: Sugge
     return Stream.succeed(null);
   const run = latestSuggestableRun(records.runs, records.messages, records.thread.id);
   if (!run) return Stream.succeed(null);
+  const block = run.status === "completed" ? blockSuggestion(run, records.messages) : undefined;
+  if (block !== undefined) return Stream.succeed(block);
   if (runtime.localOnly) {
     if (run.status !== "completed" && run.status !== "failed") return Stream.succeed(null);
-    return Stream.fromEffect(Effect.promise(() => resolveRunBrief(runtime.stateDir, run).catch(() => null)));
+    return Stream.fromEffect(
+      Effect.promise(async () => {
+        const brief = await resolveRunBrief(runtime.stateDir, run).catch(() => null);
+        if (brief === "refused") return null;
+        return (
+          brief ??
+          (await savedWithoutRequest(runtime.stateDir, run, records.messages, records.runs).catch(
+            () => null,
+          ))
+        );
+      }),
+    );
   }
   if (!routing) return Stream.succeed(null);
   return Stream.unwrap(
@@ -931,8 +997,12 @@ export function subscribePhoneSuggestions(
     const currentSettings = yield* settings.getSettings;
     if (!currentSettings.promptSuggestionsEnabled) return null;
     if (runtime?.localOnly) {
-      const records = yield* threads.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 });
-      return records.thread.id === threadId ? { records: { ...records, messages: [] } } : null;
+      const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
+        latestRunLimit: 8,
+        recentMessageLimit: 200,
+        messageRoles: ["user", "assistant"],
+      });
+      return records.thread.id === threadId ? { records } : null;
     }
     const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
       latestRunLimit: 128,

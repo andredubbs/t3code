@@ -18,6 +18,7 @@ import type {
   ToolActivitySource,
 } from "@t3tools/contracts/providerRuntime";
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 import { classifyToolActivity, collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivityCopy";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
@@ -639,7 +640,8 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       const message: ChatMessage = {
         id: item.messageId,
         role: item.type === "user_message" ? "user" : "assistant",
-        text: item.text,
+        // The next-prompt block belongs to the composer, not the conversation.
+        text: item.type === "user_message" ? item.text : visibleAnswerText(item.text),
         ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
         ...((item.attachments?.length ?? 0) > 0
           ? {
@@ -1090,7 +1092,7 @@ function reuseTimelineEntries(
       projectedItem: row,
       message: {
         ...entry.message,
-        text: row.item.text,
+        text: visibleAnswerText(row.item.text),
         updatedAt: DateTime.formatIso(row.item.updatedAt),
       },
     };

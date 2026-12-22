@@ -3324,6 +3324,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const {
     suggestion: promptSuggestion,
     suggestionOption: promptSuggestionOption,
+    writtenByAnswer: promptSuggestionWritten,
     previewRunKey,
     activeRunKey,
     options: assignmentOptions,
@@ -5574,6 +5575,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     upgradeRunKey={freshSessionArmed ? null : (activeRunKey ?? previewRunKey ?? null)}
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
                     suggestedPrompt={freshSessionArmed ? null : promptSuggestion}
+                    instantPrompt={
+                      !freshSessionArmed && promptSuggestionWritten ? promptSuggestion : null
+                    }
                     onSelectOption={(option) =>
                       acceptPromptSuggestion(option.text, option, "picker")
                     }

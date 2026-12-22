@@ -1,3 +1,4 @@
+import { threadNextPrompt } from "@t3tools/shared/nextPromptBlock";
 import { MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
 import type {
   EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
@@ -348,17 +349,23 @@ export function usePromptSuggestion(
       (candidate.status === "completed" || candidate.status === "failed"),
   );
 
+  // The answer's own next prompt is already in the loaded messages: no request, cache or model.
+  // Keyed on the conversation only, so typing never recomputes it.
+  const written = useMemo(
+    () => (runId && messages ? threadNextPrompt(messages) : null),
+    [runId, messages],
+  );
   const desktopActive = typeof isDesktopEditor === "function" ? isDesktopEditor() : desktopEditor;
   // Completed local runs use the on-device offer regardless of provider settings.
   const localEditor = desktopActive && localEnvironment && run?.status === "completed";
   const { data } = useEnvironmentQuery(
-    !localEditor && canRequest && active && run && threadId
+    !written && canRequest && active && run && threadId
       ? orchestrationEnvironment.v2.promptSuggestion({ environmentId, input: { threadId } })
       : null,
   );
   // Older servers can return arbitrary native generator prose. Only the
   // guarded run-bound proposal can replace the immediate on-device choice.
-  const proposal = !localEditor && data?.authored === true && data.runId === runId ? data.text : null;
+  const proposal = data?.authored === true && data.runId === runId ? data.text : null;
   const authored = useMemo(
     () => (proposal && validProposal(proposal) ? proposal.trim() : null),
     [proposal],
@@ -375,6 +382,16 @@ export function usePromptSuggestion(
     mergedOptions,
     firstRejectedRule,
   } = useMemo(() => {
+    if (written) {
+      const text = active && written.kind === "offer" ? written.text : null;
+      return {
+        gatedAuthored: text,
+        suggestion: text,
+        suggestionOption: null,
+        mergedOptions: [] as Assignment[],
+        firstRejectedRule: null,
+      };
+    }
     const needsValidation = active && (!desktopActive || authored !== null || !!desktopEntry);
     const priorOffered = needsValidation && tKey && runId ? priorOfferedForThread(tKey, runId) : [];
     const oppCtx = needsValidation && run && messages ? opportunityContext(run, messages, runs) : null;
@@ -433,6 +450,7 @@ export function usePromptSuggestion(
     runs,
     tKey,
     threadTitle,
+    written,
   ]);
 
   // The server checks the shared offer before the local editor can start. Only
@@ -441,7 +459,7 @@ export function usePromptSuggestion(
   // generating (pending=true), allow one follow-up fetch to pick up the ready brief.
   const waitingForFullBrief = desktopEntry?.pending === true;
   const fallbackKey =
-    active && localEditor && !gatedAuthored && (!desktopEntry || waitingForFullBrief)
+    active && !written && localEditor && !gatedAuthored && (!desktopEntry || waitingForFullBrief)
       ? `${key}\u0000${waitingForFullBrief ? "refresh" : "initial"}`
       : null;
   const request = useRef<{ controller: AbortController; attempted: boolean; refreshCount: number } | null>(null);
@@ -527,6 +545,8 @@ export function usePromptSuggestion(
   return {
     suggestion,
     suggestionOption,
+    /** True when the suggestion came with the answer, so Upgrade can insert it at once. */
+    writtenByAnswer: written?.kind === "offer" && suggestion !== null,
     activeRunKey: run ? `${run.threadId}:${run.id}:${run.ordinal}` : undefined,
     previewRunKey: desktopActive && suggestion && run
       ? `${run.threadId}:${run.id}:${run.ordinal}`
