@@ -1502,7 +1502,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   // one-shot agent runs the command outside that job. Only a reload picks up a rewritten plist.
   const handOffToLaunchAgent = Effect.fn("cloud.boot_service.hand_off_to_launch_agent")(function* (
     program: ReadonlyArray<string>,
-    run: typeof runSteps = runSteps,
+    run: (
+      steps: ReadonlyArray<BootServiceStep>,
+    ) => Effect.Effect<void, BootServiceCommandError | BootServiceInstallError> = runSteps,
   ) {
     const domainTarget = `gui/${uid}`;
     const runtimeDir = path.join(input.baseDir, "runtime");
