@@ -3568,3 +3568,222 @@ describe("windowLimitsModel", () => {
     ).toBeDefined();
   });
 });
+
+describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
+  const now = Date.parse("2026-12-22T22:10:00.000Z");
+  const makeProv = (
+    id: string,
+    driver: string,
+    models: readonly string[],
+  ): ServerProvider => ({
+    driver: ProviderDriverKind.make(driver),
+    instanceId: ProviderInstanceId.make(id),
+    displayName: id,
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated" },
+    status: "ready",
+    checkedAt: "2026-12-22T22:09:00.000Z",
+    models: models.map((slug) => ({ slug, name: slug, isCustom: false, supportsReasoning: true })),
+    slashCommands: [],
+    skills: [],
+  });
+
+  it("never falls back to instances with autoFallback: false across sibling, configured, and bridge tiers", () => {
+    const agGmail = makeProv("antigravity", "antigravity", ["gemini-helium"]);
+    const agIcloud = makeProv("antigravity-icloud", "antigravity", ["gemini-helium"]);
+    const agStunk = makeProv("antigravity-stunkcandy", "antigravity", ["gemini-helium"]);
+    const omp = makeProv("omp", "omp", ["cline-pass/deepseek-v4.1-flash-1214"]);
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        remainingPercent: 0,
+        windows: [
+          { id: "gemini-5h", kind: "session", usedPercent: 0, resetsAt: "2026-12-23T01:00:00.000Z" },
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 100, resetsAt: "2026-12-25T20:13:00.000Z" },
+        ],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 45,
+        windows: [
+          { id: "gemini-5h", kind: "session", usedPercent: 100, resetsAt: "2026-12-22T23:36:00.000Z" },
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 55, resetsAt: "2026-12-26T20:00:00.000Z" },
+        ],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 92,
+        windows: [
+          { id: "gemini-5h", kind: "session", usedPercent: 8, resetsAt: "2026-12-23T01:00:00.000Z" },
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 8, resetsAt: "2026-12-26T20:00:00.000Z" },
+        ],
+      },
+      {
+        id: "clinepass-gmail",
+        seat: "clinepass-gmail",
+        providerInstanceId: "clinepass-gmail",
+        t3Instance: "omp",
+        models: ["cline-pass/deepseek-v4.1-flash-1214"],
+        funding: "F1",
+        remainingPercent: 48,
+        windows: [
+          { id: "five_hour", kind: "session", usedPercent: 8, resetsAt: "2026-12-23T02:00:00.000Z" },
+          { id: "monthly", kind: "monthly", usedPercent: 52, resetsAt: "2027-01-01T00:00:00.000Z" },
+        ],
+      },
+    ];
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: agGmail.instanceId, model: "gemini-helium" },
+      providers: [agGmail, agIcloud, agStunk, omp],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        autoFallbackLimitedThreads: true,
+        providerInstances: {
+          [agGmail.instanceId]: { driver: agGmail.driver, enabled: true, config: {} },
+          [agIcloud.instanceId]: { driver: agIcloud.driver, enabled: true, config: {} },
+          [agStunk.instanceId]: {
+            driver: agStunk.driver,
+            enabled: true,
+            autoFallback: false,
+            config: {},
+          },
+          [omp.instanceId]: { driver: omp.driver, enabled: true, config: {} },
+        },
+        fallbackModelSelections: [
+          { instanceId: agStunk.instanceId, model: "gemini-helium" },
+          { instanceId: omp.instanceId, model: "cline-pass/deepseek-v4.1-flash-1214" },
+        ],
+      },
+      bridgeBuckets,
+      now,
+    });
+    expect(resolution?.selection).toEqual({
+      instanceId: omp.instanceId,
+      model: "cline-pass/deepseek-v4.1-flash-1214",
+    });
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({
+        instanceId: agStunk.instanceId,
+        reason: "auto_fallback_disabled",
+      }),
+    );
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({
+        instanceId: agIcloud.instanceId,
+        reason: "bridge_exhausted",
+      }),
+    );
+  });
+
+  it("ranks configured Gemini and cheap lanes by remaining headroom, keeping OpenRouter DeepSeek after subscriptions", () => {
+    const omp = makeProv("omp", "omp", ["cline-pass/deepseek-v4.1-flash-1214"]);
+    const opencode = makeProv("opencode", "opencode", [
+      "opencode-go/deepseek-v4.1-flash",
+      "commandcode/deepseek/deepseek-v4.1-flash",
+      "openrouter/deepseek/deepseek-v4.1-flash-1214",
+    ]);
+    const agGmail = makeProv("antigravity", "antigravity", ["gemini-helium"]);
+    const agIcloud = makeProv("antigravity-icloud", "antigravity", ["gemini-helium"]);
+    const bridgeBuckets: BridgePoolBucketStatus[] = [
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        remainingPercent: 85,
+        windows: [
+          { id: "gemini-5h", kind: "session", usedPercent: 10, resetsAt: "2026-12-23T01:00:00.000Z" },
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 15, resetsAt: "2026-12-26T20:00:00.000Z" },
+        ],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 45,
+        windows: [
+          { id: "gemini-5h", kind: "session", usedPercent: 20, resetsAt: "2026-12-23T01:00:00.000Z" },
+          { id: "gemini-weekly", kind: "weekly", usedPercent: 55, resetsAt: "2026-12-26T20:00:00.000Z" },
+        ],
+      },
+      {
+        id: "commandcode-goat",
+        seat: "commandcode-goat",
+        providerInstanceId: "commandcode",
+        t3Instance: "opencode",
+        models: ["commandcode/deepseek/deepseek-v4.1-flash"],
+        funding: "F1",
+        remainingPercent: 40,
+        windows: [
+          { id: "five_hour", kind: "session", usedPercent: 0, resetsAt: "2026-12-23T02:00:00.000Z" },
+          { id: "weekly", kind: "weekly", usedPercent: 60, resetsAt: "2026-12-27T00:00:00.000Z" },
+        ],
+      },
+      {
+        id: "openrouter",
+        seat: "openrouter",
+        providerInstanceId: "openrouter",
+        funding: "F3",
+        chargeType: "usage_metered",
+        remainingPercent: 99,
+      },
+    ];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoFallbackLimitedThreads: true,
+      providerInstances: Object.fromEntries(
+        [omp, opencode, agGmail, agIcloud].map(({ instanceId, driver }) => [
+          instanceId,
+          { driver, enabled: true, config: {} },
+        ]),
+      ),
+      fallbackModelSelections: [
+        { instanceId: agIcloud.instanceId, model: "gemini-helium" },
+        { instanceId: opencode.instanceId, model: "commandcode/deepseek/deepseek-v4.1-flash" },
+        { instanceId: agGmail.instanceId, model: "gemini-helium" },
+        { instanceId: opencode.instanceId, model: "openrouter/deepseek/deepseek-v4.1-flash-1214" },
+      ],
+    };
+    // Gmail Helium (85%) beats iCloud Helium (45%) and Command Code (40%) despite being listed later,
+    // and beats OpenRouter (99% F3 prepaid) because subscriptions precede paid API credits.
+    const first = resolveUsageLimitFallbackSelection({
+      current: { instanceId: omp.instanceId, model: "cline-pass/deepseek-v4.1-flash-1214" },
+      providers: [omp, opencode, agGmail, agIcloud],
+      settings,
+      bridgeBuckets,
+      now,
+    });
+    expect(first?.selection).toEqual({
+      instanceId: agGmail.instanceId,
+      model: "gemini-helium",
+    });
+
+    // Once subscriptions are exhausted, OpenCode fails over across prefixes to OpenRouter DeepSeek.
+    const exhaustedSubs: BridgePoolBucketStatus[] = bridgeBuckets.map((b) =>
+      b.id === "openrouter" ? b : { ...b, remainingPercent: 0 },
+    );
+    const paidFallback = resolveUsageLimitFallbackSelection({
+      current: { instanceId: opencode.instanceId, model: "commandcode/deepseek/deepseek-v4.1-flash" },
+      providers: [omp, opencode, agGmail, agIcloud],
+      settings,
+      bridgeBuckets: exhaustedSubs,
+      excludedInstanceIds: new Set([opencode.instanceId, omp.instanceId]),
+      now,
+    });
+    expect(paidFallback?.selection).toEqual({
+      instanceId: opencode.instanceId,
+      model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
+    });
+  });
+});

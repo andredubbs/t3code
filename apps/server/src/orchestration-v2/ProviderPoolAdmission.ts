@@ -144,6 +144,7 @@ const decodePoolBucket = Schema.decodeUnknownOption(
     id: Schema.String,
     seat: Schema.String,
     providerInstanceId: Schema.optional(Schema.NullOr(Schema.String)),
+    t3Instance: Schema.optional(Schema.NullOr(Schema.String)),
     models: Schema.optional(Schema.Array(Schema.String)),
     funding: Schema.optional(Schema.NullOr(Schema.String)),
     chargeType: Schema.optional(Schema.NullOr(Schema.String)),
@@ -170,6 +171,7 @@ const decodePoolBucket = Schema.decodeUnknownOption(
           remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
           usedPercent: Schema.optional(Schema.NullOr(Schema.Number)),
           resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+          resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
         }),
       ),
     ),
@@ -476,6 +478,7 @@ const make = Effect.gen(function* () {
             ...(bucket.providerInstanceId === undefined
               ? {}
               : { providerInstanceId: bucket.providerInstanceId }),
+            ...(bucket.t3Instance === undefined ? {} : { t3Instance: bucket.t3Instance }),
             ...(bucket.models === undefined ? {} : { models: bucket.models }),
             ...(bucket.funding === undefined ? {} : { funding: bucket.funding }),
             ...(bucket.chargeType === undefined ? {} : { chargeType: bucket.chargeType }),

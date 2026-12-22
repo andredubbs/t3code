@@ -185,12 +185,14 @@ export interface BridgePoolWindowStatus {
   readonly remainingPercent?: number | null | undefined;
   readonly usedPercent?: number | null | undefined;
   readonly resetAt?: string | null | undefined;
+  readonly resetsAt?: string | null | undefined;
 }
 
 export interface BridgePoolBucketStatus {
   readonly id: string;
   readonly seat: string;
   readonly providerInstanceId?: string | null | undefined;
+  readonly t3Instance?: string | null | undefined;
   readonly models?: readonly string[] | undefined;
   readonly funding?: string | null | undefined;
   readonly chargeType?: string | null | undefined;
@@ -437,10 +439,14 @@ function bridgeBucketRejectionReason(
   bucket: BridgePoolBucketStatus,
   now: number,
   lane: PoolLane = "interactive",
+  options?: { readonly allowPaidBucket?: boolean | undefined },
 ): string | null {
-  if (isPaidBridgeBucket(bucket)) return "bridge_paid_bucket";
-  if ((bucket.blockers?.length ?? 0) > 0) {
-    const first = bucket.blockers?.[0];
+  if (!options?.allowPaidBucket && isPaidBridgeBucket(bucket)) return "bridge_paid_bucket";
+  const activeBlockers = (bucket.blockers ?? []).filter(
+    (blocker) => !(options?.allowPaidBucket && blocker.gate === "G3"),
+  );
+  if (activeBlockers.length > 0) {
+    const first = activeBlockers[0];
     return first?.summary ? `bridge_blocked:${first.summary}` : "bridge_blocked";
   }
   if (bucket.status != null && bucket.status !== "available") {
@@ -451,6 +457,30 @@ function bridgeBucketRejectionReason(
     if (Number.isFinite(untilMs) && untilMs > now) return "bridge_cooldown";
   }
   if (hasActiveBridgeCreditOverflow(bucket)) return null;
+  const bucketAgPool = bucket.id.endsWith(":gemini")
+    ? "gemini"
+    : bucket.id.endsWith(":3p")
+      ? "3p"
+      : null;
+  for (const window of bucket.windows ?? []) {
+    if (window.kind === "sub_cap") continue;
+    if (bucketAgPool !== null) {
+      const winPool = window.id.match(/(?:^|-)(gemini|3p)-/i)?.[1]?.toLowerCase();
+      if (winPool !== undefined && winPool !== bucketAgPool) continue;
+    }
+    const resetIso = window.resetAt ?? window.resetsAt;
+    if (resetIso && Number.isFinite(Date.parse(resetIso)) && Date.parse(resetIso) <= now) {
+      continue;
+    }
+    const winRemaining =
+      window.remainingPercent ??
+      (window.usedPercent === null || window.usedPercent === undefined
+        ? undefined
+        : 100 - window.usedPercent);
+    if (winRemaining !== undefined && Number.isFinite(winRemaining) && winRemaining <= 0) {
+      return "bridge_exhausted";
+    }
+  }
   const remaining = bucket.remainingPercent;
   if (remaining == null || !Number.isFinite(remaining)) return null;
   if (remaining <= 0) return "bridge_exhausted";
@@ -488,7 +518,12 @@ function seatBuckets(
 ): readonly BridgePoolBucketStatus[] {
   const seats = new Set(
     bridgeBuckets
-      .filter((bucket) => bucket.providerInstanceId === instanceId || bucket.seat === instanceId)
+      .filter(
+        (bucket) =>
+          bucket.providerInstanceId === instanceId ||
+          bucket.seat === instanceId ||
+          bucket.t3Instance === instanceId,
+      )
       .map((bucket) => bucket.seat),
   );
   return bridgeBuckets.filter((bucket) => seats.has(bucket.seat));
@@ -500,9 +535,31 @@ export function findMatchingBridgeBucket(
   model: string,
 ): BridgePoolBucketStatus | undefined {
   if (!bridgeBuckets || bridgeBuckets.length === 0) return undefined;
+  // Hosted provider prefixes (ClinePass on omp, Command Code and OpenRouter on opencode)
+  // track quota on their own buckets rather than the host harness's generic bucket.
+  if (/^cline-pass\//i.test(model)) {
+    const clineBucket =
+      bridgeBuckets.find((bucket) => bucket.models?.includes(model)) ??
+      bridgeBuckets.find((bucket) => bucket.id.startsWith("clinepass"));
+    if (clineBucket) return clineBucket;
+  }
+  if (/^commandcode\//i.test(model)) {
+    const ccBucket =
+      bridgeBuckets.find((bucket) => bucket.models?.includes(model)) ??
+      bridgeBuckets.find((bucket) => bucket.id.startsWith("commandcode"));
+    if (ccBucket) return ccBucket;
+  }
+  if (/^openrouter\//i.test(model)) {
+    const orBucket =
+      bridgeBuckets.find((bucket) => bucket.models?.includes(model)) ??
+      bridgeBuckets.find((bucket) => bucket.id === "openrouter" || bucket.seat === "openrouter");
+    if (orBucket) return orBucket;
+  }
   const matching = bridgeBuckets.filter(
     (bucket) =>
-      bucket.providerInstanceId === provider.instanceId || bucket.seat === provider.instanceId,
+      bucket.providerInstanceId === provider.instanceId ||
+      bucket.seat === provider.instanceId ||
+      bucket.t3Instance === provider.instanceId,
   );
   if (matching.length === 0) return undefined;
   const exact = seatBuckets(bridgeBuckets, provider.instanceId).find((bucket) =>
@@ -563,10 +620,11 @@ function usageHeadroom(
   for (const window of bucket?.windows ?? []) {
     // A sub-cap bounds one model family; the bucket's own remaining figure already carries it.
     if (window.kind === "sub_cap") continue;
+    const resetIso = window.resetAt ?? window.resetsAt;
     if (
-      window.resetAt &&
-      Number.isFinite(Date.parse(window.resetAt)) &&
-      Date.parse(window.resetAt) <= now
+      resetIso &&
+      Number.isFinite(Date.parse(resetIso)) &&
+      Date.parse(resetIso) <= now
     ) {
       continue;
     }
@@ -668,10 +726,14 @@ function fallbackCandidateRejectionReason(input: {
   readonly projectId?: ProjectId | null | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly disallowMetered?: boolean | undefined;
+  readonly allowConfiguredLowCostOpenRouter?: boolean | undefined;
   readonly lane?: PoolLane | undefined;
 }): string | null {
   const { provider, model, now, settings, projectId, bridgeBuckets } = input;
   if (!provider || !canRouteAutomatically(provider)) return "provider_unavailable";
+  if (settings?.providerInstances?.[provider.instanceId]?.autoFallback === false) {
+    return "auto_fallback_disabled";
+  }
   if (
     settings &&
     !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, provider.instanceId)
@@ -684,7 +746,15 @@ function fallbackCandidateRejectionReason(input: {
   if (!codexCreditRollover && exhaustedUsageWindow(provider, now, model)) {
     return "quota_exhausted";
   }
-  if (input.disallowMetered !== false && isMeteredModelForProvider(provider, model)) {
+  const allowLowCostOpenRouter =
+    input.allowConfiguredLowCostOpenRouter === true &&
+    provider.driver === "opencode" &&
+    /^openrouter\/deepseek\//i.test(model);
+  if (
+    input.disallowMetered !== false &&
+    !allowLowCostOpenRouter &&
+    isMeteredModelForProvider(provider, model)
+  ) {
     return "metered_disallowed";
   }
   if (provider.driver === "opencode") {
@@ -696,7 +766,9 @@ function fallbackCandidateRejectionReason(input: {
     }
   }
   if (bucket) {
-    const bridgeReason = bridgeBucketRejectionReason(bucket, now, input.lane);
+    const bridgeReason = bridgeBucketRejectionReason(bucket, now, input.lane, {
+      allowPaidBucket: allowLowCostOpenRouter,
+    });
     if (bridgeReason !== null) return bridgeReason;
   }
   if (
@@ -1111,7 +1183,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   const freeConfigured = rawConfigured.filter((c) => isFreeOpenCodeBackstop(c));
 
   const pickConfigured = (list: readonly ModelSelection[]): UsageLimitFallbackResolution | null => {
-    for (const candidate of list) {
+    const usable: Array<{
+      readonly index: number;
+      readonly selection: ModelSelection;
+      readonly provider: ServerProvider;
+      readonly paidTier: number;
+      readonly remaining: number;
+      readonly known: boolean;
+    }> = [];
+    for (const [index, candidate] of list.entries()) {
       const provider = input.providers.find((entry) => entry.instanceId === candidate.instanceId);
       if (provider === undefined) {
         skipped.push({
@@ -1126,6 +1206,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         // A Zen cap is model-scoped: the Go models on the capped instance stay eligible, each once.
         // Antigravity meters Gemini and 3P (Claude/GPT) in separate pools, so a 3P limit on an
         // account still leaves its Gemini pool (and vice versa) eligible once.
+        // OpenCode routes distinct upstream providers by model prefix (opencode-go/, commandcode/,
+        // openrouter/, opencode/), each with its own quota pool.
         // Any other refusal took the whole instance out for this incident.
         const goModelStillUntried =
           zenCapped &&
@@ -1133,6 +1215,27 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           !candidate.model.startsWith("opencode/") &&
           candidate.model !== input.current.model &&
           input.excludedModels?.has(candidate.model) !== true;
+        const candOcPrefix =
+          provider.driver === "opencode" && candidate.model.includes("/")
+            ? candidate.model.slice(0, candidate.model.indexOf("/")).toLowerCase()
+            : null;
+        const currOcPrefix =
+          provider.driver === "opencode" &&
+          candidate.instanceId === input.current.instanceId &&
+          input.current.model.includes("/")
+            ? input.current.model.slice(0, input.current.model.indexOf("/")).toLowerCase()
+            : null;
+        const openCodeOtherPrefixUntried =
+          candOcPrefix !== null &&
+          currOcPrefix !== null &&
+          candOcPrefix !== currOcPrefix &&
+          candidate.model !== input.current.model &&
+          input.excludedModels?.has(candidate.model) !== true &&
+          ![...(input.excludedModels ?? [])].some(
+            (tried) =>
+              tried.includes("/") &&
+              tried.slice(0, tried.indexOf("/")).toLowerCase() === candOcPrefix,
+          );
         const candidateAgPool =
           provider.driver === "antigravity" ? antigravityPool(candidate.model) : null;
         const currentAgPool =
@@ -1148,7 +1251,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           ![...(input.excludedModels ?? [])].some(
             (tried) => antigravityPool(tried) === candidateAgPool,
           );
-        if (!goModelStillUntried && !antigravityOtherPoolUntried) {
+        if (!goModelStillUntried && !openCodeOtherPrefixUntried && !antigravityOtherPoolUntried) {
           skipped.push({
             instanceId: candidate.instanceId,
             model: candidate.model,
@@ -1185,6 +1288,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         });
         continue;
       }
+      const allowConfiguredLowCostOpenRouter =
+        provider.driver === "opencode" && /^openrouter\/deepseek\//i.test(candidate.model);
       const reason = fallbackCandidateRejectionReason({
         provider,
         model: candidate.model,
@@ -1193,6 +1298,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         settings: input.settings,
         projectId: input.projectId,
         bridgeBuckets: input.bridgeBuckets,
+        allowConfiguredLowCostOpenRouter,
         lane: input.lane,
       });
       if (reason !== null) {
@@ -1204,9 +1310,28 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         });
         continue;
       }
-      return { selection: candidate, tier: "configured", provider };
+      const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, candidate.model);
+      const paidTier = bucket && isPaidBridgeBucket(bucket) ? 1 : 0;
+      const headroom = usageHeadroom(provider, candidate.model, input.now, bucket);
+      usable.push({
+        index,
+        selection: candidate,
+        provider,
+        paidTier,
+        remaining: headroom.percent,
+        known: headroom.known,
+      });
     }
-    return null;
+    if (usable.length === 0) return null;
+    usable.sort((left, right) => {
+      if (left.paidTier !== right.paidTier) return left.paidTier - right.paidTier;
+      if (left.known && right.known && right.remaining !== left.remaining) {
+        return right.remaining - left.remaining;
+      }
+      return left.index - right.index;
+    });
+    const best = usable[0]!;
+    return { selection: best.selection, tier: "configured", provider: best.provider };
   };
 
   // The user's own choice: a Claude model picked as the fallback model (`fallbackModelSelection`)
