@@ -75,7 +75,7 @@ function threadEvidence(db, threadId) {
     .all(threadId).reverse().map((row) => JSON.parse(row.payload_json));
   const mine = rows.filter(typedByMe);
   // The first request and the newest ones carry the goal and its corrections.
-  const chosen = mine.length > 24 ? [...mine.slice(0, 3), ...mine.slice(-21)] : mine;
+  const chosen = mine.length > 18 ? [...mine.slice(0, 3), ...mine.slice(-15)] : mine;
   // One final answer per run: progress notes are not answers.
   const finals = new Map();
   for (const m of rows) {
@@ -84,9 +84,9 @@ function threadEvidence(db, threadId) {
   const answers = [...finals.values()].slice(-5);
   return {
     title: title ? JSON.parse(title.payload_json).title : "",
-    myMessages: chosen.map((m) => clip(m.text, 2_500)),
-    earlierAnswers: answers.slice(0, -1).map((m) => clip(answerText(m.text), 1_800)),
-    latestAnswer: clip(answerText(answers.at(-1)?.text), 12_000),
+    myMessages: chosen.map((m, i) => clip(m.text, i >= chosen.length - 3 ? 2_500 : 900)),
+    earlierAnswers: answers.slice(0, -1).map((m) => clip(answerText(m.text), 1_200)),
+    latestAnswer: clip(answerText(answers.at(-1)?.text), 8_000),
   };
 }
 
@@ -115,7 +115,7 @@ function estateEvidence(db, threadId, now) {
     if (row.thread_id === threadId || !visible(thread) || blocked.has(row.thread_id)) continue;
     const text = clip(oneLine(m.text.replace(/\$prompt-upgrade\b/g, "")), 420);
     const key = text.slice(0, 120).toLowerCase();
-    if (text.length < 25 || seen.has(key) || hasSecret(text) || used > 24_000) continue;
+    if (text.length < 25 || seen.has(key) || hasSecret(text) || used > 16_000) continue;
     seen.add(key);
     lines.push({ thread: row.thread_id, line: `[${thread.title}] ${text}` });
     used += text.length;
@@ -125,7 +125,7 @@ function estateEvidence(db, threadId, now) {
     WHERE thread_id=? AND role='assistant' AND streaming=0 ORDER BY created_at DESC LIMIT 1`);
   let budget = 0;
   for (const id of new Set(lines.map((l) => l.thread))) {
-    if (budget > 9_000 || blocked.has(id)) continue;
+    if (budget > 6_000 || blocked.has(id)) continue;
     const row = lastAnswer.get(id);
     if (!row) continue;
     const text = clip(oneLine(answerText(JSON.parse(row.payload_json).text)), 450);

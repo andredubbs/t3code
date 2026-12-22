@@ -357,6 +357,9 @@ export type OfferMetaRecord = {
 };
 type StoredOpportunity = {
   readonly writer?: string;
+  readonly backend?: string;
+  readonly asked?: string;
+  readonly at?: number;
   readonly revision?: string;
   readonly key: string;
   readonly text: string;
@@ -489,6 +492,8 @@ export async function persistBrief(
   run: OrchestrationV2Run,
   text: string,
   backend: string,
+  asked?: string,
+  at = Date.now(),
 ) {
   const file = cachePath(root, run);
   const runDigest = digest(keyFor(run));
@@ -504,7 +509,7 @@ export async function persistBrief(
   try {
     await writeFile(
       tmp,
-      JSON.stringify({ key: runDigest, text, history, writer: WRITER, backend }),
+      JSON.stringify({ key: runDigest, text, history, writer: WRITER, backend, asked, at }),
       {
         mode: 0o600,
         flag: "wx",
@@ -523,6 +528,7 @@ export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => 
     return {
       current: "",
       writer: undefined,
+      last: undefined,
       fresh: false,
       agentWritten: false,
       priorSuggestions: [] as string[],
@@ -540,6 +546,11 @@ export const loadOpportunity = async (root: string, run: OrchestrationV2Run) => 
   return {
     current: record.key === runDigest ? record.text : "",
     writer: record.key === runDigest ? record.writer : undefined,
+    // The writer's last message for this thread, whichever run it was written for.
+    last:
+      record.writer === WRITER
+        ? { text: record.text, backend: record.backend, asked: record.asked, at: record.at }
+        : undefined,
     fresh: record.key === runDigest && record.revision === briefRevision,
     // Every generated offer is saved with the brief revision that produced it.
     agentWritten: record.key === runDigest && !record.revision && !record.offerMeta?.[runDigest],

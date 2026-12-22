@@ -195,12 +195,21 @@ export async function prepare(db, root, threadId, runId, request, onReady, onSto
     deliver(stored.current);
     return "ready";
   }
+  // A wake-up or background result is not a new ask: keep the message for a few
+  // hours instead of paying to write it again.
+  const asked = said.at(-1).id;
+  const last = stored.last;
+  if (!refresh && last?.asked === asked && Date.now() - last.at < CARRY_MS) {
+    await persistBrief(root, run, last.text, last.backend ?? WRITER, asked, last.at);
+    deliver(last.text);
+    return "ready";
+  }
   const written = await write(db, root, threadId, { priorSuggestions: stored.priorSuggestions });
   if (!written) return "abstained";
   if (written.text === NOTHING) return "skip";
   // A new turn while writing makes this one stale.
   if (!current()) return "stale";
-  await persistBrief(root, run, written.text, written.backend);
+  await persistBrief(root, run, written.text, written.backend, asked);
   deliver(written.text);
   return "prepared";
 }
@@ -235,6 +244,7 @@ export async function rememberOffer(db, root, payload, entry, onReady) {
 // Open only on the first foreground request. Reuse the existing run-bound
 // server cache without watching the DB, scanning threads or starting work.
 const writing = new Set();
+const CARRY_MS = 4 * 3600_000;
 
 export function openOpportunityCache(root, { write } = {}) {
   const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
@@ -541,7 +551,7 @@ export function observeLiveCompletions(
   report = () => {},
   qualifies = () => true,
   canRun = () => true,
-  { maxStartupOpen = 80, recentWindowMs = 72 * 3600_000, settleMs = 60_000, write } = {},
+  { maxStartupOpen = 40, recentWindowMs = 48 * 3600_000, settleMs = 90_000, write } = {},
 ) {
   const file = "statev2.sqlite";
   const db = new DatabaseSync(join(root, file), { readOnly: true });
