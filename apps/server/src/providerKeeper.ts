@@ -659,10 +659,13 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
   process.on("SIGINT", stop);
 }
 
-const [, , flag, socketPath] = process.argv;
-if (flag === "--keep" && socketPath) {
+/** What a server asks for when it starts the keeper. */
+export const startKeeper = (socketPath: string) =>
   runKeeper(socketPath, {
     orphanMs: Number(process.env.T3CODE_KEEPER_ORPHAN_MS ?? 30 * 60_000),
     idleExitMs: Number(process.env.T3CODE_KEEPER_IDLE_MS ?? 10 * 60_000),
   });
-}
+
+// Run as its own copied file. A single-file executable calls `startKeeper` instead.
+const [, , flag, socketPath] = process.argv;
+if (flag === "--keep" && socketPath) startKeeper(socketPath);

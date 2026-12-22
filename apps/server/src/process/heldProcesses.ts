@@ -11,6 +11,7 @@ import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSea from "node:sea";
 import * as NodeStream from "node:stream";
 
 import * as NodeSink from "@effect/platform-node/NodeSink";
@@ -268,6 +269,20 @@ const keeperSource = () => {
   return undefined;
 };
 
+const writeKeeper = (directory: string) => {
+  const source = keeperSource()!;
+  const files = closure(source.url);
+  const hash = NodeCrypto.createHash("sha256");
+  for (const code of files.values()) hash.update(code);
+  // A private copy: the app bundle this came from can be replaced under a running keeper.
+  const copy = NodePath.join(directory, `keeper-${hash.digest("hex").slice(0, 12)}`);
+  NodeFS.mkdirSync(copy, { recursive: true, mode: 0o700 });
+  for (const [name, code] of files) {
+    NodeFS.writeFileSync(NodePath.join(copy, name), code, { mode: 0o600 });
+  }
+  return NodePath.join(copy, NodePath.basename(source.url.pathname));
+};
+
 export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
   const { directory, socket } = paths(baseDir);
   const note = NodePath.join(directory, "handed-off");
@@ -290,19 +305,13 @@ export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
       return;
     } catch {}
     NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const source = keeperSource()!;
-    const files = closure(source.url);
-    const hash = NodeCrypto.createHash("sha256");
-    for (const code of files.values()) hash.update(code);
-    // A private copy: the app bundle this came from can be replaced under a running keeper.
-    const copy = NodePath.join(directory, `keeper-${hash.digest("hex").slice(0, 12)}`);
-    NodeFS.mkdirSync(copy, { recursive: true, mode: 0o700 });
-    for (const [name, code] of files)
-      NodeFS.writeFileSync(NodePath.join(copy, name), code, { mode: 0o600 });
-    const script = NodePath.join(copy, NodePath.basename(source.url.pathname));
+    // A single-file executable carries the keeper inside itself.
+    const entry = NodeSea.isSea()
+      ? ["__provider-keeper", socket]
+      : [writeKeeper(directory), "--keep", socket];
     NodeFS.rmSync(socket, { force: true });
     const log = NodeFS.openSync(NodePath.join(directory, "keeper.log"), "a", 0o600);
-    const child = NodeChildProcess.spawn(process.execPath, [script, "--keep", socket], {
+    const child = NodeChildProcess.spawn(process.execPath, entry, {
       cwd: directory,
       detached: true,
       stdio: ["ignore", log, log],
@@ -452,8 +461,9 @@ export const layer = Layer.effect(
     const { baseDir } = yield* ServerConfig.ServerConfig;
     const env = yield* HostProcess.Environment;
     const platform = yield* HostProcess.Platform;
-    // A build without the keeper bundle, such as a single-file executable, runs processes itself.
-    return keeperEnabled(baseDir, env, platform) && keeperSource() !== undefined
+    // A build without the keeper runs provider processes itself.
+    return keeperEnabled(baseDir, env, platform) &&
+      (NodeSea.isSea() || keeperSource() !== undefined)
       ? makeHeldProcesses(baseDir)
       : undefined;
   }),
