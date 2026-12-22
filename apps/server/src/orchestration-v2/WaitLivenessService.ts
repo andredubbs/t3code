@@ -454,6 +454,8 @@ export const make = Effect.gen(function* () {
         commandLines,
         budget,
       ).pipe(
+        // The landing queue is shared by every T3 on this machine, so it can name a stranger.
+        Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
         Effect.catchCause((cause) =>
           Effect.logWarning("orchestration-v2.wait-liveness.thread-failed", {
             threadId,
