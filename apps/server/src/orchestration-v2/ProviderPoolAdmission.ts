@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestratorMcpTaskRole,
@@ -20,6 +21,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as ServerConfig from "../config.ts";
 
 const PersistedAttemptLease = Schema.Struct({
   attemptId: Schema.String,
@@ -334,6 +336,24 @@ const bridgeConfig = Config.all({
   port: Config.Port("T3_QUOTA_POOL_PORT").pipe(Config.withDefault(8790)),
 }).pipe(Config.option);
 
+/**
+ * Launch order must not decide whether turns consult the pool: an app relaunched at login can
+ * start before the environment is set, and every turn then skips the pool in silence. The
+ * installed server (home `~/.t3`) falls back to the bridge's own key and its usual lease file.
+ * Any other home, as in tests and dev servers, stays isolated.
+ */
+export function installedPoolDefaults(
+  userHome: string,
+  server: { readonly baseDir: string; readonly stateDir: string } | undefined,
+  path: Path.Path,
+) {
+  if (server === undefined || path.resolve(server.baseDir) !== path.join(userHome, ".t3")) return;
+  return {
+    keyFile: path.join(userHome, ".config/t3-limits-bridge/management-key"),
+    stateFile: path.join(server.stateDir, "provider-pool-leases.json"),
+  };
+}
+
 function isoTime(value: string | number | undefined, fallback: number) {
   return DateTime.formatIso(
     DateTime.make(value ?? fallback).pipe(Option.getOrElse(() => DateTime.makeUnsafe(fallback))),
@@ -347,12 +367,23 @@ const make = Effect.gen(function* () {
   const bridge = Option.getOrUndefined(
     yield* bridgeConfig.pipe(Effect.orElseSucceed(() => Option.none())),
   );
-  const keyFile = bridge === undefined ? undefined : Option.getOrUndefined(bridge.keyFile);
-  const stateFile = Option.getOrUndefined(
-    yield* Config.option(Config.NonEmptyString("T3_QUOTA_POOL_LEASE_STATE_FILE")).pipe(
-      Effect.orElseSucceed(() => Option.none()),
-    ),
+  const defaults = installedPoolDefaults(
+    NodeOS.homedir(),
+    Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig.ServerConfig)),
+    path,
   );
+  const keyFile =
+    (bridge === undefined ? undefined : Option.getOrUndefined(bridge.keyFile)) ??
+    (defaults !== undefined &&
+    (yield* fs.exists(defaults.keyFile).pipe(Effect.orElseSucceed(() => false)))
+      ? defaults.keyFile
+      : undefined);
+  const stateFile =
+    Option.getOrUndefined(
+      yield* Config.option(Config.NonEmptyString("T3_QUOTA_POOL_LEASE_STATE_FILE")).pipe(
+        Effect.orElseSucceed(() => Option.none()),
+      ),
+    ) ?? (keyFile === undefined ? undefined : defaults?.stateFile);
   const active = new Map<string, PersistedAttemptLease>();
   const pendingAcquisitions = new Map<
     string,

@@ -6,7 +6,9 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
+import * as ServerConfig from "../config.ts";
 import * as Admission from "./ProviderPoolAdmission.ts";
 
 const request = {
@@ -250,3 +252,37 @@ it.effect("cancelling a serial-queued attempt notifies /pool/release to dequeue 
       }),
   );
 });
+
+it.effect("an installed server with no pool setting still asks the bridge; other homes stay out", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const userHome = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(path.join(userHome, ".config/t3-limits-bridge"), { recursive: true });
+    yield* fs.writeFileString(
+      path.join(userHome, ".config/t3-limits-bridge/management-key"),
+      "test-only",
+    );
+    const previous = process.env.HOME;
+    process.env.HOME = userHome;
+    yield* Effect.addFinalizer(() => Effect.sync(() => (process.env.HOME = previous)));
+    let calls = 0;
+    const acquire = (baseDir: string) =>
+      Admission.ProviderPoolLeaseService.use((pool) => pool.acquireAttemptLease(request)).pipe(
+        Effect.provide(
+          Admission.layer.pipe(
+            Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+            Layer.provide(ServerConfig.layerTest(userHome, baseDir)),
+          ),
+        ),
+        Effect.provideService(FetchHttpClient.Fetch, async () => {
+          calls++;
+          return admitted();
+        }),
+      );
+    const other = yield* acquire(yield* fs.makeTempDirectoryScoped());
+    assert.deepStrictEqual([other.kind, calls], ["bypassed", 0]);
+    const installed = yield* acquire(path.join(userHome, ".t3"));
+    assert.deepStrictEqual([installed.kind, calls], ["acquired", 1]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
