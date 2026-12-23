@@ -44,7 +44,13 @@ export const makeCapturingCodexAdapter = (
     readonly response: string;
     readonly modelSelection: ModelSelection;
     /** Holds each turn open until this completes, so a test can act mid-turn. */
-    readonly holdTurn?: Effect.Effect<void>;
+    readonly holdTurn?:
+      | Effect.Effect<void>
+      | ((
+          turn: ProviderAdapter.ProviderAdapterTurnInput,
+          id: ProviderTurnId,
+          emit: (event: ProviderAdapter.ProviderAdapterEvent) => Effect.Effect<boolean>,
+        ) => Effect.Effect<void>);
   },
 ) =>
   ({
@@ -200,8 +206,13 @@ export const makeCapturingCodexAdapter = (
                 const providerTurnId = ProviderTurnId.make(
                   `provider-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
                 );
+                const hold = Effect.isEffect(options.holdTurn)
+                  ? options.holdTurn
+                  : options.holdTurn(turnInput, providerTurnId, (event) =>
+                      PubSub.publish(events, event),
+                    );
                 const fiber = yield* Effect.forkDetach(
-                  options.holdTurn.pipe(
+                  hold.pipe(
                     Effect.andThen(finishTurn(turnInput)),
                     Effect.ensuring(Effect.sync(() => heldTurns.delete(providerTurnId))),
                   ),

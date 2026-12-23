@@ -1,18 +1,23 @@
 /* oxlint-disable t3code/no-wall-clock-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-test-timeout-or-unreasoned-skip -- Opt-in benchmark uses monotonic wall time to measure concurrent service latency at fixed arrival intervals. */
-/**
- * Opt in with T3_LAUNCH_BENCH=1 and run this file with vp test run from apps/server.
- * T3_LAUNCH_BENCH_OUTPUT names the JSON receipt. T3_LAUNCH_BENCH_LOADS selects a subset.
- * T3_LAUNCH_BENCH_LIMITS sets agent admission levels (1–100), alternating order on successive loads.
- * The replay adapter, SQLite file, projects, repositories and agent sessions are isolated.
- */
+// Run with T3_LAUNCH_BENCH=1 and vp test run from apps/server. Set _OUTPUT for JSON,
+// _LOADS and _LIMITS for comma-separated loads and intake limits, and _MIXED=1 for
+// overlapping Bash and preview frames, visits and an existing-thread send (same prefix).
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, MessageId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -60,6 +65,7 @@ const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
   model: "gpt-5.1-codex",
 } as const;
+const mixed = process.env.T3_LAUNCH_BENCH_MIXED === "1";
 const standardLoads = [0, 10, 25, 50, 100];
 const requestedLimits = process.env.T3_LAUNCH_BENCH_LIMITS;
 const requestedLoads = process.env.T3_LAUNCH_BENCH_LOADS;
@@ -96,16 +102,54 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
   const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   const releaseProviderTurns = yield* Deferred.make<void>();
   yield* Effect.addFinalizer(() => Deferred.succeed(releaseProviderTurns, undefined));
-  const controls = yield* Ref.make<ReadonlyArray<"steer" | "stop">>([]);
+  const steered = yield* Deferred.make<number>();
+  const stopped = yield* Deferred.make<number>();
   const receivedAt = new Map<ThreadId, number>();
-  const stalledAtCommit = yield* Deferred.make<void>();
-  const releaseInterruptedCaller = yield* Deferred.make<void>();
-  const pauseAfterCommit = yield* Ref.make(false);
+  const controlThreadId = ThreadId.make("launch-bench:control");
   const retryThreadId = ThreadId.make("launch-bench:interrupted-caller");
   const baseAdapter = makeCapturingCodexAdapter(captured, {
     response: "Offline response",
     modelSelection,
-    holdTurn: Deferred.await(releaseProviderTurns),
+    holdTurn: (turn, providerTurnId, emit) =>
+      Effect.gen(function* () {
+        const control = turn.threadId === controlThreadId;
+        if (mixed && (control || turn.threadId.startsWith("launch-bench:background:"))) {
+          // Overlap both tools on each provider stream. Keep stable item identities
+          // so intermediate snapshots can coalesce but terminal results cannot disappear.
+          const startedAt = yield* DateTime.now;
+          for (let step = 0; step <= 8; step++) {
+            if (step > 0 && !control) yield* Effect.sleep("50 millis");
+            const updatedAt = yield* DateTime.now;
+            for (const tool of ["Bash", "html_preview"] as const) {
+              yield* emit({
+                type: "turn_item.updated",
+                driver: ProviderDriverKind.make("codex"),
+                turnItem: {
+                  id: TurnItemId.make(`bench:${turn.threadId}:${tool}`),
+                  threadId: turn.threadId,
+                  runId: turn.runId,
+                  nodeId: turn.rootNodeId,
+                  providerThreadId: turn.providerThread.id,
+                  providerTurnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: turn.runOrdinal * 100 + (tool === "Bash" ? 2 : 3),
+                  status: step === 8 ? "completed" : "running",
+                  title: tool,
+                  startedAt,
+                  updatedAt,
+                  completedAt: step === 8 ? updatedAt : null,
+                  output: `frame:${step}`,
+                  ...(tool === "Bash"
+                    ? { type: "command_execution", input: "printf replay" }
+                    : { type: "dynamic_tool", toolName: tool, input: { html: "<p>Replay</p>" } }),
+                },
+              });
+            }
+          }
+        }
+        yield* Deferred.await(releaseProviderTurns);
+      }),
   });
   const adapter: typeof baseAdapter = {
     ...baseAdapter,
@@ -117,8 +161,11 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
             Effect.sync(() => receivedAt.set(turn.threadId, performance.now())).pipe(
               Effect.andThen(runtime.startTurn(turn)),
             ),
-          steerTurn: () => Ref.update(controls, (seen) => [...seen, "steer" as const]),
-          interruptTurn: () => Ref.update(controls, (seen) => [...seen, "stop" as const]),
+          steerTurn: () => Deferred.succeed(steered, performance.now()).pipe(Effect.asVoid),
+          interruptTurn: (input) =>
+            runtime
+              .interruptTurn(input)
+              .pipe(Effect.tap(() => Deferred.succeed(stopped, performance.now()))),
         })),
       ),
   };
@@ -137,36 +184,6 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
   const management = ThreadManagement.layer.pipe(
     Layer.provide(Layer.mergeAll(replay, settings, receipts)),
   );
-  const managementWithDisconnect = Layer.effect(
-    ThreadManagement.ThreadManagementService,
-    Effect.gen(function* () {
-      const service = yield* ThreadManagement.ThreadManagementService;
-      return ThreadManagement.ThreadManagementService.of({
-        ...service,
-        dispatch: (command) =>
-          service
-            .dispatch(command)
-            .pipe(
-              Effect.tap((result) =>
-                "threadId" in command &&
-                command.threadId === retryThreadId &&
-                result.storedEvents.some(({ event }) => event.type === "run.created")
-                  ? Ref.getAndSet(pauseAfterCommit, false).pipe(
-                      Effect.flatMap((pause) =>
-                        pause
-                          ? Deferred.succeed(stalledAtCommit, undefined).pipe(
-                              Effect.andThen(Deferred.await(releaseInterruptedCaller)),
-                            )
-                          : Effect.void,
-                      ),
-                    )
-                  : Effect.void,
-              ),
-            ),
-      });
-    }),
-  ).pipe(Layer.provide(management));
-
   const project = {
     id: projectId,
     title: "Bench Scratch",
@@ -229,7 +246,7 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
         settings,
         receipts,
         IdAllocator.layer,
-        managementWithDisconnect,
+        management,
         replay,
         projections,
         NodeServices.layer,
@@ -237,8 +254,10 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
     ),
   );
   let taskPlans = 0;
+  let providerFlushes = 0;
   const tracer = Tracer.make({
     span(options) {
+      if (options.name === "orchestrationV2.ProviderCommitBatch.flush") providerFlushes++;
       if (options.name === "TaskFolders.plan") taskPlans += 1;
       return new Tracer.NativeSpan(options);
     },
@@ -297,7 +316,6 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
           Effect.provide(intakeContext),
         ),
       );
-    const controlThreadId = ThreadId.make("launch-bench:control");
     const control = yield* launchMessage(inputFor(controlThreadId));
     const controlRun = control.projection.runs[0]!;
     assert.isDefined(controlRun);
@@ -334,6 +352,23 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
     const launchedBackground = Array.from({ length: backgroundLoad }, (_, i) =>
       ThreadId.make(`launch-bench:background:${i}`),
     );
+    const existing = ThreadId.make("launch-bench:existing");
+    if (mixed) {
+      yield* dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-existing"),
+        threadId: existing,
+        projectId,
+        title: "Existing thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
     const origin = performance.now() + 150;
     const background = yield* Effect.forkChild(
       Effect.forEach(
@@ -369,6 +404,9 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
           dispatchMode: { type: "steer_active", targetRunId: controlRun.id },
         });
         const steerMs = performance.now() - steerAt;
+        // Stop can legitimately cancel an undelivered steer. Measure that delay
+        // instead of treating the command receipt as provider delivery.
+        const steerDeliveredAt = yield* Deferred.await(steered).pipe(Effect.timeout("30 seconds"));
         yield* beginAt(origin, 500);
         const stopAt = performance.now();
         yield* dispatch({
@@ -377,13 +415,62 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
           threadId: controlThreadId,
           runId: controlRun.id,
         });
-        return { steerCommitMs: steerMs, stopCommitMs: performance.now() - stopAt };
+        const stopCommittedAt = performance.now();
+        const stopDeliveredAt = yield* Deferred.await(stopped).pipe(Effect.timeout("30 seconds"));
+        return {
+          steerCommitMs: steerMs,
+          steerToProviderMs: steerDeliveredAt - steerAt,
+          stopScheduledDelayMs: Math.max(0, stopAt - origin - 500),
+          stopCommitMs: stopCommittedAt - stopAt,
+          stopToProviderMs: stopDeliveredAt - stopAt,
+        };
       }),
     );
-    const [samples, controlsMs] = yield* Effect.all([
-      Fiber.join(pressure),
-      Fiber.join(controlLatency),
-    ]);
+    const probe = Effect.gen(function* () {
+      yield* beginAt(origin, 350);
+      const send = dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-existing"),
+        threadId: existing,
+        messageId: MessageId.make("prompt-existing"),
+        text: "Existing thread probe",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const before = performance.now();
+      yield* send;
+      const sendMs = performance.now() - before;
+      const projection = yield* threads.getThreadProjection(existing);
+      const readbackMs = performance.now() - before;
+      assert.lengthOf(
+        projection.messages.filter((m) => m.role === "user"),
+        1,
+      );
+      yield* send;
+      return { sendMs, readbackMs };
+    });
+    const visits = Effect.forEach(
+      launchProbeDelays,
+      (delay) =>
+        Effect.gen(function* () {
+          yield* beginAt(origin, delay);
+          const before = performance.now();
+          yield* threads.getThreadProjection(controlThreadId);
+          return performance.now() - before;
+        }),
+      { concurrency: "unbounded" },
+    );
+    const [samples, controlsMs, existingTiming, reads] = yield* Effect.all(
+      [
+        Fiber.join(pressure),
+        Fiber.join(controlLatency),
+        mixed ? probe : Effect.void,
+        mixed ? visits : Effect.void,
+      ],
+      { concurrency: "unbounded" },
+    );
     const backgroundStartedDuringProbe = launchedBackground.filter((id) =>
       receivedAt.has(id),
     ).length;
@@ -391,12 +478,17 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
 
     // Simulate a connection lost between commit and reply, and repeat its original command.
     const retryInput = inputFor(retryThreadId);
-    yield* Ref.set(pauseAfterCommit, true);
-    const interrupted = yield* Effect.forkChild(launchMessage(retryInput));
-    yield* Deferred.await(stalledAtCommit);
-    interrupted.interruptUnsafe();
-    yield* Deferred.succeed(releaseInterruptedCaller, undefined);
-    yield* Fiber.await(interrupted);
+    // Drop the reply at the command boundary, independent of internal dispatch paths.
+    const committed = yield* Deferred.make<void>();
+    const interrupted = yield* Effect.forkChild(
+      launchMessage(retryInput).pipe(
+        Effect.tap(() => Deferred.succeed(committed, undefined)),
+        Effect.andThen(Effect.never),
+      ),
+    );
+    yield* Effect.raceFirst(Deferred.await(committed), Fiber.join(interrupted));
+    yield* Fiber.interrupt(interrupted);
+    assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(interrupted)));
     const retried = yield* launchMessage(retryInput);
     assert.lengthOf(
       retried.projection.messages.filter((m) => m.role === "user"),
@@ -407,6 +499,7 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
     const releasedAt = performance.now();
     yield* Deferred.succeed(releaseProviderTurns, undefined);
     const allSent = [...launchedBackground, ...samples.map((s) => s.threadId), retryThreadId];
+    if (mixed) allSent.push(existing);
     const allThreadIds = new Set(allSent);
     // One short read per tick avoids injecting a projection-read storm into the tail.
     const runStatuses = sql<{ readonly status: string; readonly count: number }>`
@@ -456,10 +549,26 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
       );
     }
     const drainedAt = performance.now();
+    if (mixed) {
+      const retryProjection = yield* threads.getThreadProjection(existing);
+      assert.lengthOf(
+        retryProjection.messages.filter((m) => m.role === "user"),
+        1,
+      );
+      assert.lengthOf(retryProjection.runs, 1);
+      for (const id of [controlThreadId, ...launchedBackground]) {
+        const projection = yield* threads.getThreadProjection(id);
+        if (id === controlThreadId) assert.equal(projection.runs[0]?.status, "interrupted");
+        for (const tool of ["Bash", "html_preview"]) {
+          const items = projection.turnItems.filter((item) => item.id === `bench:${id}:${tool}`);
+          assert.lengthOf(items, 1);
+          assert.equal(items[0]!.status, "completed");
+          const item = items[0]!;
+          assert.equal("output" in item && item.output, "frame:8");
+        }
+      }
+    }
     const recovery = yield* use(ThreadId.make("launch-bench:after-drain"), performance.now());
-    const observedControl = yield* Ref.get(controls);
-    assert.include(observedControl, "steer");
-    assert.include(observedControl, "stop");
     return {
       backgroundLoad,
       intakeLimit,
@@ -478,6 +587,12 @@ const runTrial = Effect.fn("launchResponsivenessTrial")(function* (
         sendToProvider: receivedAt.get(s.threadId)! - s.sentAt,
       })),
       ...controlsMs,
+      ...(reads && {
+        existingTiming,
+        visitsMs: summarize(reads),
+        providerFlushes,
+        toolResults: (backgroundLoad + 1) * 2,
+      }),
       afterDrainSendToCommitMs: recovery.sendToCommitMs,
       sameCommandRetryPersistedOnce: true,
     };
@@ -527,7 +642,8 @@ it.live.skipIf(process.env.T3_LAUNCH_BENCH !== "1")(
               timing: {
                 commit: "Server launch acknowledged durable creation and returned its projection",
                 providerStart: "Synthetic adapter received the turn",
-                controls: "Server acknowledged the steer and stop commands",
+                controls:
+                  "Commit is the server acknowledgment. Stop runs after steer delivery and no earlier than 500 ms. Provider timing is measured separately.",
               },
               results,
             },
