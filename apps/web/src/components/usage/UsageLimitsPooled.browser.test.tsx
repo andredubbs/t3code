@@ -161,11 +161,46 @@ it("renders compact per-model breakdown per pool, expand toggle, and no per-mode
         totalTokens: 1000,
         totalCostUsd: 12.5,
         models: [
-          { id: "gemini-4-neon", tokens: 500, costUsd: 6, messages: 10, sharePercent: 50, scope: "gemini" },
-          { id: "gemini-4-helium", tokens: 200, costUsd: 3, messages: 5, sharePercent: 20, scope: "gemini" },
-          { id: "gemini-4-hydrogen", tokens: 120, costUsd: 1.5, messages: 3, sharePercent: 12, scope: "gemini" },
-          { id: "claude-opus-5-5", tokens: 100, costUsd: 1.2, messages: 2, sharePercent: 10, scope: "3p" },
-          { id: "gpt-6.2-sol", tokens: 80, costUsd: 0.8, messages: 1, sharePercent: 8, scope: "3p" },
+          {
+            id: "gemini-4-neon",
+            tokens: 500,
+            costUsd: 6,
+            messages: 10,
+            sharePercent: 50,
+            scope: "gemini",
+          },
+          {
+            id: "gemini-4-helium",
+            tokens: 200,
+            costUsd: 3,
+            messages: 5,
+            sharePercent: 20,
+            scope: "gemini",
+          },
+          {
+            id: "gemini-4-hydrogen",
+            tokens: 120,
+            costUsd: 1.5,
+            messages: 3,
+            sharePercent: 12,
+            scope: "gemini",
+          },
+          {
+            id: "claude-opus-5-5",
+            tokens: 100,
+            costUsd: 1.2,
+            messages: 2,
+            sharePercent: 10,
+            scope: "3p",
+          },
+          {
+            id: "gpt-6.2-sol",
+            tokens: 80,
+            costUsd: 0.8,
+            messages: 1,
+            sharePercent: 8,
+            scope: "3p",
+          },
         ],
       },
       {
@@ -238,4 +273,172 @@ it("renders compact per-model breakdown per pool, expand toggle, and no per-mode
   const cursorBreakdown = screen.container.querySelector('[data-pool-model-breakdown="cursor"]')!;
   expect(cursorBreakdown.textContent).toContain("No per-model data");
   expect(cursorBreakdown.textContent).toContain("2026-10-13");
+});
+
+it("renders overview strip, orders weekly before session, filters tight items, and collapses unmeasured APIs", async () => {
+  const now = Date.parse("2026-12-23T12:00:00.000Z");
+  const checkedAt = "2026-12-23T11:59:30.000Z";
+  const source: UsageLimitSourceSnapshot = {
+    id: UsageLimitSourceId.make("estate-api"),
+    kind: "http",
+    label: "API & Credits",
+    checkedAt,
+    accounts: [],
+    quotaAccounts: [
+      {
+        id: "credits",
+        label: "Credits",
+        windows: [
+          {
+            id: "or-tight",
+            kind: "other",
+            label: "OpenRouter (Prepaid)",
+            usedPercent: 92,
+            status: "live",
+            hasPercent: true,
+            valueText: "$14 left / $175 total",
+          },
+          {
+            id: "gh-healthy",
+            kind: "other",
+            label: "GitHub API",
+            usedPercent: 10,
+            status: "live",
+            hasPercent: true,
+            valueText: "90% left",
+          },
+          {
+            id: "fal-balance",
+            kind: "other",
+            label: "fal.ai",
+            usedPercent: 0,
+            status: "live",
+            hasPercent: false,
+            basis: "balance",
+            valueText: "$12.50",
+          },
+        ],
+      },
+      {
+        id: "estate-attention",
+        label: "Attention",
+        windows: [
+          {
+            id: "dg-unmeasured",
+            kind: "other",
+            label: "Deepgram",
+            usedPercent: 0,
+            status: "unknown",
+            hasPercent: false,
+            reason: "Pay-as-you-go API",
+          },
+        ],
+      },
+    ],
+  };
+  const presentations = new Map([
+    [
+      EnvironmentId.make("local"),
+      {
+        entry: { target: { label: "Local" } },
+        serverConfig: {
+          providers: [
+            {
+              instanceId: ProviderInstanceId.make("codex-a"),
+              driver: ProviderDriverKind.make("codex"),
+              displayName: "Codex",
+              enabled: true,
+              installed: true,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              models: [],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                account: { email: "alpha@example.com", plan: "Pro" },
+                windows: [
+                  {
+                    id: "primary",
+                    kind: "session",
+                    label: "5-hour",
+                    usedPercent: 10,
+                    resetsAt: "2026-12-23T15:00:00.000Z",
+                  },
+                  {
+                    id: "secondary",
+                    kind: "weekly",
+                    label: "Weekly",
+                    usedPercent: 85,
+                    resetsAt: "2026-12-26T12:00:00.000Z",
+                  },
+                ],
+              },
+            },
+            {
+              instanceId: ProviderInstanceId.make("claude-a"),
+              driver: ProviderDriverKind.make("claudeAgent"),
+              displayName: "Claude",
+              enabled: true,
+              installed: true,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              models: [],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                account: { email: "beta@example.com", plan: "Max" },
+                windows: [
+                  {
+                    id: "seven_day",
+                    kind: "weekly",
+                    label: "Weekly",
+                    usedPercent: 20,
+                    resetsAt: "2026-12-28T12:00:00.000Z",
+                  },
+                ],
+              },
+            },
+          ],
+          usageLimitSources: [source],
+        },
+      },
+    ],
+  ]);
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled presentations={presentations as never} now={now} />
+    </RegistryContext.Provider>,
+  );
+
+  // Overview strip exists with provider pulse pills.
+  const overview = screen.container.querySelector("[data-limits-overview]")!;
+  expect(overview).not.toBeNull();
+  expect(overview.textContent).toContain("Codex");
+  expect(overview.textContent).toContain("Claude");
+
+  // Inside Codex card, Weekly row appears before 5-hour session row.
+  const codexCard = screen.container.querySelector('[data-pool-card="codex"]')!;
+  const windowLabels = [...codexCard.querySelectorAll("[data-limit-window]")].map((el) =>
+    el.getAttribute("data-limit-window"),
+  );
+  expect(windowLabels).toEqual(["weekly", "session"]);
+
+  // Balance-only item renders in compact wallet chip strip.
+  expect(screen.container.textContent).toContain("fal.ai");
+  expect(screen.container.textContent).toContain("$12.50");
+
+  // Unmeasured APIs stay collapsed by default until toggled.
+  expect(screen.container.textContent).not.toContain("Deepgram");
+  await screen.getByRole("button", { name: /Unmeasured & no limit API/i }).click();
+  expect(screen.container.textContent).toContain("Deepgram");
+
+  // Tight filter hides healthy Claude pool and healthy GitHub API row, keeps Codex and OpenRouter.
+  await screen.getByRole("button", { name: /^Tight/i }).click();
+  expect(screen.container.querySelector('[data-pool-card="codex"]')).not.toBeNull();
+  expect(screen.container.querySelector('[data-pool-card="claudeAgent"]')).toBeNull();
+  expect(screen.container.textContent).toContain("OpenRouter");
+  expect(screen.container.textContent).not.toContain("GitHub API");
 });

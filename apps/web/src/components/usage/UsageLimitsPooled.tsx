@@ -5,6 +5,7 @@ import {
   type LimitPresentations,
   displayLimitWindows,
   type LimitAccount,
+  type LimitPace,
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
@@ -17,7 +18,15 @@ import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { T, Var, useGT, useLocale, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
-import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ChevronDownIcon,
+  ExternalLinkIcon,
+  InfoIcon,
+  SearchIcon,
+  TicketIcon,
+  XIcon,
+} from "lucide-react";
 import {
   createContext,
   Fragment,
@@ -32,7 +41,11 @@ import {
 import { Link } from "@tanstack/react-router";
 import { limitCoverage, type MissingReading } from "./limitCoverage";
 import { ensureLocalApi } from "../../localApi";
-import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
+import {
+  updateClientSettings,
+  useClientSettings,
+  usePrimarySettings,
+} from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import {
   deriveProviderInstanceEntries,
@@ -47,6 +60,7 @@ import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
 import {
   collectExternalUsageLinks,
@@ -57,6 +71,26 @@ import {
   formatResetsIn,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
+import {
+  findSoonestRefill,
+  hasHttpQuotaMeter,
+  httpQuotaSubtitle,
+  isHttpWindowTight,
+  isPoolTight,
+  isWindowTight,
+  orderPoolWindows,
+  paceDeltaPercent,
+  parseHttpQuotaLabel,
+  poolAccountReadiness,
+  poolHealthTone,
+  primaryPoolWindow,
+  shouldShowRowRefreshAge,
+  type HttpQuotaAccountItem,
+  type HttpQuotaWindow,
+  type LimitHealthTone,
+} from "./usageLimitsSummary";
+
+type LimitsFilterMode = "all" | "tight";
 
 export function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");
@@ -149,9 +183,62 @@ function AccountName({
   );
 }
 
+const HEALTH_DOT_CLASS: Record<LimitHealthTone, string> = {
+  exhausted: "bg-destructive",
+  tight: "bg-warning",
+  ahead: "bg-warning",
+  healthy: "bg-success",
+};
+
+const HEALTH_VALUE_CLASS: Record<LimitHealthTone, string> = {
+  exhausted: "text-destructive",
+  tight: "text-warning-foreground",
+  ahead: "text-foreground",
+  healthy: "text-foreground",
+};
+
+function PacePill({
+  remaining,
+  pace,
+}: {
+  readonly remaining: number;
+  readonly pace: LimitPace | null;
+}) {
+  const gt = useGT();
+  if (remaining <= 0) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-destructive/12 px-2 py-0.5 text-2xs font-medium text-destructive">
+        {gt`Exhausted`}
+      </span>
+    );
+  }
+  if (pace === "ahead") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning-surface px-2 py-0.5 text-2xs font-medium text-warning-foreground">
+        {gt`Ahead of pace`}
+      </span>
+    );
+  }
+  if (pace === "under") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-success/12 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+        {gt`Under pace`}
+      </span>
+    );
+  }
+  if (pace === "on") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+        {gt`On pace`}
+      </span>
+    );
+  }
+  return null;
+}
+
 function Row({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
+    <div className="grid grid-cols-[4.75rem_minmax(0,1fr)] gap-x-3">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-foreground tabular-nums">{children}</dd>
     </div>
@@ -182,6 +269,7 @@ function SegmentPopover({
   const remaining = remainingPercent(window);
   const displayed = usageLimitDisplayPercent(remaining, showUsed);
   const timeLeft = paceRemainingPercent(window, now);
+  const delta = paceDeltaPercent(remaining, timeLeft);
   const resetsIn = formatResetsIn(window, now, m, "in");
   const where =
     account.environments.length > 0
@@ -239,14 +327,28 @@ function SegmentPopover({
         {window.resetsAt ? (
           <Row label={gt({ context: "when the usage window resets" })`Resets`}>
             {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)}
-            {resetsIn ? ` · ${resetsIn}` : ""}
+            {resetsIn ? `, ${resetsIn}` : ""}
           </Row>
         ) : null}
         {timeLeft !== null ? (
           <Row label={gt`Even pace`}>
-            {showUsed
-              ? gt`${{ elapsed: usageLimitDisplayPercent(timeLeft, true) }}% used by now`
-              : gt`${{ timeLeft }}% left by now`}
+            <span>
+              {showUsed
+                ? gt`${{ elapsed: usageLimitDisplayPercent(timeLeft, true) }}% used by now`
+                : gt`${{ timeLeft }}% left by now`}
+            </span>
+            {delta !== null && Math.abs(delta) >= 3 ? (
+              <span
+                className={cn(
+                  "block text-2xs",
+                  delta > 0 ? "text-warning-foreground" : "text-success-foreground",
+                )}
+              >
+                {delta > 0
+                  ? gt`${{ delta }}% ahead of even pace`
+                  : gt`${{ delta: Math.abs(delta) }}% headroom vs pace`}
+              </span>
+            ) : null}
           </Row>
         ) : null}
         {reset && reset.restoresPercent > 0 ? (
@@ -414,6 +516,7 @@ function SegmentTriggers({
   const payload: SegmentPayload = { account, window, reset, redeem };
   const remaining = remainingPercent(window);
   const displayed = usageLimitDisplayPercent(remaining, showUsed);
+  const exhausted = remaining <= 0;
   const timeLeft = paceRemainingPercent(window, now);
   const pacePercent = timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed);
   const [segmentRef, paceMark] = usePaceMark(pacePercent);
@@ -462,7 +565,10 @@ function SegmentTriggers({
             type="button"
             style={{ gridColumn: index, gridRow: 1 }}
             aria-label={segmentLabel}
-            className="relative h-5 min-w-0 cursor-pointer rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-8"
+            className={cn(
+              "relative h-5 min-w-0 cursor-pointer rounded-md bg-muted text-start ring-1 ring-inset ring-foreground/6 transition-shadow outline-none hover:ring-foreground/20 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-foreground/30 @xl/pool:h-7",
+              exhausted && !showUsed && "bg-destructive/8 ring-destructive/20",
+            )}
           />
         }
       >
@@ -472,11 +578,17 @@ function SegmentTriggers({
             className="absolute inset-y-0 left-0 overflow-hidden rounded-md"
             style={{ width: `${displayed}%` }}
           >
-            <div className="absolute inset-0 opacity-35" style={{ backgroundColor: color }} />
+            <div
+              className={cn(
+                "absolute inset-0",
+                exhausted && showUsed ? "bg-destructive/30" : "opacity-38",
+              )}
+              style={exhausted && showUsed ? undefined : { backgroundColor: color }}
+            />
             {showUsed && showRefillHatch && displayed > 0 ? (
               <div
                 aria-hidden
-                className="absolute inset-y-0 right-0 opacity-20"
+                className="absolute inset-y-0 right-0 opacity-22"
                 style={{
                   width: `${(hatchWidth / displayed) * 100}%`,
                   ...hatchPattern,
@@ -521,21 +633,25 @@ function SegmentTriggers({
         </div>
         <span
           aria-hidden
-          className="absolute inset-0 flex items-center justify-center overflow-hidden rounded-md text-3xs leading-none font-semibold text-foreground/80 tabular-nums @2xl/pool:hidden"
+          className="absolute inset-0 flex items-center justify-center overflow-hidden rounded-md text-3xs leading-none font-semibold text-foreground/80 tabular-nums @xl/pool:hidden"
         >
           {index}
         </span>
-        <div className="relative hidden h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs @2xl/pool:flex">
+        <div className="relative hidden h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs @xl/pool:flex">
           {showAccountName ? (
             <AccountName
               account={account}
               className="min-w-0 truncate font-medium text-foreground"
             />
           ) : null}
-          {/* A single-account bar repeats the headline percentage. */}
           {showAccountName ? (
-            <span className="shrink-0 font-semibold text-foreground tabular-nums">
-              {usageLimitDisplayPercent(remaining, showUsed)}%
+            <span
+              className={cn(
+                "shrink-0 font-semibold tabular-nums",
+                exhausted ? "text-destructive" : "text-foreground",
+              )}
+            >
+              {displayed}%
             </span>
           ) : null}
           {resetsIn || credits ? (
@@ -553,7 +669,7 @@ function SegmentTriggers({
                 <>
                   {resetsIn ? (
                     <span aria-hidden className="text-muted-foreground">
-                      ·
+                      ,
                     </span>
                   ) : null}
                   <span aria-hidden className="inline-flex items-center gap-0.5 font-semibold">
@@ -566,12 +682,12 @@ function SegmentTriggers({
           ) : null}
         </div>
       </PopoverTrigger>
-      <LegendRow payload={payload} color={color} now={now} index={index} />
+      <LegendChip payload={payload} color={color} now={now} index={index} />
     </>
   );
 }
 
-function LegendRow({
+function LegendChip({
   payload,
   color,
   now,
@@ -594,11 +710,14 @@ function LegendRow({
     <PopoverTrigger
       handle={popover}
       payload={payload}
-      style={{ gridColumn: "1 / -1", gridRow: index + 1 }}
-      render={<Button variant="ghost" size="compact" />}
-      className="min-w-0 @2xl/pool:hidden"
+      render={
+        <button
+          type="button"
+          className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/60 bg-background/60 px-2 py-0.5 text-2xs transition-colors hover:bg-muted/60 @xl/pool:hidden"
+        />
+      }
     >
-      <span className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-3xs leading-none font-semibold text-foreground/80 tabular-nums">
+      <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-3xs leading-none font-semibold text-foreground/80 tabular-nums">
         <span
           aria-hidden
           className="absolute inset-0 rounded-sm opacity-35"
@@ -608,33 +727,37 @@ function LegendRow({
         <span className="relative">{index}</span>
       </span>
       <AccountName account={account} className="min-w-0 truncate font-medium text-foreground" />
-      <span className="shrink-0 font-semibold text-foreground tabular-nums">
+      <span
+        className={cn(
+          "shrink-0 font-semibold tabular-nums",
+          remaining <= 0 ? "text-destructive" : "text-foreground",
+        )}
+      >
         {usageLimitDisplayPercent(remaining, showUsed)}%
       </span>
-      <span className="ms-auto flex shrink-0 items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
-        {resetsIn ?? ""}
-        {credits ? (
-          <>
-            {resetsIn ? <span aria-hidden>·</span> : null}
-            <span
-              aria-hidden
-              className="inline-flex items-center gap-0.5 font-semibold text-foreground"
-            >
-              <TicketIcon className="size-3" aria-hidden />
-              {credits}
-            </span>
-            <span className="sr-only">
-              {gt`${plural(
-                { count: credits },
-                {
-                  one: part`${{ count: credits }} reset credit banked`,
-                  other: part`${{ count: credits }} reset credits banked`,
-                },
-              )}`}
-            </span>
-          </>
-        ) : null}
-      </span>
+      {resetsIn ? (
+        <span className="shrink-0 text-muted-foreground tabular-nums">{resetsIn}</span>
+      ) : null}
+      {credits ? (
+        <>
+          <span
+            aria-hidden
+            className="inline-flex items-center gap-0.5 font-semibold text-foreground tabular-nums"
+          >
+            <TicketIcon className="size-2.5" aria-hidden />
+            {credits}
+          </span>
+          <span className="sr-only">
+            {gt`${plural(
+              { count: credits },
+              {
+                one: part`${{ count: credits }} reset credit banked`,
+                other: part`${{ count: credits }} reset credits banked`,
+              },
+            )}`}
+          </span>
+        </>
+      ) : null}
     </PopoverTrigger>
   );
 }
@@ -653,7 +776,7 @@ function PoolBar({
   return (
     <div className="@container/pool min-w-0">
       <div
-        className="grid gap-x-1 gap-y-1"
+        className="grid gap-1"
         style={{ gridTemplateColumns: `repeat(${pool.columns.length}, minmax(0, 1fr))` }}
       >
         {pool.columns.map((member, position) =>
@@ -673,11 +796,11 @@ function PoolBar({
             <div
               key={member.account.key}
               style={{ gridColumn: position + 1, gridRow: 1 }}
-              className="flex h-5 min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-md border border-dashed border-border text-3xs whitespace-nowrap text-muted-foreground @2xl/pool:h-8 @2xl/pool:justify-start @2xl/pool:px-2 @2xl/pool:text-xs"
+              className="flex h-5 min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-md border border-dashed border-border text-3xs whitespace-nowrap text-muted-foreground @xl/pool:h-7 @xl/pool:justify-start @xl/pool:px-2 @xl/pool:text-xs"
             >
               <AccountName
                 account={member.account}
-                className="hidden min-w-0 truncate @2xl/pool:inline-flex"
+                className="hidden min-w-0 truncate @xl/pool:inline-flex"
               />
               {gt`$0 cap`}
             </div>
@@ -688,34 +811,60 @@ function PoolBar({
   );
 }
 
-function PoolWindowCard({
+function PoolWindowRow({
   pool,
   color,
   now,
+  isPrimary,
   label,
   description,
 }: {
   readonly pool: LimitPoolWindow;
   readonly color: string;
   readonly now: number;
+  readonly isPrimary: boolean;
   readonly label?: string | null | undefined;
   readonly description?: string | undefined;
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const m = useMessages();
   const nextRefill = pool.resets.find((reset) => reset.at > now && reset.restoresPercent > 0);
+  const tone = poolHealthTone(pool.remainingPercent, pool.pace);
+  const displayed = usageLimitDisplayPercent(pool.remainingPercent, showUsed);
+  const singleMember = pool.columns.length === 1 ? pool.members[0] : undefined;
+  const singleResetsIn = singleMember ? formatResetsIn(singleMember.window, now, m) : null;
+
   return (
-    <div className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-border/60 p-4 md:grid-cols-[11rem_minmax(0,1fr)]">
-      <div className="flex flex-col gap-1">
-        {label !== null ? (
-          <span className="text-sm font-medium text-foreground">{label ?? pool.label}</span>
-        ) : null}
-        <span className="flex items-baseline gap-2">
-          <span className="text-3xl font-semibold text-foreground tabular-nums">
-            {usageLimitDisplayPercent(pool.remainingPercent, showUsed)}%
-          </span>
-          <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
-            <span>
+    <div
+      data-limit-window={pool.kind}
+      className={cn(
+        "grid items-center gap-x-4 gap-y-1.5 px-3.5 py-2 md:grid-cols-[14.5rem_minmax(0,1fr)]",
+        isPrimary && "bg-background/40",
+      )}
+    >
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <div className="flex min-w-0 items-baseline gap-2">
+          {label !== null ? (
+            <span
+              className={cn(
+                "min-w-0 truncate text-xs",
+                isPrimary ? "font-semibold text-foreground" : "font-medium text-muted-foreground",
+              )}
+            >
+              {label ?? pool.label}
+            </span>
+          ) : null}
+          <span className="ms-auto flex shrink-0 items-baseline gap-1.5 tabular-nums">
+            <span
+              className={cn(
+                "font-semibold leading-none",
+                isPrimary ? "text-lg" : "text-sm",
+                HEALTH_VALUE_CLASS[tone],
+              )}
+            >
+              {displayed}%
+            </span>
+            <span className="text-2xs text-muted-foreground">
               {showUsed ? (
                 <T context="consumed usage percentage">used</T>
               ) : (
@@ -724,9 +873,9 @@ function PoolWindowCard({
             </span>
             {pool.pace ? <PaceIcon pace={pool.pace} /> : null}
           </span>
-        </span>
+        </div>
         {nextRefill && pool.columns.length > 1 ? (
-          <span className="text-xs text-muted-foreground tabular-nums">
+          <span className="text-2xs text-muted-foreground tabular-nums">
             <T context="usage limit refill">
               <span className="font-medium text-foreground">
                 ↻ +<Var>{nextRefill.restoresPercent}</Var>%
@@ -734,11 +883,13 @@ function PoolWindowCard({
               in <Var>{formatDuration(nextRefill.at - now, m)}</Var>
             </T>
           </span>
+        ) : singleResetsIn ? (
+          <span className="text-2xs text-muted-foreground tabular-nums">{singleResetsIn}</span>
         ) : null}
       </div>
       <PoolBar pool={pool} color={color} now={now} />
       {description ? (
-        <p className="text-xs text-muted-foreground md:col-span-2">{description}</p>
+        <p className="text-2xs text-muted-foreground md:col-span-2">{description}</p>
       ) : null}
     </div>
   );
@@ -813,8 +964,12 @@ function MissingAccounts({
   const m = useMessages();
   if (!rows.length) return null;
   return (
-    <div role="status" className="flex flex-col gap-1.5 border-l-2 border-amber-500 pl-3 text-sm">
-      <span className="font-medium">
+    <div
+      role="status"
+      data-limits-attention-target
+      className="flex flex-col gap-1 border-b border-warning/25 bg-warning-surface px-3.5 py-2 text-xs"
+    >
+      <span className="font-medium text-warning-foreground">
         {gt`${{ reporting }} of ${{ total: reporting + rows.length }} accounts reporting`}
       </span>
       {rows.map(({ provider, environmentId, environmentLabel }) => {
@@ -827,17 +982,17 @@ function MissingAccounts({
         return (
           <div
             key={JSON.stringify([environmentId, provider.instanceId])}
-            className="flex flex-wrap items-baseline gap-x-3 gap-y-1"
+            className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5"
           >
-            <span className="min-w-0 break-words font-medium">
+            <span className="min-w-0 break-words font-medium text-foreground">
               {environmentLabel ? environmentLabel + " / " : ""}
               {provider.displayName?.trim() || provider.instanceId}
             </span>
-            <span className="min-w-0 flex-1 basis-48 break-words text-muted-foreground">
+            <span className="min-w-0 flex-1 basis-40 break-words text-muted-foreground">
               {message}
             </span>
             <Link
-              className="text-xs font-medium underline underline-offset-4"
+              className="shrink-0 font-medium text-foreground underline underline-offset-4"
               to="/settings/providers"
               search={{ environmentId, instanceId: provider.instanceId }}
             >
@@ -870,82 +1025,111 @@ function PoolModelBreakdownStrip({
   const models = breakdown?.models ?? [];
   const visibleModels = expanded ? models : models.slice(0, COMPACT_MODEL_ROWS);
   const hiddenCount = Math.max(0, models.length - visibleModels.length);
-  const refreshedMs = breakdown?.lastRefreshedAt ? Date.parse(breakdown.lastRefreshedAt) : Number.NaN;
+  const refreshedMs = breakdown?.lastRefreshedAt
+    ? Date.parse(breakdown.lastRefreshedAt)
+    : Number.NaN;
   const refreshedLabel = Number.isFinite(refreshedMs)
     ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
     : null;
   const headerWindow = breakdown?.window ?? "7d";
+  const totalsSummary =
+    breakdown && (breakdown.totalTokens > 0 || breakdown.totalCostUsd > 0)
+      ? [
+          breakdown.totalTokens > 0 ? formatTokens(breakdown.totalTokens, locale) : null,
+          breakdown.totalCostUsd > 0 ? formatUsd(breakdown.totalCostUsd, locale) : null,
+        ]
+          .filter(Boolean)
+          .join(", ")
+      : null;
+
+  if (models.length === 0) {
+    return (
+      <div
+        data-pool-model-breakdown={String(driver)}
+        className="flex flex-wrap items-baseline justify-between gap-2 border-t border-border/45 bg-muted/15 px-3.5 py-1.5 text-2xs text-muted-foreground"
+      >
+        <span>
+          <span className="font-medium">{gt`Models (${{ window: headerWindow }})`}</span>{" "}
+          <T>No per-model data</T>
+          {breakdown?.note ? ` (${breakdown.note})` : ""}
+        </span>
+        {refreshedLabel ? <span className="tabular-nums">{refreshedLabel}</span> : null}
+      </div>
+    );
+  }
+
   return (
     <div
       data-pool-model-breakdown={String(driver)}
-      className="flex flex-col gap-1.5 border-t border-border/50 pt-2.5"
+      className="flex flex-col gap-1.5 border-t border-border/45 bg-muted/15 px-3.5 py-2"
     >
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-        <span className="font-medium text-muted-foreground">
-          {gt`Models (${{ window: headerWindow }})`}
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-2xs">
+        <span className="flex flex-wrap items-baseline gap-2">
+          <span className="font-medium text-muted-foreground">
+            {gt`Models (${{ window: headerWindow }})`}
+          </span>
+          {totalsSummary ? (
+            <span className="text-muted-foreground/85 tabular-nums">{totalsSummary}</span>
+          ) : null}
         </span>
         <span className="text-muted-foreground tabular-nums">
           {refreshedLabel ?? gt`No timestamp`}
         </span>
       </div>
-      {models.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
-          <T>No per-model data</T>
-          {breakdown?.note ? ` (${breakdown.note})` : ""}
-        </p>
-      ) : (
-        <div className="flex flex-col gap-1">
-          {visibleModels.map((model) => (
-            <div
-              key={model.id}
-              className="grid items-center gap-x-3 gap-y-0.5 text-xs sm:grid-cols-[minmax(0,1.4fr)_minmax(5rem,1fr)_13rem]"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate font-mono text-foreground">{model.id}</span>
-                {model.scope ? (
-                  <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-3xs font-medium text-muted-foreground">
-                    {model.scope}
-                  </span>
-                ) : null}
-              </span>
-              <div
-                aria-hidden
-                className="h-1.5 min-w-0 overflow-hidden rounded-full bg-muted-foreground/12"
-              >
-                <div
-                  className="h-full rounded-full opacity-60"
-                  style={{
-                    width: `${Math.max(0, Math.min(100, model.sharePercent))}%`,
-                    backgroundColor: color,
-                  }}
-                />
-              </div>
-              <span className="grid grid-cols-[3rem_3.75rem_5.5rem] items-baseline justify-end gap-2 text-end whitespace-nowrap text-muted-foreground tabular-nums">
-                <span className="font-medium text-foreground">
-                  {model.sharePercent.toFixed(model.sharePercent >= 10 || model.sharePercent === 0 ? 0 : 1)}%
+      <div className="grid grid-cols-1 gap-x-5 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
+        {visibleModels.map((model) => (
+          <div
+            key={model.id}
+            className="grid items-center gap-x-2 text-2xs grid-cols-[minmax(0,1fr)_3.25rem_auto]"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate font-mono text-foreground">{model.id}</span>
+              {model.scope ? (
+                <span className="shrink-0 rounded-sm bg-muted px-1 py-px text-3xs font-medium text-muted-foreground">
+                  {model.scope}
                 </span>
-                <span>{formatTokens(model.tokens, locale)}</span>
-                <span>{model.costUsd > 0 ? formatUsd(model.costUsd, locale) : ""}</span>
+              ) : null}
+            </span>
+            <div
+              aria-hidden
+              className="h-1.5 min-w-0 overflow-hidden rounded-full bg-muted-foreground/12"
+            >
+              <div
+                className="h-full rounded-full opacity-65"
+                style={{
+                  width: `${Math.max(0, Math.min(100, model.sharePercent))}%`,
+                  backgroundColor: color,
+                }}
+              />
+            </div>
+            <span className="flex shrink-0 items-baseline justify-end gap-1.5 text-end whitespace-nowrap text-muted-foreground tabular-nums">
+              <span className="font-medium text-foreground">
+                {model.sharePercent.toFixed(
+                  model.sharePercent >= 10 || model.sharePercent === 0 ? 0 : 1,
+                )}
+                %
               </span>
-            </div>
-          ))}
-          {models.length > COMPACT_MODEL_ROWS ? (
-            <div className="pt-0.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                className="-ms-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => setExpanded((prev) => !prev)}
-              >
-                {expanded
-                  ? gt`Show top ${{ count: COMPACT_MODEL_ROWS }}`
-                  : gt`Show all ${{ total: models.length }} models (${{ hidden: hiddenCount }} more)`}
-              </Button>
-            </div>
-          ) : null}
+              <span>{formatTokens(model.tokens, locale)}</span>
+              {model.costUsd > 0 ? <span>{formatUsd(model.costUsd, locale)}</span> : null}
+            </span>
+          </div>
+        ))}
+      </div>
+      {models.length > COMPACT_MODEL_ROWS ? (
+        <div>
+          <Button
+            type="button"
+            size="micro"
+            variant="ghost-muted"
+            className="-ms-1.5"
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            {expanded
+              ? gt`Show top ${{ count: COMPACT_MODEL_ROWS }}`
+              : gt`Show all ${{ total: models.length }} models (${{ hidden: hiddenCount }} more)`}
+          </Button>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -980,49 +1164,89 @@ function PoolSection({
   now,
   links,
   modelBreakdown,
+  filterMode,
 }: {
   readonly missing: readonly MissingReading[];
   readonly pool: LimitPool;
   readonly now: number;
   readonly links: readonly ExternalUsageLink[];
   readonly modelBreakdown?: HttpPoolModelBreakdown | undefined;
+  readonly filterMode: LimitsFilterMode;
 }) {
+  const gt = useGT();
   const color = barColor(pool.driver);
   const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
-  const windows = displayLimitWindows(pool);
+  const allWindows = orderPoolWindows(displayLimitWindows(pool));
+  const windows =
+    filterMode === "tight"
+      ? (() => {
+          const tight = allWindows.filter(isWindowTight);
+          return tight.length > 0 ? tight : allWindows;
+        })()
+      : allWindows;
+  const primary = allWindows[0];
+  const readiness = primary && pool.accounts.length > 1 ? poolAccountReadiness(primary) : null;
   const m = useMessages();
+
   return (
-    <section className="flex flex-col gap-3">
-      <div className="flex items-center gap-1">
-        <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
-          <ProviderInstanceIcon
-            driverKind={pool.driver}
-            displayName={label}
-            indicatorBackground="var(--background)"
-            className="size-5"
-            iconClassName="size-4 text-foreground/80"
-          />
-          {label}
-        </h2>
-        {links.map((link) => (
-          <ExternalUsageInfo key={`${link.driver}:${link.url}`} link={link} />
-        ))}
-      </div>
+    <section
+      data-pool-card={String(pool.driver)}
+      className="overflow-hidden rounded-xl border border-border/70 bg-card/35"
+    >
+      <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-border/50 bg-muted/20 px-3.5 py-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <ProviderInstanceIcon
+              driverKind={pool.driver}
+              displayName={label}
+              indicatorBackground="var(--background)"
+              className="size-4.5"
+              iconClassName="size-3.5 text-foreground/85"
+            />
+            {label}
+          </h2>
+          {links.map((link) => (
+            <ExternalUsageInfo key={`${link.driver}:${link.url}`} link={link} />
+          ))}
+        </div>
+        {readiness ? (
+          <span
+            className={cn(
+              "rounded-full px-2 py-0.5 text-2xs font-medium tabular-nums",
+              readiness.ready === 0
+                ? "bg-destructive/12 text-destructive"
+                : readiness.ready < readiness.total
+                  ? "bg-warning-surface text-warning-foreground"
+                  : "bg-muted text-muted-foreground",
+            )}
+          >
+            {gt`${{ ready: readiness.ready }}/${{ total: readiness.total }} ready`}
+          </span>
+        ) : null}
+        <div className="ms-auto flex items-center gap-2">
+          {primary ? <PacePill remaining={primary.remainingPercent} pace={primary.pace} /> : null}
+        </div>
+      </header>
       <MissingAccounts rows={missing} reporting={pool.accounts.length} />
-      {windows.map((window) => {
-        const details =
-          pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
-        return (
-          <PoolWindowCard
-            key={`${window.kind}:${window.id}`}
-            pool={window}
-            color={color}
-            now={now}
-            label={details?.label}
-            description={details?.description}
-          />
-        );
-      })}
+      {windows.length > 0 ? (
+        <div className="divide-y divide-border/40">
+          {windows.map((window, idx) => {
+            const details =
+              pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
+            return (
+              <PoolWindowRow
+                key={`${window.kind}:${window.id}`}
+                pool={window}
+                color={color}
+                now={now}
+                isPrimary={idx === 0}
+                label={details?.label}
+                description={details?.description}
+              />
+            );
+          })}
+        </div>
+      ) : null}
       <PoolModelBreakdownStrip
         driver={pool.driver}
         color={color}
@@ -1033,205 +1257,311 @@ function PoolSection({
   );
 }
 
-const HTTP_BOILERPLATE_WINDOWS = new Set([
-  "account status",
-  "api key health",
-  "api key",
-  "quota windows",
-  "provider limits",
-  "registered subscription",
-  "limit",
-  "limit window",
-  "collector feed",
-]);
-
-type HttpQuotaWindow = NonNullable<
-  NonNullable<ReturnType<typeof collectHttpQuotaSources>[number]["quotaAccounts"]>[number]["windows"]
->[number];
-
-function cleanHttpQuotaTitle(window: HttpQuotaWindow): string {
-  let title = window.label.trim();
-  const isLegacyPackedLabel =
-    title.startsWith("[") ||
-    /^(?:API|Key|Code|Media|Image|Video|Audio|Cloud|Email|Tools|Sub|Harness):\s+/.test(title);
-  if (isLegacyPackedLabel) {
-    title = title.replace(/^\[[A-Z_]+\]\s+/, "");
-    title = title.replace(/^(?:API|Key|Code|Media|Image|Video|Audio|Cloud|Email|Tools|Sub|Harness):\s+/, "");
-    if (title.includes(" — ")) {
-      const head = title.split(" — ")[0]?.trim();
-      if (head) title = head;
-    }
-    title = title.replace(
-      /\s+\((?:Account status|API key health|API key|Quota windows|Provider limits|Registered subscription)\)$/i,
-      "",
-    );
-  }
-  return title.replace(/\b([A-Za-z][A-Za-z0-9-]*)\s+\1\b/gi, "$1").trim() || window.id;
-}
-
-function httpQuotaMetaLine(window: HttpQuotaWindow, title: string, hasRefreshedAge: boolean): string {
-  const windowName = window.window?.trim();
-  const reason = window.reason?.trim();
-  const showWindow =
-    windowName &&
-    !HTTP_BOILERPLATE_WINDOWS.has(windowName.toLowerCase()) &&
-    !title.toLowerCase().includes(windowName.toLowerCase()) &&
-    windowName.toLowerCase() !== title.toLowerCase();
-  const unitLow = window.unit?.toLowerCase();
-  const metaParts = [
-    showWindow ? windowName : null,
-    window.unit && unitLow !== "status" && unitLow !== "%" && unitLow !== "percent"
-      ? window.unit
-      : null,
-    window.basis && window.basis !== "status" ? window.basis : null,
-  ].filter(Boolean);
-  const parts: string[] = [];
-  if (metaParts.length > 0) parts.push(metaParts.join(", "));
-  const suppressRedundantAge = hasRefreshedAge && /^Last refreshed \d+m ago$/i.test(reason ?? "");
-  if (
-    reason &&
-    !suppressRedundantAge &&
-    reason.toLowerCase() !== (window.valueText ?? "").trim().toLowerCase()
-  ) {
-    parts.push(reason);
-  }
-  return parts.join(": ");
-}
-
-function HttpQuotaRow({
+function HttpQuotaMeterCell({
   window,
   sourceCheckedAt,
   now,
   showUsed,
+  twoColumn = true,
 }: {
   readonly window: HttpQuotaWindow;
   readonly sourceCheckedAt: string;
   readonly now: number;
   readonly showUsed: boolean;
+  readonly twoColumn?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
   const remaining = remainingPercent(window);
   const reset = formatResetsIn(window, now, m);
   const value = usageLimitDisplayPercent(remaining, showUsed);
-  const hasPercent =
-    window.hasPercent !== false &&
-    window.status !== "unknown" &&
-    window.status !== "unreachable" &&
-    window.status !== "estimated";
+  const hasMeter = hasHttpQuotaMeter(window);
   const basisText =
-    window.valueText ??
-    (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
+    window.valueText ?? (showUsed ? gt`${{ used: value }}% used` : gt`${{ remaining }}% left`);
   const rawRefreshed =
     window.lastRefreshedAt ??
     (window.status === "live" || window.status == null ? sourceCheckedAt : undefined);
   const refreshedMs = rawRefreshed ? Date.parse(rawRefreshed) : Number.NaN;
-  const refreshedAge = Number.isFinite(refreshedMs)
-    ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
-    : gt`Never refreshed`;
-  const title = cleanHttpQuotaTitle(window);
-  const metaLine = httpQuotaMetaLine(window, title, Number.isFinite(refreshedMs));
+  const showAge = shouldShowRowRefreshAge(window, sourceCheckedAt);
+  const refreshedAge =
+    showAge && Number.isFinite(refreshedMs)
+      ? gt`Refreshed ${{ age: formatDuration(Math.max(0, now - refreshedMs), m) }} ago`
+      : showAge
+        ? gt`Never refreshed`
+        : null;
+  const parsed = parseHttpQuotaLabel(window);
+  const subtitle = httpQuotaSubtitle(window, parsed, Number.isFinite(refreshedMs));
   const statusBadge = window.status && window.status !== "live" ? window.status : null;
-  const middleNote = hasPercent
-    ? null
-    : window.status === "estimated"
-      ? gt`Estimated (no live meter)`
-      : window.status === "observed" && window.basis !== "status"
-        ? gt`Observed`
-        : window.status === "live" && window.basis === "balance"
-          ? gt`Balance only`
-          : null;
-  const showAccountHint =
-    window.accountLabel &&
-    !title.includes(window.accountLabel) &&
-    !metaLine.includes(window.accountLabel);
+  const exhausted = hasMeter && remaining <= 0;
+  const tight = hasMeter && remaining > 0 && remaining <= 20;
+  const barToneClass =
+    window.status === "stale"
+      ? "bg-warning/75"
+      : window.status === "observed"
+        ? "bg-primary/45"
+        : exhausted
+          ? "bg-destructive/75"
+          : tight
+            ? "bg-warning/80"
+            : "bg-primary/65";
+  const trailingMeta = [reset, refreshedAge].filter(Boolean).join(", ");
+
   return (
-    <div className="grid items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1.4fr)_minmax(8rem,1fr)_15rem]">
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="min-w-0 break-words font-medium text-foreground">{title}</span>
+    <div
+      className={cn(
+        "flex flex-col gap-1 border-b border-border/40 px-3 py-2 text-xs",
+        twoColumn && "md:odd:border-e md:odd:border-border/40",
+      )}
+    >
+      <div className="flex min-w-0 items-baseline gap-2">
+        <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+          <span className="truncate font-medium text-foreground">{parsed.primary}</span>
+          {parsed.detail ? (
+            <span className="truncate text-2xs text-muted-foreground">{parsed.detail}</span>
+          ) : null}
           {statusBadge ? (
             <span
               className={cn(
-                "rounded-sm px-1.5 py-0.5 text-3xs font-medium uppercase tracking-wide",
+                "shrink-0 rounded-sm px-1 py-px text-3xs font-medium uppercase tracking-wide",
                 statusBadge === "unreachable"
                   ? "bg-destructive/12 text-destructive"
                   : statusBadge === "stale"
-                    ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                    ? "bg-warning-surface text-warning-foreground"
                     : "bg-muted text-muted-foreground",
               )}
             >
               {statusBadge}
             </span>
           ) : null}
-        </div>
-        {metaLine || showAccountHint ? (
-          <span className="text-xs break-words text-muted-foreground">
-            {[showAccountHint ? window.accountLabel : null, metaLine || null]
-              .filter(Boolean)
-              .join(", ")}
-          </span>
-        ) : null}
-      </div>
-      {hasPercent ? (
-        <div
-          role="meter"
-          aria-label={title}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={value}
-          aria-valuetext={basisText}
-          className="h-2 min-w-0 overflow-hidden rounded-full bg-muted-foreground/12"
+        </span>
+        <span
+          className={cn(
+            "shrink-0 font-semibold whitespace-nowrap tabular-nums",
+            exhausted ? "text-destructive" : tight ? "text-warning-foreground" : "text-foreground",
+          )}
         >
+          {basisText}
+        </span>
+      </div>
+      {hasMeter ? (
+        <div className="flex items-center gap-2.5">
           <div
-            aria-hidden
+            role="meter"
+            aria-label={parsed.detail ? `${parsed.primary} (${parsed.detail})` : parsed.primary}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={value}
+            aria-valuetext={basisText}
             className={cn(
-              "h-full rounded-full",
-              window.status === "stale"
-                ? "bg-amber-500/65"
-                : window.status === "observed"
-                  ? "bg-primary/40"
-                  : "bg-primary/65",
+              "h-1.5 min-w-0 flex-1 overflow-hidden rounded-full",
+              exhausted && !showUsed ? "bg-destructive/15" : "bg-muted-foreground/12",
             )}
-            style={{ width: `${value}%` }}
-          />
+          >
+            <div
+              aria-hidden
+              className={cn("h-full rounded-full", barToneClass)}
+              style={{ width: `${value}%` }}
+            />
+          </div>
+          {trailingMeta ? (
+            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+              {trailingMeta}
+            </span>
+          ) : null}
         </div>
-      ) : (
-        <span className="text-xs text-muted-foreground">{middleNote}</span>
-      )}
-      <span className="flex flex-col text-xs text-muted-foreground tabular-nums sm:text-end">
-        <span className="font-medium text-foreground">{basisText}</span>
-        <span>{[reset, refreshedAge].filter(Boolean).join(", ")}</span>
-      </span>
+      ) : trailingMeta ? (
+        <span className="text-2xs text-muted-foreground tabular-nums">{trailingMeta}</span>
+      ) : null}
+      {subtitle ? (
+        <span className="truncate text-2xs text-muted-foreground">{subtitle}</span>
+      ) : null}
     </div>
   );
 }
 
-function summarizeHttpSource(
-  source: ReturnType<typeof collectHttpQuotaSources>[number],
-): string {
-  const counts: Record<"live" | "observed" | "estimated" | "stale" | "unreachable" | "unknown", number> = {
+function HttpQuotaWalletChip({ window }: { readonly window: HttpQuotaWindow }) {
+  const gt = useGT();
+  const parsed = parseHttpQuotaLabel(window);
+  const valueText = window.valueText ?? gt`Tracked`;
+
+  return (
+    <div className="inline-flex max-w-full items-baseline gap-1.5 rounded-lg border border-border/60 bg-background/70 px-2.5 py-1 text-xs">
+      <span className="truncate font-medium text-foreground">{parsed.primary}</span>
+      {parsed.detail ? (
+        <span className="hidden truncate text-2xs text-muted-foreground sm:inline">
+          {parsed.detail}
+        </span>
+      ) : null}
+      {window.status === "observed" ? (
+        <span className="rounded-sm bg-muted px-1 py-px text-3xs font-medium uppercase text-muted-foreground">
+          {gt`obs`}
+        </span>
+      ) : null}
+      <span className="shrink-0 font-semibold text-foreground tabular-nums">{valueText}</span>
+    </div>
+  );
+}
+
+function HttpQuotaCategoryCard({
+  account,
+  windows,
+  sourceCheckedAt,
+  now,
+  showUsed,
+}: {
+  readonly account: HttpQuotaAccountItem;
+  readonly windows: readonly HttpQuotaWindow[];
+  readonly sourceCheckedAt: string;
+  readonly now: number;
+  readonly showUsed: boolean;
+}) {
+  const gt = useGT();
+  const [collapsed, setCollapsed] = useState(false);
+  if (windows.length === 0) return null;
+
+  const metered = windows.filter(hasHttpQuotaMeter);
+  const wallets = windows.filter((window) => !hasHttpQuotaMeter(window));
+  const exhaustedCount = metered.filter((window) => remainingPercent(window) <= 0).length;
+  const lowCount = metered.filter((window) => {
+    const rem = remainingPercent(window);
+    return rem > 0 && rem <= 20;
+  }).length;
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/25">
+      <button
+        type="button"
+        aria-expanded={!collapsed}
+        onClick={() => setCollapsed((prev) => !prev)}
+        className="flex w-full cursor-pointer items-center gap-2 border-b border-border/50 bg-muted/20 px-3 py-2 text-start transition-colors hover:bg-muted/35"
+      >
+        <ChevronDownIcon
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            collapsed && "-rotate-90",
+          )}
+          aria-hidden
+        />
+        <h3 className="text-xs font-semibold text-foreground">{account.label}</h3>
+        <span className="rounded-full bg-muted px-1.5 py-px text-3xs font-medium text-muted-foreground tabular-nums">
+          {windows.length}
+        </span>
+        <span className="ms-auto flex items-center gap-1.5 tabular-nums">
+          {exhaustedCount > 0 ? (
+            <span className="rounded-full bg-destructive/12 px-1.5 py-px text-3xs font-medium text-destructive">
+              {gt`${{ count: exhaustedCount }} at 0%`}
+            </span>
+          ) : null}
+          {lowCount > 0 ? (
+            <span className="rounded-full bg-warning-surface px-1.5 py-px text-3xs font-medium text-warning-foreground">
+              {gt`${{ count: lowCount }} low`}
+            </span>
+          ) : null}
+        </span>
+      </button>
+      {collapsed ? null : (
+        <>
+          {metered.length > 0 ? (
+            <div className={cn("grid grid-cols-1", metered.length > 1 && "md:grid-cols-2")}>
+              {metered.map((window) => (
+                <HttpQuotaMeterCell
+                  key={httpQuotaWindowKey(window)}
+                  window={window}
+                  sourceCheckedAt={sourceCheckedAt}
+                  now={now}
+                  showUsed={showUsed}
+                  twoColumn={metered.length > 1}
+                />
+              ))}
+            </div>
+          ) : null}
+          {wallets.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5 bg-muted/10 px-3 py-2">
+              {wallets.map((window) => (
+                <HttpQuotaWalletChip key={httpQuotaWindowKey(window)} window={window} />
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+function httpQuotaWindowKey(window: HttpQuotaWindow): string {
+  return `${window.id}:${window.sourceName ?? ""}:${window.accountLabel ?? ""}:${window.label}`;
+}
+
+function CollapsibleUnmeasuredCard({
+  windows,
+  sourceCheckedAt,
+  now,
+  showUsed,
+}: {
+  readonly windows: readonly HttpQuotaWindow[];
+  readonly sourceCheckedAt: string;
+  readonly now: number;
+  readonly showUsed: boolean;
+}) {
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
+  if (windows.length === 0) return null;
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-border/60 bg-card/20">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-start text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/25 hover:text-foreground"
+      >
+        <ChevronDownIcon
+          className={cn("size-3.5 shrink-0 transition-transform", !expanded && "-rotate-90")}
+          aria-hidden
+        />
+        <span>{gt`Unmeasured & no limit API (${{ count: windows.length }})`}</span>
+      </button>
+      {expanded ? (
+        <div
+          className={cn(
+            "grid grid-cols-1 border-t border-border/45",
+            windows.length > 1 && "md:grid-cols-2",
+          )}
+        >
+          {windows.map((window) => (
+            <HttpQuotaMeterCell
+              key={httpQuotaWindowKey(window)}
+              window={window}
+              sourceCheckedAt={sourceCheckedAt}
+              now={now}
+              showUsed={showUsed}
+              twoColumn={windows.length > 1}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function summarizeHttpSourceCounts(source: ReturnType<typeof collectHttpQuotaSources>[number]) {
+  const counts = {
     live: 0,
     observed: 0,
     estimated: 0,
     stale: 0,
     unreachable: 0,
     unknown: 0,
+    total: 0,
   };
   for (const account of source.quotaAccounts ?? []) {
     for (const window of account.windows) {
+      counts.total += 1;
       const status = window.status ?? "live";
-      if (status in counts) counts[status] += 1;
+      if (status in counts) counts[status as keyof typeof counts] += 1;
     }
   }
-  const parts: string[] = [];
-  if (counts.live) parts.push(`${counts.live} live`);
-  if (counts.observed) parts.push(`${counts.observed} observed`);
-  if (counts.estimated) parts.push(`${counts.estimated} estimated`);
-  if (counts.stale) parts.push(`${counts.stale} stale`);
-  if (counts.unreachable) parts.push(`${counts.unreachable} unreachable`);
-  if (counts.unknown) parts.push(`${counts.unknown} unknown`);
-  return parts.join(", ");
+  return counts;
 }
 
 function usageScoreByDriver(
@@ -1268,6 +1598,21 @@ function driverHintForQuotaWindow(window: HttpQuotaWindow): string | null {
   return null;
 }
 
+const ESTATE_ACCOUNT_RANK: Record<string, number> = {
+  "estate-tools": 0,
+  "estate-media": 1,
+  "estate-cloud": 2,
+  "estate-api": 3,
+  "estate-attention": 4,
+};
+
+function matchesQuotaSearch(window: HttpQuotaWindow, query: string): boolean {
+  if (!query) return true;
+  const hay =
+    `${window.label} ${window.window ?? ""} ${window.valueText ?? ""} ${window.reason ?? ""} ${window.accountLabel ?? ""}`.toLowerCase();
+  return hay.includes(query);
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -1286,14 +1631,19 @@ export function UsageLimitsPooled({
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const gt = useGT();
   const m = useMessages();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [filterMode, setFilterMode] = useState<LimitsFilterMode>("all");
+  const [quotaQuery, setQuotaQuery] = useState("");
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
+
   const { pools, missing, inline } = limitCoverage(presentations, now);
   const quotaSources = collectHttpQuotaSources(presentations);
   const modelBreakdowns = collectPoolModelBreakdown(quotaSources);
   const notices = collectLimitNotices(presentations, m, inline);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const usageScores = usageScoreByDriver(usageTotals);
+
   const compareDrivers = (left: string, right: string, leftActive = 0, rightActive = 0) => {
     const ls = usageScores.get(left) ?? { tokens: 0, cost: 0 };
     const rs = usageScores.get(right) ?? { tokens: 0, cost: 0 };
@@ -1308,19 +1658,200 @@ export function UsageLimitsPooled({
   const unplacedLinks = externalLinks
     .filter((link) => !rankedPools.some((pool) => pool.driver === link.driver))
     .sort((a, b) => compareDrivers(String(a.driver), String(b.driver)));
+
+  const soonestRefill = findSoonestRefill(rankedPools, now);
+  let totalPoolAccounts = 0;
+  let readyPoolAccounts = 0;
+  let hasMultiAccountPool = false;
+  let tightPoolCount = 0;
+  for (const pool of rankedPools) {
+    if (pool.accounts.length > 1) hasMultiAccountPool = true;
+    const primary = primaryPoolWindow(pool);
+    if (primary) {
+      const readiness = poolAccountReadiness(primary);
+      totalPoolAccounts += readiness.total;
+      readyPoolAccounts += readiness.ready;
+    }
+    if (isPoolTight(pool) || (missing.get(pool.driver)?.length ?? 0) > 0) {
+      tightPoolCount += 1;
+    }
+  }
+
+  let missingCount = 0;
+  for (const rows of missing.values()) missingCount += rows.length;
+  let attentionHttpCount = 0;
+  let tightHttpCount = 0;
+  for (const source of quotaSources) {
+    if (source.error) attentionHttpCount += 1;
+    for (const account of source.quotaAccounts ?? []) {
+      for (const window of account.windows) {
+        if (window.status === "unreachable" || window.status === "stale") attentionHttpCount += 1;
+        if (isHttpWindowTight(window)) tightHttpCount += 1;
+      }
+    }
+  }
+  const attentionCount = missingCount + attentionHttpCount;
+  const totalTightCount = tightPoolCount + tightHttpCount;
+
+  const visiblePools =
+    filterMode === "tight"
+      ? rankedPools.filter(
+          (pool) => isPoolTight(pool) || (missing.get(pool.driver)?.length ?? 0) > 0,
+        )
+      : rankedPools;
+
+  const normalizedQuery = quotaQuery.trim().toLowerCase();
+
+  const scrollToSelector = (selector: string) => {
+    const target = containerRef.current?.querySelector(selector);
+    if (target instanceof HTMLElement && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  };
+
+  const hasContent =
+    rankedPools.length > 0 ||
+    notices.length > 0 ||
+    externalLinks.length > 0 ||
+    quotaSources.length > 0;
+
   return (
-    <div className="flex flex-col gap-8">
-      {rankedPools.length === 0 &&
-      notices.length === 0 &&
-      externalLinks.length === 0 &&
-      quotaSources.length === 0 ? (
+    <div ref={containerRef} className="flex flex-col gap-4">
+      {!hasContent ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
+
+      {hasContent ? (
+        <div
+          data-limits-overview
+          className="flex flex-col gap-2 rounded-xl border border-border/70 bg-card/50 px-3.5 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {rankedPools.length > 0 ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {rankedPools.map((pool) => {
+                  const primary = primaryPoolWindow(pool);
+                  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+                  const missingForPool = missing.get(pool.driver)?.length ?? 0;
+                  const tone: LimitHealthTone = primary
+                    ? poolHealthTone(primary.remainingPercent, primary.pace)
+                    : missingForPool > 0
+                      ? "tight"
+                      : "healthy";
+                  const pct = primary
+                    ? usageLimitDisplayPercent(primary.remainingPercent, showUsed)
+                    : null;
+                  return (
+                    <button
+                      key={pool.driver}
+                      type="button"
+                      aria-label={gt`Jump to ${{ label }}`}
+                      onClick={() => scrollToSelector(`[data-pool-card="${String(pool.driver)}"]`)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/60 bg-background/70 px-2 py-1 text-xs transition-colors hover:bg-muted/60"
+                    >
+                      <span
+                        aria-hidden
+                        className={cn("size-1.5 shrink-0 rounded-full", HEALTH_DOT_CLASS[tone])}
+                      />
+                      <ProviderInstanceIcon
+                        driverKind={pool.driver}
+                        displayName={label}
+                        indicatorBackground="var(--background)"
+                        className="size-3.5"
+                        iconClassName="size-3 text-foreground/85"
+                      />
+                      <span className="font-medium text-foreground">{label}</span>
+                      {pct !== null ? (
+                        <span
+                          aria-hidden
+                          className={cn("font-semibold tabular-nums", HEALTH_VALUE_CLASS[tone])}
+                        >
+                          {pct}%
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+            <div className="ms-auto flex shrink-0 flex-wrap items-center gap-2">
+              <ToggleGroup
+                aria-label={gt`Filter limits`}
+                variant="segmented"
+                value={[filterMode]}
+                onValueChange={(next) => {
+                  const value = next[0];
+                  if (value === "all" || value === "tight") setFilterMode(value);
+                }}
+              >
+                <Toggle value="all">{gt`All`}</Toggle>
+                <Toggle value="tight">
+                  {totalTightCount > 0 ? gt`Tight (${{ count: totalTightCount }})` : gt`Tight`}
+                </Toggle>
+              </ToggleGroup>
+              <ToggleGroup
+                aria-label={gt`Percentage display`}
+                variant="segmented"
+                value={[showUsed ? "used" : "left"]}
+                onValueChange={(next) => {
+                  const value = next[0];
+                  if (value === "left" || value === "used") {
+                    void updateClientSettings({ usageLimitsShowUsed: value === "used" });
+                  }
+                }}
+              >
+                <Toggle value="left">{gt`Left`}</Toggle>
+                <Toggle value="used">{gt`Used`}</Toggle>
+              </ToggleGroup>
+            </div>
+          </div>
+
+          {soonestRefill || hasMultiAccountPool || attentionCount > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/45 pt-2 text-xs text-muted-foreground">
+              {soonestRefill ? (
+                <span className="tabular-nums">
+                  {gt`Next refill`}:{" "}
+                  <span className="font-medium text-foreground">
+                    {providerClients.get(soonestRefill.driver)?.label ??
+                      String(soonestRefill.driver)}{" "}
+                    {soonestRefill.windowLabel}
+                  </span>{" "}
+                  <span className="font-semibold text-foreground">
+                    +{soonestRefill.restoresPercent}%
+                  </span>{" "}
+                  {gt`in ${{ duration: formatDuration(soonestRefill.at - now, m) }}`}
+                </span>
+              ) : null}
+              {hasMultiAccountPool && totalPoolAccounts > 0 ? (
+                <span className="tabular-nums">
+                  {gt`${{ ready: readyPoolAccounts }} of ${{ total: totalPoolAccounts }} accounts ready`}
+                </span>
+              ) : null}
+              {attentionCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => scrollToSelector("[data-limits-attention-target]")}
+                  className="ms-auto inline-flex cursor-pointer items-center gap-1 rounded-full bg-warning-surface px-2 py-0.5 text-2xs font-medium text-warning-foreground transition-colors hover:bg-warning/20"
+                >
+                  <AlertTriangleIcon className="size-3" aria-hidden />
+                  {gt`${{ count: attentionCount }} need attention`}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <SegmentPopoverContext value={segmentPopover}>
-        <div data-limits-section="pools" className="flex flex-col gap-8 empty:hidden">
-          {rankedPools.map((pool) => (
+        <div data-limits-section="pools" className="flex flex-col gap-3 empty:hidden">
+          {filterMode === "tight" && rankedPools.length > 0 && visiblePools.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-border/70 px-3.5 py-3 text-xs text-muted-foreground">
+              <T>All subscription pools have healthy headroom.</T>
+            </p>
+          ) : null}
+          {visiblePools.map((pool) => (
             <Fragment key={pool.driver}>
               <PoolSection
                 missing={missing.get(pool.driver) ?? []}
@@ -1328,11 +1859,13 @@ export function UsageLimitsPooled({
                 now={now}
                 links={externalLinks.filter((link) => link.driver === pool.driver)}
                 modelBreakdown={modelBreakdowns.get(String(pool.driver))}
+                filterMode={filterMode}
               />
             </Fragment>
           ))}
         </div>
       </SegmentPopoverContext>
+
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>
           payload ? (
@@ -1347,16 +1880,17 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
+
       {unplacedLinks.map((link) => (
         <section
           key={`${link.driver}:${link.url}`}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 px-3.5 py-2.5"
         >
           <div className="flex min-w-0 flex-1 items-center gap-3">
             {link.url === CHATGPT_USAGE_URL ? (
               <OpenAI className="size-5 shrink-0" aria-hidden="true" />
             ) : null}
-            <div className="min-w-0 space-y-1">
+            <div className="min-w-0 space-y-0.5">
               <h2 className="text-sm font-medium">{link.label}</h2>
               <p className="text-xs break-words text-muted-foreground">
                 {link.accounts.join(", ")}
@@ -1369,138 +1903,209 @@ export function UsageLimitsPooled({
           <ManageUsageButton link={link} />
         </section>
       ))}
+
       <LimitNotices notices={notices} />
+
       {quotaSources.map((source) => {
-        const summary = summarizeHttpSource(source);
+        const counts = summarizeHttpSourceCounts(source);
+        const showSearch = counts.total > 10;
+        const sortedAccounts = [...(source.quotaAccounts ?? [])].sort(
+          (a, b) => (ESTATE_ACCOUNT_RANK[a.id] ?? -1) - (ESTATE_ACCOUNT_RANK[b.id] ?? -1),
+        );
+
         return (
-          <section key={source.key} data-limits-section="api-sources" className="flex flex-col gap-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {[
-                  summary || null,
-                  Number.isFinite(Date.parse(source.checkedAt))
+          <section
+            key={source.key}
+            data-limits-section="api-sources"
+            className="flex flex-col gap-3"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">{source.label}</h2>
+              <div className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums">
+                {counts.live > 0 ? (
+                  <span className="rounded-full bg-success/12 px-2 py-0.5 font-medium text-success-foreground">
+                    {gt`${{ count: counts.live }} live`}
+                  </span>
+                ) : null}
+                {counts.observed > 0 ? (
+                  <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-muted-foreground">
+                    {gt`${{ count: counts.observed }} observed`}
+                  </span>
+                ) : null}
+                {counts.stale > 0 ? (
+                  <span className="rounded-full bg-warning-surface px-2 py-0.5 font-medium text-warning-foreground">
+                    {gt`${{ count: counts.stale }} stale`}
+                  </span>
+                ) : null}
+                {counts.unreachable > 0 ? (
+                  <span className="rounded-full bg-destructive/12 px-2 py-0.5 font-medium text-destructive">
+                    {gt`${{ count: counts.unreachable }} unreachable`}
+                  </span>
+                ) : null}
+                {counts.estimated > 0 ? (
+                  <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-muted-foreground">
+                    {gt`${{ count: counts.estimated }} estimated`}
+                  </span>
+                ) : null}
+                {counts.unknown > 0 ? (
+                  <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-muted-foreground">
+                    {gt`${{ count: counts.unknown }} unknown`}
+                  </span>
+                ) : null}
+              </div>
+              <div className="ms-auto flex items-center gap-2.5">
+                {showSearch ? (
+                  <label className="relative flex items-center">
+                    <SearchIcon
+                      className="pointer-events-none absolute start-2 size-3 text-muted-foreground"
+                      aria-hidden
+                    />
+                    <input
+                      type="search"
+                      value={quotaQuery}
+                      onChange={(event) => setQuotaQuery(event.target.value)}
+                      placeholder={gt`Filter services…`}
+                      aria-label={gt`Filter quota services`}
+                      className="h-7 w-40 rounded-lg border border-border/70 bg-background/80 ps-7 pe-6 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none sm:w-48"
+                    />
+                    {quotaQuery ? (
+                      <button
+                        type="button"
+                        aria-label={gt`Clear filter`}
+                        onClick={() => setQuotaQuery("")}
+                        className="absolute end-1.5 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+                      >
+                        <XIcon className="size-3" aria-hidden />
+                      </button>
+                    ) : null}
+                  </label>
+                ) : null}
+                <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  {Number.isFinite(Date.parse(source.checkedAt))
                     ? gt`Checked ${{
                         age: formatDuration(Math.max(0, now - Date.parse(source.checkedAt)), m),
                       }} ago`
-                    : gt`Never checked`,
-                ]
-                  .filter(Boolean)
-                  .join(", ")}
-              </span>
+                    : gt`Never checked`}
+                </span>
+              </div>
             </div>
+
             {source.error ? (
-              <Alert variant="warning" controlAlignment="first-line">
+              <Alert variant="warning" controlAlignment="first-line" data-limits-attention-target>
                 <AlertTriangleIcon />
                 <AlertTitle className="break-words">
                   {gt`${{ label: source.label }}: unreachable (${{ error: source.error }})`}
                 </AlertTitle>
               </Alert>
             ) : null}
-            {[...(source.quotaAccounts ?? [])]
-              .sort((a, b) => {
-                const rank: Record<string, number> = {
-                  "estate-tools": 0,
-                  "estate-media": 1,
-                  "estate-cloud": 2,
-                  "estate-api": 3,
-                  "estate-attention": 4,
-                };
-                return (rank[a.id] ?? -1) - (rank[b.id] ?? -1);
-              })
-              .map((account) => {
+
+            {sortedAccounts.map((account) => {
+              const filteredWindows = account.windows.filter(
+                (window) =>
+                  matchesQuotaSearch(window, normalizedQuery) &&
+                  (filterMode === "all" || isHttpWindowTight(window)),
+              );
+
               if (account.id === "estate-attention") {
-                const unreachable = account.windows.filter((w) => w.status === "unreachable");
-                const stale = account.windows.filter((w) => w.status === "stale");
-                const other = account.windows.filter(
+                const unreachable = filteredWindows.filter((w) => w.status === "unreachable");
+                const stale = filteredWindows.filter((w) => w.status === "stale");
+                const other = filteredWindows.filter(
                   (w) => w.status !== "unreachable" && w.status !== "stale",
                 );
+                if (unreachable.length === 0 && stale.length === 0 && other.length === 0) {
+                  return null;
+                }
                 return (
-                  <div key={account.id} className="flex flex-col gap-3">
+                  <div key={account.id} className="flex flex-col gap-2.5">
                     {unreachable.length > 0 ? (
-                      <div className="flex flex-col gap-1.5">
-                        <h3 className="text-xs font-medium uppercase tracking-wide text-destructive">
+                      <div
+                        data-limits-attention-target
+                        className="overflow-hidden rounded-xl border border-destructive/30 bg-destructive/5"
+                      >
+                        <h3 className="border-b border-destructive/20 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-destructive">
                           {gt`Unreachable (${{ count: unreachable.length }})`}
                         </h3>
-                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                        <div
+                          className={cn(
+                            "grid grid-cols-1",
+                            unreachable.length > 1 && "md:grid-cols-2",
+                          )}
+                        >
                           {unreachable.map((window) => (
-                            <HttpQuotaRow
-                              key={window.id}
+                            <HttpQuotaMeterCell
+                              key={httpQuotaWindowKey(window)}
                               window={window}
                               sourceCheckedAt={source.checkedAt}
                               now={now}
                               showUsed={showUsed}
+                              twoColumn={unreachable.length > 1}
                             />
                           ))}
                         </div>
                       </div>
                     ) : null}
                     {stale.length > 0 ? (
-                      <div className="flex flex-col gap-1.5">
-                        <h3 className="text-xs font-medium uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                      <div
+                        data-limits-attention-target
+                        className="overflow-hidden rounded-xl border border-warning/30 bg-warning-surface"
+                      >
+                        <h3 className="border-b border-warning/25 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-warning-foreground">
                           {gt`Stale (${{ count: stale.length }})`}
                         </h3>
-                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
+                        <div
+                          className={cn("grid grid-cols-1", stale.length > 1 && "md:grid-cols-2")}
+                        >
                           {stale.map((window) => (
-                            <HttpQuotaRow
-                              key={window.id}
+                            <HttpQuotaMeterCell
+                              key={httpQuotaWindowKey(window)}
                               window={window}
                               sourceCheckedAt={source.checkedAt}
                               now={now}
                               showUsed={showUsed}
+                              twoColumn={stale.length > 1}
                             />
                           ))}
                         </div>
                       </div>
                     ) : null}
                     {other.length > 0 ? (
-                      <details open className="group flex flex-col gap-1.5">
-                        <summary className="cursor-pointer text-xs font-medium uppercase tracking-wide text-muted-foreground hover:text-foreground">
-                          {gt`Unmeasured & no limit API (${{ count: other.length }})`}
-                        </summary>
-                        <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
-                          {other.map((window) => (
-                            <HttpQuotaRow
-                              key={window.id}
-                              window={window}
-                              sourceCheckedAt={source.checkedAt}
-                              now={now}
-                              showUsed={showUsed}
-                            />
-                          ))}
-                        </div>
-                      </details>
-                    ) : null}
-                  </div>
-                );
-              }
-              const orderedWindows =
-                account.id === "estate-tools" && usageScores.size > 0
-                  ? [...account.windows].sort((a, b) => {
-                      const da = driverHintForQuotaWindow(a);
-                      const db = driverHintForQuotaWindow(b);
-                      const sa = da ? (usageScores.get(da) ?? { tokens: 0, cost: 0 }) : { tokens: 0, cost: 0 };
-                      const sb = db ? (usageScores.get(db) ?? { tokens: 0, cost: 0 }) : { tokens: 0, cost: 0 };
-                      if (sb.tokens !== sa.tokens) return sb.tokens - sa.tokens;
-                      if (sb.cost !== sa.cost) return sb.cost - sa.cost;
-                      return (b.usedPercent ?? 0) - (a.usedPercent ?? 0);
-                    })
-                  : account.windows;
-              return (
-                <div key={account.id} className="flex flex-col gap-1.5">
-                  <h3 className="text-sm font-medium text-foreground">{account.label}</h3>
-                  <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
-                    {orderedWindows.map((window) => (
-                      <HttpQuotaRow
-                        key={window.id}
-                        window={window}
+                      <CollapsibleUnmeasuredCard
+                        windows={other}
                         sourceCheckedAt={source.checkedAt}
                         now={now}
                         showUsed={showUsed}
                       />
-                    ))}
+                    ) : null}
                   </div>
-                </div>
+                );
+              }
+
+              const orderedWindows =
+                account.id === "estate-tools" && usageScores.size > 0
+                  ? [...filteredWindows].sort((a, b) => {
+                      const da = driverHintForQuotaWindow(a);
+                      const db = driverHintForQuotaWindow(b);
+                      const sa = da
+                        ? (usageScores.get(da) ?? { tokens: 0, cost: 0 })
+                        : { tokens: 0, cost: 0 };
+                      const sb = db
+                        ? (usageScores.get(db) ?? { tokens: 0, cost: 0 })
+                        : { tokens: 0, cost: 0 };
+                      if (sb.tokens !== sa.tokens) return sb.tokens - sa.tokens;
+                      if (sb.cost !== sa.cost) return sb.cost - sa.cost;
+                      return (b.usedPercent ?? 0) - (a.usedPercent ?? 0);
+                    })
+                  : filteredWindows;
+
+              return (
+                <HttpQuotaCategoryCard
+                  key={account.id}
+                  account={account}
+                  windows={orderedWindows}
+                  sourceCheckedAt={source.checkedAt}
+                  now={now}
+                  showUsed={showUsed}
+                />
               );
             })}
           </section>
@@ -1513,7 +2118,7 @@ export function UsageLimitsPooled({
 function LimitNotices({ notices }: { readonly notices: readonly string[] }) {
   if (notices.length === 0) return null;
   return (
-    <Alert variant="warning" controlAlignment="first-line">
+    <Alert variant="warning" controlAlignment="first-line" data-limits-attention-target>
       <AlertTriangleIcon />
       {notices.map((notice) => (
         <AlertTitle key={notice} className="break-words">
