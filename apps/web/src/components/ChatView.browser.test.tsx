@@ -1,6 +1,7 @@
 import {
   scopeProjectRef,
   scopeThreadRef,
+  scopedProjectKey,
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
@@ -909,6 +910,9 @@ it("a draft opened with a pull request chip starts with the caret after the chip
   using _environment = installFakeEnvironment([]);
   await using app = await openApp("/");
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await expect
+    .element(page.getByRole("combobox", { name: "Project and host" }))
+    .toHaveValue(scopedProjectKey(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID)));
 
   // Mirrors "Ask a question": open a new draft, then write the handoff once navigation resolves.
   const draftId = DraftId.make("draft-52584");
