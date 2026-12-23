@@ -1,4 +1,5 @@
 import { graphemeBounds } from "@t3tools/shared/graphemes";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 
 import { IsoDateTime, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ThreadIssueLink } from "@t3tools/contracts/issue";
@@ -1025,7 +1026,8 @@ export const make = Effect.gen(function* () {
       // A thread shows a link as its text, so messages are matched as they read. Webhook URL
       // tokens are withheld before matching, so a snippet cut inside the URL has none.
       // search_text is already the readable text; streaming rows have none yet.
-      const readable = row.hasSearchText === 1 ? row.text : plainSearchText(row.text);
+      const visible = row.source === "assistant" ? visibleAnswerText(row.text) : row.text;
+      const readable = row.hasSearchText === 1 ? visible : plainSearchText(visible);
       const text = readable.includes("/hooks/") ? withoutWebhookUrlToken(readable) : readable;
       const match = matchMessage(text);
       if (match === null) continue;

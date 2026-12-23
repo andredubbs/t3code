@@ -51,6 +51,9 @@ export type SplitAnswer = {
  * held back from the display and never offered.
  */
 export function splitNextPrompt(text: string): SplitAnswer {
+  if (!text.includes("```") && !text.includes("~~~")) {
+    return { answer: text, next: null, declined: false };
+  }
   if (!text.toLowerCase().includes(NEXT_PROMPT_LANGUAGE) && !PARTIAL_OPENING.test(text)) {
     return { answer: text, next: null, declined: false };
   }

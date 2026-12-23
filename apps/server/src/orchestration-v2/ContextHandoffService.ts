@@ -1,5 +1,6 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import { ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 import {
   type OrchestrationV2AppThread,
   type OrchestrationV2TurnItem,
@@ -251,6 +252,12 @@ export const readForkHistoryItems = Effect.fn(
   return { runs: source.runs, items: [...inherited, ...own.items] };
 });
 
+function stripHiddenAssistantBlock<T extends OrchestrationV2TurnItem>(item: T): T {
+  if (item.type !== "assistant_message") return item;
+  const text = visibleAnswerText(item.text);
+  return text === item.text ? item : ({ ...item, text } as T);
+}
+
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
     case "user_message":
@@ -258,7 +265,7 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
         ? `- User: ${compactText(item.text)}`
         : `- User, sending a message T3 Code suggested${item.context.suggestion.typed === "" ? "" : ` (typed only: ${compactText(item.context.suggestion.typed)})`}: ${compactText(item.text)}`;
     case "assistant_message":
-      return `- Assistant: ${compactText(item.text)}`;
+      return `- Assistant: ${compactText(visibleAnswerText(item.text))}`;
     case "command_execution":
       return `- Command: ${compactText(item.input)}`;
     case "file_change":
@@ -396,7 +403,7 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
       case "user_message":
         return [{ label: "User", body: item.text }];
       case "assistant_message":
-        return [{ label: "Assistant", body: item.text }];
+        return [{ label: "Assistant", body: visibleAnswerText(item.text) }];
       default:
         return [];
     }
@@ -545,7 +552,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
         const selected = selectHistory({
           messages: input.items.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
+            const message = historicalMessage(limitCommandOutput(stripHiddenAssistantBlock(item)));
             return message === null ? [] : [message];
           }),
           coverage,
@@ -626,7 +633,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         const selected = selectHistory({
           messages: input.deltaItems.flatMap((item) => {
             const message = historicalMessage(
-              limitCommandOutput(withContextSources(item, attachmentsDir)),
+              limitCommandOutput(
+                withContextSources(stripHiddenAssistantBlock(item), attachmentsDir),
+              ),
             );
             return message === null ? [] : [message];
           }),
@@ -716,7 +725,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         messages: input.items.flatMap((item) => {
           if ("skipped" in item || "unread" in item) return [];
           const message = historicalMessage(
-            limitCommandOutput(withContextSources(item, attachmentsDir)),
+            limitCommandOutput(
+              withContextSources(stripHiddenAssistantBlock(item), attachmentsDir),
+            ),
           );
           if (message === null) return [];
           const run = item.runId === null ? undefined : runsById.get(item.runId);

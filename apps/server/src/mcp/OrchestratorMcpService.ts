@@ -1,4 +1,5 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 
 import {
   CommandId,
@@ -1510,6 +1511,7 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
     case "user_message":
       return expandAssistantCitationsForProvider(item.text);
     case "assistant_message":
+      return visibleAnswerText(item.text);
     case "reasoning":
       return item.text;
     case "proposed_plan":

@@ -3,6 +3,7 @@ import {
   isIntermediateCheckpointBaseline,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2CheckpointFileTotals,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ProjectedTurnItem,
@@ -27,6 +28,7 @@ import {
 } from "@t3tools/shared/toolOutput";
 
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 
 // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
 const MAX_WIRE_CHECKPOINT_FILES = 200;
@@ -469,8 +471,20 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
   return item.type === "checkpoint" ? capCheckpointFiles(item) : item;
 }
 
+export function projectMessageForWire(
+  message: OrchestrationV2ConversationMessage,
+): OrchestrationV2ConversationMessage {
+  if (message.role !== "assistant") return message;
+  const text = visibleAnswerText(message.text);
+  return text === message.text ? message : { ...message, text };
+}
+
 function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "assistant_message": {
+      const text = visibleAnswerText(item.text);
+      return text === item.text ? item : { ...item, text };
+    }
     case "notification": {
       if (item.source.kind !== "command") return item;
       const detail = truncateDetail(item.detail);
@@ -633,6 +647,10 @@ export const isToolOutputExpired = (item: OrchestrationV2TurnItem): boolean =>
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "assistant_message": {
+      const text = visibleAnswerText(item.text);
+      return text === item.text ? item : { ...item, text };
+    }
     case "notification":
       return item.source.kind === "command" && item.detail !== undefined
         ? { ...item, detail: truncateDetail(item.detail, MAX_ON_DEMAND_BYTES) ?? "" }
@@ -722,8 +740,11 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const messages = projection.messages.map(projectMessageForWire);
+  const messagesChanged = messages.some((message, index) => message !== projection.messages[index]);
   return {
     ...projection,
+    ...(messagesChanged ? { messages } : {}),
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     ...(options?.compactItemBodies === true
@@ -740,13 +761,19 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
-  return event.type === "turn-item.updated"
-    ? { ...event, payload: projectTurnItemForWire(event.payload) }
-    : event.type === "context-handoff.updated"
-      ? { ...event, payload: projectContextHandoffForWire(event.payload) }
-      : event.type === "checkpoint.captured"
-        ? { ...event, payload: projectRewindCheckpoint(event.payload) }
-        : event;
+  if (event.type === "message.updated") {
+    const payload = projectMessageForWire(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  if (event.type === "turn-item.updated") {
+    const payload = projectTurnItemForWire(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  return event.type === "context-handoff.updated"
+    ? { ...event, payload: projectContextHandoffForWire(event.payload) }
+    : event.type === "checkpoint.captured"
+      ? { ...event, payload: projectRewindCheckpoint(event.payload) }
+      : event;
 }
 
 // Keyed on the stored event PubSub hands every subscriber, so all of them share one projection

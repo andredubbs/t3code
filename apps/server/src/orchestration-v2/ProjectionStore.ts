@@ -84,7 +84,7 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-import { projectTurnItemForWire } from "./WireProjection.ts";
+import { projectMessageForWire, projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -101,6 +101,7 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
 } from "@t3tools/shared/orchestrationV2ThreadError";
+import { visibleAnswerText } from "@t3tools/shared/nextPromptBlock";
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -4220,7 +4221,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const searchText = event.payload.streaming
                 ? null
-                : readableSearchText(event.payload.text);
+                : readableSearchText(
+                    event.payload.role === "assistant"
+                      ? visibleAnswerText(event.payload.text)
+                      : event.payload.text,
+                  );
               const insert = sql`
               INSERT INTO orchestration_v2_projection_messages (
                 message_id,
@@ -12753,7 +12758,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     : [],
                 )
               : [];
-            const messages =
+            const messages = (
               messageIds.length === 0
                 ? []
                 : yield* sql<PayloadRow>`
@@ -12763,7 +12768,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ON message.message_id = wanted.value
             WHERE message.thread_id = ${threadId}
             ORDER BY message.created_at ASC, message.message_id ASC
-          `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
+          `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)))
+            ).map(projectMessageForWire);
             return {
               snapshotSequence,
               items: rows,

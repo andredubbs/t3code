@@ -31,6 +31,7 @@ import {
   capProjectionCheckpointFilesForWire,
   compactThreadStreamItemForWire,
   makeLiveBodyDeduper,
+  projectMessageForWire,
   projectTurnItemForWire,
   projectTurnItemForDetail,
   projectDomainEventForWire,
@@ -988,5 +989,149 @@ describe("compactItemBodies wire projection", () => {
     const clientItem = restoreSubagentBodies(third.event.payload, clientSettled);
     expect(clientItem.result).toBe(clientSettled.result);
     expect(clientItem.resultOmitted).toBe(true);
+  });
+
+  it("strips trailing next-prompt blocks from assistant messages across wire projections, details, and live events", () => {
+    const answer = "The release is green and verified.";
+    const withBlock = `${answer}\n\n\`\`\`next-prompt\nAdd an end-to-end check so future builds catch this automatically.\n\`\`\``;
+    const partialStream = `${answer}\n\n\`\`\`next-pr`;
+    const normalCode = `${answer}\n\n\`\`\`nix\n{ pkgs }: pkgs.hello\n\`\`\``;
+
+    const assistantMessage = {
+      id: MessageId.make("msg-assistant-1"),
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      role: "assistant" as const,
+      text: withBlock,
+      attachments: [],
+      streaming: false,
+      createdBy: "agent" as const,
+      creationSource: "provider" as const,
+      createdAt: at,
+      updatedAt: at,
+    };
+    const userMessage = {
+      ...assistantMessage,
+      id: MessageId.make("msg-user-1"),
+      role: "user" as const,
+    };
+    const normalAssistantMessage = {
+      ...assistantMessage,
+      id: MessageId.make("msg-assistant-2"),
+      text: normalCode,
+    };
+
+    expect(projectMessageForWire(assistantMessage).text).toBe(answer);
+    expect(projectMessageForWire(userMessage)).toBe(userMessage);
+    expect(projectMessageForWire(normalAssistantMessage)).toBe(normalAssistantMessage);
+
+    const assistantItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("item-assistant-1"),
+      type: "assistant_message",
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: "Assistant reply",
+      messageId: assistantMessage.id,
+      text: withBlock,
+      streaming: false,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    };
+    const streamingItem: OrchestrationV2TurnItem = {
+      ...assistantItem,
+      id: TurnItemId.make("item-assistant-stream"),
+      status: "running",
+      text: partialStream,
+      streaming: true,
+      completedAt: null,
+    };
+
+    const projectedItem = projectTurnItemForWire(assistantItem);
+    expect(projectedItem.type === "assistant_message" && projectedItem.text).toBe(answer);
+    const detailItem = projectTurnItemForDetail(assistantItem);
+    expect(detailItem.type === "assistant_message" && detailItem.text).toBe(answer);
+    const projectedStreaming = projectTurnItemForWire(streamingItem);
+    expect(projectedStreaming.type === "assistant_message" && projectedStreaming.text).toBe(answer);
+
+    const msgEvent: OrchestrationV2DomainEvent = {
+      id: EventId.make("evt-msg-1"),
+      type: "message.updated",
+      threadId: base.threadId,
+      occurredAt: at,
+      payload: assistantMessage,
+    };
+    const itemEvent: OrchestrationV2DomainEvent = {
+      id: EventId.make("evt-item-1"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: at,
+      payload: assistantItem,
+    };
+    const projectedMsgEvent = projectDomainEventForWire(msgEvent);
+    const projectedItemEvent = projectDomainEventForWire(itemEvent);
+    expect(projectedMsgEvent.type === "message.updated" && projectedMsgEvent.payload.text).toBe(
+      answer,
+    );
+    expect(
+      projectedItemEvent.type === "turn-item.updated" &&
+        projectedItemEvent.payload.type === "assistant_message" &&
+        projectedItemEvent.payload.text,
+    ).toBe(answer);
+
+    // Live body deduplication still recognizes matching message and turn-item text after stripping.
+    const dedupe = makeLiveBodyDeduper();
+    dedupe({ kind: "event", sequence: 1, event: projectedMsgEvent });
+    const dedupedItem = dedupe({ kind: "event", sequence: 2, event: projectedItemEvent });
+    expect(
+      dedupedItem.kind === "event" &&
+        dedupedItem.event.type === "turn-item.updated" &&
+        dedupedItem.event.payload.type === "assistant_message" &&
+        dedupedItem.event.payload.textOmitted,
+    ).toBe(true);
+
+    // Projection snapshots strip both messages and turnItems while preserving unmodified input.
+    const projection = {
+      thread: {
+        id: base.threadId,
+        projectId: ProjectId.make("project-1"),
+        title: "Test",
+        createdAt: at,
+        updatedAt: at,
+      },
+      messages: [userMessage, assistantMessage],
+      turnItems: [assistantItem],
+      visibleTurnItems: [
+        {
+          position: 1,
+          visibility: "conversation",
+          sourceThreadId: base.threadId,
+          sourceItemId: assistantItem.id,
+          item: assistantItem,
+        },
+      ],
+      checkpoints: [],
+      contextHandoffs: [],
+      subagents: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const projectedSnapshot = projectThreadProjectionForWire(projection);
+    expect(projectedSnapshot.messages[0]?.text).toBe(withBlock);
+    expect(projectedSnapshot.messages[1]?.text).toBe(answer);
+    expect(
+      projectedSnapshot.turnItems[0]?.type === "assistant_message" &&
+        projectedSnapshot.turnItems[0].text,
+    ).toBe(answer);
+    expect(
+      projectedSnapshot.visibleTurnItems[0]?.item.type === "assistant_message" &&
+        projectedSnapshot.visibleTurnItems[0].item.text,
+    ).toBe(answer);
   });
 });
