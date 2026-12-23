@@ -8,7 +8,6 @@ import { assert, describe, it } from "@effect/vitest";
 import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   PULL_REQUEST_LINKING_INSTRUCTIONS,
-  TASK_COMPLETION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/runtimeInstructions";
 
 import {
@@ -104,7 +103,8 @@ describe("Pi orchestration prompt section", () => {
       assert.isTrue(result!.systemPrompt.startsWith(`${event.systemPrompt}\n\n`));
       assert.include(result!.systemPrompt, "orchestrator_capabilities");
       assert.include(result!.systemPrompt, PULL_REQUEST_LINKING_INSTRUCTIONS);
-      assert.include(result!.systemPrompt, TASK_COMPLETION_INSTRUCTIONS);
+      assert.notInclude(result!.systemPrompt, "next-prompt");
+      assert.notInclude(result!.systemPrompt, "task_completion");
       assert.include(result!.systemPrompt, "## T3 Code browser");
       const withoutBrowser = await loadMcpBridge();
       assert.notInclude(
@@ -133,8 +133,8 @@ describe("Pi orchestration prompt section", () => {
     assert.isUndefined(await start());
     assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(false)[0]!);
     assert.include(sections.t3_code_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
-
-    assert.include(sections.t3_code_orchestration, TASK_COMPLETION_INSTRUCTIONS);
+    assert.notInclude(sections.t3_code_orchestration, "next-prompt");
+    assert.notInclude(sections.t3_code_orchestration, "task_completion");
     bridge.restoreActiveTools([...bridge.getActiveTools(), "subagent"]);
     await start();
     assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(true)[0]!);

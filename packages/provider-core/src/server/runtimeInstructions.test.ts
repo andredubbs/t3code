@@ -3,7 +3,6 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   buildRuntimeInstructions,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
-  TASK_COMPLETION_INSTRUCTIONS,
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
@@ -11,19 +10,18 @@ describe("buildRuntimeInstructions", () => {
     const text = buildRuntimeInstructions({ harness: "Antigravity", pullRequestLinking: false });
     assert.isTrue(text.startsWith("<runtime_info>"));
     assert.isTrue(text.endsWith("</runtime_info>"));
-    assert.include(text, "never list its parent or inspect siblings");
   });
 
-  it("keeps completion guidance once even when the session owns PR linking", () => {
+  it("does not inject a next-prompt block or task-completion instructions", () => {
     for (const pullRequestLinking of [true, false]) {
       const text = buildRuntimeInstructions({
         harness: "ACP",
         pullRequestLinking,
         agentFeedback: "off",
       });
-      assert.lengthOf(text.split(TASK_COMPLETION_INSTRUCTIONS), 2);
-      assert.include(text, "Stay within scope for reads as well as writes");
-      assert.include(text, "Verify each requested result");
+      assert.notInclude(text, "next-prompt");
+      assert.notInclude(text, "task_completion");
+      assert.notInclude(text, "TASK_COMPLETION");
       assert.equal(text.includes(PULL_REQUEST_LINKING_INSTRUCTIONS), pullRequestLinking);
     }
   });
