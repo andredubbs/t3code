@@ -802,6 +802,62 @@ it.effect("waitForThread settles once Stop discards the promoted message's unrea
   }).pipe(Effect.provide(makeLayer())),
 );
 
+it.effect("waitForThread keeps delegated work pending through a watchdog reroute", () =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const runId = RunId.make("stalled");
+    const thread = makeThread(ThreadId.make("thread:reroute"), now, {
+      stallState: {
+        runId,
+        kind: "delegated_no_first_progress",
+        detectedAt: DateTime.formatIso(now),
+        reroutePending: true,
+      },
+    });
+    const run = makeRun(thread.id, runId, now, { status: "interrupted", completedAt: now });
+    yield* sink.write({
+      events: [threadCreatedEvent("thread", thread), runEvent("stalled", "run.created", run)],
+    });
+    const wait = threads.waitForThread({
+      threadId: thread.id,
+      projectId: thread.projectId,
+      runId,
+      untilDelegatedWorkSettled: true,
+      timeoutMs: 1000,
+    });
+    const waiter = yield* wait.pipe(Effect.forkChild);
+    yield* TestClock.adjust(1000);
+    const pending = yield* Fiber.join(waiter);
+    expect(pending.timedOut).toBe(true);
+    expect(pending.resultRun).toBeUndefined();
+
+    const resumed = yield* wait.pipe(Effect.forkChild);
+    yield* TestClock.adjust(0);
+    const retry = makeRun(thread.id, RunId.make("retry"), now, {
+      ordinal: 2,
+      manualContinuationOfRunId: runId,
+    });
+    yield* sink.write({
+      events: [
+        runEvent("retry", "run.created", retry),
+        {
+          id: EventId.make("cleared"),
+          type: "thread.metadata-updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: { ...thread, stallState: null },
+        },
+      ],
+    });
+    expect(yield* Fiber.join(resumed)).toMatchObject({
+      timedOut: false,
+      resultRun: { id: retry.id },
+    });
+  }).pipe(Effect.provide(makeLayer())),
+);
+
 it.effect(
   "waitForThread holds a run whose awaited command a restart cut after a later message",
   () =>

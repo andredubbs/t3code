@@ -1564,7 +1564,7 @@ const make = Effect.gen(function* () {
         return last;
       });
       if (all.thread.stallState?.reroutePending === true) {
-        return undefined;
+        return { resultRun: undefined, runs: records.runs };
       }
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
