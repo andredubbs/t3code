@@ -159,11 +159,12 @@ const NO_SETTINGS = Atom.make<ComposerSettings>({});
 /** What the composer chip shows: the model's short name and its reasoning effort. */
 export function useModelSummary(ref: ThreadRef) {
   const m = useMessages();
-  const { current, selection } = useThreadPicks(ref);
+  const { config, current, selection } = useThreadPicks(ref);
+  const provider = config?.providers.find((entry) => entry.instanceId === selection?.instanceId);
   const effort = optionDescriptors(current, selection).find(isReasoningSelect);
   return {
-    driver: current?.driver ?? null,
-    iconUrl: current?.providerIconUrl ?? null,
+    driver: current?.driver ?? provider?.driver ?? null,
+    iconUrl: current?.providerIconUrl ?? provider?.iconUrl ?? null,
     label: current?.shortName ?? selection?.model ?? m(msg("Model")),
     effortLabel: getProviderOptionCurrentLabel(effort, selection),
   };
@@ -758,7 +759,8 @@ function ModelPickerContent() {
       selectModel: (key) => {
         const option = options.find((candidate) => candidate.key === key);
         if (!option || target === null) return;
-        if (key !== current?.key) applySelection(option.selection);
+        const next = key === current?.key && selection ? selection : option.selection;
+        if (next.pinned !== true) applySelection({ ...next, pinned: true });
         uikit().dismissSheet();
       },
       toggleLegacy: (providerKey) => {
