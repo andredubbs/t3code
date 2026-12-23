@@ -4582,15 +4582,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("moves a turn held for a limited provider once the thread has left it", () =>
+  const failAtLimit = (threadId: ThreadId, limited: OrchestrationV2Run) =>
     Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
-      const threadId = ThreadId.make("runtime-layer-held-queue-follows-thread");
-      const thread = yield* queueTestThread(threadId);
-      yield* thread.send("limited", "user", true);
-      yield* thread.send("wake", "agent", false);
-      const limited = yield* thread.runFor("limited");
       assert.isNotNull(limited.rootNodeId);
       const now = yield* DateTime.now;
       yield* eventSink.write({
@@ -4640,6 +4634,45 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           },
         ],
       });
+    });
+
+  it.effect("skips a limited queue head for a later run on another provider", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-skip-limited-queue-head");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("limited", "user", true);
+      yield* thread.send("wake", "agent", false);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:message:other`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:message:other`),
+        text: "other",
+        attachments: [],
+        modelSelection: { ...modelSelection, instanceId: alternateInstanceId },
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* failAtLimit(threadId, yield* thread.runFor("limited"));
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* thread.runFor("wake")).status, "queued");
+      const other = yield* thread.runFor("other");
+      assert.equal(other.providerInstanceId, alternateInstanceId);
+      assert.equal(other.status, "starting");
+    }),
+  );
+
+  it.effect("moves a turn held for a limited provider once the thread has left it", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-held-queue-follows-thread");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("limited", "user", true);
+      yield* thread.send("wake", "agent", false);
+      yield* failAtLimit(threadId, yield* thread.runFor("limited"));
       yield* orchestrator.resumeQueuedRuns;
       assert.equal((yield* thread.runFor("wake")).status, "queued");
 

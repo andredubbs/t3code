@@ -1306,9 +1306,13 @@ function worktreeSetupPending(
 
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  eligible?: (run: OrchestrationV2Run) => boolean,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).find(
-    (run) => run.queueHeld !== true && !pullRequestWatchWakeAwaitsRead(projection, run),
+    (run) =>
+      run.queueHeld !== true &&
+      !pullRequestWatchWakeAwaitsRead(projection, run) &&
+      (eligible?.(run) ?? true),
   );
 }
 
@@ -3180,15 +3184,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
-      // A limited provider would fail and consume every waiting message.
-      if (
-        usageLimitHoldsQueue(
-          projection,
-          queuedRun.providerInstanceId,
-          options?.userStarted === true ? undefined : yield* DateTime.now,
-        )
-      ) {
-        return;
+      // Keep the limited message queued, but let an explicit pick on another seat run.
+      // Never substitute another message for Send now or a targeted retry.
+      const automaticAt = options?.userStarted === true ? undefined : yield* DateTime.now;
+      if (usageLimitHoldsQueue(projection, queuedRun.providerInstanceId, automaticAt)) {
+        if (options?.queuedRunId !== undefined || automaticAt === undefined) return;
+        const limited = new Set([queuedRun.providerInstanceId]);
+        const next = nextQueuedRun(projection, (run) => {
+          const { instanceId } = queuedRunModelSelection(projection, run);
+          if (limited.has(instanceId)) return false;
+          if (!usageLimitHoldsQueue(projection, instanceId, automaticAt)) return true;
+          limited.add(instanceId);
+          return false;
+        });
+        return next?.id;
       }
       // Waits without a hold: lowering the thread's mode starts the queue again.
       if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
@@ -4109,12 +4118,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A second pass starts the first run exempt from the provider failure hold.
+  // Re-enter under the same lock so the selected run gets all normal start checks and
+  // any start failure is charged to that run, not the limited queue head.
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((runLeftUnheld) =>
-        runLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
-      ),
+      Effect.flatMap((retry) => {
+        if (retry === true) return startNextQueuedRunOnce(args[0]);
+        if (typeof retry === "string") {
+          return startNextQueuedRunOnce(args[0], { ...args[1], queuedRunId: retry });
+        }
+        return Effect.void;
+      }),
     );
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
