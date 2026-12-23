@@ -130,7 +130,9 @@ export function WorkHome() {
     );
   };
   const rows = (view === "active" ? active : settled).filter(matches);
-  const recent = active.reduce<EnvironmentThreadShell | undefined>(
+  const recent = [...active, ...partition.settledThreads].reduce<
+    EnvironmentThreadShell | undefined
+  >(
     (latest, thread) =>
       thread.lastVisitedAt &&
       (!latest?.lastVisitedAt || thread.lastVisitedAt > latest.lastVisitedAt)
@@ -181,6 +183,22 @@ export function WorkHome() {
       scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
     );
     return [hostLabel(thread.environmentId), project?.title].filter(Boolean).join(" / ");
+  }
+
+  function restoreButton(thread: EnvironmentThreadShell) {
+    return (
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={
+          restoring !== null || hosts.get(thread.environmentId)?.connection.phase !== "connected"
+        }
+        onClick={() => void restore(thread)}
+      >
+        <RotateCcwIcon className="size-3.5" />
+        <T>Restore</T>
+      </Button>
+    );
   }
 
   if (bootstrapped && projects.length === 0 && environments.length === 1 && linked.size === 0) {
@@ -234,22 +252,25 @@ export function WorkHome() {
             </div>
           </header>
           {recent ? (
-            <Link
-              to="/$environmentId/$threadId"
-              params={{ environmentId: recent.environmentId, threadId: recent.id }}
-              className="flex min-w-0 items-center gap-4 rounded-xl border bg-card px-4 py-3 hover:bg-accent"
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block text-xs font-medium text-muted-foreground">
-                  <T>Continue where you left off</T>
+            <div className="flex min-w-0 items-center gap-2 rounded-xl border bg-card px-4 py-3">
+              <Link
+                to="/$environmentId/$threadId"
+                params={{ environmentId: recent.environmentId, threadId: recent.id }}
+                className="flex min-w-0 flex-1 items-center gap-4 hover:underline"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-medium text-muted-foreground">
+                    <T>Continue where you left off</T>
+                  </span>
+                  <span className="block truncate text-sm font-medium">{recent.title}</span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {threadContext(recent)}
+                  </span>
                 </span>
-                <span className="block truncate text-sm font-medium">{recent.title}</span>
-                <span className="block truncate text-xs text-muted-foreground">
-                  {threadContext(recent)}
-                </span>
-              </span>
-              <ArrowRightIcon className="size-4 shrink-0" />
-            </Link>
+                <ArrowRightIcon className="size-4 shrink-0" />
+              </Link>
+              {recent.settledOverride === "settled" ? restoreButton(recent) : null}
+            </div>
           ) : null}
           <section aria-label={gt`New thread`} className="rounded-xl border bg-card p-4">
             <h2 className="mb-3 text-sm font-semibold">
@@ -377,20 +398,7 @@ export function WorkHome() {
                       {threadContext(thread)}
                     </span>
                   </Link>
-                  {view === "settled" ? (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={
-                        restoring !== null ||
-                        hosts.get(thread.environmentId)?.connection.phase !== "connected"
-                      }
-                      onClick={() => void restore(thread)}
-                    >
-                      <RotateCcwIcon className="size-3.5" />
-                      <T>Restore</T>
-                    </Button>
-                  ) : null}
+                  {view === "settled" ? restoreButton(thread) : null}
                 </li>
               ))}
             </ul>
