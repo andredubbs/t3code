@@ -25,6 +25,11 @@ export interface WaitEvidence {
   readonly note?: string | undefined;
 }
 
+/** Only forward the terminal marker, never arbitrary output from a command. */
+export function commandExitNote(tail: string): string | undefined {
+  return /\[(exited with code -?\d+|killed)\]\s*$/u.exec(tail)?.[1];
+}
+
 export type WaitVerdict = "live" | "exited" | "session-ended" | "unverifiable";
 
 export function judgeWait(wait: WaitEvidence, now: number): WaitVerdict {
@@ -57,6 +62,8 @@ export function planWaits(input: {
   readonly now: number;
   /** The agent ended its turn expecting to be woken: not failed, stopped or put away. */
   readonly expectsWake: boolean;
+  /** A provider failure can strand a real command result, but never warrants a speculative retry. */
+  readonly recoverFailedCommands?: boolean;
   /** When the thread's latest turn was requested. A turn since a wait ended already saw it. */
   readonly lastTurnAt: number | null;
 }): WaitPlan {
@@ -69,15 +76,19 @@ export function planWaits(input: {
     at !== null && input.lastTurnAt !== null && input.lastTurnAt > at;
   const stale = unverifiable.filter((entry) => hadTurnSince(entry.wait.startedAt));
   const gone = [...dead, ...stale].map((entry) => entry.wait.taskId);
-  const checkIns = unverifiable.filter((entry) => !hadTurnSince(entry.wait.startedAt));
+  const checkIns = input.expectsWake
+    ? unverifiable.filter((entry) => !hadTurnSince(entry.wait.startedAt))
+    : [];
   const owed = [
     ...dead.filter(
       ({ wait, verdict }) =>
-        wait.awaited && !hadTurnSince(verdict === "exited" ? wait.exitedAt : wait.sessionEndedAt),
+        wait.awaited &&
+        (input.expectsWake || (input.recoverFailedCommands && wait.kind === "command")) &&
+        !hadTurnSince(verdict === "exited" ? wait.exitedAt : wait.sessionEndedAt),
     ),
     ...checkIns,
   ];
-  if (!input.expectsWake || owed.length === 0) return { close: gone, wake: null };
+  if (owed.length === 0) return { close: gone, wake: null };
   // The turn takes over an unverifiable wait; an agent that finds it running waits on it again.
   const close = [...gone, ...checkIns.map((entry) => entry.wait.taskId)];
   const lines = owed.map(({ wait, verdict }) => {

@@ -106,6 +106,9 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import { shellStreamItemFromThreadShell } from "./ShellStream.ts";
+import * as WaitLivenessService from "./WaitLivenessService.ts";
+import { makeWaitReasonBoard, WaitReasonBoard } from "./WaitReasonBoard.ts";
+import { withWaitReason } from "./WaitReasonStream.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "../project/ThreadWorkspaceService.ts";
@@ -4478,6 +4481,106 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  it.effect("wakes a failed turn once when its awaited command lost its session", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-failed-wait");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("run", "user", true);
+      const run = yield* thread.runFor("run");
+      const owner = (yield* orchestrator.getThreadProjection(threadId)).providerThreads[0]!;
+      const now = yield* DateTime.now;
+      const sessionId = ProviderSessionId.make("failed-wait-session");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("failed-wait-session"),
+            type: "provider-session.attached",
+            threadId,
+            driver: owner.driver,
+            occurredAt: now,
+            payload: {
+              id: sessionId,
+              driver: owner.driver,
+              providerInstanceId: owner.providerInstanceId,
+              status: "error",
+              cwd: process.cwd(),
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilities,
+              createdAt: now,
+              updatedAt: now,
+              lastError: "Provider failed.",
+            },
+          },
+          {
+            id: EventId.make("failed-wait-task"),
+            type: "provider-thread.updated",
+            threadId,
+            driver: owner.driver,
+            occurredAt: now,
+            payload: {
+              ...owner,
+              providerSessionId: sessionId,
+              pendingBackgroundTasks: [
+                {
+                  taskId: "ended",
+                  kind: "command",
+                  description: "Running tests",
+                  awaited: true,
+                  runId: run.id,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      yield* thread.end("run", "failed");
+      const board = makeWaitReasonBoard();
+      const service = yield* WaitLivenessService.make.pipe(
+        Effect.provideService(WaitReasonBoard, board),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: () =>
+            Effect.succeed({
+              stdout: "",
+              stderr: "",
+              code: null,
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            }),
+        }),
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.makeNoop({
+            exists: () => Effect.succeed(false),
+            readFileString: () => Effect.succeed("{}"),
+          }),
+        ),
+        Effect.provide(NodeServices.layer),
+      );
+      yield* service.sweep;
+      const shell = (yield* orchestrator.getThreadShell(threadId))!;
+      assert.equal(withWaitReason(shell, board, true).title, "Running tests - Dispatcher");
+      assert.equal(shell.title, "Dispatcher");
+      yield* TestClock.adjust("5 minutes");
+      yield* service.sweep;
+      yield* service.sweep;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.isEmpty(after.providerThreads[0]!.pendingBackgroundTasks);
+      assert.isUndefined(board.get(threadId));
+      assert.lengthOf(after.runs, 2);
+      assert.equal(after.runs[1]!.status, "starting");
+      assert.equal(after.runs[1]!.userMessageId, `message:wait-wake:${threadId}:ended`);
+      assert.include(
+        after.messages.find((m) => m.id === after.runs[1]!.userMessageId)?.text,
+        "Running tests: the provider session running it ended",
+      );
+    }),
+  );
 
   it.effect("moves a turn held for a limited provider once the thread has left it", () =>
     Effect.gen(function* () {

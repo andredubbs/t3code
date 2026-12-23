@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  commandExitNote,
   planWaits,
   UNVERIFIABLE_WAIT_MS,
   WAIT_SETTLE_GRACE_MS,
@@ -26,6 +27,12 @@ const plan = (
   lastTurnAt: number | null = null,
 ) => planWaits({ waits, now, expectsWake, lastTurnAt });
 
+it("reports the exit marker without including command output", () => {
+  expect(commandExitNote("some output\n[exited with code 17]\n")).toBe("exited with code 17");
+  expect(commandExitNote("[killed]")).toBe("killed");
+  expect(commandExitNote("[exited with code 0]\nstill working")).toBeUndefined();
+});
+
 describe("planWaits", () => {
   it("leaves running work alone however long it has run", () => {
     expect(plan([wait()])).toEqual({ close: [], wake: null });
@@ -48,6 +55,25 @@ describe("planWaits", () => {
 
   it("closes dead waits without waking a stopped, failed or settled thread", () => {
     expect(plan([wait({ exitedAt: 0 })], false)).toEqual({ close: ["task-1"], wake: null });
+  });
+
+  it("recovers only confirmed, awaited command results after a provider fails", () => {
+    const result = planWaits({
+      waits: [
+        wait({ exitedAt: 200, note: "exited with code 1" }),
+        wait({ taskId: "unconfirmed", verifiable: false, startedAt: 100 }),
+        wait({ taskId: "child", kind: "subagent", exitedAt: 200 }),
+        wait({ taskId: "daemon", awaited: false, exitedAt: 200 }),
+        wait({ taskId: "seen", exitedAt: 10 }),
+      ],
+      now,
+      expectsWake: false,
+      recoverFailedCommands: true,
+      lastTurnAt: 50,
+    });
+    expect(result.close).toEqual(["task-1", "child", "daemon", "seen"]);
+    expect(result.wake?.key).toBe("task-1");
+    expect(result.wake?.text).toContain("exited with code 1");
   });
 
   it("clears quietly when a turn has started since the work ended", () => {

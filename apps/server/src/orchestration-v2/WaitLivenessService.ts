@@ -11,7 +11,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  orchestrationV2WorktreePending,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +32,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import {
+  commandExitNote,
   type LandingPlace,
   planWaits,
   WAIT_SETTLE_GRACE_MS,
@@ -197,7 +201,7 @@ export const make = Effect.gen(function* () {
     .pipe(Effect.map((result) => result.stdout.split("\n")));
 
   /** When Claude Code wrote a task's exit marker, else null. */
-  const claudeExitedAt = Effect.fnUntraced(function* (sessionId: string, taskId: string) {
+  const claudeExit = Effect.fnUntraced(function* (sessionId: string, taskId: string) {
     let directory = sessionDirs.get(sessionId);
     if (directory === undefined) {
       for (const project of yield* fileSystem.readDirectory(claudeTmp)) {
@@ -220,8 +224,10 @@ export const make = Effect.gen(function* () {
         return bytes._tag === "Some" ? new TextDecoder().decode(bytes.value) : "";
       }),
     );
-    if (!/\[(?:exited with code -?\d+|killed)\]\s*$/u.test(tail)) return null;
-    return info.mtime._tag === "Some" ? info.mtime.value.getTime() : null;
+    const note = commandExitNote(tail);
+    return note !== undefined && info.mtime._tag === "Some"
+      ? { at: info.mtime.value.getTime(), note }
+      : null;
   });
 
   /** Each thread's best place in the landing line. Absent wherever `land` is not used. */
@@ -327,11 +333,19 @@ export const make = Effect.gen(function* () {
     const latest = latestExecutedRun(runs.filter((run) => run.status !== "queued"));
     const queued = runs.find((run) => run.status === "queued" && run.queueHeld !== true);
     const settled = thread.settledAt !== null || thread.settledOverride === "settled";
-    const expectsWake =
+    const canWake =
       queued === undefined &&
-      (latest?.status === "completed" || latest?.status === "waiting") &&
       !settled &&
       (thread.snoozedUntil == null || DateTime.toEpochMillis(thread.snoozedUntil) <= now);
+
+    const expectsWake = canWake && (latest?.status === "completed" || latest?.status === "waiting");
+    // A failed provider may have left a result behind. Never resume a held queue or a
+    // failed worktree setup, and don't extend restart or age-based retries to failed turns.
+    const recoverFailedCommands =
+      canWake &&
+      latest?.status === "failed" &&
+      !runs.some((run) => run.status === "queued") &&
+      !orchestrationV2WorktreePending(thread.worktreePath, [latest]);
 
     const waits = openWaits(projection);
     const evidence = yield* Effect.forEach(waits, (wait) =>
@@ -346,12 +360,11 @@ export const make = Effect.gen(function* () {
             ? DateTime.toEpochMillis(session.updatedAt)
             : null;
         const nativeId = driver === "claudeAgent" ? wait.owner?.nativeThreadRef?.nativeId : null;
-        let exitedAt =
+        const exit =
           nativeId && wait.task.kind !== "subagent"
-            ? yield* claudeExitedAt(nativeId, wait.task.taskId).pipe(
-                Effect.orElseSucceed(() => null),
-              )
+            ? yield* claudeExit(nativeId, wait.task.taskId).pipe(Effect.orElseSucceed(() => null))
             : null;
+        let exitedAt = exit?.at ?? null;
         let probed = false;
         // `ps` shows only up to a newline reliably, so the first line identifies the command.
         const head = wait.command?.split("\n")[0]!.slice(0, 120) ?? "";
@@ -379,6 +392,7 @@ export const make = Effect.gen(function* () {
           awaited: wait.task.awaited === true,
           description: wait.task.description?.trim() || "Background work",
           exitedAt,
+          note: exit?.note,
           sessionEndedAt,
           // Codex reports its own command ends; other harnesses may never say.
           verifiable:
@@ -395,9 +409,9 @@ export const make = Effect.gen(function* () {
       if (verdict.state === "live") {
         return { ...wait, exitedAt: null, sessionEndedAt: null, verifiable: true };
       }
-      return { ...wait, exitedAt: verdict.at, note: verdict.reason ?? undefined };
+      return { ...wait, exitedAt: verdict.at, note: verdict.reason ?? wait.note };
     });
-    let plan = planWaits({ waits: ruled, now, expectsWake, lastTurnAt });
+    let plan = planWaits({ waits: ruled, now, expectsWake, recoverFailedCommands, lastTurnAt });
     // Out of turns for this sweep: keep the waits listed so the next one still sees them.
     if (plan.wake !== null && budget.wakes <= 0) plan = { close: [], wake: null };
     if (plan.wake !== null) {
