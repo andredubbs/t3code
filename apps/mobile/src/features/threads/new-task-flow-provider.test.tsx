@@ -504,6 +504,7 @@ it("saves the effort chosen in the picker over the previously remembered effort"
   act(() => screen.current.setSelectedModelKey("codex:test-model", options));
   expect(screen.snapshot(screen.current.draftKey).modelSelection).toEqual({
     ...selection,
+    pinned: true,
     options,
   });
 });
