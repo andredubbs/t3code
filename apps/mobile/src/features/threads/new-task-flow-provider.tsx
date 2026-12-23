@@ -462,11 +462,15 @@ export function NewTaskFlowProvider(
 
   // Antigravity keeps unavailable selections so sign-out or a catalog change
   // cannot switch the user's model.
-  const draftModelSelection = resolveSelectableModelSelection(
-    selectedEnvironmentServerConfig,
-    selectedProjectDraft.modelSelection ?? null,
-    selectedProject?.id ?? null,
-  );
+  const retainedPick = selectedProjectDraft.modelSelection;
+  const draftModelSelection =
+    retainedPick?.pinned === true
+      ? retainedPick
+      : resolveSelectableModelSelection(
+          selectedEnvironmentServerConfig,
+          selectedProjectDraft.modelSelection ?? null,
+          selectedProject?.id ?? null,
+        );
   const projectDefaultModelSelection = resolveDefaultableModelSelection(
     selectedEnvironmentServerConfig,
     projectSettings.settings.defaultModelSelection,
@@ -529,7 +533,12 @@ export function NewTaskFlowProvider(
       return;
     }
     const selection = normalizeSelectionOptions(
-      options ? { ...option.selection, options } : withRememberedModelOptions(option.selection),
+      {
+        ...(options
+          ? { ...option.selection, options }
+          : withRememberedModelOptions(option.selection)),
+        pinned: true,
+      },
       option.providerDriver,
       option.capabilities,
     );
@@ -547,6 +556,7 @@ export function NewTaskFlowProvider(
       : {
           instanceId: selectedModel.instanceId,
           model: selectedModel.model,
+          ...(selectedModel.pinned ? { pinned: true } : {}),
         };
     updateComposerDraftSettings(selectedProjectDraftKey, {
       modelSelection: nextSelection,

@@ -32,7 +32,7 @@ export function selectThreadModel(
 ): void {
   const threadKey = scopedThreadKey(ref.environmentId, ref.threadId);
   // Its own object, so an older reply for an equal pick cannot release this one.
-  const modelSelection = { ...value };
+  const modelSelection = { ...value, pinned: true };
   const draftKey = activeComposerDraftKey(
     threadKey,
     ref.draftKey ?? threadKey,

@@ -10,12 +10,15 @@ const ModelSelectionWire = Schema.Struct({
   instanceId: ProviderInstanceId,
   model: TrimmedNonEmptyString,
   options: Schema.optionalKey(ProviderOptionSelections),
+  /** An explicit choice stays on this provider instance and model. */
+  pinned: Schema.optionalKey(Schema.Boolean),
 });
 
 const ModelSelectionSource = Schema.Struct({
   provider: Schema.optional(Schema.NullOr(Schema.String)).annotateKey({ advertiseNull: true }),
   instanceId: Schema.optional(Schema.NullOr(Schema.String)).annotateKey({ advertiseNull: true }),
   model: Schema.String,
+  pinned: Schema.optionalKey(Schema.Boolean),
   // Keep decoding array or object forms; advertised MCP JSON Schema uses the object map.
   options: Schema.optional(Schema.NullOr(ProviderOptionSelections)),
 });
@@ -29,6 +32,7 @@ export const ModelSelection = ModelSelectionSource.pipe(
           instanceId: raw.instanceId ?? raw.provider ?? undefined,
           model: raw.model,
         };
+        if (raw.pinned !== undefined) base.pinned = raw.pinned;
         if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
         return Effect.succeed(base as typeof ModelSelectionWire.Encoded);
       },
@@ -37,6 +41,7 @@ export const ModelSelection = ModelSelectionSource.pipe(
           instanceId: value.instanceId,
           model: value.model,
         };
+        if (value.pinned !== undefined) base.pinned = value.pinned;
         if (value.options !== undefined) base.options = value.options;
         return Effect.succeed(base as typeof ModelSelectionSource.Type);
       },

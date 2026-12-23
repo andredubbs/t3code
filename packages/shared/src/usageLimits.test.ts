@@ -21,6 +21,7 @@ import {
   paceRemainingPercent,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
+  resolveDeepSeekRoute,
   unshownFailedHubAccounts,
   intervalCapacity,
   resolveUsageLimitFallbackSelection,
@@ -78,6 +79,57 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it("keeps a pinned model and account when another route could take its work", () => {
+    const current = { ...selection, pinned: true };
+    expect(
+      resolveNewThreadModelSelection({ ...defaults, defaultSelection: current }).selection,
+    ).toEqual(current);
+    expect(resolveUsageLimitFallbackSelection({ ...defaults, current })).toBeNull();
+  });
+
+  it("resolves the host's DeepSeek account and skips a disabled or exhausted seat", () => {
+    const free = {
+      instanceId: ProviderInstanceId.make("opencode"),
+      model: "opencode/deepseek-v4.1-flash-free",
+    };
+    const cline = {
+      instanceId: ProviderInstanceId.make("omp"),
+      model: "cline-pass/deepseek-v4.1-flash-1214",
+    };
+    const catalog = (route: ModelSelection, driver: string) =>
+      provider({
+        instanceId: route.instanceId,
+        driver: ProviderDriverKind.make(driver),
+        models: [
+          { slug: route.model, name: "DeepSeek Flash", isCustom: false, capabilities: null },
+        ],
+      });
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultModelSelection: cline,
+      fallbackModelSelections: [free],
+      providerInstances: {
+        omp: { driver: ProviderDriverKind.make("acpRegistry"), enabled: true, config: {} },
+        opencode: { driver: ProviderDriverKind.make("opencode"), enabled: true, config: {} },
+      },
+    };
+    const pro = catalog(cline, "acpRegistry");
+    const air = catalog(free, "opencode");
+    expect(resolveDeepSeekRoute([pro, air], settings, null, now)?.selection).toEqual({
+      ...cline,
+      pinned: true,
+    });
+    expect(resolveDeepSeekRoute([air], settings, null, now)?.selection).toEqual({
+      ...free,
+      pinned: true,
+    });
+    expect(
+      resolveDeepSeekRoute([{ ...pro, usageLimits: limited.usageLimits }, air], settings, null, now)
+        ?.selection,
+    ).toEqual({ ...free, pinned: true });
+    expect(resolveDeepSeekRoute([{ ...pro, enabled: false }], settings, null, now)).toBeNull();
+  });
+
   it.each(["gpt-6.3-astra", "openai-codex/gpt-6.3-astra", "gpt-astra-latest"])(
     "keeps %s on the same model and effort across quota and stall recovery",
     (model) => {

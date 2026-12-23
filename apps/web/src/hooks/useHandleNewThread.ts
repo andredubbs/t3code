@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { T3ProjectFile } from "@t3tools/contracts/t3ProjectFile";
@@ -120,6 +121,7 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
       replace?: boolean;
       /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
       prompt?: string;
+      modelSelection?: ModelSelection;
       /**
        * Opens the project's draft for this thread group, which joins the group when sent. It is
        * never the project's ordinary draft, and an ordinary call never opens or changes it.
@@ -231,6 +233,7 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
       : configuredDefaultModelSelection;
     const defaultRuntimeMode = projectSettings.settings.defaultRuntimeMode;
     const resolveModelSelectionOverride = (destinationDraftId: DraftId) =>
+      options?.modelSelection ??
       resolveNewThreadModelSelectionOverride({
         projectDefaultSelection: projectDefaultModelSelection ?? null,
         carrySelection: carryModelSelection,
@@ -356,6 +359,7 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
           });
         }
         if (
+          options?.modelSelection !== undefined ||
           !isDraftAlreadyOpen ||
           !hasExplicitComposerModelSelection(getComposerDraft(emptyStoredDraftThread.draftId))
         ) {
@@ -366,6 +370,7 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
           if (modelSelectionOverride) {
             setModelSelection(emptyStoredDraftThread.draftId, modelSelectionOverride, {
               replaceOptions: true,
+              ...(options?.modelSelection ? { explicit: true } : {}),
             });
           }
         }
@@ -429,6 +434,12 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
         interactionMode: latestActiveDraftThread.interactionMode,
         ...pickExplicitWorkspaceOptions(options),
       });
+      if (options?.modelSelection) {
+        setModelSelection(currentRouteTarget.draftId, options.modelSelection, {
+          explicit: true,
+          replaceOptions: true,
+        });
+      }
       seedPrompt(currentRouteTarget.draftId);
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
@@ -459,7 +470,10 @@ export function createNewThreadHandler(router: AnyRouter, target: ThreadTarget =
       applyStickyState(draftId);
       const modelSelectionOverride = resolveModelSelectionOverride(draftId);
       if (modelSelectionOverride) {
-        setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });
+        setModelSelection(draftId, modelSelectionOverride, {
+          replaceOptions: true,
+          ...(options?.modelSelection ? { explicit: true } : {}),
+        });
       }
       seedPrompt(draftId);
       defaultEnvMode?.applyProjectFile(draftId);

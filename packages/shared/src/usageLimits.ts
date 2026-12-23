@@ -15,6 +15,7 @@ import { isAboveModelFamily, modelFamilyOf } from "./modelFamilies.ts";
 import {
   type ServerProviderSlashCommand,
   type ServerProvider,
+  type ServerProviderModel,
   isProviderAvailable,
 } from "@t3tools/contracts/server";
 import {
@@ -24,6 +25,7 @@ import {
 
 import * as DateTime from "effect/DateTime";
 
+import { resolveProjectSettings } from "./projectSettings.ts";
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
@@ -1151,6 +1153,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   const currentProvider = input.providers.find(
     (entry) => entry.instanceId === input.current.instanceId,
   );
+  if (input.current.pinned === true) return finish(null);
   // A fallback never introduces frontier: a frontier thread may stay frontier (same-model seats)
   // or step down; every other thread is capped at workhorse. A T3 thread does not record the tier
   // it was assigned, and cheap children often run a workhorse-tier task on a free model, so a
@@ -1665,7 +1668,7 @@ export function resolveNewThreadModelSelection(input: {
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection) return unchanged;
+  if (input.explicitSelection || !selection || selection.pinned === true) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const bridgeBucket = provider
     ? findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model)
@@ -3214,4 +3217,59 @@ export function quotaBucketIdFor(input: {
   return provider === undefined
     ? undefined
     : findMatchingBridgeBucket(input.bridgeBuckets, provider, input.selection.model)?.id;
+}
+
+export function providerRouteLabel(
+  provider: ServerProvider,
+  model: ServerProviderModel | undefined,
+) {
+  const backend = model?.subProvider ?? model?.slug.split("/").slice(0, -1).join("/");
+  const account = provider.auth.email ?? provider.auth.label;
+  const providerName = provider.displayName ?? provider.instanceId;
+  return [...new Set([providerName, backend, account].filter(Boolean))].join(" / ");
+}
+
+/** Use the host's configured DeepSeek route first, with the catalogued free route as a safe default. */
+export function resolveDeepSeekRoute(
+  providers: readonly ServerProvider[],
+  settings: ServerSettings,
+  projectId: ProjectId | null,
+  now: number,
+) {
+  const defaults = resolveProjectSettings(settings, projectId).settings;
+  const candidates = [
+    defaults.defaultModelSelection,
+    ...(defaults.fallbackModelSelections ?? []),
+    defaults.fallbackModelSelection,
+    defaults.textGenerationModelSelection,
+  ];
+  for (const selection of candidates) {
+    if (!selection || !/(?:^|\/)deepseek-v[\w.-]+flash/i.test(selection.model)) continue;
+    const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+    if (
+      !provider?.enabled ||
+      !provider.installed ||
+      provider.status === "error" ||
+      provider.status === "disabled" ||
+      provider.auth.status === "unauthenticated"
+    )
+      continue;
+    const model = provider.models.find(
+      (entry) => entry.slug === selection.model && !entry.isLegacy,
+    );
+    if (!model) continue;
+    if (
+      !isUsableFallbackCandidate({
+        provider,
+        model: model.slug,
+        now,
+        settings,
+        projectId,
+        configuredInteractive: true,
+      })
+    )
+      continue;
+    return { selection: { ...selection, pinned: true as const }, provider, model };
+  }
+  return null;
 }

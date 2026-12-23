@@ -2570,3 +2570,82 @@ it("a tool call's start and finish reach the timeline without rendering the chat
   await expect.element(page.getByText("Ran ls")).toBeVisible();
   expect(renders, "ChatView rendered for a tool status change").not.toHaveBeenCalled();
 });
+it("resumes work, restores a settled thread, and sends the advertised DeepSeek route", async () => {
+  const active = { ...threadWithHistory("work-home-active", 1), title: "Resume this work" };
+  const settled = {
+    ...threadWithHistory("work-home-settled", 0),
+    title: "Recover this work",
+    settled: true as const,
+  };
+  const deepseek = { instanceId: "opencode", model: "opencode/deepseek-v4.1-flash-free" };
+  using _environment = installFakeEnvironment([active, settled], {
+    acceptCommands: true,
+    settings: {
+      textGenerationModelSelection: deepseek,
+      defaultThreadEnvMode: "local",
+      providerInstances: { opencode: { driver: "opencode", enabled: true, config: {} } },
+    },
+    providers: [
+      CODEX_PROVIDER,
+      {
+        ...CODEX_PROVIDER,
+        instanceId: deepseek.instanceId,
+        driver: "opencode",
+        displayName: "OpenCode Free",
+        models: [
+          {
+            slug: deepseek.model,
+            name: "DeepSeek Flash Free",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      },
+    ],
+  });
+  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () => Effect.succeed({ commands: [] }));
+  using _refs = answerRpc(WS_METHODS.vcsListRefs, () => Effect.succeed({
+    refs: [], isRepo: false, hasPrimaryRemote: false, nextCursor: null, totalCount: 0,
+  }));
+  using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  localStorage.removeItem("t3code:work-model:v1");
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/"] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const main = page.getByRole("main");
+  await expect
+    .element(main.getByRole("link", { name: /Continue where you left off.*Resume this work/ }))
+    .toBeVisible();
+  await main.getByRole("button", { name: "Settled", exact: true }).click();
+  await main.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect
+    .element(main.getByRole("button", { name: "Active", exact: true }))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect.element(main.getByRole("link", { name: /Recover this work/ }).first()).toBeVisible();
+  expect(dispatchedCommands()).toContainEqual(
+    expect.objectContaining({
+      type: "thread.unsettle",
+      threadId: settled.id,
+      reason: "user",
+    }),
+  );
+
+  await main.getByRole("combobox", { name: "Model", exact: true }).selectOptions("deepseek");
+  await expect.element(main.getByText(/OpenCode Free.*DeepSeek Flash Free/)).toBeVisible();
+  await main.getByRole("button", { name: "Open draft" }).click();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Check route");
+  await page.getByRole("button", { name: "Submit message", exact: true }).click();
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
+  expect(launch.calls[0]?.modelSelection).toEqual(expect.objectContaining({ ...deepseek, pinned: true }));
+  launch.release();
+  localStorage.removeItem("t3code:work-model:v1");
+});

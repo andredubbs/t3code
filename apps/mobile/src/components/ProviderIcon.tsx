@@ -154,6 +154,19 @@ export function ProviderIcon(props: ProviderIconProps) {
     );
   }
 
+  if (props.provider !== "codex") {
+    return (
+      <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+        <Path
+          stroke={mono}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          d="M12 2.5 21.5 8v8L12 21.5 2.5 16V8L12 2.5Z M2.5 8l9.5 5.5L21.5 8 M12 13.5v8"
+        />
+      </Svg>
+    );
+  }
+
   return (
     <Svg width={size} height={size} viewBox="100 100 411 411" fill="none">
       <Path

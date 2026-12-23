@@ -342,7 +342,12 @@ const makeHandlers = (
         });
         const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
         const result = yield* threads
-          .dispatch({ type, threadId: thread.id, commandId: yield* newCommandId(), modelSelection })
+          .dispatch({
+            type,
+            threadId: thread.id,
+            commandId: yield* newCommandId(),
+            modelSelection: { ...modelSelection, pinned: true },
+          })
           .pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
       }),
@@ -434,7 +439,9 @@ const makeHandlers = (
         .pipe(Effect.mapError(unavailable));
       const userMessages = msgRecords.messages.filter((m) => m.role === "user");
       const latestUserText = userMessages.findLast((m) => m.createdBy === "user")?.text ?? "";
-      const originalGoal = userMessages.find((m) => m.createdBy === "user" && m.text.length >= 24)?.text;
+      const originalGoal = userMessages.find(
+        (m) => m.createdBy === "user" && m.text.length >= 24,
+      )?.text;
       const contract = checkSuggestion(input.text, {
         goal: latestUserText,
         originalGoal,

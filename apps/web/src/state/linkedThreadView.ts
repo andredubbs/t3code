@@ -235,7 +235,14 @@ const linkedEnvironmentConnectAtom = Atom.family((key: string) =>
  */
 export function useConnectLinkedEnvironment(
   panelRef: ScopedThreadRef | null,
-  surface: LinkedThreadSurface,
+  surface:
+    | LinkedThreadSurface
+    | {
+        readonly id: `work:${string}`;
+        readonly viaEnvironmentId: EnvironmentId;
+        readonly environmentId: EnvironmentId;
+        readonly label: string;
+      },
 ) {
   const navigate = useNavigate();
   const router = useRouter();
@@ -310,7 +317,7 @@ export function useConnectLinkedEnvironment(
       const shouldNavigate = stayed();
       // The thread opens where every thread on a connected environment does, so its tab is done.
       if (panelRef !== null) useRightPanelStore.getState().closeSurface(panelRef, surface.id);
-      if (!shouldNavigate) return outcome;
+      if (!shouldNavigate || !("threadId" in surface)) return outcome;
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(scopeThreadRef(surface.environmentId, surface.threadId)),

@@ -20,7 +20,7 @@ import {
   runtimeModeDenial,
 } from "./runtimeModeConfig";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentLabel, usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
 import {
   importPastedComposerText,
@@ -109,6 +109,7 @@ import {
 import { wslImagePasteReader } from "./composerFocusRedirect";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
+import { providerRouteLabel } from "@t3tools/shared/usageLimits";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import {
   lazy,
@@ -1303,6 +1304,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedInstanceId,
     selectedProvider,
     selectedProviderModels,
+    modelPinned,
     composerModelOptions,
     selectedModel,
     composerProviderState,
@@ -1383,6 +1385,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
+    (modelPinned &&
+    multipleModelSelections === null &&
+    !activePendingProgress &&
+    (!selectedProviderEntry?.enabled || !selectedProviderEntry.isAvailable)
+      ? gt`The selected account is unavailable. Choose another account to send.`
+      : null) ??
     (multipleModelSelections?.length === 0 ? gt`Select at least one model.` : null) ??
     (activePendingProgress
       ? attachmentBlockReason
@@ -1391,6 +1399,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
+  const modelHost = useEnvironmentLabel(environmentId);
   const selectedProviderSkills = selectedProviderStatus
     ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
     : NO_PROVIDER_SKILLS;
@@ -1406,11 +1415,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const selectedModelSelection: ModelSelection = createModelSelection(
-    selectedInstanceId,
-    selectedModel,
-    selectedModelOptionsForDispatch,
-  );
+  const selectedModelSelection: ModelSelection = {
+    ...createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
+    ...(modelPinned ? { pinned: true } : {}),
+  };
   const selectedModelForPicker = selectedModel;
   const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
   for (const entry of providerInstanceEntries) {
@@ -5555,7 +5563,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       : gt`Secure all (${{ count: keys.length }})`}
                   </Button>
                 ) : null}
-                {keys.length === 0 && canOperateThread &&
+                {keys.length === 0 &&
+                canOperateThread &&
                 speechInput.state.phase === "idle" &&
                 !isComposerApprovalState &&
                 !activePendingProgress &&
@@ -5572,7 +5581,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         ? null
                         : (activeThread?.id ?? null)
                     }
-                    upgradeRunKey={freshSessionArmed ? null : (activeRunKey ?? previewRunKey ?? null)}
+                    upgradeRunKey={
+                      freshSessionArmed ? null : (activeRunKey ?? previewRunKey ?? null)
+                    }
                     messages={freshSessionArmed ? undefined : activeThreadMessages}
                     suggestedPrompt={freshSessionArmed ? null : promptSuggestion}
                     instantPrompt={
@@ -5697,6 +5708,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           </div>
         </div>
       </div>
+      {!threadHasStarted(activeThread) && selectedProviderStatus && modelHost ? (
+        <p className="px-3 pt-1 text-right text-xs text-muted-foreground" role="status">
+          {modelHost} /{" "}
+          {providerRouteLabel(
+            selectedProviderStatus,
+            selectedProviderModels.find((model) => model.slug === selectedModel),
+          )}
+        </p>
+      ) : null}
     </form>
   );
   return (

@@ -78,6 +78,7 @@ import {
   MessageSquareIcon,
   PaletteIcon,
   RotateCcwIcon,
+  HouseIcon,
   SettingsIcon,
   MonitorIcon,
   PinIcon,
@@ -2172,6 +2173,17 @@ function OpenCommandPaletteDialog(props: {
       },
     });
   }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:work",
+    searchTerms: ["work", "home", "resume", "active", "settled"],
+    title: gt`Open Work`,
+    icon: <HouseIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/" });
+    },
+  });
 
   actionItems.push({
     kind: "action",

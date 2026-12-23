@@ -1,3 +1,4 @@
+import { providerRouteLabel } from "@t3tools/shared/usageLimits";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
@@ -1035,6 +1036,17 @@ export function NewTaskDraftScreen(props: {
             onRemove={() => void removeClonedProject()}
           />
         </View>
+      ) : null}
+      {flow.selectedProviderStatus ? (
+        <Text textRole="footnote" className="px-1 pb-1 text-foreground-muted">
+          {selectedEnvironmentLabel} /{" "}
+          {providerRouteLabel(
+            flow.selectedProviderStatus,
+            flow.selectedProviderStatus.models.find(
+              (model) => model.slug === flow.selectedModel?.model,
+            ),
+          )}
+        </Text>
       ) : null}
       {viewportHeight < SHORT_DRAFT_VIEWPORT_HEIGHT ? contextControls : null}
       {flow.canChooseWorkspace ? workspaceControls : null}

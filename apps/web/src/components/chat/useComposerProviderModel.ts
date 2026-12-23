@@ -56,7 +56,18 @@ export function useComposerProviderModel(
     settings,
     activeProjectId,
   );
+  const chosenDraft =
+    draftModelSelectionApplies(draftModelState, threadStarted) && draftModelState.activeProvider
+      ? draftModelState.modelSelectionByProvider[draftModelState.activeProvider]
+      : undefined;
+  const pinnedSelection =
+    chosenDraft && (draftModelState.modelSelectionExplicit || chosenDraft.pinned)
+      ? chosenDraft
+      : threadModelSelection?.pinned === true
+        ? threadModelSelection
+        : null;
   const selection = resolveComposerProviderSelection({
+    exactInstanceId: pinnedSelection?.instanceId,
     entries: providerInstanceEntries,
     candidateInstanceIds: [
       draftModelSelectionApplies(draftModelState, threadStarted)
@@ -85,7 +96,7 @@ export function useComposerProviderModel(
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;
   const composerProviderState = getComposerProviderState({
     provider: selectedProvider,
-    model: modelState.selectedModel,
+    model: pinnedSelection?.model ?? modelState.selectedModel,
     models: selectedProviderModels,
     promptInjectionState,
     modelOptions: modelState.modelOptions?.[selectedInstanceId],
@@ -97,7 +108,8 @@ export function useComposerProviderModel(
     selectedProvider,
     selectedProviderModels,
     composerModelOptions: modelState.modelOptions,
-    selectedModel: modelState.selectedModel,
+    selectedModel: pinnedSelection?.model ?? modelState.selectedModel,
+    modelPinned: pinnedSelection !== null,
     composerProviderState,
   };
 }

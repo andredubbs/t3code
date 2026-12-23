@@ -1090,6 +1090,7 @@ export default function ChatView(props: ChatViewProps) {
   const draftModelResolution = draftThread
     ? resolveNewThreadModelSelection({
         defaultSelection: draftResolvedDefaultSelection,
+        explicitSelection: composerModelSelectionExplicit ? composerSelectedModelSelection : null,
         fallbackSelection: settings.fallbackModelSelection,
         providers: draftProviders,
         settings,
@@ -1544,8 +1545,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
-  const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
-    ?.environmentId;
+  const providerEnvironmentId = environmentId;
   const gitCwd = activeProject
     ? projectScriptCwd({
         project: { cwd: activeProject.workspaceRoot },

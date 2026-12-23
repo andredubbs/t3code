@@ -1277,9 +1277,10 @@ function normalizeModelSelection(
   if (!model) {
     return null;
   }
+  const pinned = candidate?.pinned === true ? { pinned: true } : {};
   if (Array.isArray(candidate?.options)) {
     const selections = coerceProviderOptionSelections(candidate.options);
-    return createModelSelection(instanceId, model, selections) as NormalizedModelSelection;
+    return { ...createModelSelection(instanceId, model, selections), ...pinned };
   }
   const kindForLegacyOptions = normalizeProviderDriverKind(instanceId);
   const modelOptions = kindForLegacyOptions
@@ -1290,7 +1291,7 @@ function normalizeModelSelection(
       )
     : null;
   const options = kindForLegacyOptions ? modelOptions?.[kindForLegacyOptions] : undefined;
-  return createModelSelection(instanceId, model, options) as NormalizedModelSelection;
+  return { ...createModelSelection(instanceId, model, options), ...pinned };
 }
 
 type NormalizedModelSelection = Omit<ModelSelection, "instanceId"> & {
@@ -3633,11 +3634,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               if (normalized.options !== undefined || opts?.replaceOptions) {
                 nextMap[normalized.instanceId] = normalized as ModelSelection;
               } else {
-                nextMap[normalized.instanceId] = createModelSelection(
-                  normalized.instanceId,
-                  normalized.model,
-                  current?.options,
-                );
+                nextMap[normalized.instanceId] = {
+                  ...normalized,
+                  ...(current?.options ? { options: current.options } : {}),
+                };
               }
             }
             const nextActiveProvider = normalized?.instanceId ?? base.activeProvider;

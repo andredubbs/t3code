@@ -639,7 +639,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const bridgeBuckets = projectDefaults && pool ? yield* pool.getPoolStatus() : null;
       const modelSelection =
         launchedModel ??
-        validatedModelSelection ??
+        (validatedModelSelection ? { ...validatedModelSelection, pinned: true } : undefined) ??
         caller?.modelSelection ??
         (projectDefaults
           ? resolveNewThreadModelSelection({

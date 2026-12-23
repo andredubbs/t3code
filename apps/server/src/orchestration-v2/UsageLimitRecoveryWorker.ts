@@ -321,6 +321,7 @@ export function limitFallbackDecision(input: {
       thread.poolRefused !== true) ||
     !thread.latestRunId ||
     !thread.modelSelection ||
+    thread.modelSelection.pinned === true ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null

@@ -604,7 +604,11 @@ export function normalizeSelectionOptions(
   );
   return options
     ? { ...selection, options }
-    : { instanceId: selection.instanceId, model: selection.model };
+    : {
+        instanceId: selection.instanceId,
+        model: selection.model,
+        ...(selection.pinned ? { pinned: true } : {}),
+      };
 }
 
 /** A model picker's pick: re-picking the current model keeps its options, another model starts without any. */
