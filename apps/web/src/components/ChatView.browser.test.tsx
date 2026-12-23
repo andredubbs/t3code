@@ -2603,10 +2603,18 @@ it("resumes work, restores a settled thread, and sends the advertised DeepSeek r
       },
     ],
   });
-  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () => Effect.succeed({ commands: [] }));
-  using _refs = answerRpc(WS_METHODS.vcsListRefs, () => Effect.succeed({
-    refs: [], isRepo: false, hasPrimaryRemote: false, nextCursor: null, totalCount: 0,
-  }));
+  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
+    Effect.succeed({ commands: [] }),
+  );
+  using _refs = answerRpc(WS_METHODS.vcsListRefs, () =>
+    Effect.succeed({
+      refs: [],
+      isRepo: false,
+      hasPrimaryRemote: false,
+      nextCursor: null,
+      totalCount: 0,
+    }),
+  );
   using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
     ORCHESTRATION_V2_WS_METHODS.launchThread,
     Effect.fail(new LaunchRefused()),
@@ -2645,7 +2653,9 @@ it("resumes work, restores a settled thread, and sends the advertised DeepSeek r
   await insertText("Check route");
   await page.getByRole("button", { name: "Submit message", exact: true }).click();
   await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
-  expect(launch.calls[0]?.modelSelection).toEqual(expect.objectContaining({ ...deepseek, pinned: true }));
+  expect(launch.calls[0]?.modelSelection).toEqual(
+    expect.objectContaining({ ...deepseek, pinned: true }),
+  );
   launch.release();
   localStorage.removeItem("t3code:work-model:v1");
 });
