@@ -451,7 +451,14 @@ it.effect.each(["none", "writer", "snapshots", "command", "pressure", "cold"] as
 
       const pulled = yield* Deferred.make<void>();
       const backlog = [event(0), event(1), event(2)];
-      const stepMs = { none: 100, writer: 100, snapshots: 100, command: 1, pressure: 40, cold: 250 };
+      const stepMs = {
+        none: 100,
+        writer: 100,
+        snapshots: 100,
+        command: 1,
+        pressure: 40,
+        cold: 250,
+      };
       const slow = yield* recorder
         .consume(
           Stream.fromArray(backlog).pipe(
@@ -503,6 +510,78 @@ const blockFirstCommit = Effect.gen(function* () {
   });
   return { started, release, block };
 });
+
+it.effect("rechecks command barriers between a focused commit and its bulk suffix", () =>
+  Effect.gen(function* () {
+    const writer = yield* blockFirstCommit;
+    const focused = yield* blockFirstCommit;
+    const pressure = makeProviderPressure(() => 0);
+    pressure.observe(1500, 4);
+    const recorder = yield* recordBatches(writer.block, (id) => id === "focused", pressure);
+    const start = (id: string) =>
+      recorder
+        .consume(
+          Stream.concat(Stream.make(snapshot(id, id, id)), Stream.never),
+          (raw) =>
+            recorder
+              .process(raw)
+              .pipe(Effect.andThen(id === "focused" ? focused.block : Effect.void)),
+          Effect.succeed(false),
+          Effect.succeed(true),
+          { threadId: id, delegated: false },
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* start("first");
+    yield* Deferred.await(writer.started);
+    yield* start("bulk");
+    yield* start("focused");
+    yield* TestClock.adjust(0);
+    yield* Deferred.succeed(writer.release, undefined);
+    yield* Deferred.await(focused.started);
+    yield* start("command");
+    yield* TestClock.adjust(0);
+    yield* recorder
+      .barrier(Effect.void, ["command"], "command")
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* Deferred.succeed(focused.release, undefined);
+    yield* recorder.barrier(Effect.void);
+    assert.deepEqual(
+      (yield* Queue.takeAll(recorder.output)).flat(),
+      ["first", "focused", "command", "bulk"].map((id) => snapshot(id, id, id)),
+    );
+  }),
+);
+
+it.effect("gives overdue work one turn without handing a viewed stream the whole backlog", () =>
+  Effect.gen(function* () {
+    const writer = yield* blockFirstCommit;
+    const pressure = makeProviderPressure(() => 0);
+    pressure.observe(1500, 4);
+    const recorder = yield* recordBatches(writer.block, (id) => id === "focused", pressure);
+    const start = (id: string, indices: number[]) =>
+      recorder
+        .consume(
+          Stream.concat(Stream.fromArray(indices.map((n) => event(n))), Stream.never),
+          (raw) => recorder.process(raw).pipe(Effect.andThen(TestClock.adjust(40))),
+          Effect.succeed(false),
+          Effect.succeed(true),
+          { threadId: id, delegated: id === "agent" },
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* start("first", [-1]);
+    yield* Deferred.await(writer.started);
+    yield* start("agent", [10, 11]);
+    yield* TestClock.adjust(30_000);
+    yield* start("focused", [1, 2, 3]);
+    yield* TestClock.adjust(0);
+    yield* Deferred.succeed(writer.release, undefined);
+    yield* recorder.barrier(Effect.void);
+    assert.deepEqual(
+      (yield* Queue.takeAll(recorder.output)).flat(),
+      [-1, 1, 10, 2, 11, 3].map((n) => event(n)),
+    );
+  }),
+);
 
 it.effect("serves a command's snapshots before resuming a cut batch", () =>
   Effect.gen(function* () {

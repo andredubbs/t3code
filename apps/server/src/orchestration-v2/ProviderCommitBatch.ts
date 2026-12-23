@@ -23,7 +23,7 @@ const MAX_HOLD_NANOS = 100_000_000n;
 // Limit the first bad batch too, before there is a previous flush to signal pressure.
 const PRESSURE_SLICE_NANOS = 40_000_000n;
 const COLD_SLICE_NANOS = 250_000_000n;
-// A stream waiting this long ranks like a main thread, so subagents cannot starve.
+// Reserve progress for old snapshots even under continuous foreground traffic.
 const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
 const MAX_QUEUED = 4 * MAX_EVENTS;
@@ -285,6 +285,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     const starved = now - stream.jobs[0]!.queuedAt >= STARVATION_MILLIS;
     return [starved ? Math.min(tier, 1) : tier, stream.finishing ? 0 : 1, stream.servedAt];
   };
+  let overdueTurn = false;
   // Viewed streams first, then main threads, then subagents; within a tier, streams finishing a
   // control first, then the stream served longest ago.
   const nextBatch = (now: number): Batch | undefined => {
@@ -299,7 +300,28 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         }
         return 0;
       });
-    if (ready.length === 0) return undefined;
+    if (ready.length === 0) {
+      overdueTurn = false;
+      return undefined;
+    }
+    // Promotion to the main tier alone can never beat a continuously viewed stream.
+    // Give the oldest waiting head one snapshot every other turn at most. Leave the
+    // rest queued: a large overdue stream must not monopolize the next transaction.
+    const oldest = ready.reduce((best, candidate) => {
+      const ageOrder = candidate.stream.jobs[0]!.queuedAt - best.stream.jobs[0]!.queuedAt;
+      return ageOrder < 0 || (ageOrder === 0 && candidate.stream.servedAt < best.stream.servedAt)
+        ? candidate
+        : best;
+    });
+    const overdue =
+      oldest !== ready[0] && now - oldest.stream.jobs[0]!.queuedAt >= STARVATION_MILLIS;
+    if (overdue && overdueTurn) {
+      overdueTurn = false;
+      const job = oldest.stream.jobs.shift()!;
+      job.queued = false;
+      return { units: [{ job, superseded: [] }], reason: "limit", dequeued: 1 };
+    }
+    overdueTurn = overdue;
     const units: Array<Unit> = [];
     let bytes = 0;
     let dequeued = 0;
@@ -318,7 +340,6 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       for (const job of taken) job.queued = false;
       dequeued += take;
       units.push(...coalesce(taken));
-      stream.servedAt = ++servings;
       if (units.length >= MAX_EVENTS || bytes >= MAX_BYTES) break;
     }
     return { units, reason, dequeued };
@@ -396,6 +417,8 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
           "orchestration_v2.batch_wait_ms": waitMs,
         });
         for (const { job, superseded } of committed) {
+          // A sliced-off stream has not had a turn yet.
+          job.stream.servedAt = ++servings;
           const outcome = outcomes.get(job) ?? Exit.void;
           const final = Exit.isSuccess(exit) ? outcome : exit;
           yield* job.settle(
@@ -437,7 +460,13 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         for (const units of chunks) {
           const count = yield* commitPrefix(units, batch.reason);
           taken += count;
-          if (count < units.length) break;
+          // A command may have arrived while the urgent prefix held the writer.
+          // Re-rank before starting a separate transaction for unrelated bulk work.
+          if (
+            count < units.length ||
+            (taken < batch.units.length && Array.from(waitingWrites.values()).includes("command"))
+          )
+            break;
         }
         let released = batch.dequeued;
         if (taken < batch.units.length) {
