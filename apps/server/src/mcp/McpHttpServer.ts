@@ -47,6 +47,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
+import * as ProviderPoolAdmission from "../orchestration-v2/ProviderPoolAdmission.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { dispatchAllowed } from "./McpStopGuard.ts";
@@ -1529,7 +1530,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     (yield* projections.value.getThreadShell(caller.threadId).pipe(
                       Effect.map(
                         (shell) =>
-                          shell !== null && shell.activeRunId === null && shell.latestRunId === null,
+                          shell !== null &&
+                          shell.activeRunId === null &&
+                          shell.latestRunId === null,
                       ),
                       Effect.orElseSucceed(() => false),
                     ));
@@ -1731,7 +1734,8 @@ const layerHomeWidgetToolkit = Layer.unwrap(
 export const layerProjectRegistration = servedToolkitRegistration(
   ProjectToolkit,
   ProjectHandlers.layer,
-);
+  // Launches read the account pool; without it they cannot tell a spent route from a live one.
+).pipe(Layer.provide(ProviderPoolAdmission.layer));
 
 // Reports may name any tool this server advertises, read when a report arrives.
 const layerFeedbackToolkit = servedToolkitRegistration(

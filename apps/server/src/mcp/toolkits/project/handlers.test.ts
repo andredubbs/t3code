@@ -8,6 +8,7 @@ import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestratio
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -17,6 +18,7 @@ import * as Stream from "effect/Stream";
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
+import { ProviderPoolLeaseService } from "../../../orchestration-v2/ProviderPoolAdmission.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -55,6 +57,8 @@ const clientLaunchHarness = (input: {
   readonly isScratchProject?: (projectId: ProjectId) => boolean;
   readonly onDeleteProject?: (projectId: ProjectId) => void;
   readonly importThread?: ThreadImportService.ThreadImportService["Service"]["importThread"];
+  /** Reaches the handlers the way the server gives it: when their layer is built, not per call. */
+  readonly pool?: readonly BridgePoolBucketStatus[];
 }) => {
   const projectId = ProjectId.make("project:client-target");
   const modelSelection = {
@@ -76,6 +80,17 @@ const clientLaunchHarness = (input: {
     },
     settings: {
       fallbackModelSelection: input.fallbackModel ?? null,
+      ...(input.pool === undefined
+        ? {}
+        : {
+            autoFallbackLimitedThreads: true,
+            providerInstances: Object.fromEntries(
+              (input.providers ?? []).map(({ instanceId, driver }) => [
+                instanceId,
+                { driver, enabled: true, config: {} },
+              ]),
+            ),
+          }),
       ...(input.defaultAutoPull === undefined ? {} : { defaultAutoPull: input.defaultAutoPull }),
       ...(input.defaultRuntimeMode === undefined
         ? {}
@@ -272,6 +287,17 @@ const clientLaunchHarness = (input: {
   return Effect.gen(function* () {
     const built = yield* Layer.build(
       McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provide(
+          input.pool === undefined
+            ? Layer.empty
+            : Layer.succeed(ProviderPoolLeaseService, {
+                getPoolStatus: () => Effect.succeed(input.pool ?? null),
+                recommendProviderTarget: () => Effect.succeed(null),
+                acquireAttemptLease: () => Effect.die("a launch takes no lease"),
+                releaseAttemptLease: () => Effect.void,
+                reconcileOrphanedLeases: () => Effect.void,
+              }),
+        ),
         Layer.provideMerge(layerDependencies),
       ),
     );
@@ -1096,6 +1122,63 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
         modelSelection: fallbackModel,
       });
       expect(launched[0]?.modelSelection).toEqual(fallbackModel);
+    }),
+  ),
+);
+
+it.effect("a preferred model starts on a live route when its own is spent; a named one stays", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+      const spent = { instanceId: ProviderInstanceId.make("opencode"), model: "opencode-go/spent" };
+      const live = { instanceId: ProviderInstanceId.make("muse"), model: "muse-ember-1.1" };
+      const { projectId, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        providers: [spent, live].map(({ instanceId, model }) => ({
+          instanceId,
+          driver: ProviderDriverKind.make(instanceId),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          auth: { status: "authenticated" },
+          checkedAt: "2026-01-01T00:00:00Z",
+          models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+        })),
+        pool: [
+          {
+            id: "go",
+            seat: "go",
+            providerInstanceId: "opencode",
+            models: [spent.model],
+            remainingPercent: 0,
+          },
+          {
+            id: "muse",
+            seat: "muse",
+            providerInstanceId: "muse",
+            models: [live.model],
+            funding: "F1",
+            status: "available",
+            routes: [
+              { family: "low-cost", rank: 0, providerInstanceId: "muse", model: live.model },
+            ],
+          },
+        ],
+      });
+      yield* call("t3_thread_launch", {
+        projectId,
+        title: "Preferred",
+        modelSelection: { ...spent, pinned: false },
+      });
+      yield* call("t3_thread_launch", { projectId, title: "Named", modelSelection: spent });
+      expect(launched.map(({ modelSelection }) => modelSelection)).toEqual([
+        live,
+        { ...spent, pinned: true },
+      ]);
     }),
   ),
 );
