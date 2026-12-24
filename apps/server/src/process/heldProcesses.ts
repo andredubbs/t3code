@@ -131,6 +131,7 @@ export class HeldChild extends NodeEvents.EventEmitter {
         this.stderr.write(message.d);
         return;
       case "exit":
+        if (this.pid === undefined) return this.fail(new Error("Provider process failed to start"));
         this.#exit(message.code, message.signal);
     }
   }
@@ -149,7 +150,7 @@ export class HeldChild extends NodeEvents.EventEmitter {
 
   fail(error: Error) {
     if (this.#done || this.#frozen) return;
-    this.emit("error", error);
+    if (this.listenerCount("error") > 0) this.emit("error", error);
     this.#exit(1, null);
   }
 
@@ -287,7 +288,10 @@ const writeKeeper = (directory: string) => {
   return NodePath.join(copy, NodePath.basename(source.url.pathname));
 };
 
-export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
+export const makeHeldProcesses = (
+  baseDir: string,
+  executable = process.execPath,
+): HeldProcesses => {
   const { directory, socket } = paths(baseDir);
   const note = NodePath.join(directory, "handed-off");
   // Tells an updater that restarting this server leaves these providers' turns running.
@@ -316,21 +320,27 @@ export const makeHeldProcesses = (baseDir: string): HeldProcesses => {
       : [writeKeeper(directory), "--keep", socket];
     NodeFS.rmSync(socket, { force: true });
     const log = NodeFS.openSync(NodePath.join(directory, "keeper.log"), "a", 0o600);
-    const child = NodeChildProcess.spawn(process.execPath, entry, {
-      cwd: directory,
-      detached: true,
-      stdio: ["ignore", log, log],
-      env: {
-        ...(process.env.ELECTRON_RUN_AS_NODE ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        HOME: process.env.HOME,
-        PATH: process.env.PATH,
-        ...(process.env.T3CODE_KEEPER_ORPHAN_MS
-          ? { T3CODE_KEEPER_ORPHAN_MS: process.env.T3CODE_KEEPER_ORPHAN_MS }
-          : {}),
-      },
-    });
-    child.unref();
-    NodeFS.closeSync(log);
+    try {
+      const child = NodeChildProcess.spawn(executable, entry, {
+        cwd: directory,
+        detached: true,
+        stdio: ["ignore", log, log],
+        env: {
+          ...(process.env.ELECTRON_RUN_AS_NODE ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+          HOME: process.env.HOME,
+          PATH: process.env.PATH,
+          ...(process.env.T3CODE_KEEPER_ORPHAN_MS
+            ? { T3CODE_KEEPER_ORPHAN_MS: process.env.T3CODE_KEEPER_ORPHAN_MS }
+            : {}),
+        },
+      });
+      // Resource pressure can reject spawn asynchronously. Propagate that failure
+      // to the waiting provider, not the server's uncaught error handler.
+      child.unref();
+      await NodeEvents.EventEmitter.once(child, "spawn");
+    } finally {
+      NodeFS.closeSync(log);
+    }
     for (let attempt = 0; attempt < 100; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       try {

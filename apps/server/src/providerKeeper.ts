@@ -256,7 +256,7 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
         if (about === undefined) entry.handshakes.set(asked.method, message);
         else {
           entry.handshakes.set(`${asked.method} ${about}`, message);
-          // Any way of opening a conversation can stand in for loading it again.
+          // Keep the handshake for a server taking over a running turn.
           entry.handshakes.set(`opened ${about}`, message);
         }
       }
@@ -265,7 +265,7 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
       if (TURN_REQUESTS.has(asked.method)) {
         const found = conversation(entry, id);
         // A prompt's reply ends its turn; Codex answers as soon as the turn starts.
-        if (asked.method === "session/prompt") found.open = false;
+        if (asked.method === "session/prompt" || message.error) found.open = false;
         found.response = message;
         found.responseSeq = ++entry.seq;
       }
@@ -274,6 +274,7 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
       // Claimed by a turn being replayed: the replay sends it under the new id.
       if (TURN_REQUESTS.has(asked.method) && client.adopting.has(id)) return;
       frame(client.socket, { t: "out", s: ++entry.seq, d: `${rewritten}\n` });
+      if (asked.method === "thread/resume" && !message.error) showUnseen(entry);
       return;
     }
     const id = conversationOf(message);
@@ -402,7 +403,10 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
             : entry.handshakes.get(message.method)
           : (entry.handshakes.get(`${message.method} ${wanted}`) ??
             entry.handshakes.get(`opened ${wanted}`));
-      if (cached) {
+      // Only replay a Codex handshake when taking over an existing turn. An idle
+      // thread can have been unloaded, and a real resume also applies new settings.
+      const needsLoad = message.method === "thread/resume" && !client.adopting.has(wanted);
+      if (cached && !needsLoad) {
         frame(client.socket, {
           t: "out",
           s: ++entry.seq,
@@ -486,7 +490,7 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
       };
       held.set(request.key, created);
       armIdleExit();
-      child.stdout!.setEncoding("utf8").on(
+      child.stdout?.setEncoding("utf8").on(
         "data",
         lineSplitter((text) =>
           created.protocol === "claude"
@@ -494,17 +498,19 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
             : jsonrpcFromProcess(created, text),
         ),
       );
-      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+      child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
         created.stderr = (created.stderr + chunk).slice(-STDERR_TAIL);
         if (created.client) frame(created.client.socket, { t: "err", d: chunk });
       });
-      child.stdin!.on("error", () => {});
+      child.stdin?.on("error", () => {});
       const exited = (code: number | null, signal: string | null) => {
         if (created.exit) return;
         created.exit = { code, signal };
-        try {
-          process.kill(-child.pid!, "SIGKILL");
-        } catch {}
+        if (child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {}
+        }
         if (created.client) {
           frame(created.client.socket, { t: "exit", code, signal });
           drop(created);
@@ -515,6 +521,7 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
       child.on("exit", (code, signal) => setTimeout(() => exited(code, signal), 2000));
       child.on("error", (error) => {
         created.stderr += String(error);
+        if (created.client) frame(created.client.socket, { t: "err", d: String(error) });
         exited(127, null);
       });
       entry = created;
@@ -613,7 +620,13 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
           }
           if (message.op === "open") {
             const request = message as KeeperOpen;
-            entry = open(request, socket);
+            try {
+              entry = open(request, socket);
+            } catch (error) {
+              frame(socket, { t: "err", d: String(error) });
+              frame(socket, { t: "exit", code: 127, signal: null });
+              socket.end();
+            }
           }
           return;
         }

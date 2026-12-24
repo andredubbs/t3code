@@ -7,6 +7,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { makeHeldProcesses } from "./process/heldProcesses.ts";
 import { startRelay } from "./providerKeeperRelay.ts";
 
 /** A scripted agent. It answers like Claude or a JSON-RPC agent and counts the prompts it gets. */
@@ -14,6 +15,7 @@ const AGENT = `
 const [, , kind, prompts] = process.argv;
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 let pending = "";
+let loaded = false;
 process.stdin.on("data", (chunk) => {
   const lines = (pending + chunk).split("\\n");
   pending = lines.pop();
@@ -36,6 +38,22 @@ process.stdin.on("data", (chunk) => {
     } else {
       const reply = (result) => out({ jsonrpc: "2.0", id: message.id, result });
       if (message.method === "initialize") reply({ protocolVersion: 1 });
+      if (message.method === "thread/start" || message.method === "thread/resume") {
+        loaded = true;
+        reply({ thread: { id: "t1" }, model: message.params.model });
+      }
+      if (message.method === "thread/unsubscribe") {
+        loaded = false;
+        reply({ status: "unsubscribed" });
+        out({ method: "thread/closed", params: { threadId: "t1" } });
+      }
+      if (message.method === "thread/inject_items" || message.method === "turn/start") {
+        if (!loaded) out({ id: message.id, error: { code: -32600, message: "thread not found: t1" } });
+        else {
+          if (message.method === "turn/start" && prompts) require("node:fs").appendFileSync(prompts, "turn\\n");
+          reply({ accepted: true });
+        }
+      }
       if (message.method === "session/new") reply({ sessionId: "s1" });
       if (message.method === "session/prompt") turn(
         (step) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", step } }),
@@ -74,20 +92,34 @@ const startKeeper = async () => {
 const server = (socket: string, open: Record<string, unknown>) => {
   const connection = NodeNet.createConnection(socket);
   const received: Array<any> = [];
+  const replies = new Map<number, (reply: any) => void>();
   let pending = "";
   connection.setEncoding("utf8").on("data", (chunk: string) => {
     const lines = (pending + chunk).split("\n");
     pending = lines.pop()!;
     for (const line of lines) {
       const frame = JSON.parse(line);
-      if (frame.t === "out") received.push(JSON.parse(frame.d));
+      if (frame.t === "out") {
+        const message = JSON.parse(frame.d);
+        received.push(message);
+        replies.get(message.id)?.(message);
+        replies.delete(message.id);
+      }
     }
   });
   connection.write(`${JSON.stringify({ op: "open", env: {}, ...open })}\n`);
+  const send = (message: unknown) =>
+    connection.write(`${JSON.stringify({ t: "in", d: `${JSON.stringify(message)}\n` })}\n`);
+  let nextId = 0;
   return {
     received,
-    send: (message: unknown) =>
-      connection.write(`${JSON.stringify({ t: "in", d: `${JSON.stringify(message)}\n` })}\n`),
+    send,
+    request: (method: string, params: Record<string, string>) =>
+      new Promise<any>((resolve) => {
+        const id = ++nextId;
+        replies.set(id, resolve);
+        send({ id, method, params });
+      }),
     leave: () => connection.destroy(),
   };
 };
@@ -117,6 +149,66 @@ describe("providerKeeper", () => {
     expect(second.received.find((message) => message.type === "user").uuid).toBe("uuid-2");
     expect(second.received.flatMap((message) => message.step ?? [])).toEqual([1, 2, 3, 4, 5]);
     expect(NodeFS.readFileSync(prompts, "utf8")).toBe("prompt\n");
+  });
+
+  it("reports keeper spawn errors to all waiters and retries a later start", async () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "held-"));
+    cleanups.push(() => NodeFS.rmSync(directory, { recursive: true, force: true }));
+    const executable = NodePath.join(directory, "unavailable");
+    const held = makeHeldProcesses(directory, executable);
+    const relay = () => held.relay("http://127.0.0.1:8888/");
+    await Promise.all([
+      expect(relay()).rejects.toMatchObject({ code: "ENOENT" }),
+      expect(relay()).rejects.toMatchObject({ code: "ENOENT" }),
+    ]);
+    // A different error proves we did not cache the failure of the initial start.
+    NodeFS.writeFileSync(executable, "", { mode: 0o600 });
+    await expect(relay()).rejects.toMatchObject({ code: "EACCES" });
+  });
+
+  it("reloads an idle Codex thread before history injection and turn start", async () => {
+    const { socket, agent } = await startKeeper();
+    const client = server(socket, {
+      key: "codex:shared",
+      protocol: "jsonrpc",
+      command: process.execPath,
+      args: [agent, "jsonrpc"],
+      keep: false,
+      adopt: [],
+    });
+    cleanups.push(client.leave);
+    const { request } = client;
+    await request("thread/start", { model: "original" });
+    for (const method of ["thread/inject_items", "turn/start"]) {
+      await request("thread/unsubscribe", { threadId: "t1" });
+      const resumed = await request("thread/resume", { threadId: "t1", model: "selected" });
+      const next = await request(method, { threadId: "t1" });
+      expect(next.result).toEqual({ accepted: true });
+      expect(resumed.result.model).toBe("selected");
+    }
+  });
+
+  it("adopts an in-flight Codex turn without sending another resume or prompt", async () => {
+    const { directory, socket, agent } = await startKeeper();
+    const prompts = NodePath.join(directory, "prompts");
+    const open = {
+      key: "codex:shared",
+      protocol: "jsonrpc",
+      command: process.execPath,
+      args: [agent, "jsonrpc", prompts],
+    };
+    const first = server(socket, { ...open, keep: false, adopt: [] });
+    await first.request("thread/start", { model: "original" });
+    await first.request("turn/start", { threadId: "t1" });
+    first.leave();
+
+    const second = server(socket, { ...open, keep: true, adopt: ["t1"] });
+    cleanups.push(second.leave);
+    const resumed = await second.request("thread/resume", { threadId: "t1", model: "other" });
+    const adopted = await second.request("turn/start", { threadId: "t1" });
+    expect(resumed.result.model).toBe("original");
+    expect(adopted.result.accepted).toBe(true);
+    expect(NodeFS.readFileSync(prompts, "utf8")).toBe("turn\n");
   });
 
   it("replays a JSON-RPC turn and its reply under the next server's request id", async () => {
