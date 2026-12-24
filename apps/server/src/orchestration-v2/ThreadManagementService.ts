@@ -1496,7 +1496,7 @@ const make = Effect.gen(function* () {
         const continuationParentRunId =
           run.restartContinuationOfRunId ?? run.manualContinuationOfRunId;
         if (continuationParentRunId !== undefined) {
-          const source = runsById.get(run.restartContinuationOfRunId);
+          const source = runsById.get(continuationParentRunId);
           if (
             dropped.has(continuationParentRunId) &&
             (source === undefined || !carriesKeptWork(source))
