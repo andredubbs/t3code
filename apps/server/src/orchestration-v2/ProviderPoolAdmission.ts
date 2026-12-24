@@ -458,7 +458,26 @@ const make = Effect.gen(function* () {
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
     );
 
-  const getPoolStatus = Effect.fn("ProviderPoolLeaseService.getPoolStatus")(
+  // A silent bridge must not lift a cooldown it already reported: that is how work reached an
+  // account the user had put on hold. Everything else still fails open.
+  let lastBuckets: ReadonlyArray<BridgePoolBucketStatus> = [];
+  const bucketsStillCooling = Effect.gen(function* () {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const cooling = (bucket: BridgePoolBucketStatus) =>
+      Date.parse(bucket.t3CooldownUntil ?? "") > nowMs;
+    const seats = new Set(lastBuckets.filter(cooling).map((bucket) => bucket.seat));
+    return {
+      buckets: lastBuckets.filter((bucket) => seats.has(bucket.seat)),
+      holds: (instanceId: string) => {
+        const own = lastBuckets.filter(
+          (bucket) => (bucket.providerInstanceId ?? bucket.seat) === instanceId,
+        );
+        return own.length > 0 && own.every(cooling);
+      },
+    };
+  });
+
+  const readPoolStatus = Effect.fn("ProviderPoolLeaseService.readPoolStatus")(
     function* () {
       const key = yield* readKey;
       if (key === undefined) return null;
@@ -510,6 +529,16 @@ const make = Effect.gen(function* () {
     Effect.timeout("1500 millis"),
     Effect.orElseSucceed(() => null),
   );
+
+  const getPoolStatus = Effect.fn("ProviderPoolLeaseService.getPoolStatus")(function* () {
+    const read = yield* readPoolStatus();
+    if (read !== null) {
+      lastBuckets = read;
+      return read;
+    }
+    const { buckets } = yield* bucketsStillCooling;
+    return buckets.length > 0 ? buckets : null;
+  });
 
   const recommendProviderTarget = Effect.fn("ProviderPoolLeaseService.recommendProviderTarget")(
     function* (
@@ -707,6 +736,14 @@ const make = Effect.gen(function* () {
               : (denial?.reason ?? "pool_unavailable"),
         message,
         resetAt: derivedResetAt,
+      };
+    }
+    if (status !== 200 && (yield* bucketsStillCooling).holds(request.providerInstanceId)) {
+      return {
+        kind: "denied",
+        reason: "cooldown",
+        message: `No eligible capacity for this turn. ${request.providerInstanceId} is cooling down.`,
+        resetAt: null,
       };
     }
     if (response._tag === "Failure") {

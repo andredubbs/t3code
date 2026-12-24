@@ -943,10 +943,14 @@ export function isPricierFallback(input: {
   );
 }
 
-// Astra continuity requires the original model and options, even when a global
-// fallback chain or the stall watchdog prefers another provider.
-function requiresSameModel(model: string): boolean {
+// Astra keeps its model while any account can serve it. After that it may change model, but never
+// to a low-cost one such as Ember, whatever the fallback chain or the stall watchdog prefers.
+function isAstra(model: string): boolean {
   return /(?:^|[/:_-])astra(?:$|[/:_-])/i.test(model);
+}
+
+function isBelowFallbackFloor(current: string, candidate: string): boolean {
+  return isAstra(current) && modelFamilyOf(candidate) === "low-cost";
 }
 
 const REASONING_OPTION_IDS = new Set(["effort", "reasoningEffort", "thought_level"]);
@@ -1103,7 +1107,6 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly resolution: UsageLimitFallbackResolution | null;
   readonly trace: UsageLimitFallbackTrace;
 } {
-  const sameModelOnly = requiresSameModel(input.current.model);
   const lane: PoolLane = input.lane ?? "interactive";
   const skipped: UsageLimitFallbackTraceEntry[] = [];
   const finish = (
@@ -1291,6 +1294,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         });
         continue;
       }
+      if (isBelowFallbackFloor(input.current.model, candidate.model)) {
+        skipped.push({
+          instanceId: candidate.instanceId,
+          model: candidate.model,
+          tier: "configured",
+          reason: "below_tier",
+        });
+        continue;
+      }
       const allowConfiguredLowCostOpenRouter =
         provider.driver === "opencode" && /^openrouter\/deepseek\//i.test(candidate.model);
       const reason = fallbackCandidateRejectionReason({
@@ -1372,7 +1384,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   }
 
   // Tier 0 (opt-in): Prefer free OpenCode lanes with capacity first (e.g. delegated stall reroutes).
-  if (!sameModelOnly && input.preferFreeOpenCode === true) {
+  if (!isAstra(input.current.model) && input.preferFreeOpenCode === true) {
     const freeOpenCode = resolveFreeOpenCodeFallback({
       providers: input.providers,
       settings: input.settings,
@@ -1470,8 +1482,6 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     }
   }
 
-  if (sameModelOnly) return finish(null);
-
   // Tier 2a: Ordered configured subscription/non-free fallbacks.
   const paidConfiguredMatch = pickConfigured(paidConfigured);
   if (paidConfiguredMatch !== null) return finish(paidConfiguredMatch);
@@ -1534,6 +1544,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
             model,
             tier: "bridge",
             reason: "above_tier",
+          });
+          return [];
+        }
+        if (isBelowFallbackFloor(input.current.model, model)) {
+          skipped.push({
+            instanceId: provider.instanceId,
+            model,
+            tier: "bridge",
+            reason: "below_tier",
           });
           return [];
         }
@@ -1714,7 +1733,12 @@ export function resolveNewThreadModelSelection(input: {
     return unchanged;
   }
 
-  if (!input.fallbackSelection || requiresSameModel(selection.model)) return unchanged;
+  if (
+    !input.fallbackSelection ||
+    isBelowFallbackFloor(selection.model, input.fallbackSelection.model)
+  ) {
+    return unchanged;
+  }
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );

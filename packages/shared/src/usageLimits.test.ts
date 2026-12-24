@@ -132,7 +132,7 @@ describe("new thread model fallback", () => {
   });
 
   it.each(["gpt-6.3-astra", "openai-codex/gpt-6.3-astra", "gpt-astra-latest"])(
-    "keeps %s on the same model and effort across quota and stall recovery",
+    "keeps %s on its model while an account can serve it, then on a comparable one",
     (model) => {
       const current = { ...selection, model, options: [{ id: "reasoningEffort", value: "xhigh" }] };
       const ember = { instanceId: ProviderInstanceId.make("muse-api"), model: "muse-ember-1.1" };
@@ -184,6 +184,50 @@ describe("new thread model fallback", () => {
       expect(
         resolveUsageLimitFallbackSelection({ ...input, settings, preferFreeOpenCode: true }),
       ).toBeNull();
+
+      const seat = (id: string, slug: string) => ({
+        account: provider({
+          instanceId: ProviderInstanceId.make(id),
+          driver: ProviderDriverKind.make(id),
+          models: [{ slug, name: slug, isCustom: false, capabilities: null }],
+        }),
+        bucket: { id, seat: id, providerInstanceId: id, models: [slug], funding: "F2" },
+      });
+      const ownEmber = seat("muse", "muse-ember-1.1");
+      const claude = seat("claudeAgent", "claude-opus-5-6");
+      const helium = seat("antigravity", "gemini-helium");
+      const resolveWith = (from: ModelSelection, ...seats: (typeof helium)[]) =>
+        resolveUsageLimitFallbackSelectionWithTrace({
+          ...input,
+          current: from,
+          settings: {
+            ...settings,
+            providerInstances: {
+              ...settings.providerInstances,
+              ...Object.fromEntries(
+                seats.map(({ account }) => [
+                  account.instanceId,
+                  { driver: account.driver, enabled: true, config: {} },
+                ]),
+              ),
+            },
+          },
+          providers: [...input.providers, ...seats.map(({ account }) => account)],
+          bridgeBuckets: seats.map(({ bucket }) => bucket),
+        });
+      // Ember is a lower level of model, and Claude is only for threads marked for Claude.
+      const refused = resolveWith(current, ownEmber, claude);
+      expect(refused.resolution).toBeNull();
+      expect(refused.trace.skipped).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ instanceId: "muse", reason: "below_tier" }),
+          expect.objectContaining({ instanceId: "claudeAgent", reason: "pricier_tier" }),
+        ]),
+      );
+      expect(resolveWith(current, ownEmber, claude, helium).resolution?.selection).toMatchObject({
+        instanceId: "antigravity",
+        model: "gemini-helium",
+      });
 
       const healthy = { ...input, settings, providers: [...input.providers, sibling] };
       expect(resolveUsageLimitFallbackSelection(healthy)?.selection).toEqual({

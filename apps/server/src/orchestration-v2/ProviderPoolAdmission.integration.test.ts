@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import { it as effectIt } from "@effect/vitest";
 import { expect, it } from "vite-plus/test";
 
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
@@ -225,6 +226,48 @@ it.each(["timeout", "refused connection", "missing key"] as const)(
     });
     expect(bridge.acquisitions).toHaveLength(failure === "timeout" ? 1 : 0);
   },
+);
+
+effectIt.live("keeps a reported cooldown when the bridge goes silent", () =>
+  Effect.gen(function* () {
+    const held = "held-account";
+    const lapsed = "lapsed-account";
+    const bridge = yield* Effect.acquireDisposable(
+      Effect.promise(() =>
+        fakeBridge(
+          () => undefined,
+          () => ({
+            buckets: [
+              [held, "2999-01-01T00:00:00.000Z"],
+              [lapsed, "2000-01-01T00:00:00.000Z"],
+              [instanceId, null],
+            ].map(([id, t3CooldownUntil]) => ({
+              id,
+              seat: id,
+              providerInstanceId: id,
+              t3CooldownUntil,
+            })),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const pool = yield* ProviderPoolAdmission.ProviderPoolLeaseService;
+      const start = (providerInstanceId: string) =>
+        pool.acquireAttemptLease({
+          ...request,
+          attemptId: `attempt:${providerInstanceId}`,
+          providerInstanceId,
+        });
+      expect(yield* pool.getPoolStatus()).toHaveLength(3);
+      yield* Effect.promise(() => bridge.close());
+
+      expect(yield* pool.getPoolStatus()).toMatchObject([{ id: held }]);
+      expect(yield* start(held)).toMatchObject({ kind: "denied", reason: "cooldown" });
+      expect(yield* start(lapsed)).toMatchObject({ kind: "bypassed" });
+      expect(yield* start(instanceId)).toMatchObject({ kind: "bypassed" });
+    }).pipe(Effect.provide(bridge.layer()));
+  }),
 );
 
 it("cancels a substituted lease even if the bridge returns 200", async () => {
