@@ -388,6 +388,10 @@
       "types": "./src/state/providerInstanceDisplay.ts",
       "default": "./src/state/providerInstanceDisplay.ts"
     },
+    "./state/provider-instance-identity": {
+      "types": "./src/state/providerInstanceIdentity.ts",
+      "default": "./src/state/providerInstanceIdentity.ts"
+    },
     "./state/issues": {
       "types": "./src/state/issues.ts",
       "default": "./src/state/issues.ts"

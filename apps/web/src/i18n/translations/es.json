@@ -23026,5 +23026,11 @@
   "15cf1e5f6faf65ee": "Ninguna voz coincide.",
   "466fedece1f482ae": "Modelo",
   "b04d07a7e53f477b": "El modelo de OpenRouter que transcribe tu dictado.",
-  "e7099a2abf7a2773": "tts texto a voz hablar leer en voz alta voz reproducción Grok OpenRouter ElevenLabs"
+  "e7099a2abf7a2773": "tts texto a voz hablar leer en voz alta voz reproducción Grok OpenRouter ElevenLabs",
+  "29c39caa7b3106e2": ["Empieza la etiqueta con ", ["provider"], "."],
+  "592a927a7c172229": ["Usa ", ["provider"], " como nombre del proveedor, no el nombre de otro producto."],
+  "d5b00c8861959d3b": [["model"], " es un modelo. Elige los modelos en el selector de modelos, no en la etiqueta del proveedor."],
+  "64c3bb93b31030f8": [["label"], " ya nombra otra instancia. Nombra la cuenta que sea diferente."],
+  "511dbae25d457a62": [["token"], " nombra un plan o una variante, no la cuenta. Nombra la cuenta con la que iniciaste sesión, como gmail o iCloud."],
+  "fac9b41f79914fa9": ["Ya existe otra instancia de ", ["provider"], ". Nombra esta cuenta según su inicio de sesión, como gmail o iCloud."]
 }

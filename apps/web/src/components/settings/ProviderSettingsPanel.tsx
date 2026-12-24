@@ -1000,6 +1000,14 @@ export function EnvironmentProviderSettings({
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
+    const siblingDisplayNames = (instancesByDriver.get(row.driver) ?? [])
+      .filter(([id]) => id !== row.instanceId)
+      .map(
+        ([, sibling]) =>
+          sibling.displayName?.trim() ||
+          providerClients.get(sibling.driver)?.label ||
+          String(sibling.driver),
+      );
     return (
       <ProviderInstanceRow
         key={row.instanceId}
@@ -1008,6 +1016,7 @@ export function EnvironmentProviderSettings({
         instanceId={row.instanceId}
         driver={row.driver}
         explicitInstance={row.explicitInstance}
+        siblingDisplayNames={siblingDisplayNames}
         isDefault={row.isDefault}
         isDirty={row.isDirty === true}
         mode={mode}
@@ -1304,6 +1313,7 @@ function ProviderInstanceRow({
   instanceId,
   driver,
   explicitInstance,
+  siblingDisplayNames,
   isDefault,
   isDirty,
   mode,
@@ -1324,6 +1334,7 @@ function ProviderInstanceRow({
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly explicitInstance: ProviderInstanceConfig | undefined;
+  readonly siblingDisplayNames: ReadonlyArray<string>;
   readonly isDefault: boolean;
   readonly isDirty: boolean;
   readonly mode: "list" | "editor";
@@ -1393,6 +1404,7 @@ function ProviderInstanceRow({
       instanceId={instanceId}
       instance={instance}
       driverOption={driverOption}
+      siblingDisplayNames={siblingDisplayNames}
       liveProvider={liveProvider}
       mode={mode}
       selected={selected}

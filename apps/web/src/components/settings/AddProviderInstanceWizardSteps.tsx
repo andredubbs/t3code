@@ -11,6 +11,7 @@ interface AddProviderInstanceWizardStepsProps {
   readonly currentStep: number;
   readonly summaries: readonly (string | null)[];
   readonly instanceIdError: string | null;
+  readonly identityError?: string | null;
   readonly steps?: readonly (string | Msg)[];
   readonly identityStep?: number;
   readonly prerequisite?: {
@@ -25,6 +26,7 @@ export function AddProviderInstanceWizardSteps({
   currentStep,
   summaries,
   instanceIdError,
+  identityError,
   steps = ADD_PROVIDER_WIZARD_STEPS,
   identityStep,
   prerequisite,
@@ -42,6 +44,7 @@ export function AddProviderInstanceWizardSteps({
         onNavigation(
           resolveWizardNavigation(currentStep, requestedStep, steps.length, {
             instanceIdError,
+            ...(identityError === undefined ? {} : { identityError }),
             ...(identityStep === undefined ? {} : { identityStep }),
             ...(prerequisite === undefined ? {} : { prerequisite }),
           }),

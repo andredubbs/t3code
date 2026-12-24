@@ -38,6 +38,10 @@ import {
   readCustomModelEntries,
   toCustomModelSetting,
 } from "@t3tools/shared/model";
+import {
+  isProviderInstanceLabelBlockingIssue,
+  providerInstanceLabelIssues,
+} from "@t3tools/client-runtime/state/provider-instance-identity";
 import { cn } from "../../lib/utils";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -49,6 +53,7 @@ import { SecretSourceInput, type SecretSource } from "./SecretSourceInput";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
+import { providerInstanceLabelIssueMessage } from "./providerIdentityCopy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { disallowedProviderMessage, isManagedDriverAllowed } from "@t3tools/contracts";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -758,6 +763,8 @@ interface ProviderInstanceCardProps {
   readonly canWriteSettings?: boolean;
   readonly onUpdate: (nextInstance: ProviderInstanceConfig) => Promise<boolean>;
   readonly onDelete?: (() => void) | undefined;
+  /** Labels of the other instances on this driver, so a second account stays distinct. */
+  readonly siblingDisplayNames?: ReadonlyArray<string> | undefined;
   readonly headerAction?: ReactNode | undefined;
   readonly setup?: ReactNode;
   readonly runtime?: ReactNode;
@@ -790,6 +797,7 @@ interface ProviderInstanceCardProps {
 const EMPTY_ACP_PROJECTS: NonNullable<ProviderInstanceCardProps["acpProjects"]> = [];
 const NO_SECRET_SOURCES: ReadonlyArray<SecretSource> = [];
 const NO_CUSTOM_MODELS: ReadonlyArray<CustomModelDefinition> = [];
+const NO_SIBLING_DISPLAY_NAMES: ReadonlyArray<string> = [];
 
 /**
  * Every custom model save writes the whole list, so the next edit starts from the last list sent
@@ -850,6 +858,7 @@ export function ProviderInstanceCard({
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
+  siblingDisplayNames = NO_SIBLING_DISPLAY_NAMES,
 }: ProviderInstanceCardProps) {
   const gt = useGT();
   const m = useMessages();
@@ -915,6 +924,15 @@ export function ProviderInstanceCard({
   const urlAuthAction = liveProvider?.auth.action;
   const displayName =
     instance.displayName?.trim() || driverOption?.label || String(instance.driver);
+  const [displayNameError, setDisplayNameError] = useState<string | null>(null);
+  const identityIssue = providerInstanceLabelIssues({
+    label: displayName,
+    driver: instance.driver,
+    siblingLabels: siblingDisplayNames,
+  }).find(isProviderInstanceLabelBlockingIssue);
+  const identityError =
+    displayNameError ??
+    (identityIssue === undefined ? null : providerInstanceLabelIssueMessage(identityIssue, m));
   const accentColor = normalizeProviderAccentColor(instance.accentColor);
   const managedPolicy = useManagedPolicy(environmentId);
   const instanceLocks = managedInstanceLocks(managedPolicy, instance.driver, m);
@@ -968,10 +986,24 @@ export function ProviderInstanceCard({
     liveModels: liveProvider?.models,
     customModels,
   });
-  const updateDisplayName = (value: string) => {
+  const updateDisplayName = async (value: string) => {
     const trimmed = value.trim();
+    const candidate =
+      trimmed.length > 0 ? trimmed : (driverOption?.label ?? String(instance.driver));
+    const issue = providerInstanceLabelIssues({
+      label: candidate,
+      driver: instance.driver,
+      siblingLabels: siblingDisplayNames,
+    }).at(0);
+    if (issue !== undefined) {
+      const message = providerInstanceLabelIssueMessage(issue, m);
+      setDisplayNameError(message);
+      toastManager.add({ type: "error", title: message });
+      return;
+    }
+    setDisplayNameError(null);
     const { displayName: _omit, ...rest } = instance;
-    onUpdate(
+    await onUpdate(
       trimmed.length > 0
         ? ({ ...rest, displayName: trimmed } as ProviderInstanceConfig)
         : (rest as ProviderInstanceConfig),
@@ -1420,6 +1452,13 @@ export function ProviderInstanceCard({
         <SettingsRow title={gt`Status`} status={statusContent} />
         <SettingsRow
           title={gt`Display name`}
+          status={
+            identityError !== null ? (
+              <span role="alert" className="text-destructive">
+                {identityError}
+              </span>
+            ) : undefined
+          }
           control={
             <div
               inert={readOnly}
@@ -1440,7 +1479,8 @@ export function ProviderInstanceCard({
                 size="sm"
                 className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
                 value={instance.displayName ?? ""}
-                onCommit={updateDisplayName}
+                aria-invalid={identityError !== null}
+                onCommit={(value) => void updateDisplayName(value)}
                 placeholder={driverOption?.label ?? gt`Instance label`}
                 spellCheck={false}
               />

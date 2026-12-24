@@ -22740,5 +22740,11 @@
   "15cf1e5f6faf65ee": "No voice matches.",
   "466fedece1f482ae": "Model",
   "b04d07a7e53f477b": "The OpenRouter model that transcribes your dictation.",
-  "e7099a2abf7a2773": "tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback"
+  "e7099a2abf7a2773": "tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback",
+  "29c39caa7b3106e2": ["Start the label with ", ["provider"], "."],
+  "592a927a7c172229": ["Use ", ["provider"], " as the provider name, not another product name."],
+  "d5b00c8861959d3b": [["model"], " is a model. Choose models in the model picker, not in the provider label."],
+  "64c3bb93b31030f8": [["label"], " already names another instance. Name the account that differs."],
+  "511dbae25d457a62": [["token"], " names a plan or harness, not the account. Name the signed-in account, such as gmail or iCloud."],
+  "fac9b41f79914fa9": ["Another ", ["provider"], " instance exists. Name this account after its sign-in, such as gmail or iCloud."]
 }

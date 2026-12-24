@@ -75,6 +75,7 @@ export function resolveWizardNavigation(
   stepCount: number,
   validation: {
     readonly instanceIdError: string | null;
+    readonly identityError?: string | null;
     readonly identityStep?: number;
     readonly prerequisite?: {
       readonly step: number;
@@ -97,6 +98,14 @@ export function resolveWizardNavigation(
 
   const movesForwardPastIdentity = currentStep <= identityStep && targetStep > identityStep;
 
+  if (movesForwardPastIdentity && validation.identityError) {
+    return {
+      kind: "blocked",
+      step: Math.min(identityStep, lastStep),
+      error: validation.identityError,
+    };
+  }
+
   if (movesForwardPastIdentity && validation.instanceIdError !== null) {
     return {
       kind: "blocked",
@@ -113,11 +122,13 @@ export function resolveAcpRegistryWizardNavigation(
   requestedStep: number,
   validation: {
     readonly instanceIdError: string | null;
+    readonly identityError?: string | null;
     readonly selectionError: string | null;
   },
 ): WizardNavigation {
   return resolveWizardNavigation(currentStep, requestedStep, ACP_REGISTRY_WIZARD_STEPS.length, {
     instanceIdError: validation.instanceIdError,
+    ...(validation.identityError === undefined ? {} : { identityError: validation.identityError }),
     identityStep: ACP_REGISTRY_IDENTITY_STEP,
     prerequisite: { step: 0, error: validation.selectionError },
   });

@@ -21468,5 +21468,11 @@
   "15cf1e5f6faf65ee": "没有匹配的声音。",
   "466fedece1f482ae": "模型",
   "b04d07a7e53f477b": "用于转写你的听写内容的 OpenRouter 模型。",
-  "e7099a2abf7a2773": "tts 文字转语音 朗读 语音 播放 Grok OpenRouter ElevenLabs"
+  "e7099a2abf7a2773": "tts 文字转语音 朗读 语音 播放 Grok OpenRouter ElevenLabs",
+  "29c39caa7b3106e2": ["标签应以 ", ["provider"], " 开头。"],
+  "592a927a7c172229": ["请使用 ", ["provider"], " 作为提供商名称，而不是其他产品名称。"],
+  "d5b00c8861959d3b": [["model"], " 是模型。请在模型选择器中选择模型，不要写进提供商标签。"],
+  "64c3bb93b31030f8": [["label"], " 已是另一个实例的名称。请用不同的账户名。"],
+  "511dbae25d457a62": [["token"], " 是套餐或 harness 名称，不是账户。请填写登录的账户，例如 gmail 或 iCloud。"],
+  "fac9b41f79914fa9": ["已存在另一个 ", ["provider"], " 实例。请按登录名命名此账户，例如 gmail 或 iCloud。"]
 }

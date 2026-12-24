@@ -7,9 +7,14 @@ import {
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { useState, type ReactNode } from "react";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
+import {
+  formatProviderInstanceLabel,
+  providerInstanceLabelIssues,
+} from "@t3tools/client-runtime/state/provider-instance-identity";
+import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { randomUUID } from "../../lib/utils";
@@ -20,6 +25,7 @@ import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { WizardFooter, WizardHeader, WizardPanel, WizardPopup } from "../ui/wizard";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
+import { providerInstanceLabelIssueMessage } from "./providerIdentityCopy";
 import { SettingsRow } from "./settingsLayout";
 
 const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -39,6 +45,7 @@ export function AddCodexAccountDialog({
   readonly renderSetup: (instanceId: ProviderInstanceId, provider: ServerProvider) => ReactNode;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const settings = useEnvironmentSettings(environmentId);
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
@@ -46,7 +53,26 @@ export function AddCodexAccountDialog({
   const [name, setName] = useState(
     () => gt({ context: "default name for a ChatGPT account" })`Personal`,
   );
-  const displayName = `ChatGPT - ${name.trim()}`;
+  const accountName = name.trim();
+  const displayName = formatProviderInstanceLabel({
+    driver: CODEX_DRIVER_KIND,
+    account: accountName,
+  });
+  const siblingLabels = (providers ?? [])
+    .filter((candidate) => candidate.driver === CODEX_DRIVER_KIND)
+    .map(resolveProviderInstanceDisplayName);
+  const firstAccountIssue =
+    accountName.length === 0
+      ? undefined
+      : providerInstanceLabelIssues({
+          label: displayName,
+          driver: CODEX_DRIVER_KIND,
+          siblingLabels,
+        }).at(0);
+  const accountError =
+    firstAccountIssue === undefined
+      ? null
+      : providerInstanceLabelIssueMessage(firstAccountIssue, m);
   const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
   const [pending, setPending] = useState(false);
   const provider = providers?.find((candidate) => candidate.instanceId === instanceId);
@@ -55,8 +81,14 @@ export function AddCodexAccountDialog({
   const connected = usesChatGptSharing(provider);
 
   const createAccount = async () => {
-    if (pending || !name.trim() || !readEnvironmentScope(environmentId, AuthProvidersManageScope))
+    if (
+      pending ||
+      accountError !== null ||
+      accountName.length === 0 ||
+      !readEnvironmentScope(environmentId, AuthProvidersManageScope)
+    ) {
       return;
+    }
     setPending(true);
     const id = ProviderInstanceId.make(`codex_${randomUUID()}`);
     const result = await update({
@@ -116,9 +148,17 @@ export function AddCodexAccountDialog({
               <SettingsRow
                 title={gt`Account name`}
                 description={gt`Shown in the provider list and model picker.`}
+                status={
+                  accountError !== null ? (
+                    <span role="alert" className="text-destructive">
+                      {accountError}
+                    </span>
+                  ) : undefined
+                }
                 control={
                   <Input
                     aria-label={gt`Account name`}
+                    aria-invalid={accountError !== null}
                     value={name}
                     disabled={pending}
                     onChange={(event) => setName(event.target.value)}
@@ -143,7 +183,12 @@ export function AddCodexAccountDialog({
               <Button
                 type="submit"
                 form="add-codex-account"
-                disabled={pending || !name.trim() || !canManageProviders}
+                disabled={
+                  pending ||
+                  accountName.length === 0 ||
+                  accountError !== null ||
+                  !canManageProviders
+                }
               >
                 {pending ? gt`Adding account…` : gt`Continue`}
               </Button>
