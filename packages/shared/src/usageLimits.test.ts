@@ -3575,19 +3575,14 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
     id: string,
     driver: string,
     models: readonly string[],
-  ): ServerProvider => ({
-    driver: ProviderDriverKind.make(driver),
-    instanceId: ProviderInstanceId.make(id),
-    displayName: id,
-    enabled: true,
-    installed: true,
-    auth: { status: "authenticated" },
-    status: "ready",
-    checkedAt: "2026-12-22T22:09:00.000Z",
-    models: models.map((slug) => ({ slug, name: slug, isCustom: false, supportsReasoning: true })),
-    slashCommands: [],
-    skills: [],
-  });
+  ): ServerProvider =>
+    provider({
+      driver: ProviderDriverKind.make(driver),
+      instanceId: ProviderInstanceId.make(id),
+      displayName: id,
+      checkedAt: "2026-12-22T22:09:00.000Z",
+      models: models.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+    });
 
   it("never falls back to instances with autoFallback: false across sibling, configured, and bridge tiers", () => {
     const agGmail = makeProv("antigravity", "antigravity", ["gemini-helium"]);
