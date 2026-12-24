@@ -1,10 +1,6 @@
-import type {
-  OrchestrationV2RuntimeRequest,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2TurnItem,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
-import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import type { OrchestrationV2RuntimeRequest, OrchestrationV2ThreadProjection, OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import { isOrchestrationV2WorkActive } from "@t3tools/contracts/orchestrationV2";
 import { commandDisplayText, commandProgramName } from "../work-log/commandLabel.ts";
 import { resolveWorkEntryToolPresentation } from "../work-log/presentation.ts";
 import { fileDisplayName } from "@t3tools/shared/path";

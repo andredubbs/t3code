@@ -1,16 +1,5 @@
-import {
-  CommandId,
-  EnvironmentId,
-  MessageId,
-  NodeId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  RuntimeRequestId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+import { CommandId, EnvironmentId, MessageId, NodeId, ProjectId, RunId, RuntimeRequestId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

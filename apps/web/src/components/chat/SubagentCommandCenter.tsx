@@ -14,20 +14,12 @@ import {
   resolveSubagentMetadata,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
-import {
-  isOrchestrationV2WorkActive,
-  type EnvironmentId,
-  type NodeId,
-  type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2RemoteTaskChild,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2TurnItem,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ScopedThreadRef,
-  type ThreadId,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
+import type { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isOrchestrationV2WorkActive } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2PendingBackgroundTask, OrchestrationV2RemoteTaskChild, OrchestrationV2Subagent, OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
