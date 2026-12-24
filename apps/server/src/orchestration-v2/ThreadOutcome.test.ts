@@ -2,7 +2,8 @@ import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, it } from "@effect/vitest";
+import { expect } from "vite-plus/test";
 
 import {
   OUTCOME_BACKLOG_MS,
@@ -105,6 +106,11 @@ describe("planThreadOutcome", () => {
     );
     const now = refusals[0]!.endedAtMs + 180_000;
     expect(plan(refusals, now)).toEqual({ kind: "continue", selection: home });
+    expect(
+      plan([{ ...refusals[0]!, reachedModel: true }, ...refusals.slice(1)], now),
+    ).toMatchObject({
+      kind: "wait",
+    });
     const refusedHere = { ...refusals[0]!, selection: home };
     expect(plan([refusedHere, ...refusals.slice(1)], now)).toMatchObject({ kind: "wait" });
     expect(plan([...refusals, { ...refusedHere, endedAtMs: sinceMs }], now)).toMatchObject({
@@ -141,22 +147,24 @@ describe("planThreadOutcome", () => {
   });
 });
 
-it("puts only an ask in front of a title, never a retry", async () => {
-  const id = ThreadId.make("thread");
-  const shell = {
-    id,
-    title: "Earshot",
-    activeRunId: null,
-    settledAt: null,
-  } as OrchestrationV2ThreadShell;
-  const board = makeWaitReasonBoard();
-  await Effect.runPromise(board.replaceOutcomes(new Map([[id, "Retrying 3:05 PM"]])));
-  for (const phone of [true, false]) {
-    expect(withWaitReason(shell, board, phone)).toMatchObject({
+it.effect("puts only an ask in front of a title, never a retry", () =>
+  Effect.gen(function* () {
+    const id = ThreadId.make("thread");
+    const shell = {
+      id,
       title: "Earshot",
-      waitReason: "Retrying 3:05 PM",
-    });
-  }
-  await Effect.runPromise(board.replaceOutcomes(new Map([[id, "Needs you: sign in to Codex"]])));
-  expect(withWaitReason(shell, board, true).title).toBe("Needs you: sign in to Codex - Earshot");
-});
+      activeRunId: null,
+      settledAt: null,
+    } as OrchestrationV2ThreadShell;
+    const board = makeWaitReasonBoard();
+    yield* board.replaceOutcomes(new Map([[id, "Retrying 3:05 PM"]]));
+    for (const phone of [true, false]) {
+      expect(withWaitReason(shell, board, phone)).toMatchObject({
+        title: "Earshot",
+        waitReason: "Retrying 3:05 PM",
+      });
+    }
+    yield* board.replaceOutcomes(new Map([[id, "Needs you: sign in to Codex"]]));
+    expect(withWaitReason(shell, board, true).title).toBe("Needs you: sign in to Codex - Earshot");
+  }),
+);

@@ -1,11 +1,3 @@
-/**
- * What happens next to a thread whose work did not finish.
- *
- * A thread is open until its latest run completes or a person stops it, and an open thread always
- * has one next action: a continuation now, a dated retry, or a sign-in only the user can do.
- * Failures are retried whatever they are called; their kind only picks which account goes next.
- * A failure is never a reason to ask: what retrying cannot fix is ours to repair, not the user's.
- */
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
