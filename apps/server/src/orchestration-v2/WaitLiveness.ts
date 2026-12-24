@@ -2,7 +2,7 @@
  * Whether something a thread waits on can still finish, and what to say while it waits.
  * Level-triggered: every verdict comes from current state, so a missed event costs one sweep.
  */
-import type { OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts";
+import type { OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts/orchestrationV2";
 
 /** A healthy provider reports a finished task within seconds; past this, nothing will. */
 export const WAIT_SETTLE_GRACE_MS = 5 * 60 * 1000;

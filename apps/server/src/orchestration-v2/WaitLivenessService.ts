@@ -3,13 +3,8 @@
  * finish, drops it and starts one turn. Child results and held queued turns go through the same
  * delivery paths startup recovery uses, so a missed event is repaired within a sweep.
  */
-import {
-  CommandId,
-  MessageId,
-  type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2ThreadProjection,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2PendingBackgroundTask, OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   latestExecutedRun,
