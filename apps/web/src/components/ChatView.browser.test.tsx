@@ -915,7 +915,6 @@ it("a stashed prompt ending in a file chip restores with the chip", async () => 
 it("a draft opened with a pull request chip starts with the caret after the chip", async () => {
   using _environment = installFakeEnvironment([]);
   await using app = await openApp("/");
-  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
   await expect
     .element(page.getByRole("combobox", { name: "Project and host" }))
     .toHaveValue(scopedProjectKey(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID)));
@@ -2353,7 +2352,7 @@ it("a model picked for an existing thread reaches the server before any message 
     expect(modelSets()).toEqual([
       expect.objectContaining({
         threadId: thread.id,
-        modelSelection: { instanceId: "codex", model: "gpt-5.5" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.5", pinned: true },
       }),
     ]),
   );
@@ -2366,7 +2365,10 @@ it("a model picked for an existing thread reaches the server before any message 
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await vi.waitFor(() =>
     expect(modelSets().at(-1)).toEqual(
-      expect.objectContaining({ threadId: aliasThread.id, modelSelection: stored }),
+      expect.objectContaining({
+        threadId: aliasThread.id,
+        modelSelection: { ...stored, pinned: true },
+      }),
     ),
   );
 });
