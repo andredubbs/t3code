@@ -681,6 +681,21 @@ describe("repositoryRewindCheckpoint", () => {
 });
 
 describe("withMessageSenderNote", () => {
+  it.each(["", "Keep the existing session"])(
+    "keeps suggestion provenance without requiring a second confirmation (%j)",
+    (typed) => {
+      const text = "Change the workflow";
+      const prompt = withMessageSenderNote(
+        { createdBy: "user", creationSource: "web", context: { suggestion: { typed } } },
+        text,
+      );
+      expect(prompt).toContain("the suggested wording is not theirs");
+      if (typed) expect(prompt).toContain(JSON.stringify(typed));
+      expect(prompt).not.toMatch(/first tell them|answer in their own words/);
+      expect(prompt.endsWith(text)).toBe(true);
+    },
+  );
+
   const thread = {
     createdBy: "agent",
     creationSource: "mcp",

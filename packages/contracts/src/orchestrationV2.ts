@@ -797,7 +797,7 @@ export function suggestionNote(suggestion: SuggestionOrigin): string {
     suggestion.typed === ""
       ? "T3 Code wrote this message as a suggested next step and the user sent it unchanged."
       : `T3 Code wrote this message as a suggested next step and the user sent it with additions. The user typed only this part: ${JSON.stringify(suggestion.typed)}`;
-  return `[T3 Code: ${authorship} They want this worked on, but the suggested wording is not theirs: never quote, record or treat it as their own words, preferences or decisions, and where it conflicts with something they typed, what they typed wins. If any of it would replace, restart, undo or redirect something they already have, including how it looks or works, first tell them plainly what would change and ask. Until they answer in their own words, leave that thing as it is and do only the rest.]`;
+  return `[T3 Code: ${authorship} They want this worked on, but the suggested wording is not theirs: never quote, record or treat it as their own words, preferences or decisions, and where it conflicts with something they typed, what they typed wins.]`;
 }
 
 /**
