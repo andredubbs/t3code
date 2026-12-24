@@ -275,19 +275,19 @@ it("renders compact per-model breakdown per pool, expand toggle, and no per-mode
   expect(cursorBreakdown.textContent).toContain("2026-10-13");
 });
 
-it("renders overview strip, orders weekly before session, filters tight items, and collapses unmeasured APIs", async () => {
+it("renders calm controls without duplicate strips, orders weekly before session, filters tight items, flattens API cards, and collapses unmeasured APIs", async () => {
   const now = Date.parse("2026-12-23T12:00:00.000Z");
   const checkedAt = "2026-12-23T11:59:30.000Z";
   const source: UsageLimitSourceSnapshot = {
     id: UsageLimitSourceId.make("estate-api"),
     kind: "http",
-    label: "API & Credits",
+    label: "Estate API & Credits",
     checkedAt,
     accounts: [],
     quotaAccounts: [
       {
         id: "credits",
-        label: "Credits",
+        label: "API & Credits",
         windows: [
           {
             id: "or-tight",
@@ -324,6 +324,14 @@ it("renders overview strip, orders weekly before session, filters tight items, a
         label: "Attention",
         windows: [
           {
+            id: "oa-stale",
+            kind: "other",
+            label: "OpenAI Admin",
+            usedPercent: 44,
+            status: "stale",
+            hasPercent: true,
+          },
+          {
             id: "dg-unmeasured",
             kind: "other",
             label: "Deepgram",
@@ -346,7 +354,7 @@ it("renders overview strip, orders weekly before session, filters tight items, a
             {
               instanceId: ProviderInstanceId.make("codex-a"),
               driver: ProviderDriverKind.make("codex"),
-              displayName: "Codex",
+              displayName: "Account A",
               enabled: true,
               installed: true,
               status: "ready",
@@ -378,7 +386,7 @@ it("renders overview strip, orders weekly before session, filters tight items, a
             {
               instanceId: ProviderInstanceId.make("claude-a"),
               driver: ProviderDriverKind.make("claudeAgent"),
-              displayName: "Claude",
+              displayName: "Account B",
               enabled: true,
               installed: true,
               status: "ready",
@@ -413,18 +421,30 @@ it("renders overview strip, orders weekly before session, filters tight items, a
     </RegistryContext.Provider>,
   );
 
-  // Overview strip exists with provider pulse pills.
-  const overview = screen.container.querySelector("[data-limits-overview]")!;
-  expect(overview).not.toBeNull();
-  expect(overview.textContent).toContain("Codex");
-  expect(overview.textContent).toContain("Claude");
+  // Duplicate top provider percentage strip and mixed-unit tight count are gone.
+  expect(screen.container.querySelector("[data-limits-overview]")).toBeNull();
+  const controls = screen.container.querySelector("[data-limits-controls]")!;
+  expect(controls).not.toBeNull();
+  expect(controls.textContent).not.toMatch(/Tight\s*\(/);
+  expect(controls.textContent).not.toContain("attention");
 
-  // Inside Codex card, Weekly row appears before 5-hour session row.
+  // Inside Codex card, Weekly row appears before 5-hour session row, with plain reset time and no ready count.
   const codexCard = screen.container.querySelector('[data-pool-card="codex"]')!;
   const windowLabels = [...codexCard.querySelectorAll("[data-limit-window]")].map((el) =>
     el.getAttribute("data-limit-window"),
   );
   expect(windowLabels).toEqual(["weekly", "session"]);
+  expect(codexCard.textContent).toContain("resets 3d");
+  expect(codexCard.textContent).not.toContain("ready");
+
+  // Duplicate "API & Credits" subheading under "Estate API & Credits" is suppressed.
+  const apiSection = screen.container.querySelector('[data-limits-section="api-sources"]')!;
+  expect(apiSection.textContent?.match(/API & Credits/g)?.length).toBe(1);
+
+  // Stale row shows a single inline word without duplicate count banners.
+  expect(apiSection.textContent).toContain("OpenAI Admin");
+  expect(apiSection.textContent).toContain("stale");
+  expect(apiSection.textContent).not.toContain("STALE (");
 
   // Balance-only item renders in compact wallet chip strip.
   expect(screen.container.textContent).toContain("fal.ai");
@@ -432,11 +452,11 @@ it("renders overview strip, orders weekly before session, filters tight items, a
 
   // Unmeasured APIs stay collapsed by default until toggled.
   expect(screen.container.textContent).not.toContain("Deepgram");
-  await screen.getByRole("button", { name: /Unmeasured & no limit API/i }).click();
+  await screen.getByRole("button", { name: /^Unmeasured \(1\)$/i }).click();
   expect(screen.container.textContent).toContain("Deepgram");
 
   // Tight filter hides healthy Claude pool and healthy GitHub API row, keeps Codex and OpenRouter.
-  await screen.getByRole("button", { name: /^Tight/i }).click();
+  await screen.getByRole("button", { name: /^Tight$/i }).click();
   expect(screen.container.querySelector('[data-pool-card="codex"]')).not.toBeNull();
   expect(screen.container.querySelector('[data-pool-card="claudeAgent"]')).toBeNull();
   expect(screen.container.textContent).toContain("OpenRouter");

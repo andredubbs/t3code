@@ -14,6 +14,9 @@ export type LimitHealthTone = "exhausted" | "tight" | "ahead" | "healthy";
 
 export const TIGHT_REMAINING_THRESHOLD = 25;
 const SAME_REFRESH_TOLERANCE_MS = 2 * 60_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
 const HTTP_BOILERPLATE_WINDOWS: Record<string, true> = {
   "account status": true,
@@ -54,27 +57,11 @@ export function orderPoolWindows(windows: readonly LimitPoolWindow[]): readonly 
     .map((entry) => entry.window);
 }
 
-/** Pick the headline window for a pool (weekly first, else first available). */
-export function primaryPoolWindow(pool: LimitPool): LimitPoolWindow | undefined {
-  return orderPoolWindows(displayLimitWindows(pool))[0];
-}
-
 export function poolHealthTone(remaining: number, pace: LimitPace | null): LimitHealthTone {
   if (remaining <= 0) return "exhausted";
   if (remaining <= TIGHT_REMAINING_THRESHOLD) return "tight";
   if (pace === "ahead") return "ahead";
   return "healthy";
-}
-
-export function poolAccountReadiness(window: LimitPoolWindow): {
-  readonly ready: number;
-  readonly total: number;
-} {
-  let ready = 0;
-  for (const member of window.members) {
-    if (remainingPercent(member.window) > 0) ready += 1;
-  }
-  return { ready, total: window.members.length };
 }
 
 export function isWindowTight(window: LimitPoolWindow): boolean {
@@ -85,39 +72,81 @@ export function isPoolTight(pool: LimitPool): boolean {
   return displayLimitWindows(pool).some(isWindowTight);
 }
 
-export interface SoonestPoolRefill {
-  readonly driver: LimitPool["driver"];
-  readonly windowLabel: string;
-  readonly restoresPercent: number;
-  readonly at: number;
+/**
+ * Compact duration without trailing zero units (e.g. `16h`, `3d`, `3d 21h`, `1h 20m`, `45m`).
+ */
+export function formatCompactDuration(ms: number): string {
+  const remaining = Math.max(0, ms);
+  if (remaining === 0) return "0m";
+  const days = Math.floor(remaining / DAY);
+  const hours = Math.floor((remaining % DAY) / HOUR);
+  const minutes = Math.floor((remaining % HOUR) / MINUTE);
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${Math.max(1, minutes)}m`;
 }
 
-/** Find the soonest upcoming reset across all pools that restores capacity. */
-export function findSoonestRefill(
-  pools: readonly LimitPool[],
-  now: number,
-): SoonestPoolRefill | null {
-  let best: SoonestPoolRefill | null = null;
-  for (const pool of pools) {
-    for (const window of displayLimitWindows(pool)) {
-      for (const reset of window.resets) {
-        if (reset.at <= now || reset.restoresPercent <= 0) continue;
-        if (
-          best === null ||
-          reset.at < best.at ||
-          (reset.at === best.at && reset.restoresPercent > best.restoresPercent)
-        ) {
-          best = {
-            driver: pool.driver,
-            windowLabel: window.label,
-            restoresPercent: reset.restoresPercent,
-            at: reset.at,
-          };
-        }
-      }
-    }
+export function soonestResetMs(window: LimitPoolWindow, now: number): number | null {
+  let best: number | null = null;
+  for (const reset of window.resets) {
+    if (reset.at <= now || reset.restoresPercent <= 0) continue;
+    if (best === null || reset.at < best) best = reset.at;
+  }
+  if (best !== null) return best;
+  for (const member of window.members) {
+    if (!member.window.resetsAt) continue;
+    const at = Date.parse(member.window.resetsAt);
+    if (!Number.isFinite(at) || at <= now) continue;
+    if (best === null || at < best) best = at;
   }
   return best;
+}
+
+export interface PartitionedHttpWindows {
+  readonly metered: readonly HttpQuotaWindow[];
+  readonly wallets: readonly HttpQuotaWindow[];
+  readonly attention: readonly HttpQuotaWindow[];
+  readonly unmeasured: readonly HttpQuotaWindow[];
+}
+
+export function partitionHttpWindows(windows: readonly HttpQuotaWindow[]): PartitionedHttpWindows {
+  const metered: HttpQuotaWindow[] = [];
+  const wallets: HttpQuotaWindow[] = [];
+  const attention: HttpQuotaWindow[] = [];
+  const unmeasured: HttpQuotaWindow[] = [];
+  for (const window of windows) {
+    if (window.status === "unreachable" || window.status === "stale") {
+      attention.push(window);
+    } else if (hasHttpQuotaMeter(window)) {
+      metered.push(window);
+    } else if (window.status === "unknown") {
+      unmeasured.push(window);
+    } else if (window.valueText?.trim()) {
+      wallets.push(window);
+    } else {
+      unmeasured.push(window);
+    }
+  }
+  return { metered, wallets, attention, unmeasured };
+}
+
+/**
+ * Suppress redundant subheadings like "Estate API & Credits" -> "API & Credits".
+ */
+export function shouldShowHttpAccountLabel(
+  sourceLabel: string,
+  accountLabel: string,
+  accountCount: number,
+): boolean {
+  if (accountCount <= 1) return false;
+  const sourceNorm = sourceLabel.trim().toLowerCase();
+  const accountNorm = accountLabel.trim().toLowerCase();
+  if (!accountNorm) return false;
+  return !sourceNorm.includes(accountNorm) && !accountNorm.includes(sourceNorm);
+}
+
+export function accountColumnsFitInline(count: number): boolean {
+  return count <= 4;
 }
 
 export function hasHttpQuotaMeter(window: HttpQuotaWindow): boolean {
