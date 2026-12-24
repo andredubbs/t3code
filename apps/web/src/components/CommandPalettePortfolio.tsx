@@ -1,5 +1,5 @@
 import { findPromptLinkProjects } from "@t3tools/client-runtime/prompt-links";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
