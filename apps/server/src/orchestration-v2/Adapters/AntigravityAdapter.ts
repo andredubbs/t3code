@@ -1,6 +1,7 @@
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -398,7 +399,7 @@ export function makeAntigravityAcpAdapterFlavor(
 
   return {
     driver: ANTIGRAVITY_PROVIDER,
-    runtimeHarness: "Antigravity",
+    runtimeHarness: providerHarnessName(ANTIGRAVITY_PROVIDER),
     capabilities: AntigravityProviderCapabilities,
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.

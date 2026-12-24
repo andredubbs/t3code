@@ -1,3 +1,4 @@
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 import type { V2AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -59,7 +60,7 @@ export function buildCodexAdditionalContext(
     ),
     t3_code_runtime: {
       kind: "application",
-      value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
+      value: buildRuntimeInstructions({ harness: providerHarnessName("codex"), ...runtime }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
   };

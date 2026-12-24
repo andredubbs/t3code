@@ -14,6 +14,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import {
@@ -221,7 +222,7 @@ function makeFxAcpAdapterFlavor(options: FxAdapterOptions): AcpAdapterFlavor {
   const runtimeCwds = new WeakMap<AcpSessionRuntime.AcpSessionRuntime["Service"], string>();
   return {
     driver: FX_DRIVER_KIND,
-    runtimeHarness: "fx",
+    runtimeHarness: providerHarnessName("fx"),
     capabilities: FxProviderCapabilities,
     deferMcpTools: "proxy",
     makeRuntime: (input) =>

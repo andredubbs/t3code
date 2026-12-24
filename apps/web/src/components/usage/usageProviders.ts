@@ -1,4 +1,4 @@
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
 
@@ -12,42 +12,42 @@ type UsageProviderPresentation = {
 
 export const PROVIDER_PRESENTATION = {
   codex: {
-    label: "Codex",
+    label: providerDisplayName("codex"),
     color: "var(--contrast-foreground)",
     driverKind: ProviderDriverKind.make("codex"),
   },
   claude: {
-    label: "Claude Code",
+    label: providerDisplayName("claudeAgent"),
     color: "#d97757",
     driverKind: ProviderDriverKind.make("claudeAgent"),
   },
   grok: {
-    label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("grok")] ?? "Grok",
+    label: providerDisplayName("grok"),
     color: "color-mix(in oklab, var(--contrast-foreground) 72%, var(--background))",
     driverKind: ProviderDriverKind.make("grok"),
   },
   cursor: {
-    label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("cursor")] ?? "Grok Build",
+    label: providerDisplayName("cursor"),
     color: "#8b8b8b",
     driverKind: ProviderDriverKind.make("cursor"),
   },
   opencode: {
-    label: "OpenCode",
+    label: providerDisplayName("opencode"),
     color: "#5b9bbd",
     driverKind: ProviderDriverKind.make("opencode"),
   },
   antigravity: {
-    label: "Antigravity",
+    label: providerDisplayName("antigravity"),
     color: "#8c7bd1",
     driverKind: ProviderDriverKind.make("antigravity"),
   },
   pi: {
-    label: "Pi",
+    label: providerDisplayName("pi"),
     color: "#4d9f8a",
     driverKind: ProviderDriverKind.make("pi"),
   },
   muse: {
-    label: "Muse Code",
+    label: providerDisplayName("muse"),
     color: "#0866ff",
     driverKind: ProviderDriverKind.make("muse"),
   },

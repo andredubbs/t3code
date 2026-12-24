@@ -1,5 +1,4 @@
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { providerColors } from "./providerColors";
@@ -21,14 +20,14 @@ export function usageProviderKind(driver: string): UsageProviderKind | null {
 }
 
 export const PROVIDER_LABEL: Record<UsageProviderKind, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  grok: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("grok")] ?? "Grok",
-  cursor: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("cursor")] ?? "Grok Build",
-  opencode: "OpenCode",
-  antigravity: "Antigravity",
-  pi: "Pi",
-  muse: "Muse Code",
+  claude: providerDisplayName("claudeAgent"),
+  codex: providerDisplayName("codex"),
+  grok: providerDisplayName("grok"),
+  cursor: providerDisplayName("cursor"),
+  opencode: providerDisplayName("opencode"),
+  antigravity: providerDisplayName("antigravity"),
+  pi: providerDisplayName("pi"),
+  muse: providerDisplayName("muse"),
 };
 
 export function useProviderColors(): Record<UsageProviderKind, string> {

@@ -5,13 +5,14 @@
  * @module provider-fx/client
  */
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { FxSettings } from "./settings.ts";
 
 export const fxClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("fx"),
-  label: "fx",
+  label: providerDisplayName("fx"),
   featured: false,
   settingsSchema: FxSettings,
   icon: {

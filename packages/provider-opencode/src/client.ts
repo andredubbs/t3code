@@ -1,11 +1,12 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { OpenCodeSettings } from "./settings.ts";
 
 export const openCodeClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("opencode"),
-  label: "OpenCode",
+  label: providerDisplayName("opencode"),
   acpRegistryAgentIds: ["opencode", "opencode-v2"],
   settingsSchema: OpenCodeSettings,
   icon: {

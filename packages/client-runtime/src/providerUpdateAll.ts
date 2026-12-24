@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import {
   defaultInstanceIdForDriver,
   type ProviderDriverKind,
@@ -151,7 +151,7 @@ export function getProviderUpdateRunOutcome(
   resolve: M = mSource,
 ): ProviderUpdateRunOutcome {
   if (isAtomCommandInterrupted(run.result)) return { status: "interrupted" };
-  const label = `${run.machineLabel} · ${PROVIDER_DISPLAY_NAMES[run.driver] ?? run.driver}`;
+  const label = `${run.machineLabel} · ${providerDisplayName(run.driver)}`;
   if (run.result._tag === "Failure") {
     const error = squashAtomCommandFailure(run.result);
     return {

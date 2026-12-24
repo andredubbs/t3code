@@ -1,11 +1,12 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { PiSettings } from "./settings.ts";
 
 export const piClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("pi"),
-  label: "Pi",
+  label: providerDisplayName("pi"),
   acpRegistryAgentIds: ["pi-acp"],
   settingsSchema: PiSettings,
   icon: {

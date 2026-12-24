@@ -11,6 +11,7 @@ import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerConfig as T3ServerConfig } from "@t3tools/contracts/server";
 import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
@@ -73,11 +74,7 @@ function providerDisplayLabel(provider: {
   readonly driver: string;
   readonly instanceId: string;
 }): string {
-  if (provider.displayName) return provider.displayName;
-  if (provider.driver === "codex") return "Codex";
-  if (provider.driver === "claudeAgent") return "Claude";
-  if (provider.driver === "pi") return "Pi";
-  return provider.instanceId;
+  return provider.displayName?.trim() || providerDisplayName(provider.driver);
 }
 
 function isProviderEnabledForProject(

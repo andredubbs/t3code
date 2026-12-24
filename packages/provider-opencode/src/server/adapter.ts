@@ -14,6 +14,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { getModelSelectionStringOptionValue, trimMessageText } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import type {
   PlanId,
   ProviderSessionId,
@@ -4064,7 +4065,7 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
           [
             orchestrationSystemPrompt,
             buildRuntimeInstructions({
-              harness: "OpenCode",
+              harness: providerHarnessName("opencode"),
               model: turn.modelSelection.model,
               reasoningEffort: variant,
               agentFeedback: hasT3Mcp ? turn.agentFeedback : "off",

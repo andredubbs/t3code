@@ -233,7 +233,7 @@ describe("new provider", () => {
     form = toggleNewProviderEnvironment(form, mini.environmentId);
     // Its own name would not tell this account from the one that is already there.
     expect(view(form, mac, mini)).toMatchObject({ draft: { label: "" }, problems: ["name"] });
-    expect(view(updateNewProvider(form, { label: "Claude" }), mac, mini).problems).toEqual([
+    expect(view(updateNewProvider(form, { label: "Claude Code" }), mac, mini).problems).toEqual([
       "name",
     ]);
     form = updateNewProvider(form, { label: "Side" });

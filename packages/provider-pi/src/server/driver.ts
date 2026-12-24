@@ -1,5 +1,6 @@
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { PiSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
@@ -79,7 +80,7 @@ const withInstanceIdentity =
 export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv> = {
   driverKind: DRIVER_KIND,
   metadata: {
-    displayName: "Pi",
+    displayName: providerDisplayName("pi"),
     supportsMultipleInstances: true,
   },
   usage: piUsageReader,

@@ -1,4 +1,5 @@
 import { TextGenerationError } from "@t3tools/contracts/git";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { FxSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -78,7 +79,7 @@ export type FxDriverEnv =
 export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
   driverKind: FX_DRIVER_KIND,
   metadata: {
-    displayName: "fx",
+    displayName: providerDisplayName("fx"),
     supportsMultipleInstances: true,
   },
   configSchema: FxSettings,

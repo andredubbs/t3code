@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { CursorSettings } from "../settings.ts";
@@ -72,7 +73,7 @@ export const CursorDriver: ProviderDriver<
 > = {
   driverKind: DRIVER_KIND,
   metadata: {
-    displayName: "Grok Build",
+    displayName: providerDisplayName("cursor"),
     supportsMultipleInstances: true,
   },
   configSchema: CursorSettings,
@@ -114,7 +115,7 @@ export const CursorDriver: ProviderDriver<
     const stampIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
-      displayName: displayName ?? "Grok Build",
+      displayName: displayName ?? providerDisplayName("cursor"),
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
@@ -140,7 +141,7 @@ export const CursorDriver: ProviderDriver<
     );
     const auth = yield* makeCursorAuth({
       instanceId,
-      displayName: displayName ?? "Grok Build",
+      displayName: displayName ?? providerDisplayName("cursor"),
       enabled,
       ...(processEnv.CURSOR_API_KEY ? { apiKey: processEnv.CURSOR_API_KEY } : {}),
       store: credentials.store,

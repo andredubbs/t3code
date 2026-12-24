@@ -1,11 +1,12 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { CursorSettings } from "./settings.ts";
 
 export const cursorClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("cursor"),
-  label: "Grok Build",
+  label: providerDisplayName("cursor"),
   modelFamilies: ["Grok "],
   acpRegistryAgentIds: ["cursor", "grok-build"],
   settingsSchema: CursorSettings,

@@ -13,6 +13,7 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -3140,7 +3141,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           }
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: mcpServers === undefined ? "off" : (turnInput.agentFeedback ?? "off"),
-            harness: "Cursor",
+            harness: providerHarnessName("cursor"),
             model: turnInput.modelSelection.model,
             reasoningEffort: cursorSdkReasoningEffort(
               cursorSdkModelSelection(turnInput.modelSelection, adapterOptions.getModels?.() ?? []),

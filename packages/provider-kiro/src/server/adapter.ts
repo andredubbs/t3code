@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerHarnessName } from "@t3tools/contracts/providerIdentity";
 import type { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -515,7 +516,7 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterOptions): AcpAdapterFlavor
   const stripSteeringNote = makeKiroSteeringNoteFilter();
   return {
     driver: KIRO_PROVIDER,
-    runtimeHarness: "Kiro",
+    runtimeHarness: providerHarnessName(KIRO_PROVIDER),
     capabilities: KiroProviderCapabilities,
     deferMcpTools: "proxy",
     // Kiro V3 loads the user's hooks only when the client opts in. `v2` makes

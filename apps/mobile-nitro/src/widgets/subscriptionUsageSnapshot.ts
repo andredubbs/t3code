@@ -1,3 +1,4 @@
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   collectLimitAccounts,
@@ -248,7 +249,7 @@ function subscriptionUsageProps(
       )
       .map((driver) => {
         const pool = pools.find((candidate) => candidate.driver === driver);
-        const name = driver === "codex" ? "Codex" : "Claude";
+        const name = providerDisplayName(driver);
         const colors =
           driver === "codex" ? PROVIDER_WIDGET_COLORS.codex : PROVIDER_WIDGET_COLORS.claude;
         if (!pool) {

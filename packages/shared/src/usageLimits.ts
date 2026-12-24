@@ -1,5 +1,5 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { isProviderDefaultDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
@@ -482,7 +482,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       (account) => account.environments.length === 0 && account.email,
     );
     const isDriverName = (name: string | null) =>
-      name?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase();
+      isProviderDefaultDisplayName(previous.driver, name);
     const { displayName, namedBy } =
       [previous, next].find(
         (account) => account.displayName && !isDriverName(account.displayName),

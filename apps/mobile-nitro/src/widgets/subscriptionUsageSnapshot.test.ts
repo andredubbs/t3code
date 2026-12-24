@@ -67,7 +67,7 @@ describe("subscriptionUsageSnapshot", () => {
 
     expect(snapshot.providers).toHaveLength(1);
     const claude = snapshot.providers[0]!;
-    expect(claude.name).toBe("Claude");
+    expect(claude.name).toBe("Claude Code");
     expect(claude.windows[0]?.remaining).toBe(70);
     expect(claude.windows[0]?.accounts?.[0]?.name).toBe("AE");
     expect(JSON.stringify(snapshot)).not.toContain("alice@example.com");

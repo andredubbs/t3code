@@ -8,6 +8,9 @@ clients read declared capabilities, never provider names.
 
 - **App IDs are primary; provider IDs are refs.** Never match native provider IDs globally without
   provider/session/thread scope, and never let child provider turn completions close a parent run.
+- **Provider, account, and model identities stay separate.** Provider names and harness names come from
+  `providerIdentity.ts`; UI provider labels, model names, and account labels must not be derived from
+  or synthesized out of an instance id such as `codex-freed`.
 - **Route by provider instance, not driver kind.** Session state, catalogs, and credentials belong
   to a provider instance so two accounts on the same driver cannot share mutable state. Strip
   ambient credentials the instance did not configure.

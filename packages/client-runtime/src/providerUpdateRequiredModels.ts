@@ -1,12 +1,10 @@
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { foldSearchText } from "@t3tools/shared/path";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { mSource, msg, select, part } from "gt-i18n";
 import { formatConjunctionList } from "./listFormat.ts";
 import type { M } from "gt-i18n";
-
-const CLAUDE_CODE_NAME = "Claude Code";
 
 function withV(version: string): string {
   return version.startsWith("v") ? version : `v${version}`;
@@ -73,10 +71,7 @@ export function formatProviderUpdateRequiredNotice(
   const models = matchingUpdateRequiredModels(provider, searchQuery);
   if (models.length === 0) return null;
   const minVersion = highestMinVersion(models);
-  const providerName =
-    provider.driver === "claudeAgent"
-      ? CLAUDE_CODE_NAME
-      : (PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver);
+  const providerName = providerDisplayName(provider.driver);
   const version = withV(minVersion);
   const names = formatConjunctionList(
     models.map((model) => model.name),

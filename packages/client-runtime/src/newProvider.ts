@@ -67,10 +67,10 @@ import {
   settingSecretSources,
 } from "./secretRequest.ts";
 import type { AtomCommandResult } from "./state/runtime.ts";
+import { isProviderDefaultDisplayName } from "@t3tools/contracts/providerIdentity";
 import {
   isProviderCheckPending,
   normalizeProviderAccentColor,
-  resolveProviderInstanceDisplayName,
 } from "./state/providerInstanceDisplay.ts";
 
 const ACP_REGISTRY_DRIVER = "acpRegistry";
@@ -903,11 +903,11 @@ function newProviderNameProblem(
   if (name === "") return resolve(msg("Enter a name for this account."));
   // A ChatGPT account's name is added to "ChatGPT", so any will do.
   if (chatGptId !== undefined) return null;
-  return resolveProviderInstanceDisplayName({ instanceId, driver, displayName: name }) === name
-    ? null
-    : resolve(
+  return isProviderDefaultDisplayName(driver, name)
+    ? resolve(
         msg`T3 Code uses the name ${{ name }} for the provider itself. Choose another one for this account.`,
-      );
+      )
+    : null;
 }
 
 /** Puts the typed secrets into the draft, and tells which ones can't be saved as they are. */

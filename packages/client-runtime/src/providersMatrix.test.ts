@@ -90,7 +90,7 @@ describe("provider accounts across environments", () => {
         environment("mini", [{ auth: { email: "Maya@example.com" } }]),
         environment("box", [{ auth: signedOut }]),
       ]),
-    ).toEqual(["Claude | on | on | sign-in"]);
+    ).toEqual(["Claude Code | on | on | sign-in"]);
     // One email in two workspaces is two accounts, and a signed-out one could be either.
     expect(
       claudeRows([
@@ -99,9 +99,9 @@ describe("provider accounts across environments", () => {
         environment("box", [{ auth: signedOut }]),
       ]),
     ).toEqual([
-      "Claude (box) | none | none | sign-in",
-      "Claude (mac) | on | none | none",
-      "Claude (mini) | none | on | none",
+      "Claude Code (box) | none | none | sign-in",
+      "Claude Code (mac) | on | none | none",
+      "Claude Code (mini) | none | on | none",
     ]);
     // An endpoint that couldn't be read fits one account, or either of two that differ by it.
     const proxied = { ...maya, endpoint: "https://proxy.example.com" };
@@ -111,7 +111,7 @@ describe("provider accounts across environments", () => {
         environment("mac", [{ auth: unread }]),
         environment("mini", [{ auth: proxied }]),
       ]),
-    ).toEqual(["Claude | on | on"]);
+    ).toEqual(["Claude Code | on | on"]);
     // Fuller in another part than the accounts it could be, in either order.
     const byEmail = (endpoint: string) => ({ auth: { email: maya.email, endpoint } });
     for (const [left, right] of [
@@ -125,9 +125,9 @@ describe("provider accounts across environments", () => {
           environment("box", [byEmail(right)]),
         ]).toSorted(),
       ).toEqual([
-        "Claude (box) | none | none | on",
-        "Claude (mac) | on | none | none",
-        "Claude (mini) | none | on | none",
+        "Claude Code (box) | none | none | on",
+        "Claude Code (mac) | on | none | none",
+        "Claude Code (mini) | none | on | none",
       ]);
     }
   });
@@ -141,9 +141,9 @@ describe("provider accounts across environments", () => {
         environment("slow", [], false),
       ]),
     ).toEqual([
-      "Claude | on | on | on | unknown",
-      "Claude · Work (mac, mini) | on | on | none | unknown",
-      "Claude · Work (box) | none | none | on | unknown",
+      "Claude Code | on | on | on | unknown",
+      "Claude Code · Work (mac, mini) | on | on | none | unknown",
+      "Claude Code · Work (box) | none | none | on | unknown",
     ]);
     // Default ones share a row under any name; an added one only when all of them have its name.
     const instances = [
@@ -166,7 +166,7 @@ describe("provider accounts across environments", () => {
         ...instances.slice(0, 2),
         environment("box", [{ auth: signedOut, name: "Alpha" }]),
       ]),
-    ).toContain("Claude · Alpha (mac, mini) | on | on | none");
+    ).toContain("Claude Code · Alpha (mac, mini) | on | on | none");
   });
 
   it("keeps an open page on its account while environments drop out in turn", () => {

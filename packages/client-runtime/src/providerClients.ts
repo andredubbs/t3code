@@ -1,4 +1,5 @@
 import { isProviderDriverKind, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
 import { makeProviderClientRegistry, type ProviderIcon } from "@t3tools/provider-core/client";
@@ -45,14 +46,14 @@ export const xaiIcon: ProviderIcon = {
 export const providerClients = makeProviderClientRegistry([
   {
     driverKind: ProviderDriverKind.make("codex"),
-    label: "Codex",
+    label: providerDisplayName("codex"),
     modelFamilies: ["GPT-", "GPT "],
     acpRegistryAgentIds: ["codex-acp"],
     settingsSchema: CodexSettings,
   },
   {
     driverKind: ProviderDriverKind.make("claudeAgent"),
-    label: "Claude",
+    label: providerDisplayName("claudeAgent"),
     modelFamilies: ["Claude "],
     acpRegistryAgentIds: ["claude-acp"],
     settingsSchema: ClaudeSettings,
@@ -62,7 +63,7 @@ export const providerClients = makeProviderClientRegistry([
   openCodeClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),
-    label: "Antigravity",
+    label: providerDisplayName("antigravity"),
     modelFamilies: ["Gemini "],
     acpRegistryAgentIds: ["antigravity-acp"],
     settingsSchema: AntigravitySettings,

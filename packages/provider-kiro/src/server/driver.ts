@@ -1,5 +1,6 @@
 import { TextGenerationError } from "@t3tools/contracts/git";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -69,7 +70,7 @@ export type KiroDriverEnv =
 export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
   driverKind: DRIVER_KIND,
   metadata: {
-    displayName: "Kiro",
+    displayName: providerDisplayName("kiro"),
     supportsMultipleInstances: true,
   },
   configSchema: KiroSettings,

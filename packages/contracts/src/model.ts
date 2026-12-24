@@ -129,7 +129,6 @@ export type CustomModelSetting = typeof CustomModelSetting.Type;
 const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
 const CLAUDE_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
-const GROK_DRIVER_KIND = ProviderDriverKind.make("grok");
 const FX_DRIVER_KIND = ProviderDriverKind.make("fx");
 const KIRO_DRIVER_KIND = ProviderDriverKind.make("kiro");
 const MUSE_DRIVER_KIND = ProviderDriverKind.make("muse");
@@ -205,16 +204,11 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
   [OPENCODE_DRIVER_KIND]: {},
 };
 
-export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>> = {
-  [ProviderDriverKind.make("antigravity")]: "Antigravity",
-  [CODEX_DRIVER_KIND]: "Codex",
-  [CLAUDE_DRIVER_KIND]: "Claude",
-  [CURSOR_DRIVER_KIND]: "Grok Build",
-  [GROK_DRIVER_KIND]: "Grok Build (legacy ACP)",
-  [FX_DRIVER_KIND]: "fx",
-  [KIRO_DRIVER_KIND]: "Kiro",
-  [MUSE_DRIVER_KIND]: "Muse Code",
-  [ACP_REGISTRY_DRIVER_KIND]: "ACP Registry",
-  [PI_DRIVER_KIND]: "Pi",
-  [OPENCODE_DRIVER_KIND]: "OpenCode",
-};
+export {
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_HARNESS_NAMES,
+  PROVIDER_IDENTITIES,
+  providerDisplayName,
+  providerHarnessName,
+  providerIdentity,
+} from "./providerIdentity.ts";

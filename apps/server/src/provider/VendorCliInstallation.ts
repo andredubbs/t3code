@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -81,9 +82,9 @@ export class VendorCliInstallation extends Context.Service<
 >()("t3/provider/VendorCliInstallation") {}
 
 const DISPLAY_NAMES: Record<VendorCliInstallDriver, string> = {
-  claudeAgent: "Claude Code",
-  codex: "Codex",
-  antigravity: "Antigravity",
+  claudeAgent: providerDisplayName("claudeAgent"),
+  codex: providerDisplayName("codex"),
+  antigravity: providerDisplayName("antigravity"),
 };
 const SCRIPT_TIMEOUT = "15 minutes";
 const VERSION_TIMEOUT = "30 seconds";

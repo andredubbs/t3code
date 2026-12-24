@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { KiroSettings } from "./settings.ts";
@@ -16,7 +17,7 @@ const black = { light: "#000000", dark: "#000000" };
 
 export const kiroClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("kiro"),
-  label: "Kiro",
+  label: providerDisplayName("kiro"),
   featured: false,
   badgeLabel: "Early Access",
   settingsSchema: KiroSettings,

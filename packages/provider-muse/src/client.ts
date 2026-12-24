@@ -1,11 +1,12 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { MuseSettings } from "./settings.ts";
 
 export const museClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("muse"),
-  label: "Muse Code",
+  label: providerDisplayName("muse"),
   modelFamilies: ["Muse "],
   settingsSchema: MuseSettings,
   icon: {

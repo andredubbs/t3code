@@ -1,30 +1,73 @@
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
-  defaultInstanceIdForDriver,
-  type ProviderDriverKind,
-} from "@t3tools/contracts/providerInstance";
+  isProviderDefaultDisplayName,
+  providerDisplayName,
+  providerHarnessName,
+} from "@t3tools/contracts/providerIdentity";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { graphemeCutIndex } from "@t3tools/shared/String";
 
-function humanizeSlug(slug: string): string {
-  return slug
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .replace(/[_-]+/g, " ")
-    .trim()
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+export interface ProviderInstanceIdentity {
+  /** Canonical provider product name, separate from the account label and model. */
+  readonly providerName: string;
+  /** Name the provider gives its model in runtime instructions. */
+  readonly harnessName: string;
+  /** The user's account/instance label, falling back to the provider name. */
+  readonly accountLabel: string;
+  readonly providerLabelConfigured: boolean;
 }
 
+/** Only a numeric sibling suffix is safe to reuse; words in an id are not an account label. */
+function numericInstanceSuffix(instanceId: string): string | undefined {
+  const match = /(?:^|[_-])(\d+)$/.exec(instanceId);
+  const ordinal = match?.[1] === undefined ? undefined : Number(match[1]);
+  return ordinal !== undefined && Number.isSafeInteger(ordinal) && ordinal > 0
+    ? String(ordinal)
+    : undefined;
+}
+
+function resolveAccountLabel(snapshot: {
+  readonly instanceId?: string | undefined;
+  readonly driver: string;
+  readonly displayName?: string | undefined;
+}): string {
+  const providerName = providerDisplayName(snapshot.driver);
+  const configured = snapshot.displayName?.trim();
+  if (configured && !isProviderDefaultDisplayName(snapshot.driver, configured)) {
+    return configured;
+  }
+  if (snapshot.instanceId !== undefined && snapshot.instanceId !== snapshot.driver) {
+    const suffix = numericInstanceSuffix(snapshot.instanceId);
+    if (suffix !== undefined) return `${providerName} ${suffix}`;
+  }
+  return providerName;
+}
+
+/**
+ * Provider name and account label are different identities. A display name is an
+ * account label the user chose; never synthesize one from an instance id, which is
+ * routing identity only (for example, `codex-freed` must not become "Codex Freed").
+ */
+export function resolveProviderInstanceIdentity(snapshot: {
+  readonly instanceId?: string | undefined;
+  readonly driver: string;
+  readonly displayName?: string | undefined;
+}): ProviderInstanceIdentity {
+  const providerName = providerDisplayName(snapshot.driver);
+  const configured = snapshot.displayName?.trim();
+  return {
+    providerName,
+    harnessName: providerHarnessName(snapshot.driver),
+    accountLabel: resolveAccountLabel(snapshot),
+    providerLabelConfigured: configured !== undefined && configured.length > 0,
+  };
+}
+
+/** The account/instance label shown in pickers and provider lists. */
 export function resolveProviderInstanceDisplayName(
   snapshot: Pick<ServerProvider, "instanceId" | "driver" | "displayName">,
 ): string {
-  const trimmedSnapshotName = snapshot.displayName?.trim();
-  const kindLabel = PROVIDER_DISPLAY_NAMES[snapshot.driver] ?? humanizeSlug(snapshot.driver);
-  if (trimmedSnapshotName && trimmedSnapshotName !== kindLabel) return trimmedSnapshotName;
-  if (snapshot.instanceId !== defaultInstanceIdForDriver(snapshot.driver)) {
-    const humanized = humanizeSlug(snapshot.instanceId);
-    if (humanized.length > 0) return humanized;
-  }
-  return trimmedSnapshotName || kindLabel;
+  return resolveProviderInstanceIdentity(snapshot).accountLabel;
 }
 
 // Stripping punctuation from "#️⃣ Work" leaves marks that cannot supply an initial.

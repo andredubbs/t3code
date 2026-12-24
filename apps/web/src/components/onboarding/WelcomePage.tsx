@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import {
   type ProviderInstanceId,
   ProviderDriverKind,
@@ -2136,9 +2137,9 @@ function ImportCandidateRow({
 }
 
 const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
-  claudeAgent: "Claude Code",
-  codex: "Codex",
-  pi: "Pi",
+  claudeAgent: providerDisplayName("claudeAgent"),
+  codex: providerDisplayName("codex"),
+  pi: providerDisplayName("pi"),
 };
 // The scan reads only agents that are turned on, so name only those.
 function useImportSourcesLabel(environmentId: EnvironmentId) {

@@ -1,11 +1,12 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { providerDisplayName } from "@t3tools/contracts/providerIdentity";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { AcpRegistrySettings } from "./settings.ts";
 
 export const acpRegistryClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("acpRegistry"),
-  label: "ACP Registry",
+  label: providerDisplayName("acpRegistry"),
   settingsSchema: AcpRegistrySettings,
   hasDefaultInstance: false,
   icon: {

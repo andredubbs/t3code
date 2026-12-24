@@ -20,7 +20,7 @@ function claude(instanceId: string, usedPercent: number, resetsAt: string): Serv
   return {
     instanceId: ProviderInstanceId.make(instanceId),
     driver: ProviderDriverKind.make("claudeAgent"),
-    displayName: "Claude",
+    displayName: "Claude Code",
     enabled: true,
     installed: true,
     version: null,

@@ -33,8 +33,11 @@ Shared vocabulary across T3 Code. Architecture and lifecycle constraints belong 
 | Term              | Meaning                                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------ |
 | Provider          | The agent runtime T3 Code controls, such as Codex or Claude Code.                                            |
+| Provider name     | The canonical user-facing name of a provider driver, defined in `providerIdentity`.                           |
+| Harness name      | The name a provider gives its model in runtime instructions, defined beside the provider name.                 |
 | Driver            | The integration for a provider kind.                                                                         |
 | Provider instance | One configured provider, with its own settings and lifecycle. Multiple instances can use the same driver.    |
+| Account label     | A provider instance's `displayName` or authenticated account identity. Never derived from its routing id.     |
 | Adapter           | The boundary translating a provider's native protocol into T3 Code operations and events.                    |
 | Session           | The provider runtime attached to a thread. A session can be stopped and resumed without deleting the thread. |
 | Runtime mode      | The thread's permission policy. See [permission modes](../user/permission-modes.md).                         |
