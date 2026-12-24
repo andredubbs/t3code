@@ -1,7 +1,7 @@
 import type { HttpPoolModelBreakdown } from "@t3tools/contracts";
 import {
   CHATGPT_USAGE_URL,
-  collectHttpQuotaSources,
+  collectExternalUsageLinks,
   type LimitPresentations,
   displayLimitWindows,
   type LimitAccount,
@@ -38,6 +38,7 @@ import {
 } from "react";
 
 import { Link } from "@tanstack/react-router";
+import { accountLabel, limitQuotaSources, withoutMachineNames } from "./limitAccounts";
 import { limitCoverage, type MissingReading } from "./limitCoverage";
 import { ensureLocalApi } from "../../localApi";
 import {
@@ -62,7 +63,6 @@ import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../u
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
 import {
-  collectExternalUsageLinks,
   collectLimitNotices,
   limitsNotice,
   cursorUsageWindowDetails,
@@ -168,7 +168,9 @@ function AccountName({
   readonly account: LimitAccount;
   readonly className?: string;
 }) {
-  if (account.displayName) return <span className={className}>{account.displayName}</span>;
+  if (account.displayName) {
+    return <span className={className}>{accountLabel(account.driver, account.displayName)}</span>;
+  }
   if (account.email) {
     return (
       <span className={cn("inline-flex min-w-0 items-center", className)}>
@@ -225,10 +227,6 @@ function SegmentPopover({
   const timeLeft = paceRemainingPercent(window, now);
   const delta = paceDeltaPercent(remaining, timeLeft);
   const resetsIn = formatResetsIn(window, now, m, "in");
-  const where =
-    account.environments.length > 0
-      ? account.environments.map((environment) => environment.label).join(", ")
-      : account.sourceLabel;
   const choices =
     redeem && account.redeem && account.limits.resetCredits?.availableCount
       ? resetCreditChoices(account.limits.resetCredits, account.redeem.input, now, true, m)
@@ -255,17 +253,6 @@ function SegmentPopover({
       <dl className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         {account.plan ? (
           <Row label={gt({ context: "subscription plan" })`Plan`}>{account.plan}</Row>
-        ) : null}
-        {where ? (
-          <Row
-            label={
-              account.environments.length > 0
-                ? gt`Signed in`
-                : gt({ context: "signed in through a source" })`Via`
-            }
-          >
-            {where}
-          </Row>
         ) : null}
       </dl>
       <dl className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
@@ -482,8 +469,11 @@ function SegmentTriggers({
   const resetsIn = formatResetsIn(window, now, m);
   const credits = account.limits.resetCredits?.availableCount ?? 0;
   const gt = useGT();
-  const name =
-    account.displayName ?? (account.email ? accountInitials(account.email) : account.driver);
+  const name = account.displayName
+    ? accountLabel(account.driver, account.displayName)
+    : account.email
+      ? accountInitials(account.email)
+      : account.driver;
   const segmentLabel = [
     showUsed
       ? gt`${{ name }}: ${{ used: displayed }}% used`
@@ -852,7 +842,7 @@ function MissingAccounts({
       <span className="font-medium text-warning-foreground">
         {gt`${{ reporting }} of ${{ total: reporting + rows.length }} accounts reporting`}
       </span>
-      {rows.map(({ provider, environmentId, environmentLabel }) => {
+      {rows.map(({ provider, environmentId }) => {
         const message = !provider.installed
           ? gt`Provider is not installed.`
           : (provider.usageLimits && limitsNotice(provider.usageLimits, m)) ||
@@ -865,8 +855,7 @@ function MissingAccounts({
             className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5"
           >
             <span className="min-w-0 break-words font-medium text-foreground">
-              {environmentLabel ? environmentLabel + " / " : ""}
-              {provider.displayName?.trim() || provider.instanceId}
+              {accountLabel(provider.driver, provider.displayName?.trim() || provider.instanceId)}
             </span>
             <span className="min-w-0 flex-1 basis-40 break-words text-muted-foreground">
               {message}
@@ -1017,7 +1006,7 @@ function PoolModelBreakdownStrip({
 }
 
 function collectPoolModelBreakdown(
-  quotaSources: ReturnType<typeof collectHttpQuotaSources>,
+  quotaSources: ReturnType<typeof limitQuotaSources>,
 ): Map<string, HttpPoolModelBreakdown> {
   const map = new Map<string, HttpPoolModelBreakdown>();
   for (const source of quotaSources) {
@@ -1263,7 +1252,7 @@ function HttpQuotaSourceCard({
   onQuotaQueryChange,
   usageScores,
 }: {
-  readonly source: ReturnType<typeof collectHttpQuotaSources>[number];
+  readonly source: ReturnType<typeof limitQuotaSources>[number];
   readonly now: number;
   readonly showUsed: boolean;
   readonly filterMode: LimitsFilterMode;
@@ -1550,10 +1539,10 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
 
   const { pools, missing, inline } = limitCoverage(presentations, now);
-  const quotaSources = collectHttpQuotaSources(presentations);
+  const quotaSources = limitQuotaSources(presentations);
   const modelBreakdowns = collectPoolModelBreakdown(quotaSources);
-  const notices = collectLimitNotices(presentations, m, inline);
-  const externalLinks = collectExternalUsageLinks(presentations, m);
+  const notices = withoutMachineNames(collectLimitNotices(presentations, m, inline), presentations);
+  const externalLinks = collectExternalUsageLinks(presentations, (provider) => provider);
   const usageScores = usageScoreByDriver(usageTotals);
 
   const compareDrivers = (left: string, right: string, leftActive = 0, rightActive = 0) => {

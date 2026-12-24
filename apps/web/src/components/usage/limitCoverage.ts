@@ -2,22 +2,25 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { isProviderAvailable } from "@t3tools/contracts/server";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
-  collectLimitAccounts,
   collectLimitPools,
   type LimitPresentations,
   type LimitPool,
 } from "@t3tools/shared/usageLimits";
 
+import { limitAccounts, nameKey } from "./limitAccounts";
+
 export interface MissingReading {
   readonly provider: ServerProvider;
   readonly environmentId: EnvironmentId;
-  readonly environmentLabel: string | null;
 }
 
 // A pool contains measurements only. Keep the roster separate so a failed read
 // can never count as empty quota, unlimited quota, or a reported reset.
+// Limits are the account's, so one machine's reading or sign-in covers them all.
 export function limitCoverage(presentations: LimitPresentations, now: number) {
-  const pools = [...collectLimitPools(collectLimitAccounts(presentations), now)];
+  const accounts = limitAccounts(presentations);
+  const pools = [...collectLimitPools(accounts, now)];
+  const read = new Set(accounts.map((account) => nameKey(account.driver, account.displayName)));
   const missing = new Map<LimitPool["driver"], MissingReading[]>();
   const inline = new Set<ServerProvider>();
   const signedOutHomes = new Set<string>();
@@ -47,14 +50,19 @@ export function limitCoverage(presentations: LimitPresentations, now: number) {
         !limits.unavailable
       )
         continue;
-      const rows = missing.get(driver) ?? [];
-      rows.push({
-        provider,
-        environmentId,
-        environmentLabel: presentations.size > 1 ? presentation.entry.target.label : null,
-      });
-      missing.set(driver, rows);
       inline.add(provider);
+      const key = nameKey(driver, provider.displayName);
+      if (read.has(key)) continue;
+      const rows = missing.get(driver) ?? [];
+      const listed = rows.findIndex(
+        (row) =>
+          row.environmentId !== environmentId && nameKey(driver, row.provider.displayName) === key,
+      );
+      if (listed < 0) rows.push({ provider, environmentId });
+      else if (rows[listed]!.provider.auth.status === "unauthenticated" && !signedOut) {
+        rows[listed] = { provider, environmentId };
+      }
+      missing.set(driver, rows);
     }
   }
   for (const driver of missing.keys()) {

@@ -3,6 +3,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "vite-plus/test";
 import { collectLimitNotices } from "@t3tools/shared/usageLimitsCopy";
+import { accountLabel, withoutMachineNames } from "./limitAccounts";
 import { limitCoverage } from "./limitCoverage";
 
 const environment = EnvironmentId.make("primary");
@@ -82,4 +83,50 @@ it("lists a signed-out Codex account that sends no limits, once per sign-in", ()
   expect(coverage.missing.get(codex)?.map((row) => row.provider.displayName)).toEqual(["gmail"]);
   expect(coverage.pools[0]?.windows[0]?.remainingPercent).toBe(6);
   expect(state(working, { ...account("gmail", 40), driver: codex }).missing.size).toBe(0);
+});
+
+it("reads each account once across machines, and calls it signed out only when no machine has it", () => {
+  const codex = ProviderDriverKind.make("codex");
+  const opencode = ProviderDriverKind.make("opencode");
+  const signedOut: ServerProvider = {
+    ...account("codex-gmail"),
+    displayName: "Codex Gmail",
+    driver: codex,
+    auth: { status: "unauthenticated" },
+    usageLimits: undefined,
+  };
+  const across = (machines: Record<string, ServerProvider[]>) => {
+    const presentations = new Map(
+      Object.entries(machines).map(([label, providers]) => [
+        EnvironmentId.make(label),
+        { entry: { target: { label } }, serverConfig: { providers } },
+      ]),
+    );
+    const { pools, missing, inline } = limitCoverage(presentations, Date.parse(checkedAt));
+    return {
+      accounts: pools.map((pool) => [pool.driver, pool.accounts.length]),
+      missing: [...missing.values()].flat().map((row) => row.provider.displayName),
+      notices: withoutMachineNames(
+        collectLimitNotices(presentations, undefined, inline),
+        presentations,
+      ),
+    };
+  };
+  const gmail = { ...account("codex-gmail", 40), displayName: "Codex Gmail", driver: codex };
+  const free = { ...account("OpenCode", 61), driver: opencode };
+  expect(across({ Pro: [gmail, free], Air: [signedOut, free] })).toEqual({
+    accounts: [
+      [codex, 1],
+      [opencode, 1],
+    ],
+    missing: [],
+    notices: [],
+  });
+  expect(across({ Pro: [signedOut], Air: [signedOut] })).toEqual({
+    accounts: [[codex, 0]],
+    missing: ["Codex Gmail"],
+    notices: [],
+  });
+  expect(accountLabel(codex, "Codex Gmail")).toBe("Gmail");
+  expect(accountLabel(opencode, "OpenCode")).toBe("OpenCode");
 });
