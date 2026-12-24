@@ -1,8 +1,6 @@
-import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  type ServerProvider,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 
 import type { ModelRoute } from "./modelRanking.ts";
 
