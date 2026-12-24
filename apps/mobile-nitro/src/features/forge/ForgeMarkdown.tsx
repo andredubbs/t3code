@@ -29,7 +29,7 @@ import { Image, Text, View } from "nitro-ui-renderer";
 import { useMessages } from "../../i18n/messages.ts";
 import { openUrl } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { useAssetUrlState } from "../../state/assets.ts";
+import { useImageAssetUrlState } from "../../state/assets.ts";
 import { projectAtomOrNone } from "../../state/threads.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
@@ -126,7 +126,7 @@ function useForgeMediaLocation(): ForgeMediaLocation | null {
 function useForgeMediaUrl(url: string, location: ForgeMediaLocation | null) {
   const source = forgeMediaSource(url, location);
   const resource = "resource" in source ? source.resource : null;
-  const asset = useAssetUrlState(location?.environmentId ?? null, resource);
+  const asset = useImageAssetUrlState(location?.environmentId ?? null, resource);
   const resolved = forgeMediaUri(url, resource !== null, asset);
   return {
     ...resolved,

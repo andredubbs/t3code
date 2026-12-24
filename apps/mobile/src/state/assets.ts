@@ -9,6 +9,7 @@ import {
   EMPTY_ASSET_URL_ATOM,
   makeRevisionedAssetUrlFamily,
   type OpenAssetUrl,
+  resolveShownImageAssetUrlState,
   retainLoadedAssetUrl,
   retainShownAssetUrl,
   type ShownAssetUrl,
@@ -117,6 +118,18 @@ function useDerivedAssetUrlState(
       result,
       preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
     );
+  if (!requiresConnection) {
+    const image = resolveShownImageAssetUrlState(null, shared, connectionPhase, result.waiting);
+    if (image._tag === "Failure" && image.reason === "missing-file-access") {
+      return { _tag: "Failure", reason: image.reason };
+    }
+    if (
+      image._tag === "Loading" &&
+      (shared._tag === "Failure" || connectionPhase === "reconnecting")
+    ) {
+      return image;
+    }
+  }
   return deriveAssetUrlState({
     connectionPhase,
     requiresConnection,

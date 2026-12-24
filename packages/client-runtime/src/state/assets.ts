@@ -152,6 +152,33 @@ export function retainShownAssetUrl(
   return refused ? null : kept;
 }
 
+/**
+ * The state an inline image shows: once loaded, its URL stays until the host refuses it.
+ * Before the first load, a failure while connecting, reconnecting, or retrying says nothing
+ * about the file, so keep loading instead of flashing "Image unavailable".
+ */
+export function resolveShownImageAssetUrlState(
+  shown: ShownAssetUrl | null,
+  state: AssetUrlState,
+  connectionPhase: EnvironmentConnectionPhase | undefined,
+  waiting: boolean,
+): AssetUrlState {
+  if (state._tag === "Success") return state;
+  if (shown !== null) return shown.state;
+  if (
+    state._tag === "Failure" &&
+    state.reason !== "missing-file-access" &&
+    (waiting ||
+      connectionPhase === undefined ||
+      connectionPhase === "available" ||
+      connectionPhase === "connecting" ||
+      connectionPhase === "reconnecting")
+  ) {
+    return { _tag: "Loading" };
+  }
+  return state;
+}
+
 export interface OpenAssetUrl {
   readonly url: string | null;
   readonly isLoaded: boolean;

@@ -54,7 +54,12 @@ import {
   subscribeClipboardWriteStart,
 } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { refreshAssetUrl, useAssetUrlState, useImageAssetUrlState } from "../../state/assets.ts";
+import {
+  refreshAssetUrl,
+  useAssetUrlState,
+  useImageAssetUrlState,
+  useNewSession,
+} from "../../state/assets.ts";
 import { environmentPresentations } from "../../state/environments.ts";
 import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { peerLinkEnvironment } from "../../state/peerLinks.ts";
@@ -1232,14 +1237,23 @@ function ImageCaption(props: { readonly alt: string }) {
   );
 }
 
+function RetryImageOnReconnect(props: {
+  readonly environmentId: EnvironmentId;
+  readonly onReconnect: () => void;
+}) {
+  useNewSession(props.environmentId, props.onReconnect);
+  return null;
+}
+
 function ImageUnavailableBox(props: {
   readonly width: number;
+  readonly dimensions?: { readonly width: number; readonly height: number } | undefined;
   readonly detail?: string;
   readonly alt: string;
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const size = displaySize(props.width, undefined);
+  const size = displaySize(props.width, props.dimensions);
   return (
     <View layout={IMAGE_BLOCK_LAYOUT}>
       <View
@@ -1395,8 +1409,14 @@ function EnvironmentMessageImage(props: {
   }
 
   const url = state._tag === "Success" ? state.url + props.srcFragment : null;
-  const bitmap = useAssetImageLoader(props.environmentId, props.resource, props.svg ? null : state);
-  const loader = props.svg && url !== null ? svgImageLoaderFor(url) : bitmap;
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = url !== null && failedUrl === url;
+  const bitmap = useAssetImageLoader(
+    props.environmentId,
+    props.resource,
+    props.svg || failed ? null : state,
+  );
+  const loader = props.svg && url !== null && !failed ? svgImageLoaderFor(url) : bitmap;
   const serverDimensions = state._tag === "Success" ? state.imageDimensions : undefined;
   const [measured, setMeasured] = useState<{
     readonly key: string;
@@ -1407,8 +1427,6 @@ function EnvironmentMessageImage(props: {
     props.storedSize ??
     (measured?.key === cacheKey ? measured.dimensions : undefined) ??
     cachedImageDimensions(cacheKey);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-
   // Only probe dimensions via loadImage() when the server didn't provide them (e.g. SVG or older server).
   useEffect(() => {
     if (loader === null || knownDimensions !== undefined) return;
@@ -1433,11 +1451,29 @@ function EnvironmentMessageImage(props: {
       state.reason === "missing-file-access"
         ? m(msg("This connection cannot read host files. Pair again with a new link to view it."))
         : undefined;
-    return <ImageUnavailableBox width={props.width} detail={detail} alt={props.alt} />;
+    return (
+      <ImageUnavailableBox
+        width={props.width}
+        dimensions={knownDimensions}
+        detail={detail}
+        alt={props.alt}
+      />
+    );
   }
 
-  if (url !== null && failedUrl === url) {
-    return <ImageUnavailableBox width={props.width} alt={props.alt} />;
+  if (failed) {
+    return (
+      <>
+        <RetryImageOnReconnect
+          environmentId={props.environmentId}
+          onReconnect={() => {
+            setFailedUrl(null);
+            void refreshAssetUrl(props.environmentId, props.resource);
+          }}
+        />
+        <ImageUnavailableBox width={props.width} dimensions={knownDimensions} alt={props.alt} />
+      </>
+    );
   }
 
   const size = displaySize(props.width, knownDimensions);
@@ -1501,7 +1537,7 @@ function DirectMessageImage(props: {
 }) {
   const theme = useTheme();
   const thumbnail = useRef<NativeView | null>(null);
-  const forgeAsset = useAssetUrlState(props.environmentId, props.forgeResource ?? null);
+  const forgeAsset = useImageAssetUrlState(props.environmentId, props.forgeResource ?? null);
   const resolved = forgeMediaUri(props.uri, props.forgeResource !== undefined, forgeAsset);
   const effectiveUrl = resolved.uri;
   const cacheKey = props.uri;
@@ -1520,7 +1556,8 @@ function DirectMessageImage(props: {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (effectiveUrl === null || knownDimensions !== undefined) return;
+    if (effectiveUrl === null || effectiveUrl === failedUrl || knownDimensions !== undefined)
+      return;
     let live = true;
     const loader = props.svg ? svgImageLoaderFor(effectiveUrl) : imageLoaderFor(effectiveUrl);
     loader.loadImage().then(
@@ -1536,10 +1573,25 @@ function DirectMessageImage(props: {
     return () => {
       live = false;
     };
-  }, [cacheKey, effectiveUrl, knownDimensions, props.svg]);
+  }, [cacheKey, effectiveUrl, failedUrl, knownDimensions, props.svg]);
 
   if (resolved.unavailable || (effectiveUrl !== null && failedUrl === effectiveUrl)) {
-    return <ImageUnavailableBox width={props.width} alt={props.alt} />;
+    return (
+      <>
+        {effectiveUrl !== null && failedUrl === effectiveUrl ? (
+          <RetryImageOnReconnect
+            environmentId={props.environmentId}
+            onReconnect={() => {
+              setFailedUrl(null);
+              if (props.forgeResource !== undefined) {
+                void refreshAssetUrl(props.environmentId, props.forgeResource);
+              }
+            }}
+          />
+        ) : null}
+        <ImageUnavailableBox width={props.width} dimensions={knownDimensions} alt={props.alt} />
+      </>
+    );
   }
 
   const size = displaySize(props.width, knownDimensions);

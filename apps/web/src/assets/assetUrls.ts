@@ -8,6 +8,7 @@ import {
   isAssetUrlRefused,
   makeRevisionedAssetUrlFamily,
   resolveAssetUrl,
+  resolveShownImageAssetUrlState,
   retainShownAssetUrl,
   type ShownAssetUrl,
 } from "@t3tools/client-runtime/state/assets";
@@ -87,7 +88,7 @@ export function useShownImageAssetUrlState(
     isAssetUrlRefused(state, connectionPhase, state.waiting === true),
   );
   if (next !== shown) setShown(next);
-  return state._tag === "Success" ? state : (next?.state ?? state);
+  return resolveShownImageAssetUrlState(next, state, connectionPhase, state.waiting === true);
 }
 
 export function useAssetUrlRefresh(

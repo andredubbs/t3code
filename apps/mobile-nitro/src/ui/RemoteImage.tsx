@@ -2,13 +2,15 @@ import { memo } from "react";
 import { Image } from "nitro-ui-renderer";
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
 
+import { platformFetch } from "../platform/globals.ts";
 import { decodeDataImageUri, decodeInlineSvgDataUrl, isInlineSvgDataUrl } from "./dataImageUri.ts";
 import { rasterizeSvg } from "./uikit.ts";
 
 // Nitro's Image takes no URL, only bytes or bundled images, so remote and data URLs are loaded here.
 // One loader per URL: rows that scroll back in reuse it, and native code caches its decode.
-const loaders = new Map<string, ImageLoader>();
-const svgLoaders = new Map<string, ImageLoader>();
+type LoaderCache = Map<string, { loader: ImageLoader; load: () => Promise<ArrayBuffer> }>;
+const loaders: LoaderCache = new Map();
+const svgLoaders: LoaderCache = new Map();
 const ICO_URL =
   /^data:image\/(?:x-icon|vnd\.microsoft\.icon|ico)[;,]|^https?:[^?#]*\.ico(?:$|[?#])/i;
 const MAX_LOADERS = 300;
@@ -41,56 +43,65 @@ function imageStyle(radius: number) {
 }
 
 export async function downloadImage(url: string): Promise<ArrayBuffer> {
-  const response = await fetch(url);
+  const response = await platformFetch(url);
   if (!response.ok) throw new Error(`Image request failed with ${response.status}`);
   return response.arrayBuffer();
 }
 
-export function imageLoaderFor(url: string): ImageLoader {
-  const cached = loaders.get(url);
-  if (cached !== undefined) return cached;
-  if (loaders.size >= MAX_LOADERS) loaders.delete(loaders.keys().next().value!);
+function cachedLoader(
+  cache: LoaderCache,
+  key: string,
+  limit: number,
+  load: () => Promise<ArrayBuffer>,
+  decodeOnLoad = true,
+): ImageLoader {
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached.loader;
+  if (cache.size >= limit) cache.delete(cache.keys().next().value!);
   const loader = new ImageLoader(
     async () => {
-      if (/^data:/i.test(url)) {
-        const bytes = decodeDataImageUri(url);
-        if (bytes === null || bytes.byteLength === 0) {
-          throw new Error("Invalid data image URI");
-        }
-        return bytes;
+      try {
+        return await load();
+      } catch (error) {
+        // Compare callbacks so the native loader never holds a reference to itself.
+        if (cache.get(key)?.load === load) cache.delete(key);
+        throw error;
       }
-      return downloadImage(url);
+    },
+    { allowCaching: true, decodeOnLoad },
+  );
+  cache.set(key, { loader, load });
+  return loader;
+}
+
+export function imageLoaderFor(url: string): ImageLoader {
+  return cachedLoader(
+    loaders,
+    url,
+    MAX_LOADERS,
+    async () => {
+      if (!/^data:/i.test(url)) return downloadImage(url);
+      const bytes = decodeDataImageUri(url);
+      if (bytes === null || bytes.byteLength === 0) throw new Error("Invalid data image URI");
+      return bytes;
     },
     // iOS can't prepare a palette .ico off the main thread, and the loader then fails; it does draw.
-    { allowCaching: true, decodeOnLoad: !ICO_URL.test(url) },
+    !ICO_URL.test(url),
   );
-  loaders.set(url, loader);
-  return loader;
 }
 
 /** UIImage and Android BitmapFactory cannot decode SVG, so SVG sources are rasterized first. */
 export function svgImageLoaderFor(url: string, pixelSize = SVG_PIXEL_SIZE): ImageLoader {
-  const key = `${pixelSize}:${url}`;
-  const cached = svgLoaders.get(key);
-  if (cached !== undefined) return cached;
-  if (svgLoaders.size >= MAX_SVG_LOADERS) svgLoaders.delete(svgLoaders.keys().next().value!);
-  const loader = new ImageLoader(
-    async () => {
-      if (isInlineSvgDataUrl(url)) {
-        const svg = decodeInlineSvgDataUrl(url);
-        if (svg === null || svg.trim().length === 0) {
-          throw new Error("Invalid inline SVG data URI");
-        }
-        return rasterizeSvg(svg, pixelSize);
-      }
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Image request failed with ${response.status}`);
-      return rasterizeSvg(await response.text(), pixelSize);
-    },
-    { allowCaching: true },
-  );
-  svgLoaders.set(key, loader);
-  return loader;
+  return cachedLoader(svgLoaders, `${pixelSize}:${url}`, MAX_SVG_LOADERS, async () => {
+    if (isInlineSvgDataUrl(url)) {
+      const svg = decodeInlineSvgDataUrl(url);
+      if (svg === null || svg.trim().length === 0) throw new Error("Invalid inline SVG data URI");
+      return rasterizeSvg(svg, pixelSize);
+    }
+    const response = await platformFetch(url);
+    if (!response.ok) throw new Error(`Image request failed with ${response.status}`);
+    return rasterizeSvg(await response.text(), pixelSize);
+  });
 }
 
 /** A remote image, e.g. an avatar, as a round square of `size`. */

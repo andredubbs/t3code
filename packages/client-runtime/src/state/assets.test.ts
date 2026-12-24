@@ -35,6 +35,7 @@ import {
   makeRevisionedAssetUrlFamily,
   createProjectFaviconUrlAtomFamily,
   isAssetUrlRefused,
+  resolveShownImageAssetUrlState,
   retainShownAssetUrl,
 } from "./assets.ts";
 
@@ -541,5 +542,28 @@ describe("retainShownAssetUrl", () => {
       retainShownAssetUrl(shown, "image", denied, isAssetUrlRefused(denied, "offline", false)),
     ).toBeNull();
     expect(retainShownAssetUrl(shown, "other", { _tag: "Loading" }, false)).toBeNull();
+  });
+
+  it("keeps an unloaded image loading while connecting, reconnecting, or retrying instead of unavailable", () => {
+    const failure = { _tag: "Failure" } as const;
+    for (const phase of ["available", "connecting", "reconnecting", undefined] as const) {
+      expect(resolveShownImageAssetUrlState(null, failure, phase, false)).toEqual({
+        _tag: "Loading",
+      });
+    }
+    expect(resolveShownImageAssetUrlState(null, failure, "connected", true)).toEqual({
+      _tag: "Loading",
+    });
+    expect(resolveShownImageAssetUrlState(null, failure, "connected", false)).toEqual(failure);
+    expect(resolveShownImageAssetUrlState(null, failure, "offline", false)).toEqual(failure);
+    expect(
+      resolveShownImageAssetUrlState(
+        null,
+        { _tag: "Failure", reason: "missing-file-access" },
+        "reconnecting",
+        false,
+      ),
+    ).toEqual({ _tag: "Failure", reason: "missing-file-access" });
+    expect(resolveShownImageAssetUrlState(shown, failure, "offline", false)).toEqual(state);
   });
 });

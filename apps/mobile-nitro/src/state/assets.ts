@@ -6,6 +6,7 @@ import {
   createProjectFaviconUrlAtomFamily,
   isAssetUrlRefused,
   type OpenAssetUrl,
+  resolveShownImageAssetUrlState,
   retainLoadedAssetUrl,
   retainShownAssetUrl,
   type ShownAssetUrl,
@@ -86,7 +87,10 @@ export function useShownAssetUrl(
   const refused = isAssetUrlRefused(state, connectionPhase, waiting);
   const next = retainShownAssetUrl(shown, key, state, refused);
   if (next !== shown) setShown(next);
-  return { state: state._tag === "Success" ? state : (next?.state ?? state), refused };
+  return {
+    state: resolveShownImageAssetUrlState(next, state, connectionPhase, waiting),
+    refused,
+  };
 }
 
 /** {@link useShownAssetUrl} for an image, which draws its own failure. */

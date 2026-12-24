@@ -3,12 +3,13 @@ import type { AssetUrlState } from "@t3tools/client-runtime/state/assets";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
-import { useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { imageStore } from "../connection/cache.ts";
 import { clearWhenEnvironmentRemoved } from "../connection/environmentOwnedData.ts";
 import { isImage } from "../connection/imageStore.ts";
 import { useInspectorPane } from "../navigation/splitView.ts";
+import { refreshAssetUrl } from "../state/assets.ts";
 import { environmentCatalog } from "../state/environmentCatalog.ts";
 import { appAtomRegistry } from "../state/registry.ts";
 import { downloadImage, imageLoaderFor } from "./RemoteImage.tsx";
@@ -24,7 +25,14 @@ interface AssetImage {
   readonly key: string;
   readonly loader: ImageLoader;
   /** Apart from the loader: native code keeps the callback that uses it, and with it the loader. */
-  readonly source: { url: string; loading: boolean; bytes: number; isImage: boolean };
+  readonly source: {
+    url: string;
+    loading: boolean;
+    bytes: number;
+    isImage: boolean;
+    failed: boolean;
+  };
+  readonly onFail: Set<() => void>;
   views: number;
   unseenSince: number;
 }
@@ -77,7 +85,12 @@ function assetImage(environmentId: EnvironmentId, key: string, url: string): Ass
     known.source.url = url;
     return known;
   }
-  const source = { url, loading: false, bytes: 0, isImage: false };
+  const source = { url, loading: false, bytes: 0, isImage: false, failed: false };
+  const onFail = new Set<() => void>();
+  const notifyFailed = () => {
+    source.failed = true;
+    for (const listener of onFail) listener();
+  };
   const loader = new ImageLoader(
     async () => {
       source.loading = true;
@@ -90,7 +103,17 @@ function assetImage(environmentId: EnvironmentId, key: string, url: string): Ass
         );
         source.bytes = bytes.byteLength + DECODED_BYTES;
         source.isImage = isImage(bytes);
+        if (!source.isImage) {
+          if (imageByKey.get(key)?.source === source) imageByKey.delete(key);
+          notifyFailed();
+        }
         return bytes;
+      } catch (error) {
+        if (imageByKey.get(key)?.source === source) {
+          imageByKey.delete(key);
+        }
+        notifyFailed();
+        throw error;
       } finally {
         source.loading = false;
         scheduleFree();
@@ -98,7 +121,15 @@ function assetImage(environmentId: EnvironmentId, key: string, url: string): Ass
     },
     { allowCaching: true },
   );
-  const image = { environmentId, key, loader, source, views: 0, unseenSince: performance.now() };
+  const image = {
+    environmentId,
+    key,
+    loader,
+    source,
+    onFail,
+    views: 0,
+    unseenSince: performance.now(),
+  };
   images.add(image);
   imageByKey.set(key, image);
   return image;
@@ -127,13 +158,48 @@ export function useAssetImageLoader(
   // A hidden inspector pane stays mounted but runs no effects, so nothing holds its images. This
   // renders them again when it comes back, which takes a loader before the view asks for one.
   useInspectorPane();
+  const [, setRetryNonce] = useState(0);
+  const resourceRef = useRef(resource);
   const asset = state?._tag === "Success" ? state : null;
   const key =
     asset === null ? undefined : assetImageCacheKey(environmentId, resource, asset.fileRevision);
   const image =
     asset === null || key === undefined ? null : assetImage(environmentId, key, asset.url);
   // Before the next task, so an image that a view has just taken is never freed.
-  useLayoutEffect(() => (image === null ? undefined : holdImage(image)), [image]);
+  useLayoutEffect(() => {
+    resourceRef.current = resource;
+    return image === null ? undefined : holdImage(image);
+  }, [image, resource]);
+  // Native Image views do not re-request a failed loader on their own; subscribe to the next
+  // session reconnect only when this loader fails so it mints a fresh loader automatically.
+  useEffect(() => {
+    if (image === null) return;
+    let stopSession: (() => void) | undefined;
+    const armReconnectRetry = () => {
+      if (stopSession !== undefined) return;
+      const sessionAtom = environmentCatalog.sessionGenerationAtom(environmentId);
+      const unmount = appAtomRegistry.mount(sessionAtom);
+      const unsubscribe = appAtomRegistry.subscribe(sessionAtom, () => {
+        stopSession?.();
+        stopSession = undefined;
+        void refreshAssetUrl(environmentId, resourceRef.current);
+        setRetryNonce((nonce) => nonce + 1);
+      });
+      stopSession = () => {
+        unsubscribe();
+        unmount();
+      };
+    };
+    if (image.source.failed) {
+      armReconnectRetry();
+    } else {
+      image.onFail.add(armReconnectRetry);
+    }
+    return () => {
+      image.onFail.delete(armReconnectRetry);
+      stopSession?.();
+    };
+  }, [environmentId, image]);
   if (asset === null) return null;
   return image === null ? imageLoaderFor(asset.url) : image.loader;
 }
