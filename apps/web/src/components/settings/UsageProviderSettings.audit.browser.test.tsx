@@ -1,5 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, UsageLimitSourceId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 

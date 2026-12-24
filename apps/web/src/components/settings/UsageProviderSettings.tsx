@@ -1,10 +1,9 @@
 import { usageSourceKindLabel } from "@t3tools/client-runtime/usage-sources";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useAtomValue } from "@effect/atom-react";
-import type { UnifiedSettings,
-  HttpInactiveAuditInfo,
-  InactiveAuditDocument,
-} from "@t3tools/contracts/settings";
+import type { InactiveAuditDocument } from "@t3tools/contracts/ipc";
+import type { HttpInactiveAuditInfo } from "@t3tools/contracts/providerUsageLimits";
+import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { formatDuration } from "@t3tools/shared/usageLimitsCopy";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { FileSearchIcon, FolderOpenIcon, PlusIcon } from "lucide-react";
