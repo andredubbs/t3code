@@ -773,7 +773,8 @@ describe("sidebar render isolation", () => {
     // The message search debounce renders the sidebar once; polling assertions advance fake
     // timers, so finish it before counting.
     vi.advanceTimersByTime(1_000);
-    const untouched = new Set(threads.slice(4).map((thread) => thread.id));
+    // The inbox defaults to oldest first, so the results list is in reverse fixture order.
+    const untouched = new Set(threads.slice(0, 2).map((thread) => thread.id));
     const rendersOfUntouched = () =>
       vi
         .mocked(useThreadRunningTerminalIds)
