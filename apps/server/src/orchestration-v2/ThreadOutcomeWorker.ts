@@ -289,6 +289,7 @@ export const makeSweep = Effect.gen(function* () {
         createdByUser: body.createdBy === "user",
         // A recovery the user switched off is theirs to resume.
         dismissed: dismissed || (recovery !== null && recovery.autoResume !== true),
+        filedAway: settled,
         snoozedUntilMs: body.snoozedUntil == null ? null : Date.parse(body.snoozedUntil),
         waitingOnInput: request !== undefined,
         armedResumeAtMs: resetAtMs > nowMs ? resetAtMs : null,

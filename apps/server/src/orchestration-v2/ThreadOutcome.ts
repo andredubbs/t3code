@@ -66,6 +66,8 @@ export interface OutcomeThread {
   readonly createdByUser: boolean;
   /** A person settled it after it stopped. */
   readonly dismissed: boolean;
+  /** Out of the list now, whoever filed it: a person, an agent or the app. */
+  readonly filedAway: boolean;
   readonly snoozedUntilMs: number | null;
   readonly waitingOnInput: boolean;
   readonly armedResumeAtMs: number | null;
@@ -159,7 +161,10 @@ export function planThreadOutcome(input: {
 
   // Restarting old stops would spend limits on work that may be long dead. Nothing this worker
   // started can be older than itself, so earlier recoveries count as old too.
-  if (latest.endedAtMs < sinceMs - OUTCOME_BACKLOG_MS && reset === null) {
+  const backlog = latest.endedAtMs < sinceMs - OUTCOME_BACKLOG_MS;
+  // Old work already filed away (moved, duplicate, finished elsewhere) is not brought back.
+  if (backlog && thread.filedAway) return NONE;
+  if (backlog && reset === null) {
     return latest.endedAtMs >= sinceMs - OUTCOME_BACKLOG_LISTED_MS && thread.createdByUser
       ? {
           kind: "ask",
