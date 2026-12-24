@@ -59,7 +59,12 @@ import {
 import { isSelectedIssueRow, issueParamsKey } from "./issueParams";
 import { IssueListRow } from "./IssueListRow";
 import type { PullRequestFilterMenu } from "../pull-requests/PullRequestListFilters";
-import { issueListFiltersAtom, issueProjectFilterAtom, issueSearchQuery } from "./issueListFilters";
+import {
+  issueHostFilterAtom,
+  issueListFiltersAtom,
+  issueProjectFilterAtom,
+  issueSearchQuery,
+} from "./issueListFilters";
 import { issueViewMatches, type IssueSavedViewScope } from "./issueSavedViews";
 import { SavedViewsMenu } from "../layout/workspace/SavedViewsMenu";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -85,6 +90,16 @@ const FILTER_ROW_STYLE =
   Platform.OS === "android"
     ? { paddingHorizontal: 12, paddingTop: 12, paddingBottom: 8, gap: 8 }
     : { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 10, gap: 8 };
+
+const TRACKER_HOST_NAMES: Readonly<Record<string, string>> = {
+  "linear.app": "Linear",
+  "github.com": "GitHub",
+  "gitlab.com": "GitLab",
+};
+
+function issueHostLabel(host: string) {
+  return TRACKER_HOST_NAMES[host.toLowerCase()] ?? host;
+}
 
 function choices<Value extends string>(
   options: Readonly<Record<Value, string | Msg>>,
@@ -144,6 +159,7 @@ export function IssuesScreen(
   const query = tab.searchMode === "resting" ? "" : debouncedQuery;
   const [state, setState] = useState<IssueListState>("open");
   const [involvement, setInvolvement] = useState<IssueInvolvement>("all");
+  const [host, setHost] = useAtom(issueHostFilterAtom);
   const [project, setProject] = useAtom(issueProjectFilterAtom);
   const navigation = useNavigation();
   const [{ labels, assignee }, setFilters] = useAtom(issueListFiltersAtom);
@@ -153,6 +169,7 @@ export function IssuesScreen(
     ...DEFAULT_ISSUE_LIST_INPUT,
     state,
     involvement,
+    ...(host ? { host } : {}),
     ...(project === null ? {} : { projectId: project.projectId }),
     ...(query ? { query } : {}),
     ...(labels.length > 0 ? { labels } : {}),
@@ -232,6 +249,39 @@ export function IssuesScreen(
     setPages((current) => applyIssueContinuations(current, list.readAnswers(), listKey, loaded));
   };
 
+  const chosenHost = host?.trim().toLowerCase() ?? null;
+  const hostChoices = (() => {
+    const hosts = new Map<string, string>();
+    for (const page of held.values()) {
+      for (const tracker of page.answer.trackers) {
+        const key = tracker.host.toLowerCase();
+        if (!hosts.has(key)) hosts.set(key, tracker.host);
+      }
+    }
+    if (chosenHost !== null && host !== null && !hosts.has(chosenHost)) {
+      hosts.set(chosenHost, host);
+    }
+    return [...hosts.values()].sort((left, right) =>
+      issueHostLabel(left).localeCompare(issueHostLabel(right)),
+    );
+  })();
+  const shown =
+    chosenHost === null
+      ? held
+      : new Map(
+          [...held].map(([environmentId, page]) => [
+            environmentId,
+            {
+              ...page,
+              answer: {
+                ...page.answer,
+                trackers: page.answer.trackers.filter(
+                  (tracker) => tracker.host.toLowerCase() === chosenHost,
+                ),
+              },
+            },
+          ]),
+        );
   const scopedProjects =
     project === null
       ? projects
@@ -239,9 +289,9 @@ export function IssuesScreen(
           (candidate) =>
             candidate.environmentId === project.environmentId && candidate.id === project.projectId,
         );
-  const groups = groupIssues(held, query, scopedProjects, sort);
+  const groups = groupIssues(shown, query, scopedProjects, sort);
   const entries = groups.flatMap((group) => group.rows).sort(issueOrder(sort));
-  const filterScopes = issueFilterScopes(held, scopedProjects);
+  const filterScopes = issueFilterScopes(shown, scopedProjects);
   const orderedProjects = useProjectsInSidebarOrder(
     issueProjectChoices(projects, {
       environmentLabels: new Map(
@@ -299,10 +349,26 @@ export function IssuesScreen(
   const customized =
     state !== "open" ||
     involvement !== "all" ||
+    host !== null ||
     project !== null ||
     sort !== "updated" ||
     labels.length > 0 ||
     assignee !== null;
+  const hostMenuActions = (prefix?: string) => [
+    {
+      id: prefix ? `${prefix}:all` : "all",
+      title: gt`All trackers`,
+      state: host === null ? ("on" as const) : ("off" as const),
+    },
+    ...hostChoices.map((candidate) => ({
+      id: prefix ? `${prefix}:${candidate}` : candidate,
+      title: issueHostLabel(candidate),
+      state: chosenHost === candidate.toLowerCase() ? ("on" as const) : ("off" as const),
+    })),
+  ];
+  const selectHostChoice = (value: string) => {
+    setHost(value === "all" ? null : value);
+  };
   const projectMenuActions = (prefix?: string) => [
     {
       id: prefix ? `${prefix}:all` : "all",
@@ -346,6 +412,15 @@ export function IssuesScreen(
               title: gt`Involvement`,
               subactions: choices(INVOLVEMENT, involvement, messages, "involvement"),
             },
+            ...(hostChoices.length > 1 || host !== null
+              ? [
+                  {
+                    id: "host",
+                    title: host === null ? gt`Tracker` : issueHostLabel(host),
+                    subactions: hostMenuActions("host"),
+                  },
+                ]
+              : []),
             {
               id: "project",
               title: selectedProject?.title ?? gt({ context: "filter menu" })`Project`,
@@ -379,6 +454,7 @@ export function IssuesScreen(
             const value = colon === -1 ? "" : id.slice(colon + 1);
             if (field === "state") setState(value as IssueListState);
             if (field === "involvement") setInvolvement(value as IssueInvolvement);
+            if (field === "host") selectHostChoice(value);
             if (field === "project") selectProjectChoice(value);
             if (field === "sort") setSort(value as IssueListSort);
             if (field === "labels" || field === "assignee")
@@ -386,6 +462,7 @@ export function IssuesScreen(
             if (field === "reset") {
               setState("open");
               setInvolvement("all");
+              setHost(null);
               setProject(null);
               setSort("updated");
               setFilters({ labels: [], assignee: null });
@@ -469,12 +546,14 @@ export function IssuesScreen(
                   sort,
                   labels,
                   assignee,
+                  host: host ?? undefined,
                   projectId: project?.projectId,
                   projectEnvironmentId: project?.environmentId,
                 }}
                 onApply={(view) => {
                   setState(view.state);
                   setInvolvement(view.involvement);
+                  setHost(view.host ?? null);
                   setProject(
                     view.projectId !== undefined && view.projectEnvironmentId !== undefined
                       ? { environmentId: view.projectEnvironmentId, projectId: view.projectId }
@@ -492,6 +571,18 @@ export function IssuesScreen(
                   scrollToTop();
                 }}
               />
+              {hostChoices.length > 1 || host !== null ? (
+                <ListFilterMenu
+                  label={host === null ? gt`Tracker` : issueHostLabel(host)}
+                  active={host !== null}
+                  accessibilityLabel={gt`Filter by tracker`}
+                  actions={hostMenuActions()}
+                  onSelect={(id) => {
+                    selectHostChoice(id);
+                    scrollToTop();
+                  }}
+                />
+              ) : null}
               <ListFilterMenu
                 label={messages(STATES[state])}
                 active={state !== "open"}

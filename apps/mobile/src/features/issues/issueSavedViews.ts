@@ -15,6 +15,7 @@ export function issueViewMatches(view: IssueSavedViewScope, scope: IssueSavedVie
       value.sort,
       [...value.labels].sort(),
       value.assignee?.login ?? null,
+      value.host?.trim().toLowerCase() ?? null,
       project,
     ]);
   };
