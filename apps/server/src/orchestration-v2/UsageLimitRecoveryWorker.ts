@@ -1,16 +1,12 @@
-import {
-  CommandId,
-  MessageId,
-  ModelSelection,
-  ProjectId,
-  ThreadId,
-  type OrchestrationV2Command,
-  type RunId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsShape,
+import { CommandId, MessageId, ProjectId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsShape } from "@t3tools/contracts/settings";
 import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { threadTierCeiling } from "../tierAdmission.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";

@@ -13,7 +13,6 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadHandoff,
   type ReviewedThreadMove,
-  type ThreadMoveSource,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpFailure,
@@ -22,7 +21,11 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import type { ThreadHandoffOption, ThreadHandoffProjectChoice } from "@t3tools/contracts/rpc";
+import type {
+  ThreadHandoffOption,
+  ThreadHandoffProjectChoice,
+  ThreadMoveSource,
+} from "@t3tools/contracts/rpc";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";

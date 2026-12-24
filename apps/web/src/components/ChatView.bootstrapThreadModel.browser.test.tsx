@@ -1,9 +1,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import {
-  ORCHESTRATION_V2_WS_METHODS,
-  type OrchestrationV2ThreadLaunchInput,
-  WS_METHODS,
-} from "@t3tools/contracts";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2ThreadLaunchInput } from "@t3tools/contracts/orchestrationV2";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

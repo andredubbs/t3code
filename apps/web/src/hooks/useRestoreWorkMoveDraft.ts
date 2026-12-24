@@ -1,6 +1,7 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId, OrchestrationV2AppThread, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { useEffect } from "react";
 
 import { composerDraftHasUserContent, useComposerDraftStore } from "../composerDraftStore";

@@ -14,12 +14,11 @@ import {
   linkOriginIsFenced,
   OrchestrationV2TurnItem,
   type OrchestrationV2ThreadProjection,
-  ProviderDriverKind,
-  type ServerProvider,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
 import { reviewedMoveModel } from "@t3tools/shared/usageLimits";
 import { expect, it } from "@effect/vitest";

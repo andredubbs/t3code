@@ -5,13 +5,10 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  ModelSelection,
-  ProjectId,
-  ScopedThreadRef,
-  ThreadMoveSource,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ThreadMoveSource } from "@t3tools/contracts/rpc";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveDeepSeekRoute, reviewedMoveModel } from "@t3tools/shared/usageLimits";
 import { useNowMinute } from "~/hooks/useNowMinute";
