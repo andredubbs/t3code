@@ -994,7 +994,7 @@ export function ProviderInstanceCard({
       label: candidate,
       driver: instance.driver,
       siblingLabels: siblingDisplayNames,
-    }).at(0);
+    }).find(isProviderInstanceLabelBlockingIssue);
     if (issue !== undefined) {
       const message = providerInstanceLabelIssueMessage(issue, m);
       setDisplayNameError(message);

@@ -702,11 +702,11 @@ export function AddProviderInstanceDialog({
                       {gt({ context: "noun, display name" })`Label`}
                     </label>
                   }
-                    description={
-                      <span id="add-provider-label-description">
-                        <T>Shown in the provider list.</T>
-                      </span>
-                    }
+                  description={
+                    <span id="add-provider-label-description">
+                      <T>Shown in the provider list.</T>
+                    </span>
+                  }
                   status={
                     identityError !== null ? (
                       <span id="add-provider-label-error" role="alert" className="text-destructive">
@@ -725,7 +725,7 @@ export function AddProviderInstanceDialog({
                       aria-invalid={identityError !== null}
                       size="sm"
                       className="w-full @min-[32rem]/settings-row:w-56"
-                        placeholder={gt`e.g. Work`}
+                      placeholder={gt`e.g. Work`}
                       value={label}
                       onChange={(event) => setIdentityDraft({ label: event.target.value })}
                       onKeyDown={handleIdentityKeyDown}
