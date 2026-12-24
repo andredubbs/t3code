@@ -1,13 +1,7 @@
-import {
-  CommandId,
-  MessageId,
-  RunId,
-  ThreadId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2Command, OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import {

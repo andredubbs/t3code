@@ -1,4 +1,4 @@
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 
 /**
  * One wait queue per quota seat. The first refusal closes a seat; a reported reset only schedules
