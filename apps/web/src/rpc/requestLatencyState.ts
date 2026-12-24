@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 type Warn = (ref: ScopedThreadRef) => () => void;
 let warn: Warn | undefined;

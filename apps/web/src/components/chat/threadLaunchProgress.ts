@@ -1,4 +1,4 @@
-import type { OrchestrationV2Run } from "@t3tools/contracts";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 
 export type ThreadLaunchProgress =
   | "sending"

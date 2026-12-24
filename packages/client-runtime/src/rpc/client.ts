@@ -11,15 +11,17 @@ import {
   EnvironmentAuthorizationError,
   authScopeRequiredResponse,
   type AuthEnvironmentScope,
-  type ScopedThreadRef,
-  type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   clientRpcRequiredScopes,
   type ClientGuardedRpcTag,
 } from "@t3tools/contracts/clientRpcPermissions";
-import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2ThreadLaunchInput,
+} from "@t3tools/contracts/orchestrationV2";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
