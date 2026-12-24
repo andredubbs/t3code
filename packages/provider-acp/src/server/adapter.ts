@@ -3147,6 +3147,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* resetPublishedCatalogKey;
         });
         const activeSelection = yield* Ref.make<ModelSelection | null>(null);
+        /** The model the agent itself reported as the turn began. */
+        const modelAtTurnStart = yield* Ref.make<string | undefined>(undefined);
         const activeInteractionMode = yield* Ref.make<ProviderInteractionMode | null>(null);
         // Mode values configureSession left the agent in; a later difference is the agent's own change.
         const configuredModes = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
@@ -10537,7 +10539,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // Re-applying the thread's mode would undo a deliberate exit, such as leaving plan mode once
         // the plan was approved. Report it instead, so picking the old mode again is a real change.
         // Likewise a model the agent kept after declining the pick, so it is not proposed again.
-        const reportAgentSelectionChanges = Effect.fnUntraced(function* (threadId: ThreadId) {
+        // A model the agent moved to by itself mid-turn, such as its own fallback, is not a pick: the
+        // thread keeps its model and the next turn applies it again. Returns the model that took over.
+        const reportAgentSelectionChanges = Effect.fnUntraced(function* (
+          threadId: ThreadId,
+          message: string,
+        ): Effect.fn.Return<string | undefined> {
           const selection = yield* Ref.get(activeSelection);
           if (selection === null) return;
           // Only a model the agent offers was proposed; unadvertised "default"/"auto" stay agent-controlled.
@@ -10553,6 +10560,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               (choice) => choice.value === selection.model,
             )
               ? { from: selection.model, to: modelOption.currentValue }
+              : undefined;
+          const tookOver =
+            modelChange !== undefined &&
+            (yield* Ref.get(modelAtTurnStart)) === selection.model &&
+            !message.trimStart().startsWith("/")
+              ? modelChange.to
               : undefined;
           const configured = yield* Ref.get(configuredModes);
           const live = yield* readModes;
@@ -10577,14 +10590,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(options === undefined ? {} : { options }),
           });
           yield* Ref.set(configuredModes, live);
-          yield* emitProviderEvent({
-            type: "thread_model_selection.updated",
-            driver,
-            threadId,
-            instanceId: selection.instanceId,
-            ...(modelChange === undefined ? {} : { modelChange }),
-            changes,
-          });
+          if (changes.length > 0 || tookOver === undefined) {
+            yield* emitProviderEvent({
+              type: "thread_model_selection.updated",
+              driver,
+              threadId,
+              instanceId: selection.instanceId,
+              ...(modelChange === undefined || tookOver !== undefined ? {} : { modelChange }),
+              changes,
+            });
+          }
+          return tookOver;
         });
 
         const finalizeTurn = Effect.fnUntraced(function* (
@@ -10714,11 +10730,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               },
             });
           }
-          yield* reportAgentSelectionChanges(context.input.threadId);
+          const tookOver = yield* reportAgentSelectionChanges(
+            context.input.threadId,
+            context.input.message.text,
+          );
           const executedModel =
             flavor.executedModel === undefined
-              ? undefined
-              : yield* flavor.executedModel(context.nativeThreadId);
+              ? tookOver
+              : ((yield* flavor.executedModel(context.nativeThreadId)) ?? tookOver);
           const settledTurn = providerTurnPayload(context, settledStatus, now);
           const turn: OrchestrationV2ProviderTurn =
             executedModel === undefined
@@ -12067,6 +12086,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
               }
             }
+            yield* Ref.set(
+              modelAtTurnStart,
+              findModelConfigOption(yield* runtime.getConfigOptions)?.currentValue,
+            );
             // Checked after activation: a loaded session advertises its own commands.
             const compactionSetup = yield* Ref.get(activeSessionSetup);
             const sessionCommandNames =

@@ -1614,6 +1614,57 @@ describe("AcpAdapter", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  // A harness that walks its own fallback list ends the turn on a model nobody picked.
+  it.effect("keeps the picked model when the agent falls back to another mid-turn", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("acp-test-agent-fallback");
+      const picked = { instanceId, model: "cheap" };
+      const options = (current: string) => [
+        selectOpt("model", "Model", "model", current, [
+          ["cheap", "Cheap"],
+          ["paid", "Paid"],
+        ]),
+      ];
+      const applied: Array<unknown> = [];
+      const acp = yield* openAcpHarness({
+        instanceId,
+        modelSelection: picked,
+        runtime: {
+          configOptions: options("cheap"),
+          onSetConfigOption: (_configId, value) =>
+            Effect.sync(() => {
+              applied.push(value);
+              return { configOptions: options("cheap") };
+            }),
+          onPrompt: Effect.fn("agentFallback.onPrompt")(function* (_p, _o, ctrl) {
+            yield* ctrl.emitSessionUpdate({
+              sessionUpdate: "config_option_update",
+              configOptions: options("paid"),
+            });
+            return END_TURN;
+          }),
+        },
+      });
+      yield* acp.thread.turn("first", { modelSelection: picked });
+      const appliedBefore = applied.length;
+      yield* acp.thread.turn("second", { modelSelection: picked });
+      assert.deepStrictEqual(acp.eventsOf("thread_model_selection.updated"), []);
+      assert.deepStrictEqual(applied.slice(appliedBefore), ["cheap"]);
+      assert.deepStrictEqual(
+        acp
+          .eventsOf("provider_turn.updated")
+          .filter((e) => e.providerTurn.status === "completed")
+          .map((e) => e.providerTurn.model),
+        ["paid", "paid"],
+      );
+      yield* acp.thread.turn("/model paid", { modelSelection: picked });
+      assert.deepStrictEqual(
+        acp.eventsOf("thread_model_selection.updated").map((e) => e.modelChange),
+        [{ from: "cheap", to: "paid" }],
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect(
     "names the session's effort in the runtime notes and resends them when it changes",
     () =>
