@@ -20,13 +20,25 @@ export function limitCoverage(presentations: LimitPresentations, now: number) {
   const pools = [...collectLimitPools(collectLimitAccounts(presentations), now)];
   const missing = new Map<LimitPool["driver"], MissingReading[]>();
   const inline = new Set<ServerProvider>();
+  const signedOutHomes = new Set<string>();
   for (const [environmentId, presentation] of presentations) {
     for (const provider of presentation.serverConfig?.providers ?? []) {
       const { driver, enabled, installed, usageLimits: limits } = provider;
       if (!enabled || limits?.externalUsage) continue;
       // Most drivers don't offer subscription limits. Antigravity can lose
-      // the entire snapshot during a failed health check or sign-in.
-      if (!limits && driver !== "antigravity") continue;
+      // the entire snapshot during a failed health check or sign-in, and a
+      // signed-out Codex or Claude account sends none at all.
+      const signedOut =
+        provider.auth.status === "unauthenticated" &&
+        (driver === "codex" || driver === "claudeAgent");
+      if (!limits && driver !== "antigravity" && !signedOut) continue;
+      // Two launchers on one config folder share its sign-in: list it once.
+      const home = provider.runtimePaths?.shadowHomePath ?? provider.runtimePaths?.homePath;
+      if (signedOut && home) {
+        const login = JSON.stringify([environmentId, driver, home]);
+        if (signedOutHomes.has(login)) continue;
+        signedOutHomes.add(login);
+      }
       if (limits?.unavailable?.reason === "unsupported" && !limits.unavailable.message) continue;
       if (
         installed &&

@@ -64,3 +64,22 @@ it("keeps the group without fabricating quota when no account returns data", () 
   expect(failed.pools).toEqual([{ driver, accounts: [], windows: [] }]);
   expect(failed.missing.get(driver)).toHaveLength(2);
 });
+it("lists a signed-out Codex account that sends no limits, once per sign-in", () => {
+  const codex = ProviderDriverKind.make("codex");
+  const signedOut = (name: string, homePath: string): ServerProvider => ({
+    ...account(name),
+    driver: codex,
+    auth: { status: "unauthenticated" },
+    usageLimits: undefined,
+    runtimePaths: { homePath, shadowHomePath: null },
+  });
+  const working = { ...account("cornell", 6), driver: codex };
+  const coverage = state(
+    working,
+    signedOut("gmail", "/codex"),
+    signedOut("test-harness", "/codex"),
+  );
+  expect(coverage.missing.get(codex)?.map((row) => row.provider.displayName)).toEqual(["gmail"]);
+  expect(coverage.pools[0]?.windows[0]?.remainingPercent).toBe(6);
+  expect(state(working, { ...account("gmail", 40), driver: codex }).missing.size).toBe(0);
+});
