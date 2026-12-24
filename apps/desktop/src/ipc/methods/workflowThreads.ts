@@ -2,12 +2,8 @@ import * as NodeSqlite from "node:sqlite";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Yield to Electron's event loop between SQLite batches.
 import * as NodeTimersPromises from "node:timers/promises";
 
-import {
-  DesktopWorkflowResult,
-  DesktopWorkflowView,
-  type DesktopWorkflowDecision,
-  type DesktopWorkflowRecovery,
-} from "@t3tools/contracts";
+import { DesktopWorkflowResult, DesktopWorkflowView } from "@t3tools/contracts/ipc";
+import type { DesktopWorkflowDecision, DesktopWorkflowRecovery } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
