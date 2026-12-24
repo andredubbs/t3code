@@ -463,7 +463,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     readCurrentSnapshot = snapshot.getSnapshot;
 
-    const auth = yield* makeClaudeAuth({
+    const claudeAuth = yield* makeClaudeAuth({
       instanceId,
       credentialKey: continuationGroupKey,
       binaryPath: effectiveConfig.binaryPath,
@@ -555,7 +555,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               Effect.andThen(snapshot.getSnapshot),
             ),
           })
-        : undefined;
+        : claudeAuth;
 
     return {
       instanceId,
@@ -570,7 +570,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       enabled,
       snapshot,
-      ...(auth ? { auth } : {}),
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.

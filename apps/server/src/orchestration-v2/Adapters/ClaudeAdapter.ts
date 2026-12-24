@@ -2033,7 +2033,7 @@ export const makeClaudeQueryRunner = (
             });
             stderrClosed = new Promise((resolve) => child.stderr.once("close", resolve));
             child.stderr.setEncoding("utf8").on("data", appendStderr);
-            child.once("exit", () => stopScope?.());
+            child.once("exit", () => stopScope?.(false));
             spawnOptions.signal.addEventListener("abort", () => void child.kill(), { once: true });
             return child as unknown as ReturnType<typeof spawnClaudeProcessGroup>;
           }
