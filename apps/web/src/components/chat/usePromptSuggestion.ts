@@ -1,7 +1,9 @@
 import { MAX_SUGGESTION_CHARS } from "@t3tools/shared/promptUpgradeGuard";
+import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId, RunId, OrchestrationV2ConversationMessage, } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   assignmentsForTurn,
   opportunityContext,

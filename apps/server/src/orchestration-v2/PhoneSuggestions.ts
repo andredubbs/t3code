@@ -5,14 +5,9 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
-import { isProviderNativeSubagentThread } from "@t3tools/contracts";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2PromptSuggestion,
-  OrchestrationV2Run,
-  ThreadId,
-} from "@t3tools/contracts";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2AppThread, OrchestrationV2ConversationMessage, OrchestrationV2PromptSuggestion, OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   assignmentIntent,
   exact,
