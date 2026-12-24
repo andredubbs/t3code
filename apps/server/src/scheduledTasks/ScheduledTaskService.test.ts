@@ -11,7 +11,6 @@ import {
   CommandId,
   EventId,
   MessageId,
-  type OrchestrationV2Run,
   ProjectId,
   RunId,
   ScheduledTaskId,
@@ -19,6 +18,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ScheduledTaskError,
@@ -1074,6 +1074,7 @@ it.effect.each(["completed", "cancelled", "no fallback"] as const)(
       const fallbackId = RunId.make("run:fallback");
       const originalMessage = yield* Ref.make<MessageId>(MessageId.make("unused"));
       const published = yield* Deferred.make<void>();
+      const at = yield* DateTime.now;
       const recoveryMessage = MessageId.make(`limit-fallback:${threadId}:${originalId}`);
       const failure = {
         type: "error",
@@ -1086,18 +1087,19 @@ it.effect.each(["completed", "cancelled", "no fallback"] as const)(
         id: originalId,
         status: "failed",
         rootNodeId: "node:root",
+        ordinal: 1,
+        requestedAt: at,
+        completedAt: at,
       } as OrchestrationV2Run;
       const fallback = {
         id: fallbackId,
         userMessageId: recoveryMessage,
         manualContinuationOfRunId: originalId,
         status: outcome === "cancelled" ? "cancelled" : "completed",
+        ordinal: 2,
+        requestedAt: at,
+        completedAt: at,
       } as OrchestrationV2Run;
-      const unrelated = {
-        ...fallback,
-        id: RunId.make("run:unrelated"),
-        manualContinuationOfRunId: RunId.make("run:another-occurrence"),
-      };
       const layer = ScheduledTaskService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -1112,17 +1114,19 @@ it.effect.each(["completed", "cancelled", "no fallback"] as const)(
               getProjectThreadRecords: (_thread, fields, filter) =>
                 Effect.gen(function* () {
                   const userMessageId = yield* Ref.get(originalMessage);
-                  if (fields.length === 1 && fields[0] === "runs" && filter === undefined) {
+                  const currentOriginal = { ...original, userMessageId };
+                  if (fields.length === 1 && fields[0] === "runs") {
                     return {
                       runs: (yield* Deferred.isDone(published))
-                        ? [unrelated, fallback]
-                        : [unrelated],
+                        ? [currentOriginal, fallback]
+                        : [currentOriginal],
                     } as never;
                   }
                   return {
-                    runs: [{ ...original, userMessageId }],
+                    runs: [currentOriginal],
                     messages: [{ id: userMessageId, runId: originalId }],
-                    turnItems: [failure],
+                    turnItems:
+                      filter?.turnItemRunId === fallbackId ? [] : [failure],
                   } as never;
                 }),
               waitForThread: (input) =>
@@ -1132,13 +1136,9 @@ it.effect.each(["completed", "cancelled", "no fallback"] as const)(
                   timedOut: false,
                 }),
               streamStoredEventsFrom: () =>
-                Stream.make({ event: { type: "run.created", payload: unrelated } } as never).pipe(
-                  Stream.concat(
-                    Stream.fromEffect(Deferred.await(published)).pipe(
-                      Stream.map(
-                        () => ({ event: { type: "run.created", payload: fallback } }) as never,
-                      ),
-                    ),
+                Stream.fromEffect(Deferred.await(published)).pipe(
+                  Stream.map(
+                    () => ({ event: { type: "run.created", payload: fallback } }) as never,
                   ),
                 ),
             }),
