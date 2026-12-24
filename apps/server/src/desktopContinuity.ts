@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeSqlite from "node:sqlite";
 import type * as NodeStream from "node:stream";
-import type { DesktopBackendBootstrap } from "@t3tools/contracts";
+import type { DesktopBackendBootstrap } from "@t3tools/contracts/desktopBootstrap";
 
 type Bootstrap = DesktopBackendBootstrap & { t3Home: string; desktopBootstrapSecret: string };
 type Host = {
