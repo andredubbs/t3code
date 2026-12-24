@@ -1,8 +1,5 @@
 import { collectAssistantCitations } from "./assistantCitations.ts";
-import type {
-  OrchestrationV2ConversationMessage as Message,
-  OrchestrationV2Run,
-} from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage as Message, OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 
 // A local application of Strategic Imagination's Reframe and Estate Rethink's scale test.
 // Use the selected conversation only. Never turn arbitrary text from a reply into instructions.
