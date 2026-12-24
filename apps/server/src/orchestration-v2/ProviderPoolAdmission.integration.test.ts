@@ -84,6 +84,7 @@ const denied: Reply = {
 async function fakeBridge(
   admit: (body: Body) => Reply | undefined | Promise<Reply | undefined> = (body) =>
     acquired(body.attemptId),
+  readStatus?: () => object,
 ) {
   const root = await mkdtemp(join(tmpdir(), "t3-provider-pool-"));
   const keyFile = join(root, "key");
@@ -96,8 +97,17 @@ async function fakeBridge(
   const released = Promise.withResolvers<void>();
   const server = createServer((incoming, response) => {
     void (async () => {
-      if (incoming.method !== "POST" || incoming.headers.authorization !== `Bearer ${key}`) {
+      if (incoming.headers.authorization !== `Bearer ${key}`) {
         response.writeHead(401).end();
+        return;
+      }
+      if (incoming.method === "GET" && incoming.url === "/pool/status" && readStatus) {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(readStatus()));
+        return;
+      }
+      if (incoming.method !== "POST") {
+        response.writeHead(404).end();
         return;
       }
       const chunks: Buffer[] = [];
@@ -387,7 +397,7 @@ function fakeAdapter(
 }
 
 const threadId = ThreadId.make("thread:pool-integration");
-const dispatch = (createdBy: "user" | "agent" = "user") =>
+const dispatch = (createdBy: "user" | "agent" = "user", pinned = false) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* orchestrator.dispatch({
@@ -396,7 +406,7 @@ const dispatch = (createdBy: "user" | "agent" = "user") =>
       threadId,
       projectId: ProjectId.make("project:pool-test"),
       title: "Pool test",
-      modelSelection,
+      modelSelection: pinned ? { ...modelSelection, pinned: true } : modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -1028,6 +1038,7 @@ const outcomeRuntime = (
       },
     ),
     database,
+    pool,
   );
 };
 const outcomeServices = Layer.mergeAll(
@@ -1115,6 +1126,64 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
   expect(starts.map((turn) => turn.message.text)).toEqual([
     expect.stringContaining("Test a provider turn"),
   ]);
+});
+
+it("waits for a pinned seat already cooling down instead of requesting another turn", async () => {
+  let open = false;
+  let cooldownUntil: string | null = null;
+  await using bridge = await fakeBridge(
+    (body) =>
+      open
+        ? acquired(body.attemptId, String(body.exactTarget))
+        : {
+            status: 503,
+            body: {
+              reason: "exact_target_ineligible",
+              message: "No eligible capacity for this turn — pool-test: cooldown.",
+            },
+          },
+    () => ({
+      buckets: [
+        {
+          id: "pool-test",
+          seat: instanceId,
+          providerInstanceId: instanceId,
+          models: [modelSelection.model],
+          status: "available",
+          t3CooldownUntil: cooldownUntil,
+        },
+      ],
+    }),
+  );
+  const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+  const runtime = outcomeRuntime(
+    "thread-outcome-pinned-cooldown",
+    [fakeAdapter("completed", starts), fakeAdapter("completed", starts, fallbackInstanceId)],
+    bridge.layer(),
+  );
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      yield* dispatch("agent", true);
+      yield* worker.drain();
+      const sweep = yield* ThreadOutcomeWorker.makeSweep;
+      cooldownUntil = new Date(yield* minutesFromNow(90)).toISOString();
+      const at = (minutes: number) =>
+        minutesFromNow(minutes).pipe(Effect.flatMap(sweep), Effect.andThen(worker.drain()));
+      // The refusal is older than the retry worker's local cooldown, but the pool still knows.
+      yield* at(20);
+      expect(bridge.acquisitions).toHaveLength(1);
+      expect(starts).toHaveLength(0);
+      open = true;
+      cooldownUntil = null;
+      yield* at(21);
+      expect(bridge.acquisitions.map((entry) => entry.exactTarget)).toEqual([
+        instanceId,
+        instanceId,
+      ]);
+    }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+  );
+  expect(starts).toHaveLength(1);
 });
 
 it("continues a run the stall watchdog stopped, and leaves a stopped one alone", async () => {

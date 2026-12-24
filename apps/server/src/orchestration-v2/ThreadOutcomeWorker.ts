@@ -12,6 +12,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { routineSpan } from "@t3tools/shared/observability";
 import {
   type BridgePoolBucketStatus,
+  findMatchingBridgeBucket,
   resolveUsageLimitFallbackSelectionWithTrace,
 } from "@t3tools/shared/usageLimits";
 import * as Config from "effect/Config";
@@ -35,6 +36,7 @@ import { readRestartPlan } from "./RestartPlan.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { ReportedFallbackMoves } from "./UsageLimitRecoveryWorker.ts";
 import {
+  formatWhen,
   isRecoveryMessageId,
   isStallInterrupt,
   OUTCOME_BACKLOG_LISTED_MS,
@@ -417,6 +419,21 @@ export const makeSweep = Effect.gen(function* () {
         }
         const { thread, projectId, settled } = candidate;
         const latest = thread.runs[0]!;
+
+        if (plan.kind === "continue") {
+          const { instanceId, model } = plan.selection;
+          const provider = providers.find((entry) => entry.instanceId === instanceId);
+          const bucket = provider && findMatchingBridgeBucket(buckets, provider, model);
+          const cooldownUntil = Date.parse(bucket?.t3CooldownUntil ?? "");
+          // The local refusal age can elapse while the pool still holds this exact model.
+          if (cooldownUntil > nowMs) {
+            plan = {
+              kind: "wait",
+              untilMs: cooldownUntil,
+              line: `Retrying ${formatWhen(cooldownUntil, nowMs)} when the account frees up`,
+            };
+          }
+        }
 
         const summary =
           plan.kind === "continue" ? `continue on ${plan.selection.instanceId}` : null;
