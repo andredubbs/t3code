@@ -1,3 +1,4 @@
+
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -3825,6 +3826,58 @@ it.layer(
           }),
         ),
       ),
+    );
+
+    it.effect("reports a signed-out first-party CLI omitting tokenSource as unauthenticated", () =>
+      Effect.gen(function* () {
+        const status = yield* checkClaudeProviderStatus(
+          defaultClaudeSettings,
+          claudeCapabilities({
+            apiProvider: "firstParty",
+          }),
+          { ANTHROPIC_BASE_URL: "" },
+        );
+        assert.strictEqual(status.status, "error");
+        assert.strictEqual(status.auth.status, "unauthenticated");
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            const joined = args.join(" ");
+            if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
+    );
+
+    it.effect.each([
+      { email: "verified@example.com", subscriptionType: "Claude Max", status: "authenticated" },
+      { email: "other@example.com", subscriptionType: "Claude Max", status: "unauthenticated" },
+      { email: "verified@example.com", subscriptionType: "free", status: "unauthenticated" },
+      { email: undefined, subscriptionType: undefined, status: "unauthenticated" },
+    ])(
+      "requires the configured subscription account ($status)",
+      ({ email, subscriptionType, status }) =>
+        Effect.gen(function* () {
+          const provider = yield* checkClaudeProviderStatus(
+            { ...defaultClaudeSettings, expectedAccountEmail: "verified@example.com" },
+            claudeCapabilities({
+              apiProvider: "firstParty",
+              email,
+              subscriptionType,
+              tokenSource: "oauth_token",
+            }),
+            { ANTHROPIC_BASE_URL: "" },
+          );
+          assert.strictEqual(provider.auth.status, status);
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              if (args.join(" ") === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${args.join(" ")}`);
+            }),
+          ),
+        ),
     );
 
     it.effect.each([

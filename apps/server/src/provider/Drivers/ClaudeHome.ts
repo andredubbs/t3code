@@ -36,10 +36,19 @@ export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function
 });
 
 export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function* (
-  config: Pick<ClaudeSettings, "homePath">,
+  config: Pick<ClaudeSettings, "homePath"> & Partial<Pick<ClaudeSettings, "expectedAccountEmail">>,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const resolvedBaseEnv = baseEnv ?? process.env;
+  const resolvedBaseEnv = { ...(baseEnv ?? process.env) };
+  if (config.expectedAccountEmail) {
+    resolvedBaseEnv.CLAUDE_CODE_OAUTH_TOKEN = "";
+    resolvedBaseEnv.ANTHROPIC_API_KEY = "";
+    resolvedBaseEnv.ANTHROPIC_AUTH_TOKEN = "";
+    resolvedBaseEnv.ANTHROPIC_BASE_URL = "";
+    resolvedBaseEnv.CLAUDE_CODE_USE_BEDROCK = "";
+    resolvedBaseEnv.CLAUDE_CODE_USE_VERTEX = "";
+    resolvedBaseEnv.CLAUDE_CODE_USE_FOUNDRY = "";
+  }
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;
   const resolvedHomePath = yield* resolveClaudeHomePath(config);

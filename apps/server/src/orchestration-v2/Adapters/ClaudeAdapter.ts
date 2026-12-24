@@ -1,4 +1,5 @@
 import * as Layer from "effect/Layer";
+import { verifyClaudeSubscriptionLogin } from "../../provider/ClaudeProvider.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -7373,6 +7374,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }),
     openSession: Effect.fn("ClaudeAdapter.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
+        if (adapterOptions.settings.expectedAccountEmail) {
+          yield* verifyClaudeSubscriptionLogin(
+            adapterOptions.settings,
+            adapterOptions.environment,
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(Path.Path, adapterOptions.path),
+          );
+        }
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;

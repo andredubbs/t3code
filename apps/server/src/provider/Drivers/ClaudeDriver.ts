@@ -74,6 +74,7 @@ import {
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { makeClaudeSubscriptionAuth } from "./ClaudeSubscriptionAuth.ts";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
@@ -335,6 +336,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               : Effect.void,
           ),
           Effect.map(stampIdentity),
+          Effect.map((provider) =>
+            effectiveConfig.expectedAccountEmail && effectiveConfig.homePath && provider.installed
+              ? {
+                  ...provider,
+                  setup: { canAuthenticate: true, canInstall: false },
+                  auth: { ...provider.auth, canLogout: false },
+                }
+              : provider,
+          ),
         ),
       ),
       // Disabled checks never reach the probe; failed version checks and interruption stop it early.
@@ -531,6 +541,22 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ),
     );
 
+    const auth =
+      effectiveConfig.expectedAccountEmail && effectiveConfig.homePath && enabled
+        ? yield* makeClaudeSubscriptionAuth({
+            instanceId,
+            binaryPath: effectiveConfig.binaryPath,
+            configDir,
+            cwd: stateDir,
+            email: effectiveConfig.expectedAccountEmail,
+            environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
+            refresh: Cache.invalidateAll(capabilitiesProbeCache).pipe(
+              Effect.andThen(snapshot.refresh),
+              Effect.andThen(snapshot.getSnapshot),
+            ),
+          })
+        : undefined;
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -544,6 +570,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       enabled,
       snapshot,
+      ...(auth ? { auth } : {}),
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.

@@ -219,21 +219,40 @@ function apiProviderAuthMetadata(
     : { type: "cloudProvider", label: "Cloud provider" };
 }
 
-/** Probe completion only proves Claude started. Only tokenSource: "none" disproves auth. */
+function hasClaudeSubscription(plan: string | undefined) {
+  return Boolean(plan?.trim() && !/^(free|none|unknown|api|console)$/i.test(plan.trim()));
+}
+
+/**
+ * Probe completion only proves Claude started. Older CLIs omit `account` entirely
+ * (`apiProvider === undefined`), which stays authenticated; a first-party account payload
+ * with no credential source, email, or subscription means the CLI profile is signed out.
+ */
 function claudeAuthStatus(
   capabilities: Pick<
     ClaudeCapabilitiesProbe,
     "email" | "subscriptionType" | "tokenSource" | "apiKeySource" | "apiProvider"
   >,
+  expectedEmail: string,
 ): "authenticated" | "unauthenticated" {
+  if (expectedEmail) {
+    return capabilities.apiProvider === "firstParty" &&
+      !hasApiKey(capabilities.apiKeySource) &&
+      capabilities.email?.trim().toLowerCase() === expectedEmail.toLowerCase() &&
+      hasClaudeSubscription(capabilities.subscriptionType)
+      ? "authenticated"
+      : "unauthenticated";
+  }
   if (capabilities.apiProvider !== undefined && capabilities.apiProvider !== "firstParty") {
     return "authenticated";
   }
-  if (capabilities.tokenSource !== "none") return "authenticated";
-  // API keys can authenticate with tokenSource: none; also check key and account fields.
-  return hasApiKey(capabilities.apiKeySource) || capabilities.email || capabilities.subscriptionType
-    ? "authenticated"
-    : "unauthenticated";
+  if (capabilities.tokenSource && capabilities.tokenSource !== "none") return "authenticated";
+  if (hasApiKey(capabilities.apiKeySource) || capabilities.email || capabilities.subscriptionType) {
+    return "authenticated";
+  }
+  return capabilities.tokenSource === "none" || capabilities.apiProvider === "firstParty"
+    ? "unauthenticated"
+    : "authenticated";
 }
 
 // Bedrock initialization includes backend startup and awsAuthRefresh, taking longer than first-party auth.
@@ -780,6 +799,47 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   return yield* spawnAndCollect(claudeSettings.binaryPath, command);
 });
 
+class ClaudeSubscriptionLoginRequired extends Schema.TaggedError<ClaudeSubscriptionLoginRequired>()(
+  "ClaudeSubscriptionLoginRequired",
+  { message: Schema.String },
+) {}
+
+const ClaudeNativeAuthStatus = Schema.fromJsonString(
+  Schema.Struct({
+    loggedIn: Schema.Boolean,
+    authMethod: Schema.String,
+    email: Schema.optionalKey(Schema.String),
+    subscriptionType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  }),
+);
+
+export const verifyClaudeSubscriptionLogin = Effect.fn("Claude.verifySubscriptionLogin")(function* (
+  settings: ClaudeSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  const expected = settings.expectedAccountEmail.toLowerCase();
+  if (!expected) return;
+  const result = yield* runClaudeCommand(settings, ["auth", "status"], environment).pipe(
+    Effect.scoped,
+    Effect.timeout(DEFAULT_TIMEOUT_MS),
+    Effect.option,
+  );
+  if (Option.isSome(result) && result.value.code === 0) {
+    const status = Schema.decodeExit(ClaudeNativeAuthStatus)(result.value.stdout);
+    if (
+      status._tag === "Success" &&
+      status.value.loggedIn &&
+      status.value.authMethod === "claude.ai" &&
+      status.value.email?.trim().toLowerCase() === expected &&
+      hasClaudeSubscription(status.value.subscriptionType ?? undefined)
+    )
+      return;
+  }
+  return yield* new ClaudeSubscriptionLoginRequired({
+    message: `Sign in with the Claude subscription for ${settings.expectedAccountEmail}.`,
+  });
+});
+
 export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnapshot")(function* (
   claudeSettings: ClaudeSettings,
   machineSnapshot: ServerProvider,
@@ -1013,7 +1073,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;
   const endpoint = customApiEndpoint ? URL.parse(baseUrl?.trim() ?? "")?.origin : undefined;
-  if (!customApiEndpoint && claudeAuthStatus(capabilities) === "unauthenticated") {
+  if (
+    (claudeSettings.expectedAccountEmail || !customApiEndpoint) &&
+    (claudeAuthStatus(capabilities, claudeSettings.expectedAccountEmail) === "unauthenticated" ||
+      (claudeSettings.expectedAccountEmail && customApiEndpoint))
+  ) {
     const path = yield* Path.Path;
     const configDir = (yield* makeClaudeEnvironment(claudeSettings, resolvedEnvironment))
       .CLAUDE_CONFIG_DIR;
@@ -1030,8 +1094,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: parsedVersion,
         status: "error",
         auth: { status: "unauthenticated" },
-        message:
-          configDir === undefined
+        message: claudeSettings.expectedAccountEmail
+          ? `Sign in with the Claude subscription for ${claudeSettings.expectedAccountEmail}.`
+          : configDir === undefined
             ? "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."
             : claudeSignedOutMessage({ configDir, cwd: path.resolve(cwd ?? ".") }),
       },
