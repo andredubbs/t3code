@@ -1,4 +1,4 @@
-import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts/orchestrationV2";
 import { PromptUpgradeButton } from "./PromptUpgradeButton";
 import { desktopEditor } from "./upgradeClient";
 import { WorkflowComposerButtons } from "../workflowButtons/WorkflowComposerButtons";
