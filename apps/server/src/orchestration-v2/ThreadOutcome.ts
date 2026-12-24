@@ -195,6 +195,17 @@ export function planThreadOutcome(input: {
       : OUTCOME_RETRY_DELAYS_MS[Math.min(delayIndex, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
   const due = latest.endedAtMs + (slow ? OUTCOME_SLOW_RETRY_MS : delay);
   if (nowMs < due) {
+    // A refusal before the model ran belongs to that account. A return to a previously
+    // tried account must still wait, even when the worker restored it automatically.
+    if (
+      seatBound &&
+      !slow &&
+      latest.selection !== null &&
+      !latest.reachedModel &&
+      !thread.runs.some((run) => run.selection?.instanceId === thread.selection.instanceId)
+    ) {
+      return { kind: "continue", selection: thread.selection };
+    }
     return { kind: "wait", untilMs: due, line: `Retrying ${formatWhen(due, nowMs)}` };
   }
 

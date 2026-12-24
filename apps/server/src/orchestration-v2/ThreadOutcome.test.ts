@@ -90,6 +90,31 @@ describe("planThreadOutcome", () => {
     });
   });
 
+  it("does not make a newly selected account wait out another account's refusals", () => {
+    const refusals = Array.from({ length: 5 }, (_, index) =>
+      failed(sinceMs + (5 - index) * HOUR, "", {
+        selection: other,
+        reachedModel: false,
+        failure: {
+          class: "provider_error",
+          code: "seat_cooldown",
+          message: "No eligible capacity for this turn",
+          retryable: true,
+        },
+      }),
+    );
+    const now = refusals[0]!.endedAtMs + 180_000;
+    expect(plan(refusals, now)).toEqual({ kind: "continue", selection: home });
+    const refusedHere = { ...refusals[0]!, selection: home };
+    expect(plan([refusedHere, ...refusals.slice(1)], now)).toMatchObject({ kind: "wait" });
+    expect(plan([...refusals, { ...refusedHere, endedAtMs: sinceMs }], now)).toMatchObject({
+      kind: "wait",
+    });
+    expect(plan([{ ...refusals[0]!, stop: "meant" }, ...refusals.slice(1)], now)).toEqual({
+      kind: "none",
+    });
+  });
+
   it("slows down after a few paid tries, then stops, and never asks", () => {
     const failures = (count: number) =>
       Array.from({ length: count }, (_, index) => failed(sinceMs + (count - index) * HOUR, "boom"));
