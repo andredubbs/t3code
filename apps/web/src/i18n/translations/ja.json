@@ -13188,5 +13188,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["ラベルは ", ["provider"], " で始めてください。"],
+  "592a927a7c172229": ["プロバイダー名には ", ["provider"], " を使用してください。別の製品名は使えません。"],
+  "d5b00c8861959d3b": [["model"], " はモデルです。モデルはモデルピッカーで選択し、プロバイダーのラベルには含めないでください。"],
+  "64c3bb93b31030f8": [["label"], " はすでに別のインスタンスの名前です。異なるアカウント名を付けてください。"],
+  "511dbae25d457a62": [["token"], " はプランまたはハーネス名であり、アカウントではありません。サインイン中のアカウント名（gmail や iCloud など）を付けてください。"],
+  "fac9b41f79914fa9": ["別の ", ["provider"], " インスタンスが存在します。このアカウントにはサインイン名（gmail や iCloud など）を付けてください。"]
 }

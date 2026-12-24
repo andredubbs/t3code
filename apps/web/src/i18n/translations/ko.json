@@ -12346,5 +12346,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["라벨을 ", ["provider"], "(으)로 시작하세요."],
+  "592a927a7c172229": ["공급자 이름으로 ", ["provider"], "을(를) 사용하세요. 다른 제품 이름은 사용할 수 없습니다."],
+  "d5b00c8861959d3b": [["model"], "은(는) 모델입니다. 모델은 모델 선택기에서 고르고 공급자 라벨에는 넣지 마세요."],
+  "64c3bb93b31030f8": [["label"], "은(는) 이미 다른 인스턴스의 이름입니다. 다른 계정 이름을 지정하세요."],
+  "511dbae25d457a62": [["token"], "은(는) 플랜 또는 하네스 이름이며 계정이 아닙니다. 로그인한 계정 이름(gmail 또는 iCloud 등)을 지정하세요."],
+  "fac9b41f79914fa9": ["다른 ", ["provider"], " 인스턴스가 있습니다. 이 계정에는 로그인 이름(gmail 또는 iCloud 등)을 지정하세요."]
 }

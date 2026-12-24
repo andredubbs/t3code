@@ -13165,5 +13165,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["Commencez le libellé par ", ["provider"], "."],
+  "592a927a7c172229": ["Utilisez ", ["provider"], " comme nom du fournisseur, pas un autre nom de produit."],
+  "d5b00c8861959d3b": [["model"], " est un modèle. Choisissez les modèles dans le sélecteur de modèles, pas dans le libellé du fournisseur."],
+  "64c3bb93b31030f8": [["label"], " nomme déjà une autre instance. Nommez le compte qui diffère."],
+  "511dbae25d457a62": [["token"], " désigne une offre ou une variante, pas le compte. Nommez le compte connecté, par exemple gmail ou iCloud."],
+  "fac9b41f79914fa9": ["Une autre instance ", ["provider"], " existe. Nommez ce compte d'après sa connexion, par exemple gmail ou iCloud."]
 }

@@ -13360,5 +13360,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["Beginne die Bezeichnung mit ", ["provider"], "."],
+  "592a927a7c172229": ["Verwende ", ["provider"], " als Anbieternamen, nicht einen anderen Produktnamen."],
+  "d5b00c8861959d3b": [["model"], " ist ein Modell. Wähle Modelle in der Modellauswahl, nicht in der Anbieterbezeichnung."],
+  "64c3bb93b31030f8": [["label"], " benennt bereits eine andere Instanz. Benenne das Konto, das sich unterscheidet."],
+  "511dbae25d457a62": [["token"], " benennt einen Tarif oder eine Harness, nicht das Konto. Benenne das angemeldete Konto, etwa gmail oder iCloud."],
+  "fac9b41f79914fa9": ["Eine weitere ", ["provider"], "-Instanz besteht. Benenne dieses Konto nach seiner Anmeldung, etwa gmail oder iCloud."]
 }

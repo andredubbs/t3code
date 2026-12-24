@@ -13899,5 +13899,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["Rozpocznij etykietę od ", ["provider"], "."],
+  "592a927a7c172229": ["Użyj ", ["provider"], " jako nazwy dostawcy, a nie nazwy innego produktu."],
+  "d5b00c8861959d3b": [["model"], " to model. Wybieraj modele w selektorze modeli, a nie w etykiecie dostawcy."],
+  "64c3bb93b31030f8": [["label"], " już nazywa inną instancję. Podaj nazwę konta, które się różni."],
+  "511dbae25d457a62": [["token"], " to plan lub nazwa harnessu, a nie konto. Podaj nazwę zalogowanego konta, na przykład gmail lub iCloud."],
+  "fac9b41f79914fa9": ["Istnieje inna instancja ", ["provider"], ". Nazwij to konto według jego logowania, na przykład gmail lub iCloud."]
 }

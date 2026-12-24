@@ -12846,5 +12846,11 @@
   "5fac8cbcd6b599e6": "The move could not be confirmed.",
   "78b4441884001ada": "The source is still confirming ownership. Open the thread to see where it continues.",
   "7b0aa21dde485b57": "Open",
-  "7483f232124b73b2": "selected"
+  "7483f232124b73b2": "selected",
+  "29c39caa7b3106e2": ["Börja etiketten med ", ["provider"], "."],
+  "592a927a7c172229": ["Använd ", ["provider"], " som leverantörsnamn, inte ett annat produktnamn."],
+  "d5b00c8861959d3b": [["model"], " är en modell. Välj modeller i modellväljaren, inte i leverantörsetiketten."],
+  "64c3bb93b31030f8": [["label"], " namnger redan en annan instans. Namnge kontot som skiljer sig."],
+  "511dbae25d457a62": [["token"], " är en plan eller harness, inte kontot. Namnge det inloggade kontot, till exempel gmail eller iCloud."],
+  "fac9b41f79914fa9": ["Det finns en annan ", ["provider"], "-instans. Namnge det här kontot efter dess inloggning, till exempel gmail eller iCloud."]
 }
