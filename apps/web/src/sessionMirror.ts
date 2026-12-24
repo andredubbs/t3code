@@ -1,4 +1,5 @@
-import { EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 /**
  * Keeps this window's unsent messages where the other Mac can pick them up, and puts the other Mac's

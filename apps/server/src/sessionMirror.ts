@@ -1,14 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Small synchronous files shared with the machine's mirror, read the way RestartPlan reads its plan.
-import {
-  AuthOrchestrationOperateScope,
-  CommandId,
-  EnvironmentId,
-  IsoDateTime,
-  ModelSelection,
-  RuntimeMode,
-  ThreadId,
-  type ProjectId,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { CommandId, EnvironmentId, IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
