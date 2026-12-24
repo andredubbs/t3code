@@ -9,6 +9,7 @@ import {
 
 const codex = ProviderDriverKind.make("codex");
 const claude = ProviderDriverKind.make("claudeAgent");
+const antigravity = ProviderDriverKind.make("antigravity");
 const acpRegistry = ProviderDriverKind.make("acpRegistry");
 
 const codes = (input: Parameters<typeof providerInstanceLabelIssues>[0]) =>
@@ -46,6 +47,23 @@ describe("providerInstanceLabelIssues", () => {
 
   it("keeps a model out of the provider label", () => {
     expect(codes({ label: "Codex — gpt-5.4", driver: codex })).toEqual(["model-in-label"]);
+    expect(codes({ label: "Claude — Sonnet", driver: claude })).toEqual(["model-in-label"]);
+    expect(codes({ label: "Claude — iCloud (Sonnet)", driver: claude })).toEqual([
+      "model-in-label",
+    ]);
+  });
+
+  it("names the provider before anything else", () => {
+    expect(codes({ label: "Gmail", driver: codex })).toEqual(["provider-mismatch"]);
+    // Gemini is a model family; the provider is Antigravity.
+    expect(codes({ label: "Gemini Gmail", driver: antigravity })).toEqual(["provider-mismatch"]);
+    expect(codes({ label: "(Freed lab)", driver: codex })).toEqual(["provider-mismatch"]);
+  });
+
+  it("treats a harness word as a qualifier, not an account", () => {
+    expect(codes({ label: "Claude — lab", driver: claude })).toEqual([
+      "plan-or-harness-as-identity",
+    ]);
   });
 
   it("rejects another provider's product name and a different provider", () => {

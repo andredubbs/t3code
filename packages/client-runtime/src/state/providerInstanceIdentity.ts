@@ -58,9 +58,9 @@ const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   anthropic: "claudeAgent",
 };
 
+// A model family word names the model, never the provider or the account.
 const MODEL_FAMILY =
   /(?:gpt|claude|opus|sonnet|haiku|gemini|deepseek|qwen|llama|mistral|composer)/iu;
-const MODEL_VERSION = /(?:\d+(?:\.\d+)*|latest|thinking)/iu;
 
 export type ProviderInstanceLabelIssueCode =
   | "provider-mismatch"
@@ -136,9 +136,9 @@ function accountWords(words: ReadonlyArray<string>): ReadonlyArray<string> {
 function modelToken(words: ReadonlyArray<string>): string | null {
   for (const word of words) {
     const normalized = word.toLowerCase();
-    if (!MODEL_FAMILY.test(normalized) || !MODEL_VERSION.test(normalized)) continue;
     // Provider names themselves can contain a family word ("Claude", "Grok Build"), but this
-    // runs on the part after the provider, so only a model-ish token lands here.
+    // runs on the part after the provider, so only a model token lands here.
+    if (!MODEL_FAMILY.test(normalized)) continue;
     return word;
   }
   return null;
@@ -189,33 +189,36 @@ export function providerInstanceLabelIssues(
 
   const { body, qualifier } = splitLabel(label);
   const segments = body.split(SEGMENT_SEPARATOR).filter((segment) => segment.trim().length > 0);
-  if (segments.length === 0) return issues;
 
   // ACP harness labels name the agent and its team ("Astra team — OMP on Pro"), not an account
   // on a first-party driver, so only a duplicate can make one ambiguous.
   const firstParty = input.driver !== "acpRegistry";
+  if (segments.length === 0) {
+    if (firstParty) {
+      issues.push({ code: "provider-mismatch", providerLabel, found: label });
+    }
+    return issues;
+  }
+
   if (firstParty) {
+    // The provider comes first, so a label cannot present a model family or another product
+    // name ("Gemini", "ChatGPT") as if it were the provider.
     const first = segments[0]!.trim();
-    const otherProvider = Object.entries(
-      PROVIDER_DISPLAY_NAMES as Readonly<Record<string, string | undefined>>,
-    ).find(
-      ([driver, name]) =>
-        driver !== input.driver && name !== undefined && isProviderNameStart(first, name),
-    )?.[1];
-    if (otherProvider !== undefined) {
-      issues.push({ code: "provider-mismatch", providerLabel, found: first });
-    } else if (!isProviderNameStart(first, providerLabel)) {
+    if (!isProviderNameStart(first, providerLabel)) {
       const alias = PROVIDER_ALIASES[first.toLowerCase()];
-      if (alias !== undefined && alias === input.driver) {
-        issues.push({ code: "provider-alias", providerLabel, found: first });
-      }
+      issues.push({
+        code: alias === input.driver ? "provider-alias" : "provider-mismatch",
+        providerLabel,
+        found: first,
+      });
     }
   }
 
   const rest = segments.slice(1).join(" ");
   const restWords = wordsIn(rest);
 
-  const model = modelToken(restWords);
+  const model =
+    modelToken(restWords) ?? (qualifier === null ? null : modelToken(wordsIn(qualifier)));
   if (model !== null) {
     issues.push({ code: "model-in-label", providerLabel, found: model });
   }
@@ -233,18 +236,12 @@ export function providerInstanceLabelIssues(
   }
 
   if (firstParty && ACCOUNT_DRIVERS.has(input.driver)) {
-    // "Gmail" alone still names the account when the provider is obvious from its icon.
-    const identityWords =
-      restWords.length > 0
-        ? restWords
-        : isProviderNameStart(segments[0]!.trim(), providerLabel)
-          ? []
-          : wordsIn(segments[0]!.trim());
-    const accounts = accountWords(identityWords);
+    const accounts = accountWords(restWords);
     if (accounts.length === 0) {
-      const plan = identityWords.find(isPlanWord);
-      if (plan !== undefined) {
-        issues.push({ code: "plan-or-harness-as-identity", providerLabel, found: plan });
+      // A plan or harness word ("Freed", "lab") is not an account even if it is not empty.
+      const misuse = restWords.find((word) => isPlanWord(word) || isQualifierWord(word));
+      if (misuse !== undefined) {
+        issues.push({ code: "plan-or-harness-as-identity", providerLabel, found: misuse });
       }
       if ((input.siblingLabels ?? []).length > 0) {
         issues.push({ code: "missing-account", providerLabel, found: null });

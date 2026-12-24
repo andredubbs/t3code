@@ -10,6 +10,7 @@ import { useState, type ReactNode } from "react";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import {
   formatProviderInstanceLabel,
+  isProviderInstanceLabelBlockingIssue,
   providerInstanceLabelIssues,
 } from "@t3tools/client-runtime/state/provider-instance-identity";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -70,7 +71,7 @@ export function AddCodexAccountDialog({
           label: displayName,
           driver: CODEX_DRIVER_KIND,
           siblingLabels,
-        }).at(0);
+        }).find(isProviderInstanceLabelBlockingIssue);
   const accountError =
     firstAccountIssue === undefined
       ? null
