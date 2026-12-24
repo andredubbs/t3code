@@ -40,6 +40,7 @@ import {
   deriveThreadStructureRuntime,
   formatModelSelectionEffort,
   isBackgroundWorkRefusal,
+  threadRouteNote,
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -1290,6 +1291,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       userInput,
     ],
   );
+  const routeNote = threadRouteNote(shell);
   const composerAccessory = useMemo(
     () => (
       <>
@@ -1297,6 +1299,13 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           <MissingWorkspaceCard thread={shell} workspace={missingWorkspace} />
         ) : null}
         {shell ? <ThreadHandoffCard thread={shell} /> : null}
+        {routeNote === null ? null : (
+          <View layout={{ paddingHorizontal: 16, paddingBottom: 6 }}>
+            <Text fontSize={12} color={theme.secondary} numberOfLines={1}>
+              {routeNote}
+            </Text>
+          </View>
+        )}
         {shell ? (
           <UsageLimitRecoveryCard
             key={shell.latestRun?.runId}
@@ -1352,9 +1361,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       hideAccessory,
       missingWorkspace,
       openThreadReview,
+      routeNote,
       runControls.queuedCount,
       shell,
       sideChatsShown,
+      theme.secondary,
       threadRef,
       toggleAgentsInspector,
     ],

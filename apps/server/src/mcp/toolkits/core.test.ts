@@ -67,6 +67,7 @@ import * as McpInvocationContext from "../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../McpToolAccess.testkit.ts";
 import { dispatchFailure } from "../threadAccess.ts";
 import * as ToolFailures from "../ToolFailures.ts";
+import { ReportedFallbackMoves } from "../../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as AttachmentHandlers from "./attachment/handlers.ts";
 import { McpAttachmentInput } from "./attachment/input.ts";
 import * as EnvironmentHandlers from "./environment/handlers.ts";
@@ -789,6 +790,80 @@ it.effect("only a full-access client may change a thread's own agent mode", () =
                   return { sequence: 7, storedEvents: [] };
                 })
               : real.dispatch(command),
+        }),
+      }),
+    ),
+  );
+});
+
+it.effect(
+  "an agent's switch after a refused turn is a stand-in unless the user asked for it",
+  () => {
+    const picks: Array<unknown> = [];
+    const movedThreadId = ThreadId.make("moved-thread");
+    const home = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+    const standIn = { instanceId: "acp-agent", model: "default" };
+    return Effect.gen(function* () {
+      const moves = yield* ReportedFallbackMoves;
+      moves.length = 0;
+      const server = yield* McpServer.McpServer;
+      const configure = (extra: object) =>
+        server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: movedThreadId, modelSelection: standIn, ...extra },
+          })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      expect((yield* configure({})).isError).toBe(false);
+      expect(moves.splice(0)).toMatchObject([
+        { threadId: movedThreadId, origin: home, fallback: standIn },
+      ]);
+      expect((yield* configure({ permanent: true })).isError).toBe(false);
+      expect(moves).toEqual([]);
+      expect(picks).toEqual([standIn, { ...standIn, pinned: true }]);
+    }).pipe(
+      Effect.provide(
+        layerThreadServer({
+          seedThreads: [
+            {
+              ...McpToolAccessTestkit.liveThreadShell(movedThreadId, { activeRunId: null }),
+              projectId: ProjectId.make("project"),
+              providerInstanceId: home.instanceId,
+              modelSelection: home,
+            },
+          ],
+          wrapThreads: (real) => ({
+            getProjectThreadRecords: (input, fields, filter) =>
+              real.getProjectThreadRecords(input, fields, filter).pipe(
+                Effect.map(
+                  (records) =>
+                    ({
+                      ...records,
+                      runs: [{ id: "run-1", ordinal: 1, status: "failed", modelSelection: home }],
+                      turnItems: filter?.turnItemTypes?.includes("error")
+                        ? [
+                            {
+                              type: "error",
+                              runId: "run-1",
+                              failure: { class: "usage_limit", message: "Out of quota" },
+                            },
+                          ]
+                        : [],
+                    }) as never,
+                ),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if ("modelSelection" in command) picks.push(command.modelSelection);
+                return { sequence: 7, storedEvents: [] };
+              }),
+          }),
         }),
       }),
     ),

@@ -701,6 +701,14 @@ export function limitRecoveryOwnsSnooze(input: {
   );
 }
 
+/** The composer's one line about where this thread runs, unless the usage-limit notice says it. */
+export function threadRouteNote(thread: EnvironmentThreadShell | null): string | null {
+  const { status, lastErrorClass } = thread?.runtime ?? {};
+  return status === "failed" && lastErrorClass === "usage_limit"
+    ? null
+    : (thread?.routeNote ?? null);
+}
+
 export function threadLimitNoticeResetAt(thread: EnvironmentThreadShell, nowMs: number) {
   return usageLimitNoticeResetAt({
     runId: thread.latestRun?.runId,

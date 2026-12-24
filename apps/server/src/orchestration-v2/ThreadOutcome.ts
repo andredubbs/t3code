@@ -17,11 +17,10 @@ export const OUTCOME_CUT_OFF_GRACE_MS = 10 * MINUTE;
 export const OUTCOME_BACKLOG_MS = HOUR;
 export const OUTCOME_BACKLOG_LISTED_MS = 7 * 24 * HOUR;
 export const OUTCOME_RETRY_DELAYS_MS = [MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOUR, 6 * HOUR];
-export const OUTCOME_ACCOUNT_COOLDOWN_MS = 15 * MINUTE;
-/** Long enough to sign in; after it the account is tried again. */
-export const OUTCOME_SIGN_IN_COOLDOWN_MS = HOUR;
 /** Automatic tries on one request before they slow to one a day. */
 export const OUTCOME_MAX_RETRIES = 6;
+/** Refusals before any model ran cost nothing, so each route in a long chain gets its try. */
+export const OUTCOME_MAX_REFUSALS = 10;
 export const OUTCOME_SLOW_RETRY_MS = 24 * HOUR;
 /** A request still failing this long after it first did stays failed. */
 export const OUTCOME_STOP_AFTER_MS = 7 * 24 * HOUR;
@@ -73,7 +72,13 @@ export interface OutcomeThread {
 
 export type ThreadOutcomePlan =
   | { readonly kind: "none" }
-  | { readonly kind: "wait"; readonly untilMs: number; readonly line: string | null }
+  | {
+      readonly kind: "wait";
+      readonly untilMs: number;
+      readonly line: string | null;
+      /** The shared record this wait is sitting out, when a refusal caused it. */
+      readonly incident?: string;
+    }
   | { readonly kind: "continue"; readonly selection: ModelSelection }
   /** `pin` names what is needed, so one pinned thread stands for every thread needing it. */
   | { readonly kind: "ask"; readonly line: string; readonly pin: string };
@@ -82,6 +87,14 @@ export type ThreadOutcomePlan =
 export const ASK_PREFIX = "Needs you: ";
 
 type FailureKind = "limit" | "seat" | "key" | "signin" | "other";
+
+/** The shared record of each kind of refusal. Closing one is a reason to look at its turns again. */
+export const REFUSAL_INCIDENTS: Readonly<Record<Exclude<FailureKind, "other">, string>> = {
+  limit: "t3-provider-routing-no-eligible-capacity",
+  seat: "t3-pool-refused-turn",
+  key: "t3-provider-authentication",
+  signin: "t3-provider-authentication",
+};
 
 /** Keys belong to the machine's setup. No sign-in fixes one, so the account is passed over. */
 const API_KEY = /api[ _-]?key/i;
@@ -106,6 +119,12 @@ export function failureKind(failure: OrchestrationV2ProviderFailure | null): Fai
 }
 
 const NONE: ThreadOutcomePlan = { kind: "none" };
+
+function refusalLine(kind: FailureKind, account: string): string {
+  if (kind === "limit") return `Waiting for ${account} to refill`;
+  if (kind === "key") return `Waiting for a working key on ${account}`;
+  return `Waiting for ${account} to open`;
+}
 
 const resetAtMs = (run: OutcomeRun): number => {
   const value = run.failure?.resetAt;
@@ -133,6 +152,13 @@ export function planThreadOutcome(input: {
     failures: ReadonlyArray<FailedRoute>,
   ) => ModelSelection | null;
   readonly accountName: (instanceId: string) => string;
+  /** When anything a refusal on this account depended on last changed. */
+  readonly routeChangedAtMs: (instanceId: string, incident: string) => number;
+  readonly serverChangedAtMs: number;
+  /** A live reading shows the window that refused this run has already reopened. */
+  readonly reopenedEarly: (selection: ModelSelection, resetAtMs: number) => boolean;
+  /** True when `selection` would meet the same failure. */
+  readonly sharesFailure: (failed: FailedRoute, selection: ModelSelection) => boolean;
 }): ThreadOutcomePlan {
   const { thread, nowMs, sinceMs } = input;
   const latest = thread.runs[0];
@@ -179,33 +205,34 @@ export function planThreadOutcome(input: {
   if (paid >= OUTCOME_PAID_MAX || nowMs - thread.runs.at(-1)!.endedAtMs >= OUTCOME_STOP_AFTER_MS) {
     return NONE;
   }
-  const slow =
-    retries.length >= OUTCOME_MAX_RETRIES ||
-    paid >= (kind === "limit" ? OUTCOME_PAID_LIMIT_HOPS : OUTCOME_PAID_RETRIES);
-
   const seatBound = kind !== "other";
-  // An account problem moves straight to another account; anything else first retries in place.
-  const delayIndex = seatBound ? retries.length - 1 : retries.length;
-  const delay =
-    delayIndex < 0
+  // A new server version decides afresh, so tries the old one spent do not slow it down.
+  const tries = retries.filter((run) => run.endedAtMs > input.serverChangedAtMs).length;
+  const slow =
+    tries >= (seatBound && !latest.reachedModel ? OUTCOME_MAX_REFUSALS : OUTCOME_MAX_RETRIES) ||
+    paid >= (kind === "limit" ? OUTCOME_PAID_LIMIT_HOPS : OUTCOME_PAID_RETRIES);
+  // Nothing says when a crash or a dropped stream is worth another try, so only those back off.
+  const delay = slow
+    ? OUTCOME_SLOW_RETRY_MS
+    : seatBound || retries.length === 0
       ? 0
-      : OUTCOME_RETRY_DELAYS_MS[Math.min(delayIndex, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
-  const due = latest.endedAtMs + (slow ? OUTCOME_SLOW_RETRY_MS : delay);
+      : OUTCOME_RETRY_DELAYS_MS[Math.min(retries.length, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
+  const due = latest.endedAtMs + delay;
   if (nowMs < due) {
-    // A refusal before the model ran belongs to that account. A return to a previously
-    // tried account must still wait, even when the worker restored it automatically.
-    if (
-      seatBound &&
-      !slow &&
-      latest.selection !== null &&
-      !latest.reachedModel &&
-      !thread.runs.some((run) => run.selection?.instanceId === thread.selection.instanceId)
-    ) {
-      return { kind: "continue", selection: thread.selection };
-    }
     return { kind: "wait", untilMs: due, line: `Retrying ${formatWhen(due, nowMs)}` };
   }
 
+  // A refusal stands until what it depended on changes, never for a set time.
+  const stands = (run: OutcomeRun, refusal: Exclude<FailureKind, "other">, at: ModelSelection) => {
+    const resetMs = resetAtMs(run);
+    if (resetMs > nowMs) return !input.reopenedEarly(at, resetMs);
+    if (resetMs > run.endedAtMs) return false;
+    return (
+      input.routeChangedAtMs(at.instanceId, REFUSAL_INCIDENTS[refusal]) <= run.endedAtMs &&
+      // Facts can change where nobody can see them, so even a silent account is asked once a day.
+      nowMs - run.endedAtMs < OUTCOME_SLOW_RETRY_MS
+    );
+  };
   const excluded = new Set<string>();
   const failures: Array<FailedRoute> = [];
   const exclude = (run: OutcomeRun, { instanceId, model }: ModelSelection) => {
@@ -213,25 +240,19 @@ export function planThreadOutcome(input: {
     failures.push({ instanceId, model, scope: failureScope(run.failure) });
   };
   for (const run of thread.runs) {
-    const runKind = failureKind(run.failure);
-    if (run.selection === null || run.status !== "failed" || runKind === "other") continue;
-    const cooldown =
-      runKind === "signin" || runKind === "key"
-        ? OUTCOME_SIGN_IN_COOLDOWN_MS
-        : OUTCOME_ACCOUNT_COOLDOWN_MS;
-    if (resetAtMs(run) > nowMs || nowMs - run.endedAtMs < cooldown) {
-      exclude(run, run.selection);
-    }
+    const refusal = failureKind(run.failure);
+    if (run.selection === null || run.status !== "failed" || refusal === "other") continue;
+    if (stands(run, refusal, run.selection)) exclude(run, run.selection);
   }
   const changedByUser =
     latest.selection !== null &&
     (latest.selection.instanceId !== thread.selection.instanceId ||
       latest.selection.model !== thread.selection.model);
-  // The same account gets one more try unless the fault is the account's. A changed selection is
-  // followed, but not back to an account that just refused: the return-to-origin also changes it.
+  // The thread's own route comes first whenever no standing refusal covers it.
   const inPlace =
-    (changedByUser && !excluded.has(thread.selection.instanceId)) ||
-    (!seatBound && retries.length === 0);
+    seatBound || changedByUser
+      ? !failures.some((failed) => input.sharesFailure(failed, thread.selection))
+      : retries.length === 0;
   if (!inPlace && !seatBound && latest.selection !== null) {
     exclude(latest, latest.selection);
   }
@@ -251,7 +272,13 @@ export function planThreadOutcome(input: {
       kind: "wait",
       untilMs: reset,
       line: `Retrying ${formatWhen(reset, nowMs)} when limits reset`,
+      incident: REFUSAL_INCIDENTS.limit,
     };
   }
-  return { kind: "wait", untilMs: nowMs + MINUTE, line: "Retrying when an account frees up" };
+  return {
+    kind: "wait",
+    untilMs: latest.endedAtMs + OUTCOME_SLOW_RETRY_MS,
+    line: refusalLine(kind, input.accountName(thread.selection.instanceId)),
+    ...(kind === "other" ? {} : { incident: REFUSAL_INCIDENTS[kind] }),
+  };
 }

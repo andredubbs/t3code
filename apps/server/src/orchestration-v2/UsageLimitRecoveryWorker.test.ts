@@ -1137,6 +1137,7 @@ describe("auto-fallback primary model return", () => {
     modelSelection?: typeof fallbackSelection | typeof originSelection;
     runStatus?: "completed" | "running";
     archivedAt?: DateTime.Utc | null;
+    settledOverride?: "settled";
   }) =>
     ({
       thread: {
@@ -1145,7 +1146,7 @@ describe("auto-fallback primary model return", () => {
         providerInstanceId: (overrides?.modelSelection ?? fallbackSelection).instanceId,
         modelSelection: overrides?.modelSelection ?? fallbackSelection,
         archivedAt: overrides?.archivedAt ?? null,
-        settledOverride: null,
+        settledOverride: overrides?.settledOverride ?? null,
       },
       runs: [
         {
@@ -1174,6 +1175,31 @@ describe("auto-fallback primary model return", () => {
         originSelection,
       );
     }
+  });
+
+  it("returns an unmetered origin only after its key, sign-in or setup changed", () => {
+    const { usageLimits: _none, ...unmetered } = makeTestProvider(
+      originSelection.instanceId,
+      "antigravity",
+      originSelection.model,
+      100,
+    );
+    const decide = (originChangedAtMs: number, projection = makeProjection()) =>
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [unmetered],
+        settings,
+        originChangedAtMs,
+      }).action;
+    assert.equal(decide(record.switchedAtMs - 1), "keep");
+    assert.equal(decide(record.switchedAtMs + 1), "restore");
+    // Filing a thread away does not make the stand-in its home.
+    assert.equal(
+      decide(record.switchedAtMs + 1, makeProjection({ settledOverride: "settled" })),
+      "keep",
+    );
   });
 
   // 2026-12-19: the user lowered the fallback's effort; the return switched the thread anyway.

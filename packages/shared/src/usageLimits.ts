@@ -1812,6 +1812,8 @@ export function isPrimaryModelSelectionRecovered(input: {
   readonly projectId?: ProjectId | null | undefined;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
   readonly minHeadroomPercent?: number | undefined;
+  /** Its key, sign-in or setup changed after it refused, which is the evidence an unmetered route gives. */
+  readonly repaired?: boolean | undefined;
 }): boolean {
   const provider = input.providers.find((entry) => entry.instanceId === input.selection.instanceId);
   if (
@@ -1832,7 +1834,7 @@ export function isPrimaryModelSelectionRecovered(input: {
   // Returning is a bet that the next turn will run. With no window reading at all, only a bridge
   // bucket that is open and unblocked is evidence for it.
   if (!headroom.known && !(bucket !== undefined && bucket.status === "available")) {
-    return false;
+    return input.repaired === true;
   }
   // Every applicable window must have room: a free session window does not make up for an empty
   // weekly or monthly one, and returning to such a seat fails the next turn and falls back again.

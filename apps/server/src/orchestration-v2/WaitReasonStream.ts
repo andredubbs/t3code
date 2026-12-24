@@ -22,9 +22,11 @@ export function withWaitReason(
   const outcome = board.outcome(shell.id);
   if (outcome !== undefined) {
     return outcome.startsWith(ASK_PREFIX)
-      ? { ...shell, title: `${outcome} - ${shell.title}` }
-      : { ...shell, waitReason: outcome };
+      ? { ...shell, title: `${outcome} - ${shell.title}`, routeNote: outcome }
+      : { ...shell, waitReason: outcome, routeNote: outcome };
   }
+  const detour = board.detour(shell.id);
+  if (detour !== undefined) return { ...shell, routeNote: detour };
   const reason = board.get(shell.id);
   if (reason === undefined) return shell;
   return {

@@ -14,6 +14,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -34,7 +35,9 @@ import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import { failureKind } from "../../../orchestration-v2/ThreadOutcome.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import { ReportedFallbackMoves } from "../../../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
@@ -134,6 +137,25 @@ export function normalizeAnswerKeys(
   );
   return changed ? normalized : answers;
 }
+
+/** The model of the thread's last turn, when an account or key refused it. */
+const refusedSelection = Effect.fn("mcp.refusedSelection")(function* (threadId: ThreadId) {
+  const { projection } = yield* readThread(threadId, ["runs", "turnItems"], {
+    turnItemTypes: ["error"],
+  });
+  const run = projection.runs.reduce<(typeof projection.runs)[number] | undefined>(
+    (latest, next) => (latest === undefined || next.ordinal > latest.ordinal ? next : latest),
+    undefined,
+  );
+  if (run?.status !== "failed") return null;
+  const error = projection.turnItems.findLast(
+    (item) => item.type === "error" && item.runId === run.id,
+  );
+  const failure = error?.type === "error" ? error.failure : null;
+  return failureKind(failure) === "other"
+    ? null
+    : { selection: run.modelSelection, resetAt: failure?.resetAt ?? null };
+});
 
 const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
   threadId?: ThreadId | undefined;
@@ -341,14 +363,26 @@ const makeHandlers = (
               : undefined,
         });
         const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
+        const refused = input.permanent === true ? null : yield* refusedSelection(thread.id);
         const result = yield* threads
           .dispatch({
             type,
             threadId: thread.id,
             commandId: yield* newCommandId(),
-            modelSelection: { ...modelSelection, pinned: true },
+            // A stand-in is not a choice, so it may fall back again and the thread can go home.
+            modelSelection: refused === null ? { ...modelSelection, pinned: true } : modelSelection,
           })
           .pipe(Effect.mapError(dispatchFailure));
+        if (refused !== null) {
+          (yield* ReportedFallbackMoves).push({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            origin: refused.selection,
+            fallback: modelSelection,
+            usageLimitResetAt: refused.resetAt,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          });
+        }
         return { sequence: result.sequence };
       }),
     ),

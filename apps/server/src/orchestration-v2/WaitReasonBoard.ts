@@ -18,12 +18,16 @@ export interface WaitReasonBoardShape {
   /** Replaces every reason and announces the threads whose line changed. */
   readonly replace: (next: ReadonlyMap<ThreadId, string>) => Effect.Effect<void>;
   readonly replaceOutcomes: (next: ReadonlyMap<ThreadId, string>) => Effect.Effect<void>;
+  /** Which model a thread away from its own is standing in for, or the one it just returned to. */
+  readonly detour: (threadId: ThreadId) => string | undefined;
+  readonly replaceDetours: (next: ReadonlyMap<ThreadId, string>) => Effect.Effect<void>;
   readonly changes: Stream.Stream<ReadonlyArray<ThreadId>>;
 }
 
 export function makeWaitReasonBoard(): WaitReasonBoardShape {
   let current: ReadonlyMap<ThreadId, string> = new Map();
   let outcomes: ReadonlyMap<ThreadId, string> = new Map();
+  let detours: ReadonlyMap<ThreadId, string> = new Map();
   // A rename box opened a few sweeps ago still holds an older line.
   const recent = new Map<ThreadId, Array<string>>();
   const updates = Effect.runSync(PubSub.unbounded<ReadonlyArray<ThreadId>>());
@@ -40,7 +44,8 @@ export function makeWaitReasonBoard(): WaitReasonBoardShape {
   return {
     get: (threadId) => current.get(threadId),
     outcome: (threadId) => outcomes.get(threadId),
-    threadIds: () => [...new Set([...current.keys(), ...outcomes.keys()])],
+    detour: (threadId) => detours.get(threadId),
+    threadIds: () => [...new Set([...current.keys(), ...outcomes.keys(), ...detours.keys()])],
     plainTitle: (threadId, title) => {
       const shown = (recent.get(threadId) ?? []).find((line) => title.startsWith(`${line} - `));
       return shown === undefined ? title : title.slice(shown.length + 3);
@@ -55,6 +60,12 @@ export function makeWaitReasonBoard(): WaitReasonBoardShape {
       Effect.suspend(() => {
         const published = change(outcomes, next);
         outcomes = next;
+        return published;
+      }),
+    replaceDetours: (next) =>
+      Effect.suspend(() => {
+        const published = change(detours, next);
+        detours = next;
         return published;
       }),
     changes: Stream.fromPubSub(updates),

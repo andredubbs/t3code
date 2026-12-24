@@ -24,6 +24,7 @@ import {
   useEnvironmentServerConfig,
   useThreadReportedModelSelection,
 } from "../../state/entities";
+import { AppText as Text } from "../../components/ui/AppText";
 import { MissingWorkspaceCard } from "./ThreadWorkspaceSheet";
 import type { useMissingWorkspace } from "./useThreadWorkspace";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
@@ -97,6 +98,7 @@ import {
   splitPendingBackgroundWork,
   presentProviderGoal,
   providerGoalControls,
+  threadRouteNote,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveSubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -720,6 +722,7 @@ function ThreadDetailBody(
   if (sendingWithKeyboard && !isKeyboardVisible) setSendingWithKeyboard(false);
   const hasSidebarTabBar = useSidebarWorkspaceTabs() === "picker";
   const composerBottomInset = useComposerBottomInset();
+  const routeNote = threadRouteNote(props.selectedThread);
   const composerKeyboardOffset = composerBottomInset;
   const contentPresentationKind = props.contentPresentation.kind;
   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, {
@@ -2100,6 +2103,14 @@ function ThreadDetailBody(
                     >
                       <ThreadHandoffCard thread={props.selectedThread} />
                     </View>
+                    {routeNote === null ? null : (
+                      <Text
+                        className="mx-4 mb-1.5 text-xs text-foreground-secondary"
+                        numberOfLines={1}
+                      >
+                        {routeNote}
+                      </Text>
+                    )}
                     <UsageLimitRecoveryCard
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}

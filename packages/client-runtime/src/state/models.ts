@@ -246,6 +246,7 @@ export interface EnvironmentThreadShell {
   >;
   readonly runningSubagentCount?: number;
   readonly waitReason?: string;
+  readonly routeNote?: string;
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
@@ -440,6 +441,7 @@ export function presentThreadShell(
       thread.runningSubagentCount ??
       (thread.pendingBackgroundTasks ?? []).filter((task) => task.kind === "subagent").length,
     ...(thread.waitReason === undefined ? {} : { waitReason: thread.waitReason }),
+    ...(thread.routeNote === undefined ? {} : { routeNote: thread.routeNote }),
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,

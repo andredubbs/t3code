@@ -147,6 +147,7 @@ import {
   pendingProviderStartup,
   shellPendingBackgroundTasks,
   limitRecoveryOwnsSnooze,
+  threadRouteNote,
   threadLimitNoticeResetAt,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -1274,6 +1275,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const browserAvailable = isPreviewSupportedInRuntime() || activeEnvironmentServerBrowser;
   const activeThreadShell = serverThread;
+  const routeNote = threadRouteNote(activeThreadShell);
   const limitRecoveryRun =
     serverRuntime?.status === "failed" && serverRuntime.lastErrorClass === "usage_limit"
       ? (activeThreadShell?.latestRun ?? null)
@@ -4560,6 +4562,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {routeNote === null ? null : (
+                              <p className="truncate px-3 pb-1.5 text-xs text-muted-foreground">
+                                {routeNote}
+                              </p>
+                            )}
                             {!composerMounted ? null : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}

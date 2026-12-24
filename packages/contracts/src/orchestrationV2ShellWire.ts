@@ -101,6 +101,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
   pendingBackgroundTasks: "empty-array",
   runningSubagentCount: "keep",
   waitReason: "keep",
+  routeNote: "keep",
   providerInstanceHistory: "empty-array",
   goal: "null",
   itemCount: { default: 0 },

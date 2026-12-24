@@ -2921,6 +2921,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   runningSubagentCount: Schema.optional(NonNegativeInt),
   /** One line on why an idle thread is still waiting. Derived while serving; never stored. */
   waitReason: Schema.optional(Schema.String),
+  /** One line for the composer: why this thread is parked, or which model it is standing in for. */
+  routeNote: Schema.optional(Schema.String),
   providerInstanceHistory: Schema.optional(Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -3017,6 +3019,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   pendingBackgroundTasks: Schema.optionalKey(Schema.Array(OrchestrationV2PendingBackgroundTask)),
   runningSubagentCount: OrchestrationV2ThreadShell.fields.runningSubagentCount,
   waitReason: OrchestrationV2ThreadShell.fields.waitReason,
+  routeNote: OrchestrationV2ThreadShell.fields.routeNote,
   providerInstanceHistory: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   goal: OrchestrationV2ThreadShell.fields.goal,
   itemCount: Schema.optionalKey(OrchestrationV2ThreadShell.fields.itemCount),

@@ -9,6 +9,7 @@ import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { sharesFailure } from "@t3tools/shared/fallbackRoutes";
 import { routineSpan } from "@t3tools/shared/observability";
 import {
   type BridgePoolBucketStatus,
@@ -23,18 +24,30 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+
+import packageJson from "../../package.json" with { type: "json" };
 
 import { ServerConfig } from "../config.ts";
 import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { threadTierCeiling } from "../tierAdmission.ts";
+import { UsageLimitSources } from "../usage/UsageLimitSources.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { readRestartPlan } from "./RestartPlan.ts";
+import { RouteFacts, RouteFactsFile } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { ReportedFallbackMoves } from "./UsageLimitRecoveryWorker.ts";
+import {
+  affectsLimitRecovery,
+  hasOriginWindowRolledOverEarly,
+  ReportedFallbackMoves,
+} from "./UsageLimitRecoveryWorker.ts";
 import {
   formatWhen,
   isRecoveryMessageId,
@@ -82,6 +95,8 @@ const decodeError = Schema.decodeUnknownEffect(
 const decodeStop = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ message: Text })),
 );
+const decodeFacts = Schema.decodeUnknownEffect(Schema.fromJsonString(RouteFactsFile));
+const encodeFacts = Schema.encodeEffect(Schema.fromJsonString(RouteFactsFile));
 const decodeThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -134,6 +149,11 @@ export const makeSweep = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const board = yield* WaitReasonBoard;
   const moves = yield* ReportedFallbackMoves;
+  const facts = yield* RouteFacts;
+  const orchestrator = Option.getOrUndefined(
+    yield* Effect.serviceOption(Orchestrator.OrchestratorV2),
+  );
+  const limitSources = Option.getOrUndefined(yield* Effect.serviceOption(UsageLimitSources));
   const providerRegistry = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
   );
@@ -163,6 +183,94 @@ export const makeSweep = Effect.gen(function* () {
         Effect.ignore,
       );
     }
+  }
+
+  const factsFile =
+    path === undefined || config === undefined
+      ? undefined
+      : path.join(config.baseDir, "route-facts.json");
+  // One empty file per closed incident, named for its key and dated by its last write.
+  const incidentsDir =
+    path === undefined || config === undefined
+      ? undefined
+      : path.join(config.baseDir, "closed-incidents");
+  facts.load(
+    fs === undefined || factsFile === undefined
+      ? null
+      : yield* fs.readFileString(factsFile).pipe(
+          Effect.flatMap(decodeFacts),
+          Effect.orElseSucceed(() => null),
+        ),
+    packageJson.version,
+    startedMs,
+  );
+  const saveFacts =
+    fs === undefined || path === undefined || factsFile === undefined
+      ? Effect.void
+      : Effect.suspend(() => encodeFacts(facts.file())).pipe(
+          Effect.flatMap((contents) =>
+            writeFileStringAtomically({ filePath: factsFile, contents: `${contents}\n` }),
+          ),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.ignoreCause({ log: true }),
+        );
+  const readIncidents =
+    fs === undefined || path === undefined || incidentsDir === undefined
+      ? Effect.void
+      : Effect.gen(function* () {
+          for (const key of yield* fs.readDirectory(incidentsDir)) {
+            const { mtime } = yield* fs.stat(path.join(incidentsDir, key));
+            if (Option.isSome(mtime)) facts.incidentClosed(key, mtime.value.getTime());
+          }
+        }).pipe(Effect.ignoreCause({ log: true }));
+
+  // Every fact a parked turn can be waiting on arrives as a change, so nothing here polls.
+  const due = DueHint.make();
+  const observe = Effect.fnUntraced(function* (
+    providers: ReadonlyArray<ServerProvider>,
+    buckets?: ReadonlyArray<BridgePoolBucketStatus>,
+  ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const configs = (yield* settings.getSettings).providerInstances;
+    if (!facts.observe({ providers, configs, buckets }, nowMs)) return;
+    yield* saveFacts;
+    yield* due.invalidate;
+    yield* facts.announce;
+  });
+  const onChange = <A, E>(changes: Stream.Stream<A, E>, act: (item: A) => Effect.Effect<void>) =>
+    forkParked(Stream.runForEach(changes, act).pipe(Effect.ignoreCause({ log: true })));
+  const logged = <E>(effect: Effect.Effect<void, E>) =>
+    effect.pipe(Effect.ignoreCause({ log: true }));
+  if (orchestrator !== undefined) {
+    yield* onChange(orchestrator.streamReactorEvents("withTurnItems"), (event) =>
+      affectsLimitRecovery(event) ? due.invalidate : Effect.void,
+    );
+  }
+  if (providerRegistry !== undefined) {
+    // What is true at startup is the baseline that later changes are measured against.
+    yield* logged(
+      providerRegistry.getProviders.pipe(Effect.flatMap((providers) => observe(providers))),
+    );
+    yield* onChange(providerRegistry.streamChanges, (providers) => logged(observe(providers)));
+    yield* onChange(settings.streamChanges, () =>
+      logged(
+        providerRegistry.getProviders.pipe(
+          Effect.flatMap((providers) => observe(providers)),
+          Effect.andThen(due.invalidate),
+        ),
+      ),
+    );
+  }
+  if (limitSources !== undefined) {
+    yield* onChange(limitSources.streamChanges, () => due.invalidate);
+  }
+  if (fs !== undefined && incidentsDir !== undefined) {
+    yield* fs.makeDirectory(incidentsDir, { recursive: true }).pipe(Effect.ignore);
+    yield* readIncidents;
+    yield* onChange(fs.watch(incidentsDir), () =>
+      readIncidents.pipe(Effect.andThen(due.invalidate), Effect.andThen(facts.announce)),
+    );
   }
 
   const candidateIds = () => {
@@ -333,13 +441,16 @@ export const makeSweep = Effect.gen(function* () {
   ) {
     const nowMs = at ?? DateTime.toEpochMillis(yield* DateTime.now);
     if (nowMs - lastSweepMs < OUTCOME_SWEEP_MS) return;
+    if (at === undefined && (yield* due.isIdle(nowMs))) return;
     lastSweepMs = nowMs;
+    const readVersion = yield* due.version;
+    let wakeAtMs = Number.POSITIVE_INFINITY;
     const preferences = yield* settings.getSettings;
     const providers: ReadonlyArray<ServerProvider> =
       providerRegistry === undefined ? [] : yield* providerRegistry.getProviders;
     if (providers.length === 0) return;
     let buckets: ReadonlyArray<BridgePoolBucketStatus> | undefined;
-    let bucketsRead = false;
+    let read = false;
     const restartPlan = readRestartPlan();
     const lines = new Map<ThreadId, string>();
     const pins = new Map<
@@ -370,6 +481,22 @@ export const makeSweep = Effect.gen(function* () {
             sinceMs,
             accountName: (instanceId) =>
               providers.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId,
+            routeChangedAtMs: facts.changedAtMs,
+            serverChangedAtMs: facts.serverChangedAtMs(),
+            reopenedEarly: (originSelection, originResetAtMs) =>
+              hasOriginWindowRolledOverEarly({
+                originSelection,
+                originResetAtMs,
+                providers,
+                ...(buckets === undefined ? {} : { bridgeBuckets: buckets }),
+              }),
+            sharesFailure: (failed, { instanceId, model }) => {
+              const find = (id: string) => providers.find((entry) => entry.instanceId === id);
+              const own = find(instanceId);
+              return own === undefined
+                ? failed.instanceId === instanceId
+                : sharesFailure(failed, find(failed.instanceId), own, model);
+            },
             pickAccount: (excluded, failures) => {
               const current = thread.selection;
               if (preferences.autoFallbackLimitedThreads !== true) {
@@ -406,9 +533,10 @@ export const makeSweep = Effect.gen(function* () {
         if (restartPlan?.holdAll && first.status !== "failed") return;
         // The quota wait queue owns limited turns when it is on.
         if (preferences.quotaWaitQueue === true && first.failure?.class === "usage_limit") return;
-        if (!bucketsRead && pool !== undefined) {
-          bucketsRead = true;
-          buckets = (yield* pool.getPoolStatus()) ?? undefined;
+        if (!read) {
+          read = true;
+          if (pool !== undefined) buckets = (yield* pool.getPoolStatus()) ?? undefined;
+          yield* observe(providers, buckets);
         }
         refreshModelFamilies();
         let plan: ThreadOutcomePlan = planFor(candidate);
@@ -448,6 +576,9 @@ export const makeSweep = Effect.gen(function* () {
               threadId: thread.id,
               runId: latest.id,
               decision,
+              ...(plan.kind === "wait" && plan.incident !== undefined
+                ? { incident: plan.incident }
+                : {}),
             });
           }
         }
@@ -508,6 +639,7 @@ export const makeSweep = Effect.gen(function* () {
           return;
         }
         if (plan.kind === "wait") {
+          wakeAtMs = Math.min(wakeAtMs, plan.untilMs);
           if (plan.line !== null) lines.set(thread.id, plan.line);
         } else {
           const group = pins.get(plan.pin) ?? [];
@@ -553,6 +685,14 @@ export const makeSweep = Effect.gen(function* () {
       pinned.delete(threadId);
     }
     yield* board.replaceOutcomes(lines);
+    // Two starts per sweep, so one that started anything looks again at the next tick.
+    if (starts > 0) return;
+    // The pool names when each of its holds ends, and any of them can open a route.
+    for (const { t3CooldownUntil } of buckets ?? []) {
+      const endsMs = Date.parse(t3CooldownUntil ?? "");
+      if (endsMs > nowMs) wakeAtMs = Math.min(wakeAtMs, endsMs);
+    }
+    yield* due.record(readVersion, wakeAtMs, nowMs);
   });
 });
 

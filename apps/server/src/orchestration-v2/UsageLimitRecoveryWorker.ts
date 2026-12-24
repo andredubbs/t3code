@@ -39,11 +39,14 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { UsageLimitSources } from "../usage/UsageLimitSources.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
+import { RouteFacts } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 export const MAX_AUTO_FALLBACK_AGE_MS = 15 * 60 * 1000;
@@ -51,7 +54,6 @@ export const MAX_AUTO_FALLBACK_HOPS = 4;
 export const autoFallbackMessageId = (threadId: ThreadId, sourceRunId: OrchestrationV2Run["id"]) =>
   MessageId.make(`limit-fallback:${threadId}:${sourceRunId}`);
 export const MIN_AUTO_FALLBACK_RETURN_MS = 60 * 1000;
-export const AUTO_FALLBACK_RETURN_POLL_MS = 5 * 60 * 1000;
 export const AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT = 5;
 export const AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT = 5;
 
@@ -97,7 +99,7 @@ function isSameSeatSelection(
   return a.instanceId === b.instanceId && a.model === b.model;
 }
 
-function hasOriginWindowRolledOverEarly(input: {
+export function hasOriginWindowRolledOverEarly(input: {
   readonly originSelection: ModelSelection;
   readonly originResetAtMs: number;
   readonly providers: readonly ServerProvider[];
@@ -168,24 +170,32 @@ export function limitFallbackReturnDecision(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
+  /** When the original account's key, sign-in, setup or pool state last changed. */
+  readonly originChangedAtMs?: number;
 }): FallbackReturnDecision {
   const { record, projection, nowMs, providers, settings } = input;
   if (projection === null || projection.thread === undefined) {
     return { action: "drop" };
   }
   const { thread, runs } = projection;
-  if (thread.archivedAt !== null || thread.settledOverride === "settled") {
+  if (thread.archivedAt !== null) {
     return { action: "drop" };
   }
   // A same-seat fallback (e.g. a limit resume on the origin model) has nothing to return to.
   if (isSameSeatSelection(record.originSelection, record.fallbackSelection)) {
     return { action: "drop" };
   }
-  // Any change since the switch, effort included, is the user's choice and is kept.
-  if (!sameModelSelection(thread.modelSelection, record.fallbackSelection)) {
+  // Any change since the switch, effort included, is the user's choice and is kept. A composer
+  // fills in the options of a stand-in that named none, which chooses nothing.
+  const standingIn =
+    (record.fallbackSelection.options?.length ?? 0) === 0
+      ? isSameSeatSelection(thread.modelSelection, record.fallbackSelection)
+      : sameModelSelection(thread.modelSelection, record.fallbackSelection);
+  if (!standingIn) {
     return { action: "drop" };
   }
-  if (!settings.autoFallbackLimitedThreads) {
+  // A filed thread keeps its home for when it is opened again.
+  if (!settings.autoFallbackLimitedThreads || thread.settledOverride === "settled") {
     return { action: "keep" };
   }
   // Never switch models out from under an active or queued run.
@@ -219,6 +229,7 @@ export function limitFallbackReturnDecision(input: {
     projectId: record.projectId ?? thread.projectId,
     ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
     minHeadroomPercent: AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT,
+    repaired: (input.originChangedAtMs ?? 0) > record.switchedAtMs,
   });
   if (!recovered) {
     return { action: "keep" };
@@ -295,6 +306,12 @@ export function failoverChainState(
 function providerLabel(providers: readonly ServerProvider[], instanceId: string): string {
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return provider?.displayName?.trim() || instanceId;
+}
+
+function modelLabel(providers: readonly ServerProvider[], selection: ModelSelection): string {
+  const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+  const model = provider?.models.find((entry) => entry.slug === selection.model)?.name;
+  return `${model ?? selection.model} (${providerLabel(providers, selection.instanceId)})`;
 }
 
 export function limitFallbackDecision(input: {
@@ -421,7 +438,7 @@ export function limitFallbackCommand(input: {
 }
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
-const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
+export const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
   event.type === "run.created" ||
   event.type === "run.updated" ||
@@ -489,6 +506,9 @@ const makeSweep = Effect.gen(function* () {
       ),
     );
   const reportedMoves = yield* ReportedFallbackMoves;
+  const facts = yield* RouteFacts;
+  const board = yield* WaitReasonBoard;
+  const limitSources = Option.getOrUndefined(yield* Effect.serviceOption(UsageLimitSources));
   const pendingFallbackReturns = new Map<ThreadId, AutoFallbackOriginRecord>();
   if (fs !== undefined && originStateFile !== undefined) {
     const loaded = yield* fs.readFileString(originStateFile).pipe(
@@ -541,6 +561,8 @@ const makeSweep = Effect.gen(function* () {
   const beginPass = recoveryPacing();
   // Prevents spinning on a usage_limit run with no resetAt when every fallback seat is exhausted.
   const noFallbackRunIds = new Set<string>();
+  // Threads back on their own model, until their next turn starts there.
+  const returned = new Map<ThreadId, string>();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamReactorEvents("withTurnItems"), (event) =>
       Effect.gen(function* () {
@@ -552,10 +574,26 @@ const makeSweep = Effect.gen(function* () {
           const seenAt = DateTime.toEpochMillis(yield* DateTime.now);
           poolRefusalsSeenAt.set(event.payload.threadId, seenAt);
         }
+        if (event.type === "run.created") returned.delete(event.payload.threadId);
         if (affectsLimitRecovery(event)) yield* due.invalidate;
       }),
     ),
   );
+  // A changed route can serve a run it refused, or take back a thread that is standing in elsewhere.
+  yield* forkParked(
+    Stream.runForEach(facts.changes, () =>
+      Effect.sync(() => noFallbackRunIds.clear()).pipe(Effect.andThen(due.invalidate)),
+    ),
+  );
+  const whileAway = Effect.suspend(() =>
+    pendingFallbackReturns.size > 0 ? due.invalidate : Effect.void,
+  );
+  if (limitSources !== undefined) {
+    yield* forkParked(Stream.runForEach(limitSources.streamChanges, () => whileAway));
+  }
+  if (providerRegistry !== undefined) {
+    yield* forkParked(Stream.runForEach(providerRegistry.streamChanges, () => whileAway));
+  }
   yield* forkParked(
     Stream.runForEach(settings.streamChanges, () =>
       Effect.sync(() => noFallbackRunIds.clear()).pipe(Effect.andThen(due.invalidate)),
@@ -566,11 +604,16 @@ const makeSweep = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(now);
     if (reportedMoves.length > 0) {
       for (const move of reportedMoves.splice(0)) {
+        const existing = pendingFallbackReturns.get(move.threadId);
+        // Moving on from a stand-in is still the same detour from the thread's own model.
+        const onward =
+          existing !== undefined && isSameSeatSelection(existing.fallbackSelection, move.origin);
         pendingFallbackReturns.set(
           move.threadId,
           autoFallbackReturnRecord({
             ...move,
-            existing: pendingFallbackReturns.get(move.threadId),
+            ...(onward ? { origin: existing.originSelection } : {}),
+            existing: onward ? existing : undefined,
           }),
         );
       }
@@ -803,6 +846,7 @@ const makeSweep = Effect.gen(function* () {
             providers,
             settings: preferences,
             ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
+            originChangedAtMs: facts.changedAtMs(record.originSelection.instanceId),
           });
           if (decision.action === "drop") {
             pendingFallbackReturns.delete(threadId);
@@ -820,6 +864,7 @@ const makeSweep = Effect.gen(function* () {
               ),
             );
             if (restored) {
+              returned.set(threadId, `Back on ${modelLabel(providers, record.originSelection)}`);
               pendingFallbackReturns.delete(threadId);
               originsDirty = true;
               acted = true;
@@ -832,13 +877,31 @@ const makeSweep = Effect.gen(function* () {
       }
     }
 
+    const named = pendingFallbackReturns.size > 0 ? yield* loadProviders() : [];
+    yield* board.replaceDetours(
+      new Map([
+        ...returned,
+        ...[...pendingFallbackReturns].map(
+          ([threadId, { originSelection }]) =>
+            [threadId, `Standing in until ${modelLabel(named, originSelection)} is back`] as const,
+        ),
+      ]),
+    );
+
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (acted) return;
     const recoveryWakeAt = yield* projections.getLimitRecoveryWakeAt(now);
-    const returnWakeAt =
-      autoFallback && pendingFallbackReturns.size > 0
-        ? nowMs + AUTO_FALLBACK_RETURN_POLL_MS
-        : Infinity;
+    // Only the times a provider named, and the short settling time after a move.
+    const returnWakeAt = autoFallback
+      ? Math.min(
+          Infinity,
+          ...[...pendingFallbackReturns.values()].flatMap((record) =>
+            [record.originResetAtMs ?? 0, record.switchedAtMs + MIN_AUTO_FALLBACK_RETURN_MS].filter(
+              (at) => at > nowMs,
+            ),
+          ),
+        )
+      : Infinity;
     const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt, pass.wakeAt);
     yield* due.record(readVersion, wakeAt, nowMs);
   });

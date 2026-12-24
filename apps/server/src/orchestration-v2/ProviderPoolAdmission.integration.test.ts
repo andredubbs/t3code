@@ -1143,16 +1143,27 @@ const minutesFromNow = (minutes: number) =>
 // account used to leave the thread failed with nobody acting on it.
 it("dates a retry when every account refuses, and finishes once one frees up", async () => {
   let open = false;
-  await using bridge = await fakeBridge((body) =>
-    open
-      ? acquired(body.attemptId, String(body.exactTarget))
-      : {
-          status: 503,
-          body: {
-            reason: "exact_target_ineligible",
-            message: "No eligible capacity for this turn — account: awaiting observation.",
+  await using bridge = await fakeBridge(
+    (body) =>
+      open
+        ? acquired(body.attemptId, String(body.exactTarget))
+        : {
+            status: 503,
+            body: {
+              reason: "exact_target_ineligible",
+              message: "No eligible capacity for this turn — account: awaiting observation.",
+            },
           },
+    () => ({
+      buckets: [
+        {
+          id: "pool-test",
+          seat: instanceId,
+          providerInstanceId: instanceId,
+          status: open ? "available" : "unavailable",
         },
+      ],
+    }),
   );
   const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
   const runtime = outcomeRuntime(
@@ -1165,9 +1176,9 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const board = yield* WaitReasonBoard;
+      const sweep = yield* ThreadOutcomeWorker.makeSweep;
       yield* dispatch();
       yield* worker.drain();
-      const sweep = yield* ThreadOutcomeWorker.makeSweep;
       const at = (minutes: number) =>
         minutesFromNow(minutes).pipe(
           Effect.flatMap(sweep),
@@ -1180,7 +1191,7 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
         fallbackInstanceId,
       ]);
       expect((yield* at(4)).runs).toHaveLength(2);
-      expect(board.outcome(threadId)).toBe("Retrying when an account frees up");
+      expect(board.outcome(threadId)).toMatch(/^Waiting for .+ to open$/);
       // Going back to the first account does not make it any less refused.
       yield* orchestrator.dispatch({
         type: "provider.switch",
@@ -1188,9 +1199,9 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
         threadId,
         modelSelection,
       });
-      expect((yield* at(5)).runs).toHaveLength(2);
+      expect((yield* at(600)).runs).toHaveLength(2);
       open = true;
-      yield* at(20);
+      yield* at(601);
       const sink = yield* EventSink.EventSinkV2;
       // The third run finishes on the ingestion fiber, after the drain returns.
       yield* sink.stream({ threadId, eventType: "run.updated" }).pipe(
@@ -1202,9 +1213,9 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
         ),
         Stream.runHead,
       );
-      yield* at(21);
+      yield* at(602);
       expect(board.outcome(threadId)).toBeUndefined();
-    }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+    }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
   );
   expect(starts.map((turn) => turn.message.text)).toEqual([
     expect.stringContaining("Test a provider turn"),
@@ -1247,9 +1258,9 @@ it("waits for a pinned seat already cooling down instead of requesting another t
   await Effect.runPromise(
     Effect.gen(function* () {
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sweep = yield* ThreadOutcomeWorker.makeSweep;
       yield* dispatch("agent", true);
       yield* worker.drain();
-      const sweep = yield* ThreadOutcomeWorker.makeSweep;
       cooldownUntil = new Date(yield* minutesFromNow(90)).toISOString();
       const at = (minutes: number) =>
         minutesFromNow(minutes).pipe(Effect.flatMap(sweep), Effect.andThen(worker.drain()));
@@ -1264,7 +1275,7 @@ it("waits for a pinned seat already cooling down instead of requesting another t
         instanceId,
         instanceId,
       ]);
-    }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+    }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
   );
   expect(starts).toHaveLength(1);
 });
@@ -1285,6 +1296,7 @@ it("continues a run the stall watchdog stopped, and leaves a stopped one alone",
       Effect.gen(function* () {
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sweep = yield* ThreadOutcomeWorker.makeSweep;
         yield* dispatch();
         yield* worker.drain();
         const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
@@ -1304,11 +1316,10 @@ it("continues a run the stall watchdog stopped, and leaves a stopped one alone",
           ),
           Stream.runHead,
         );
-        const sweep = yield* ThreadOutcomeWorker.makeSweep;
         yield* minutesFromNow(11).pipe(Effect.flatMap(sweep));
         yield* worker.drain();
         return yield* orchestrator.getThreadProjection(threadId);
-      }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+      }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
     );
     expect(projection.runs).toHaveLength(runs);
   }
@@ -1336,6 +1347,7 @@ it.each([
       Effect.gen(function* () {
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sweep = yield* ThreadOutcomeWorker.makeSweep;
         yield* dispatch();
         yield* worker.drain();
         yield* orchestrator.dispatch({
@@ -1343,11 +1355,10 @@ it.each([
           commandId: CommandId.make(commandId),
           threadId,
         });
-        const sweep = yield* ThreadOutcomeWorker.makeSweep;
         yield* minutesFromNow(3).pipe(Effect.flatMap(sweep));
         yield* worker.drain();
         return yield* orchestrator.getThreadProjection(threadId);
-      }).pipe(Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
+      }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(outcomeServices, runtime))),
     );
     expect(projection.runs).toHaveLength(runs);
     expect(projection.thread.settledOverride === "settled").toBe(runs === 1);

@@ -1,7 +1,9 @@
 import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { FailedRoute } from "@t3tools/shared/fallbackRoutes";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { describe, it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
@@ -12,6 +14,7 @@ import {
   type OutcomeThread,
   planThreadOutcome,
 } from "./ThreadOutcome.ts";
+import { makeRouteFacts } from "./RouteFacts.ts";
 import { makeWaitReasonBoard } from "./WaitReasonBoard.ts";
 import { withWaitReason } from "./WaitReasonStream.ts";
 
@@ -44,6 +47,9 @@ const plan = (
     readonly filedAway?: boolean;
     readonly accounts?: ReadonlyArray<typeof home>;
     readonly onPick?: (failures: ReadonlyArray<FailedRoute>) => void;
+    readonly changedAtMs?: Readonly<Record<string, number>>;
+    readonly serverChangedAtMs?: number;
+    readonly reopened?: boolean;
   } = {},
 ) => {
   const thread: OutcomeThread = {
@@ -62,6 +68,11 @@ const plan = (
     nowMs,
     sinceMs,
     accountName: (instanceId) => instanceId,
+    routeChangedAtMs: (instanceId) =>
+      Math.max(input.changedAtMs?.[instanceId] ?? 0, input.serverChangedAtMs ?? 0),
+    serverChangedAtMs: input.serverChangedAtMs ?? 0,
+    reopenedEarly: () => input.reopened === true,
+    sharesFailure: (failure, selection) => failure.instanceId === selection.instanceId,
     pickAccount: (excluded, failures) => {
       input.onPick?.(failures);
       return (
@@ -125,11 +136,6 @@ describe("planThreadOutcome", () => {
     );
     const now = refusals[0]!.endedAtMs + 180_000;
     expect(plan(refusals, now)).toEqual({ kind: "continue", selection: home });
-    expect(
-      plan([{ ...refusals[0]!, reachedModel: true }, ...refusals.slice(1)], now),
-    ).toMatchObject({
-      kind: "wait",
-    });
     const refusedHere = { ...refusals[0]!, selection: home };
     expect(plan([refusedHere, ...refusals.slice(1)], now)).toMatchObject({ kind: "wait" });
     expect(plan([...refusals, { ...refusedHere, endedAtMs: sinceMs }], now)).toMatchObject({
@@ -137,6 +143,55 @@ describe("planThreadOutcome", () => {
     });
     expect(plan([{ ...refusals[0]!, stop: "meant" }, ...refusals.slice(1)], now)).toEqual({
       kind: "none",
+    });
+  });
+
+  it("holds a refusal until the account's facts change, and never for a set time", () => {
+    const refused = failed(sinceMs, BAD_KEY, { reachedModel: false });
+    const only = { accounts: [] };
+    expect(plan([refused], sinceMs + 20 * HOUR, only)).toMatchObject({
+      kind: "wait",
+      line: "Waiting for a working key on omp",
+    });
+    expect(
+      plan([refused], sinceMs + 180_000, { ...only, changedAtMs: { omp: sinceMs + 1 } }),
+    ).toEqual({ kind: "continue", selection: home });
+    // Another account's news is no reason to ask this one again.
+    expect(
+      plan([refused], sinceMs + 180_000, { ...only, changedAtMs: { opencode: sinceMs + 1 } }),
+    ).toMatchObject({ kind: "wait" });
+  });
+
+  it("treats a provider's reset time as evidence a live reading can overrule", () => {
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(sinceMs + 5 * HOUR));
+    const limited = failed(sinceMs, "", {
+      reachedModel: false,
+      failure: { class: "usage_limit", message: "", code: null, retryable: true, resetAt },
+    });
+    const only = { accounts: [] };
+    const early = sinceMs + HOUR;
+    expect(plan([limited], early, only)).toMatchObject({
+      kind: "wait",
+      untilMs: sinceMs + 5 * HOUR,
+    });
+    // A new version or key does not refill an account.
+    expect(plan([limited], early, { ...only, serverChangedAtMs: early })).toMatchObject({
+      kind: "wait",
+    });
+    const resumed = { kind: "continue", selection: home };
+    expect(plan([limited], early, { ...only, reopened: true })).toEqual(resumed);
+    expect(plan([limited], sinceMs + 5 * HOUR, only)).toEqual(resumed);
+  });
+
+  it("decides turns parked under an old server again when a new version starts", () => {
+    const refusals = Array.from({ length: 11 }, (_, index) =>
+      failed(sinceMs + (11 - index) * 180_000, BAD_KEY, { reachedModel: false }),
+    );
+    const now = refusals[0]!.endedAtMs + 180_000;
+    expect(plan(refusals, now)).toMatchObject({ kind: "wait" });
+    expect(plan(refusals, now, { serverChangedAtMs: now })).toEqual({
+      kind: "continue",
+      selection: home,
     });
   });
 
@@ -164,6 +219,51 @@ describe("planThreadOutcome", () => {
       pin: "signin:omp",
     });
   });
+});
+
+it("dates only real changes to an account, across restarts", () => {
+  let probes = 0;
+  const provider = (label: string) =>
+    ({
+      instanceId: home.instanceId,
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: "1",
+      auth: { status: "authenticated", label },
+      models: [],
+      checkedAt: String((probes += 1)),
+    }) as unknown as ServerProvider;
+  const bucket = (status: string) => ({ id: "omp", seat: "omp", status });
+  const facts = makeRouteFacts();
+  facts.load(null, "v1", 0);
+  const see = (nowMs: number, label: string, status?: string) =>
+    facts.observe(
+      {
+        providers: [provider(label)],
+        configs: {},
+        ...(status === undefined ? {} : { buckets: [bucket(status)] }),
+      },
+      nowMs,
+    );
+  see(1, "a", "unavailable");
+  // Another probe with the same answer, and a pool that said nothing, are not news.
+  expect([see(2, "a", "unavailable"), see(3, "a")]).toEqual([false, false]);
+  expect(facts.changedAtMs("omp")).toBe(1);
+  see(4, "a", "available");
+  expect(facts.changedAtMs("omp")).toBe(4);
+  see(5, "b");
+  expect(facts.changedAtMs("omp")).toBe(5);
+
+  const restarted = makeRouteFacts();
+  restarted.load(facts.file(), "v1", 100);
+  expect(restarted.changedAtMs("omp")).toBe(5);
+  restarted.incidentClosed("t3-provider-authentication", 50);
+  expect(restarted.changedAtMs("omp", "t3-provider-authentication")).toBe(50);
+  expect(restarted.changedAtMs("omp", "t3-pool-refused-turn")).toBe(5);
+  const updated = makeRouteFacts();
+  updated.load(facts.file(), "v2", 100);
+  expect(updated.changedAtMs("omp")).toBe(100);
 });
 
 it.effect("puts only an ask in front of a title, never a retry", () =>
