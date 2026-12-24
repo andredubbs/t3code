@@ -2,11 +2,11 @@
  * Puts a thread's waiting reason on the rows a socket sends. Desktop and web draw `waitReason`;
  * the released phone app draws nothing but the title, so phones also get it in front of that.
  */
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 
 import { ASK_PREFIX } from "./ThreadOutcome.ts";
 import type { WaitReasonBoardShape } from "./WaitReasonBoard.ts";

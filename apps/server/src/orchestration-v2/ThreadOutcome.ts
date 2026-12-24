@@ -6,12 +6,9 @@
  * Failures are retried whatever they are called; their kind only picks which account goes next.
  * A failure is never a reason to ask: what retrying cannot fix is ours to repair, not the user's.
  */
-import type {
-  ModelSelection,
-  OrchestrationV2ProviderFailure,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";

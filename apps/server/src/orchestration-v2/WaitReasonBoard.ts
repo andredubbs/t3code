@@ -2,7 +2,7 @@
  * The current "why is this thread waiting" line per thread, shared by the sweep that derives it
  * and the sockets that show it. Memory only: the next sweep rebuilds it after a restart.
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as PubSub from "effect/PubSub";

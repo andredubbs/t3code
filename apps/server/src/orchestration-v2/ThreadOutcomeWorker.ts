@@ -3,16 +3,11 @@
  * now and carries out their next action, so a lost event, a restart or a new kind of error cannot
  * drop one. See ThreadOutcome.ts for the decision.
  */
-import {
-  CommandId,
-  MessageId,
-  ModelSelection,
-  OrchestrationV2ProviderFailure,
-  type ProjectId,
-  type RunId,
-  ThreadId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, RunId } from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { routineSpan } from "@t3tools/shared/observability";
 import {
