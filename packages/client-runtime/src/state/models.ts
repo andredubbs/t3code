@@ -16,6 +16,7 @@ import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
   OrchestrationV2ProviderFailureClass,
+  OrchestrationV2StallState,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -260,7 +261,7 @@ export interface EnvironmentThreadShell {
   readonly limitRecovery?:
     | import("@t3tools/contracts/orchestrationV2").OrchestrationV2LimitRecovery
     | null;
-  readonly stallState?: import("@t3tools/contracts").OrchestrationV2StallState | null;
+  readonly stallState?: OrchestrationV2StallState | null;
   readonly pinnedAt: string | null;
   readonly autoSettleDisabledAt?: string | null;
   readonly pinOrderKey: string | null;
