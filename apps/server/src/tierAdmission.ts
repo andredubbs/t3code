@@ -9,7 +9,8 @@
  * from a frontier thread." Frontier needs a short written reason; nothing above the tier is
  * introduced by inheritance, defaults or fallbacks.
  */
-import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   checkFrontierReason,
   isAboveModelFamily,

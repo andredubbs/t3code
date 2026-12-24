@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveUsageLimitFallbackSelectionWithTrace } from "@t3tools/shared/usageLimits";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 

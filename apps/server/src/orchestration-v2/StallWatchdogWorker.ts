@@ -1,17 +1,10 @@
 import { codexProgressAt } from "./CodexProgress.ts";
 import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { canResumeTransport, isLostTransport, transportContinuation } from "./TransportRecovery.ts";
-import {
-  CommandId,
-  MessageId,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2StallKind,
-  type OrchestrationV2StallState,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsShape,
-} from "@t3tools/contracts";
+import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Command, OrchestrationV2DomainEvent, OrchestrationV2Run, OrchestrationV2StallKind, OrchestrationV2StallState } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsShape } from "@t3tools/contracts/settings";
 import {
   type BridgePoolBucketStatus,
   exhaustedUsageWindow,
