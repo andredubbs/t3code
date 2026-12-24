@@ -2,11 +2,12 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import type { FailedRoute } from "./fallbackRoutes.ts";
 import {
   type LimitAccount,
   collectProviderUsageLimits,
@@ -3401,21 +3402,26 @@ describe("fallback cost ceiling (Claude only from Claude)", () => {
     expect(resolution).toBeNull();
   });
 
-  it("never steps a free OpenCode thread up to a paid subscription", () => {
+  it("moves free OpenCode work to a prepaid seat, never to Claude", () => {
     const free = exhausted("opencode", "opencode");
-    const codex = healthy("codex-cornell", "codex");
-    const providers = [free, codex];
-    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
-      current: { instanceId: free.instanceId, model: "opencode/big-pickle" },
-      providers,
-      settings: settingsFor(providers, [{ instanceId: "codex-cornell", model: "gpt-6.2-sol" }]),
-      now,
-      allowSiblingSeats: false,
-      allowBridgeDiscovery: false,
-    });
-    expect(resolution).toBeNull();
-    expect(trace.skipped).toContainEqual(
-      expect.objectContaining({ instanceId: "codex-cornell", reason: "pricier_tier" }),
+    const antigravity = healthy("antigravity-icloud", "antigravity");
+    const claude = healthy("claude-icloud", "claudeAgent");
+    const providers = [free, claude, antigravity];
+    const move = (chain: readonly ModelSelection[]) =>
+      resolveUsageLimitFallbackSelectionWithTrace({
+        current: { instanceId: free.instanceId, model: "opencode/big-pickle" },
+        providers,
+        settings: settingsFor(providers, chain),
+        now,
+        allowSiblingSeats: false,
+        allowBridgeDiscovery: false,
+      });
+    const sonnet = { instanceId: claude.instanceId, model: "claude-sonnet-5-5" };
+    const helium = { instanceId: antigravity.instanceId, model: "gemini-helium" };
+    expect(move([sonnet, helium]).resolution?.selection).toMatchObject(helium);
+    expect(move([sonnet]).resolution).toBeNull();
+    expect(move([sonnet]).trace.skipped).toContainEqual(
+      expect.objectContaining({ instanceId: "claude-icloud", reason: "pricier_tier" }),
     );
   });
 
@@ -3519,7 +3525,10 @@ describe("failover from a seat that cannot serve the model keeps the tier ceilin
   const helium = { instanceId: icloud.instanceId, model: "gemini-helium" };
   const resolve = (
     current: ModelSelection,
-    extra: { tierIntent?: "low-cost" | "workhorse" | "frontier"; fallbacks?: ModelSelection[] } = {},
+    extra: {
+      tierIntent?: "low-cost" | "workhorse" | "frontier";
+      fallbacks?: ModelSelection[];
+    } = {},
   ) =>
     resolveUsageLimitFallbackSelectionWithTrace({
       current,
@@ -3877,5 +3886,170 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
       instanceId: opencode.instanceId,
       model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
     });
+  });
+});
+
+describe("the chain computed for each turn", () => {
+  const now = Date.parse("2026-12-24T22:00:00.000Z");
+  const seat = (id: string, driver: string, models: readonly string[]): ServerProvider =>
+    provider({
+      driver: ProviderDriverKind.make(driver),
+      instanceId: ProviderInstanceId.make(id),
+      displayName: id,
+      checkedAt: "2026-12-24T21:59:00.000Z",
+      models: models.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+    });
+  const zen = "opencode/deepseek-v4.1-flash-free";
+  const pass = "cline-pass/deepseek-v4.1-flash-1214";
+  const helium = "gemini-helium";
+  const providers = [
+    seat("opencode", "opencode", [zen]),
+    seat("omp", "acpRegistry", [pass, "cline-pass/claude-opus-5-5"]),
+    seat("antigravity", "antigravity", [helium]),
+    seat("antigravity-icloud", "antigravity", [helium]),
+    seat("claude-icloud", "claudeAgent", ["claude-sonnet-5-6"]),
+    seat("codex-cornell", "codex", ["gpt-6.2-sol"]),
+  ];
+  type Route = readonly [
+    instanceId: string,
+    model: string,
+    extra?: Partial<BridgePoolBucketStatus>,
+  ];
+  const pool = (...routes: readonly Route[]): readonly BridgePoolBucketStatus[] =>
+    routes.map(([providerInstanceId, model, extra], rank) => ({
+      id: `${providerInstanceId}:${rank}`,
+      seat: `seat-${rank}`,
+      models: [model],
+      funding: "F1",
+      status: "available",
+      remainingPercent: 80,
+      routes: [{ family: "low-cost", rank, providerInstanceId, model }],
+      ...extra,
+    }));
+  // A stale saved list, to show that it is never read.
+  const settings = {
+    autoFallbackLimitedThreads: true,
+    providerInstances: Object.fromEntries(
+      providers.map(({ instanceId, driver }) => [
+        instanceId,
+        { driver, enabled: true, config: {} },
+      ]),
+    ),
+    fallbackModelSelections: [{ instanceId: "opencode", model: zen }],
+    fallbackModelSelection: { instanceId: "opencode", model: zen },
+  } as unknown as ServerSettings;
+  const next = (
+    instanceId: string,
+    model: string,
+    bridgeBuckets: readonly BridgePoolBucketStatus[],
+    failures?: readonly FailedRoute[],
+  ) =>
+    resolveUsageLimitFallbackSelectionWithTrace({
+      current: { instanceId: ProviderInstanceId.make(instanceId), model },
+      providers,
+      settings,
+      now,
+      bridgeBuckets,
+      lane: "batch",
+      ...(failures === undefined ? {} : { failures }),
+    });
+  const all = pool(["omp", pass], ["antigravity", helium], ["antigravity-icloud", helium]);
+
+  it("takes the pool's best route and ignores the saved list", () => {
+    expect(next("opencode", zen, all).resolution).toMatchObject({
+      tier: "chain",
+      selection: { instanceId: "omp", model: pass },
+    });
+  });
+
+  it("treats two harnesses on one model as one route when the model itself is down", () => {
+    const down = [{ instanceId: "opencode", model: zen, scope: "upstream" }] as const;
+    const { resolution, trace } = next("opencode", zen, all, down);
+    expect(resolution?.selection).toMatchObject({ instanceId: "antigravity", model: helium });
+    expect(trace.skipped).toContainEqual(
+      expect.objectContaining({ instanceId: "omp", reason: "same_failure" }),
+    );
+  });
+
+  it("uses a second account after a quota wall, but not after the model goes down", () => {
+    const route = { instanceId: "antigravity", model: helium } as const;
+    expect(
+      next("antigravity", helium, all, [{ ...route, scope: "quota" }]).resolution?.selection,
+    ).toMatchObject({ instanceId: "antigravity-icloud" });
+    expect(
+      next("antigravity", helium, all, [{ ...route, scope: "upstream" }]).resolution?.selection,
+    ).toMatchObject({ instanceId: "omp" });
+  });
+
+  it("keeps a workhorse thread on a workhorse model when one is free", () => {
+    const bridgeBuckets = pool(["omp", pass], ["antigravity", helium]).map((bucket) => ({
+      ...bucket,
+      routes: bucket.routes!.map((route) => ({ ...route, family: "workhorse" as const })),
+    }));
+    expect(next("codex-cornell", "gpt-6.2-sol", bridgeBuckets).resolution?.selection).toMatchObject(
+      {
+        instanceId: "antigravity",
+      },
+    );
+    expect(
+      next("codex-cornell", "gpt-6.2-sol", bridgeBuckets.slice(0, 1)).resolution?.selection,
+    ).toMatchObject({ instanceId: "omp" });
+  });
+
+  it("starts preferred work on a live route when the account behind its harness is spent", () => {
+    const start = (left: number) =>
+      resolveNewThreadModelSelection({
+        defaultSelection: { instanceId: ProviderInstanceId.make("omp"), model: pass },
+        fallbackSelection: null,
+        providers,
+        settings,
+        now,
+        // The harness itself always reads available; the pass it carries is what runs out.
+        bridgeBuckets: [
+          { id: "omp", seat: "omp", providerInstanceId: "omp", models: ["*"], status: "available" },
+          { id: "clinepass", seat: "clinepass", models: [pass], remainingPercent: left },
+          ...pool(["antigravity", helium]),
+        ],
+      }).selection;
+    expect(start(20)).toMatchObject({ instanceId: "omp" });
+    expect(start(0)).toMatchObject({ instanceId: "antigravity", model: helium });
+  });
+
+  it("brings a refilled seat back from the reading alone", () => {
+    const spent = { remainingPercent: 0, routes: [] };
+    const reading = (left: Partial<BridgePoolBucketStatus>) => [
+      ...pool(["antigravity", helium, left]),
+      ...pool(["opencode", zen]),
+    ];
+    expect(next("opencode", zen, reading(spent)).resolution).toBeNull();
+    expect(next("opencode", zen, reading({})).resolution?.selection).toMatchObject({
+      instanceId: "antigravity",
+    });
+  });
+
+  it("never lets a ranking past the floors", () => {
+    const reasons = (...routes: readonly Route[]) => {
+      const { resolution, trace } = next("opencode", zen, pool(...routes));
+      expect(resolution).toBeNull();
+      return trace.skipped.map(({ reason }) => reason);
+    };
+    expect(reasons(["claude-icloud", "claude-sonnet-5-6"])).toEqual(["pricier_tier"]);
+    expect(reasons(["omp", pass, { funding: "F3" }])).toEqual(["bridge_paid_bucket"]);
+    expect(
+      reasons(["codex-cornell", "gpt-6.2-sol", { t3CooldownUntil: "2027-01-31T23:59:00.000Z" }]),
+    ).toEqual(["bridge_cooldown"]);
+    expect(reasons(["omp", "cline-pass/claude-opus-5-5"])).toEqual(["above_tier"]);
+    expect(reasons(["antigravity", "subq-savant-1.4"])).toEqual(["named_use_only"]);
+  });
+
+  it("tries an unproven route only after every proven one", () => {
+    const held = pool(["antigravity", helium]).map((bucket) => ({
+      ...bucket,
+      blockers: [{ gate: "G7", summary: "cooldown" }],
+      routes: bucket.routes!.map((route) => ({ ...route, unproven: true })),
+    }));
+    const rest = pool(["antigravity-icloud", helium], ["omp", pass]).slice(1);
+    expect(next("opencode", zen, [...held, ...rest]).resolution?.selection.instanceId).toBe("omp");
+    expect(next("opencode", zen, held).resolution?.selection.instanceId).toBe("antigravity");
   });
 });

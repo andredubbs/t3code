@@ -636,19 +636,29 @@ const launchesThread = McpToolAccess.startsThreads(
       // within the ceiling it was approved with.
       const projectDefaults = caller === undefined ? projectSettings : undefined;
       const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
-      const bridgeBuckets = projectDefaults && pool ? yield* pool.getPoolStatus() : null;
+      // `pinned: false` names a preference, not a choice: it starts on a live route when its own is
+      // spent, and it may fall back later. Any other named model stays exactly as asked.
+      const preferred =
+        validatedModelSelection?.pinned === false && launchedModel === undefined
+          ? validatedModelSelection
+          : undefined;
+      const routing =
+        preferred === undefined ? projectDefaults : (projectSettings ?? projectDefaults);
+      const bridgeBuckets = routing && pool ? yield* pool.getPoolStatus() : null;
       const modelSelection =
         launchedModel ??
-        (validatedModelSelection ? { ...validatedModelSelection, pinned: true } : undefined) ??
-        caller?.modelSelection ??
-        (projectDefaults
+        (validatedModelSelection && preferred === undefined
+          ? { ...validatedModelSelection, pinned: true }
+          : undefined) ??
+        (preferred === undefined ? caller?.modelSelection : routing ? undefined : preferred) ??
+        (routing
           ? resolveNewThreadModelSelection({
-              defaultSelection: projectDefaults.defaultModelSelection,
-              fallbackSelection: projectDefaults.fallbackModelSelection,
+              defaultSelection: preferred ?? routing.defaultModelSelection,
+              fallbackSelection: routing.fallbackModelSelection,
               providers: yield* ProviderRegistry.ProviderRegistry.pipe(
                 Effect.flatMap((registry) => registry.getProviders),
               ),
-              settings: projectDefaults,
+              settings: routing,
               projectId,
               now: DateTime.toEpochMillis(yield* DateTime.now),
               ...(bridgeBuckets === null ? {} : { bridgeBuckets }),

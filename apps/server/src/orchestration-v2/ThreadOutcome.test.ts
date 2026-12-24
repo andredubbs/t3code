@@ -1,6 +1,7 @@
 import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { FailedRoute } from "@t3tools/shared/fallbackRoutes";
 import * as Effect from "effect/Effect";
 import { describe, it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
@@ -39,7 +40,11 @@ const failed = (endedAtMs: number, message: string, input: Partial<OutcomeRun> =
 const plan = (
   runs: ReadonlyArray<OutcomeRun>,
   nowMs: number,
-  input: { readonly filedAway?: boolean; readonly accounts?: ReadonlyArray<typeof home> } = {},
+  input: {
+    readonly filedAway?: boolean;
+    readonly accounts?: ReadonlyArray<typeof home>;
+    readonly onPick?: (failures: ReadonlyArray<FailedRoute>) => void;
+  } = {},
 ) => {
   const thread: OutcomeThread = {
     id: ThreadId.make("thread"),
@@ -57,8 +62,12 @@ const plan = (
     nowMs,
     sinceMs,
     accountName: (instanceId) => instanceId,
-    pickAccount: (excluded) =>
-      (input.accounts ?? [home, other]).find((entry) => !excluded.has(entry.instanceId)) ?? null,
+    pickAccount: (excluded, failures) => {
+      input.onPick?.(failures);
+      return (
+        (input.accounts ?? [home, other]).find((entry) => !excluded.has(entry.instanceId)) ?? null
+      );
+    },
   });
 };
 
@@ -66,6 +75,16 @@ const BAD_KEY =
   "Internal error: Provider request failed: 401 Unauthorized (type=authentication_error param=invalid_api_key)";
 
 describe("planThreadOutcome", () => {
+  it("tells the picker what each failure ruled out", () => {
+    let seen: ReadonlyArray<FailedRoute> = [];
+    const at = sinceMs + HOUR;
+    const picked = plan([failed(at, BAD_KEY), failed(at - 60_000, "asked")], at + 3 * 60_000, {
+      onPick: (failures) => (seen = failures),
+    });
+    expect(picked).toMatchObject({ kind: "continue", selection: other });
+    expect(seen).toEqual([{ instanceId: "omp", model: "cheap", scope: "credential" }]);
+  });
+
   it("never brings up work that stopped before it first ran", () => {
     const old = sinceMs - OUTCOME_BACKLOG_MS - 1;
     for (const filedAway of [true, false]) {

@@ -11,7 +11,8 @@ import type {
   UsageLimitSourceSnapshot,
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts/providerUsageLimits";
-import { isAboveModelFamily, modelFamilyOf } from "./modelFamilies.ts";
+import { type FailedRoute, sharesFailure } from "./fallbackRoutes.ts";
+import { isAboveModelFamily, type ModelFamily, modelFamilyOf } from "./modelFamilies.ts";
 import {
   type ServerProviderSlashCommand,
   type ServerProvider,
@@ -190,6 +191,17 @@ export interface BridgePoolWindowStatus {
   readonly resetsAt?: string | null | undefined;
 }
 
+/** One place in the pool's computed chain. `rank` orders routes within a tier. */
+export interface BridgePoolRoute {
+  readonly family: ModelFamily;
+  readonly rank: number;
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly options?: ModelSelection["options"];
+  /** Only a real try can settle it, so it comes after every proven route. */
+  readonly unproven?: boolean | undefined;
+}
+
 export interface BridgePoolBucketStatus {
   readonly id: string;
   readonly seat: string;
@@ -225,11 +237,18 @@ export interface BridgePoolBucketStatus {
         readonly summary?: string | null | undefined;
       }[]
     | undefined;
+  /** This bucket's places in the chain the pool computed for the reading. */
+  readonly routes?: readonly BridgePoolRoute[] | undefined;
 }
 
 export type PoolLane = "interactive" | "batch";
 
-export type UsageLimitFallbackTier = "free_opencode" | "sibling" | "configured" | "bridge";
+export type UsageLimitFallbackTier =
+  | "free_opencode"
+  | "sibling"
+  | "chain"
+  | "configured"
+  | "bridge";
 
 export interface UsageLimitFallbackTraceEntry {
   readonly instanceId: string;
@@ -568,6 +587,14 @@ export function findMatchingBridgeBucket(
     bucket.models?.includes(model),
   );
   if (exact) return exact;
+  // One harness can carry several accounts, each with its own bucket (Cline Pass on OMP).
+  if (
+    (provider.driver === "opencode" || /^omp(?:$|-)/.test(provider.instanceId)) &&
+    model.includes("/")
+  ) {
+    const carried = bridgeBuckets.find((bucket) => bucket.models?.includes(model));
+    if (carried) return carried;
+  }
   if (matching.length === 1) return matching[0];
   switch (provider.driver) {
     case "antigravity": {
@@ -916,7 +943,7 @@ export function fallbackCostClass(
   provider: Pick<ServerProvider, "driver" | "instanceId"> | undefined,
   selection: { readonly instanceId: string; readonly model: string },
 ): 0 | 1 | 2 {
-  if (provider?.driver === "claudeAgent") return 2;
+  if (provider?.driver === "claudeAgent" || /^claude-/i.test(selection.instanceId)) return 2;
   // The built-in Claude instance, even before its provider has loaded.
   if (provider === undefined && selection.instanceId === "claudeAgent") return 2;
   if (provider?.driver === "acpRegistry" && /(^|[-_])claude([-_]|$)/i.test(selection.instanceId)) {
@@ -939,7 +966,8 @@ export function isPricierFallback(input: {
 }): boolean {
   return (
     fallbackCostClass(input.candidateProvider, input.candidate) >
-    fallbackCostClass(input.currentProvider, input.current)
+    // A prepaid seat costs nothing more per turn than a free model, so free work may move to one.
+    Math.max(1, fallbackCostClass(input.currentProvider, input.current))
   );
 }
 
@@ -1103,6 +1131,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   readonly preferFreeOpenCode?: boolean | undefined;
   /** The tier the thread was created with, when recorded (server tier intents). */
   readonly tierIntent?: "low-cost" | "workhorse" | "frontier" | undefined;
+  /** What already failed in this turn and why. Without it every excluded seat counts as spent. */
+  readonly failures?: readonly FailedRoute[] | undefined;
 }): {
   readonly resolution: UsageLimitFallbackResolution | null;
   readonly trace: UsageLimitFallbackTrace;
@@ -1171,6 +1201,117 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       : modelFamilyOf(input.current.model) === "frontier"
         ? "frontier"
         : "workhorse";
+
+  const failures: readonly FailedRoute[] =
+    input.failures ??
+    [...excluded].flatMap((instanceId): readonly FailedRoute[] =>
+      instanceId === input.current.instanceId
+        ? [input.current.model, ...(input.excludedModels ?? [])].map((model) => ({
+            instanceId,
+            model,
+            scope: "quota",
+          }))
+        : [{ instanceId, model: input.current.model, scope: "route" }],
+    );
+  const alreadyFailed = (candidate: ServerProvider, model: string) =>
+    failures.some((failed) =>
+      sharesFailure(
+        failed,
+        input.providers.find((entry) => entry.instanceId === failed.instanceId),
+        candidate,
+        model,
+      ),
+    );
+
+  /**
+   * The chain the pool worked out from this reading, best route first. The checks below are floors:
+   * they only ever drop a route, so no ranking can reach past them.
+   */
+  const pickFromChain = (): UsageLimitFallbackResolution | null => {
+    const own = modelFamilyOf(input.current.model);
+    // Its own tier, then the tiers below, then (for low-cost work only) one step up.
+    const families: readonly ModelFamily[] =
+      ceilingFamily === "frontier" && own === "frontier"
+        ? ["frontier", "workhorse", "low-cost"]
+        : own === "low-cost"
+          ? ["low-cost", "workhorse"]
+          : ["workhorse", "low-cost"];
+    const routes = (input.bridgeBuckets ?? [])
+      .flatMap((bucket) => (bucket.routes ?? []).map((route) => ({ bucket, route })))
+      .filter(({ route }) => families.includes(route.family))
+      .sort(
+        (left, right) =>
+          Number(left.route.unproven === true) - Number(right.route.unproven === true) ||
+          // A model of the thread's own tier before a weaker one the pool happens to rank higher.
+          families.indexOf(modelFamilyOf(left.route.model)) -
+            families.indexOf(modelFamilyOf(right.route.model)) ||
+          families.indexOf(left.route.family) - families.indexOf(right.route.family) ||
+          left.route.rank - right.route.rank,
+      );
+    for (const { bucket, route } of routes) {
+      const provider = input.providers.find(
+        (entry) => entry.instanceId === route.providerInstanceId,
+      );
+      const model =
+        provider !== undefined && /-latest$/i.test(route.model)
+          ? concreteModelForBucket(provider, { ...bucket, models: [route.model] })
+          : route.model;
+      const skip = (reason: string) =>
+        skipped.push({
+          instanceId: route.providerInstanceId,
+          model: model ?? route.model,
+          tier: "chain",
+          reason,
+        });
+      if (provider === undefined || model === null) {
+        skip("provider_missing");
+        continue;
+      }
+      const selection: ModelSelection = {
+        instanceId: provider.instanceId,
+        model,
+        ...(route.options === undefined ? {} : { options: route.options }),
+      };
+      if (alreadyFailed(provider, model)) {
+        skip("same_failure");
+      } else if (isAboveModelFamily(model, ceilingFamily)) {
+        skip("above_tier");
+      } else if (isBelowFallbackFloor(input.current.model, model)) {
+        skip("below_tier");
+      } else if (
+        isPricierFallback({
+          current: input.current,
+          currentProvider,
+          candidate: selection,
+          candidateProvider: provider,
+        })
+      ) {
+        skip("pricier_tier");
+      } else if (/^cline-pass\//i.test(model) && modelFamilyOf(model) !== "low-cost") {
+        skip("cline_pass_cheap_only");
+      } else if (/subq|iceman/i.test(model)) {
+        // Both are for jobs that ask for them by name, never an ordinary thread's fallback.
+        skip("named_use_only");
+      } else {
+        const reason = fallbackCandidateRejectionReason({
+          provider,
+          model,
+          now: input.now,
+          settings: input.settings,
+          projectId: input.projectId,
+          // The pool names the bucket, which a harness carrying several accounts cannot be matched to.
+          bridgeBuckets:
+            route.unproven === true
+              ? undefined
+              : [{ ...bucket, providerInstanceId: provider.instanceId }],
+          lane: input.lane,
+        });
+        if (reason === null) return { selection, tier: "chain", provider };
+        skip(reason);
+      }
+    }
+    return null;
+  };
 
   // Build ordered configured candidates with non-free subscription entries ahead of auto-injected free OpenCode backstops.
   const rawConfigured: ModelSelection[] = [];
@@ -1427,6 +1568,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         }
         continue;
       }
+      if (alreadyFailed(candidate, input.current.model)) {
+        skipped.push({
+          instanceId: candidate.instanceId,
+          model: input.current.model,
+          tier: "sibling",
+          reason: "same_failure",
+        });
+        continue;
+      }
       const reason = fallbackCandidateRejectionReason({
         provider: candidate,
         model: input.current.model,
@@ -1482,11 +1632,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     }
   }
 
-  // Tier 2a: Ordered configured subscription/non-free fallbacks.
-  const paidConfiguredMatch = pickConfigured(paidConfigured);
-  if (paidConfiguredMatch !== null) return finish(paidConfiguredMatch);
+  // Tier 2: The chain computed for this turn. With one, no stored list is read.
+  if (
+    input.allowBridgeDiscovery !== false &&
+    input.bridgeBuckets?.some((bucket) => (bucket.routes?.length ?? 0) > 0)
+  ) {
+    return finish(pickFromChain());
+  }
 
-  // Tier 2b: An OpenCode Zen cap leaves other free models on the same instance usable. A refusal of the
+  // Tier 2a: An OpenCode Zen cap leaves other free models on the same instance usable. A refusal of the
   // whole account (the pool's own denial) does not, so only a Zen cap earns these extra tries.
   if (currentProvider?.driver === "opencode" && zenCapped) {
     const model = openCodeFreeModelFallback({
@@ -1507,6 +1661,10 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       });
     }
   }
+
+  // Tier 2b: Ordered configured subscription/non-free fallbacks.
+  const paidConfiguredMatch = pickConfigured(paidConfigured);
+  if (paidConfiguredMatch !== null) return finish(paidConfiguredMatch);
 
   // Tier 2c: Free OpenCode backstops from fallbackModelSelections (tried only after sibling & subscription tiers).
   const freeConfiguredMatch = pickConfigured(freeConfigured);

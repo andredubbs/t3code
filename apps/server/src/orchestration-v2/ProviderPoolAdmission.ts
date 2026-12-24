@@ -4,7 +4,7 @@ import { ProviderOptionSelections } from "@t3tools/contracts/model";
 import type { ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { OrchestratorMcpTaskRole } from "@t3tools/contracts/orchestratorMcp";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
+import type { BridgePoolBucketStatus, BridgePoolRoute } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -134,6 +134,7 @@ const decodeRecommendations = Schema.decodeUnknownOption(
 const decodePoolStatus = Schema.decodeUnknownOption(
   Schema.Struct({
     buckets: Schema.Array(Schema.Unknown),
+    chains: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.Unknown))),
     interactiveReservePct: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
@@ -187,6 +188,15 @@ const decodePoolBucket = Schema.decodeUnknownOption(
         ),
       }),
     ),
+  }),
+);
+const decodeChainRoute = Schema.decodeUnknownOption(
+  Schema.Struct({
+    bucket: Schema.NonEmptyString,
+    providerInstanceId: Schema.NonEmptyString,
+    model: Schema.NonEmptyString,
+    options: Schema.optional(Schema.Unknown),
+    unproven: Schema.optional(Schema.Boolean),
   }),
 );
 const decodeRecommendation = Schema.decodeUnknownOption(
@@ -450,7 +460,7 @@ const make = Effect.gen(function* () {
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
     );
 
-  const get = (key: string, endpoint: "status") =>
+  const get = (key: string, endpoint: "status?chain=1") =>
     HttpClientRequest.get(`http://127.0.0.1:${bridge?.port ?? 8790}/pool/${endpoint}`, {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
     }).pipe(
@@ -481,10 +491,29 @@ const make = Effect.gen(function* () {
     function* () {
       const key = yield* readKey;
       if (key === undefined) return null;
-      const response = yield* get(key, "status");
+      const response = yield* get(key, "status?chain=1");
       if (response.status !== 200) return null;
       const parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
       if (parsed === undefined) return null;
+      const routes = new Map<string, Array<BridgePoolRoute>>();
+      for (const family of ["low-cost", "workhorse", "frontier"] as const) {
+        for (const [rank, raw] of (parsed.chains?.[family] ?? []).entries()) {
+          const route = Option.getOrUndefined(decodeChainRoute(raw));
+          if (route === undefined) continue;
+          const options = Option.getOrElse(decodeOptions(route.options), () => []);
+          routes.set(route.bucket, [
+            ...(routes.get(route.bucket) ?? []),
+            {
+              family,
+              rank,
+              providerInstanceId: route.providerInstanceId,
+              model: route.model,
+              ...(options.length === 0 ? {} : { options }),
+              ...(route.unproven === true ? { unproven: true } : {}),
+            },
+          ]);
+        }
+      }
       return parsed.buckets.flatMap((raw): ReadonlyArray<BridgePoolBucketStatus> => {
         const bucket = Option.getOrUndefined(decodePoolBucket(raw));
         if (bucket === undefined) return [];
@@ -492,6 +521,7 @@ const make = Effect.gen(function* () {
           {
             id: bucket.id,
             seat: bucket.seat,
+            ...(routes.has(bucket.id) ? { routes: routes.get(bucket.id) } : {}),
             ...(bucket.providerInstanceId === undefined
               ? {}
               : { providerInstanceId: bucket.providerInstanceId }),

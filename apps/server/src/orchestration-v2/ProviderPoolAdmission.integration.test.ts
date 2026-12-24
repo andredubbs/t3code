@@ -102,7 +102,7 @@ async function fakeBridge(
         response.writeHead(401).end();
         return;
       }
-      if (incoming.method === "GET" && incoming.url === "/pool/status" && readStatus) {
+      if (incoming.method === "GET" && incoming.url === "/pool/status?chain=1" && readStatus) {
         response.writeHead(200, { "Content-Type": "application/json" });
         response.end(JSON.stringify(readStatus()));
         return;
@@ -226,6 +226,46 @@ it.each(["timeout", "refused connection", "missing key"] as const)(
     });
     expect(bridge.acquisitions).toHaveLength(failure === "timeout" ? 1 : 0);
   },
+);
+
+effectIt.live("puts the pool's computed chain on the buckets it names", () =>
+  Effect.gen(function* () {
+    const route = { providerInstanceId: "omp", model: "cline-pass/deepseek-v4.1-flash-1214" };
+    const bridge = yield* Effect.acquireDisposable(
+      Effect.promise(() =>
+        fakeBridge(
+          () => undefined,
+          () => ({
+            buckets: [
+              { id: "clinepass", seat: "clinepass" },
+              { id: instanceId, seat: instanceId },
+            ],
+            chains: {
+              "low-cost": [{ bucket: "clinepass", ...route, options: {} }],
+              workhorse: [
+                { bucket: "unreadable" },
+                { bucket: "clinepass", ...route, unproven: true },
+              ],
+            },
+          }),
+        ),
+      ),
+    );
+    const status = yield* ProviderPoolAdmission.ProviderPoolLeaseService.use((pool) =>
+      pool.getPoolStatus(),
+    ).pipe(Effect.provide(bridge.layer()));
+    expect(status).toEqual([
+      {
+        id: "clinepass",
+        seat: "clinepass",
+        routes: [
+          { family: "low-cost", rank: 0, ...route },
+          { family: "workhorse", rank: 1, ...route, unproven: true },
+        ],
+      },
+      { id: instanceId, seat: instanceId },
+    ]);
+  }),
 );
 
 effectIt.live("keeps a reported cooldown when the bridge goes silent", () =>

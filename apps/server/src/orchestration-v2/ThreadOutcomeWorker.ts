@@ -370,7 +370,7 @@ export const makeSweep = Effect.gen(function* () {
             sinceMs,
             accountName: (instanceId) =>
               providers.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId,
-            pickAccount: (excluded) => {
+            pickAccount: (excluded, failures) => {
               const current = thread.selection;
               if (preferences.autoFallbackLimitedThreads !== true) {
                 return excluded.has(current.instanceId) ? null : current;
@@ -384,6 +384,7 @@ export const makeSweep = Effect.gen(function* () {
                 projectId,
                 now: nowMs,
                 excludedInstanceIds: excluded,
+                failures,
                 ...(buckets === undefined ? {} : { bridgeBuckets: buckets }),
                 allowSiblingSeats: true,
                 allowBridgeDiscovery: true,

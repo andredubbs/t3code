@@ -1,6 +1,7 @@
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
+import { type FailedRoute, failureScope } from "@t3tools/shared/fallbackRoutes";
 import * as DateTime from "effect/DateTime";
 
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
@@ -126,7 +127,11 @@ export function planThreadOutcome(input: {
   /** When this server first ran the worker. */
   readonly sinceMs: number;
   /** The best account outside `excluded` that can take work now, or null. */
-  readonly pickAccount: (excluded: ReadonlySet<string>) => ModelSelection | null;
+  readonly pickAccount: (
+    excluded: ReadonlySet<string>,
+    /** What each excluded run ruled out: its allowance, its key, the model's provider or its route. */
+    failures: ReadonlyArray<FailedRoute>,
+  ) => ModelSelection | null;
   readonly accountName: (instanceId: string) => string;
 }): ThreadOutcomePlan {
   const { thread, nowMs, sinceMs } = input;
@@ -202,6 +207,11 @@ export function planThreadOutcome(input: {
   }
 
   const excluded = new Set<string>();
+  const failures: Array<FailedRoute> = [];
+  const exclude = (run: OutcomeRun, { instanceId, model }: ModelSelection) => {
+    excluded.add(instanceId);
+    failures.push({ instanceId, model, scope: failureScope(run.failure) });
+  };
   for (const run of thread.runs) {
     const runKind = failureKind(run.failure);
     if (run.selection === null || run.status !== "failed" || runKind === "other") continue;
@@ -210,7 +220,7 @@ export function planThreadOutcome(input: {
         ? OUTCOME_SIGN_IN_COOLDOWN_MS
         : OUTCOME_ACCOUNT_COOLDOWN_MS;
     if (resetAtMs(run) > nowMs || nowMs - run.endedAtMs < cooldown) {
-      excluded.add(run.selection.instanceId);
+      exclude(run, run.selection);
     }
   }
   const changedByUser =
@@ -223,9 +233,9 @@ export function planThreadOutcome(input: {
     (changedByUser && !excluded.has(thread.selection.instanceId)) ||
     (!seatBound && retries.length === 0);
   if (!inPlace && !seatBound && latest.selection !== null) {
-    excluded.add(latest.selection.instanceId);
+    exclude(latest, latest.selection);
   }
-  const selection = inPlace ? thread.selection : input.pickAccount(excluded);
+  const selection = inPlace ? thread.selection : input.pickAccount(excluded, failures);
   if (selection !== null) return { kind: "continue", selection };
 
   if (kind === "signin" && latest.selection !== null) {

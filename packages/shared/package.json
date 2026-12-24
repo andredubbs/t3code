@@ -157,6 +157,7 @@
     "./usageFormat": "./src/usageFormat.ts",
     "./modelFamilies": "./src/modelFamilies.ts",
     "./usageLimits": "./src/usageLimits.ts",
+    "./fallbackRoutes": "./src/fallbackRoutes.ts",
     "./quotaQueue": "./src/quotaQueue.ts",
     "./desktopAppControl": "./src/desktopAppControl.ts",
     "./thirdPartyLicenses": "./src/thirdPartyLicenses.ts",
