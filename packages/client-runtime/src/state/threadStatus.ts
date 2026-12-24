@@ -50,7 +50,8 @@ export function isThreadStalled(
   ) {
     return true;
   }
-  if (thread.latestRun?.runId === stall.runId && thread.latestRun.status === "interrupted") {
+  const latestRun = thread.latestRun;
+  if (latestRun?.runId === stall.runId && latestRun.status === "interrupted") {
     return true;
   }
   return false;
