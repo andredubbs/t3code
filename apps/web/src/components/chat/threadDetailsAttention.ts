@@ -2,16 +2,11 @@ import { findProjectOnChangeRequestHost } from "@t3tools/client-runtime/change-r
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
 import type { KnownTerminalSession } from "@t3tools/client-runtime/state/terminal";
-import type {
-  EnvironmentId,
-  ProjectId,
-  PullRequestRef,
-  PullRequestSummary,
-  TerminalSummary,
-  ThreadLinkedPullRequest,
-  ThreadPullRequestLink,
-  VcsStatusResult,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { VcsStatusResult } from "@t3tools/contracts/git";
+import type { PullRequestRef, PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type { TerminalSummary } from "@t3tools/contracts/terminal";
+import type { ThreadLinkedPullRequest, ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 
 import { useProjects } from "../../state/entities";
 import {
