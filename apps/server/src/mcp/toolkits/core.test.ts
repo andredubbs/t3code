@@ -865,10 +865,10 @@ it.effect(
               }),
           }),
         }),
-      }),
-    ),
-  );
-});
+      ),
+    );
+  },
+);
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
@@ -1387,4 +1387,3 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     ),
   );
 });
-
