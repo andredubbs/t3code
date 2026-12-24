@@ -1,11 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- a synchronous digest names the saved suggestion file, as its writer does
 import * as NodeCrypto from "node:crypto";
-import type {
-  OrchestrationMessageContext,
-  SuggestionOrigin,
-  OrchestrationV2Command,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationMessageContext, SuggestionOrigin } from "@t3tools/contracts/composerContext";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
