@@ -60,7 +60,8 @@ it("tells the agent, and leaves every other message alone", () => {
   const sent = withMessageSenderNote({ ...user, context: { suggestion: { typed: "" } } }, SAVED);
   expect(sent.endsWith(`\n\n${SAVED}`)).toBe(true);
   expect(sent).toContain("the user sent it unchanged");
-  expect(sent).toContain("replace, restart, undo or redirect something they already have");
+  expect(sent).toContain("the suggested wording is not theirs");
+  expect(sent).not.toContain("first tell them");
   expect(
     withMessageSenderNote({ ...user, context: { suggestion: { typed: "Keep the list." } } }, SAVED),
   ).toContain('The user typed only this part: "Keep the list."');
