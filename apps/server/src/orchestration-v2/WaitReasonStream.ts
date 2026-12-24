@@ -8,6 +8,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 
+import { ASK_PREFIX } from "./ThreadOutcome.ts";
 import type { WaitReasonBoardShape } from "./WaitReasonBoard.ts";
 
 export function withWaitReason(
@@ -17,9 +18,13 @@ export function withWaitReason(
 ): OrchestrationV2ThreadShell {
   // A running or put-away thread is not waiting; a line from the last sweep would be stale.
   if (shell.activeRunId !== null || shell.settledAt !== null) return shell;
-  // A retry date or an ask leads the title, the one place every client draws.
+  // Only an ask leads the title, the one place every client draws. A retry needs nobody.
   const outcome = board.outcome(shell.id);
-  if (outcome !== undefined) return { ...shell, title: `${outcome} - ${shell.title}` };
+  if (outcome !== undefined) {
+    return outcome.startsWith(ASK_PREFIX)
+      ? { ...shell, title: `${outcome} - ${shell.title}` }
+      : { ...shell, waitReason: outcome };
+  }
   const reason = board.get(shell.id);
   if (reason === undefined) return shell;
   return {

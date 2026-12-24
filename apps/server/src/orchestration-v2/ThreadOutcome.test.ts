@@ -1,56 +1,136 @@
 import { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import { OUTCOME_BACKLOG_MS, type OutcomeThread, planThreadOutcome } from "./ThreadOutcome.ts";
+import {
+  OUTCOME_BACKLOG_MS,
+  type OutcomeRun,
+  type OutcomeThread,
+  planThreadOutcome,
+} from "./ThreadOutcome.ts";
+import { makeWaitReasonBoard } from "./WaitReasonBoard.ts";
+import { withWaitReason } from "./WaitReasonStream.ts";
 
+const HOUR = 3_600_000;
 const sinceMs = Date.parse("2026-12-24T04:00:00.000Z");
-const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt" };
+const on = (instanceId: string) => ({
+  instanceId: ProviderInstanceId.make(instanceId),
+  model: "cheap",
+});
+const home = on("omp");
+const other = on("opencode");
 
-const plan = (input: { readonly endedAtMs: number; readonly filedAway: boolean }) => {
+const failed = (endedAtMs: number, message: string, input: Partial<OutcomeRun> = {}) => ({
+  id: RunId.make(`run-${endedAtMs}`),
+  status: "failed" as const,
+  endedAtMs,
+  selection: home,
+  recovery: true,
+  reachedModel: true,
+  failure: { class: "provider_error" as const, message, code: null, retryable: null },
+  stop: null,
+  ...input,
+});
+
+/** Newest run first, as the worker loads them. The oldest is the user's own request. */
+const plan = (
+  runs: ReadonlyArray<OutcomeRun>,
+  nowMs: number,
+  input: { readonly filedAway?: boolean; readonly accounts?: ReadonlyArray<typeof home> } = {},
+) => {
   const thread: OutcomeThread = {
     id: ThreadId.make("thread"),
-    selection,
-    createdByUser: true,
+    selection: home,
     dismissed: false,
-    filedAway: input.filedAway,
+    filedAway: input.filedAway ?? false,
     snoozedUntilMs: null,
     waitingOnInput: false,
     armedResumeAtMs: null,
     parentTold: false,
-    runs: [
-      {
-        id: RunId.make("run"),
-        status: "failed",
-        endedAtMs: input.endedAtMs,
-        selection,
-        recovery: false,
-        reachedModel: false,
-        failure: null,
-        stop: null,
-      },
-    ],
+    runs: runs.map((run, index) => (index === runs.length - 1 ? { ...run, recovery: false } : run)),
   };
   return planThreadOutcome({
     thread,
-    nowMs: sinceMs + OUTCOME_BACKLOG_MS,
+    nowMs,
     sinceMs,
     accountName: (instanceId) => instanceId,
-    pickAccount: () => selection,
+    pickAccount: (excluded) =>
+      (input.accounts ?? [home, other]).find((entry) => !excluded.has(entry.instanceId)) ?? null,
   });
 };
 
-describe("planThreadOutcome backlog", () => {
-  const old = sinceMs - OUTCOME_BACKLOG_MS - 1;
+const BAD_KEY =
+  "Internal error: Provider request failed: 401 Unauthorized (type=authentication_error param=invalid_api_key)";
 
-  it("leaves old work that was filed away where it is", () => {
-    expect(plan({ endedAtMs: old, filedAway: true })).toEqual({ kind: "none" });
-  });
-
-  it("still lists old work that is in the list", () => {
-    expect(plan({ endedAtMs: old, filedAway: false })).toMatchObject({ kind: "ask" });
+describe("planThreadOutcome", () => {
+  it("never brings up work that stopped before it first ran", () => {
+    const old = sinceMs - OUTCOME_BACKLOG_MS - 1;
+    for (const filedAway of [true, false]) {
+      expect(plan([failed(old, "boom")], sinceMs + HOUR, { filedAway })).toEqual({ kind: "none" });
+    }
   });
 
   it("still continues a fresh failure that software filed away", () => {
-    expect(plan({ endedAtMs: sinceMs, filedAway: true })).toMatchObject({ kind: "continue" });
+    expect(plan([failed(sinceMs, "boom")], sinceMs + HOUR, { filedAway: true })).toMatchObject({
+      kind: "continue",
+    });
   });
+
+  it("moves to another account when a retry fails on a bad key, instead of asking", () => {
+    const runs = [failed(sinceMs + 2 * HOUR, BAD_KEY), failed(sinceMs + HOUR, BAD_KEY)];
+    expect(plan(runs, sinceMs + 2 * HOUR + 180_000)).toEqual({
+      kind: "continue",
+      selection: other,
+    });
+    // With nowhere else to go it waits. A key is not something a sign-in fixes.
+    expect(plan(runs, sinceMs + 2 * HOUR + 180_000, { accounts: [home] })).toMatchObject({
+      kind: "wait",
+    });
+  });
+
+  it("slows down after a few paid tries, then stops, and never asks", () => {
+    const failures = (count: number) =>
+      Array.from({ length: count }, (_, index) => failed(sinceMs + (count - index) * HOUR, "boom"));
+    const three = failures(4);
+    const last = three[0]!.endedAtMs;
+    expect(plan(three, last + 7 * HOUR)).toMatchObject({
+      kind: "wait",
+      untilMs: last + 24 * HOUR,
+    });
+    expect(plan(three, last + 24 * HOUR)).toMatchObject({ kind: "continue" });
+    expect(plan(failures(7), last + 48 * HOUR)).toEqual({ kind: "none" });
+    expect(plan([failed(sinceMs, "boom")], sinceMs + 8 * 24 * HOUR)).toEqual({ kind: "none" });
+  });
+
+  it("asks only for a sign-in that no other account can stand in for", () => {
+    const runs = [failed(sinceMs + HOUR, "Signed out. Run /login to continue.")];
+    const now = sinceMs + HOUR + 180_000;
+    expect(plan(runs, now)).toEqual({ kind: "continue", selection: other });
+    expect(plan(runs, now, { accounts: [home] })).toEqual({
+      kind: "ask",
+      line: "Needs you: sign in to omp",
+      pin: "signin:omp",
+    });
+  });
+});
+
+it("puts only an ask in front of a title, never a retry", async () => {
+  const id = ThreadId.make("thread");
+  const shell = {
+    id,
+    title: "Earshot",
+    activeRunId: null,
+    settledAt: null,
+  } as OrchestrationV2ThreadShell;
+  const board = makeWaitReasonBoard();
+  await Effect.runPromise(board.replaceOutcomes(new Map([[id, "Retrying 3:05 PM"]])));
+  for (const phone of [true, false]) {
+    expect(withWaitReason(shell, board, phone)).toMatchObject({
+      title: "Earshot",
+      waitReason: "Retrying 3:05 PM",
+    });
+  }
+  await Effect.runPromise(board.replaceOutcomes(new Map([[id, "Needs you: sign in to Codex"]])));
+  expect(withWaitReason(shell, board, true).title).toBe("Needs you: sign in to Codex - Earshot");
 });

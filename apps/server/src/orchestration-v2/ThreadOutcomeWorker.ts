@@ -91,7 +91,6 @@ const decodeThread = Schema.decodeUnknownEffect(
       settledOverride: Text,
       snoozedUntil: Text,
       pinnedAt: Text,
-      createdBy: Text,
       modelSelection: ModelSelection,
       limitRecovery: Schema.optional(
         Schema.NullOr(
@@ -286,7 +285,6 @@ export const makeSweep = Effect.gen(function* () {
       thread: {
         id: ThreadId.make(threadId),
         selection: body.modelSelection,
-        createdByUser: body.createdBy === "user",
         // A recovery the user switched off is theirs to resume.
         dismissed: dismissed || (recovery !== null && recovery.autoResume !== true),
         filedAway: settled,
@@ -347,7 +345,16 @@ export const makeSweep = Effect.gen(function* () {
     let bucketsRead = false;
     const restartPlan = readRestartPlan();
     const lines = new Map<ThreadId, string>();
-    const pins = new Map<string, Array<{ threadId: ThreadId; runId: RunId; pinned: boolean }>>();
+    const pins = new Map<
+      string,
+      Array<{
+        threadId: ThreadId;
+        runId: RunId;
+        pinned: boolean;
+        line: string;
+        unsettle: ReturnType<typeof dispatch> | Effect.Effect<boolean>;
+      }>
+    >();
     let starts = 0;
 
     if (pinned === null) {
@@ -433,6 +440,7 @@ export const makeSweep = Effect.gen(function* () {
         }
         if (plan.kind === "none") return;
 
+        // Waiting is quiet: a filed thread comes back when it starts or truly needs the user.
         const unsettle = settled
           ? dispatch({
               type: "thread.unsettle",
@@ -484,18 +492,18 @@ export const makeSweep = Effect.gen(function* () {
               nowMs,
             });
           }
-          if (!started) lines.set(thread.id, "Needs you: could not restart, send continue");
           return;
         }
-        if (plan.line === null) return;
-        yield* unsettle;
-        lines.set(thread.id, plan.line);
-        if (plan.kind === "ask" && plan.pin !== null) {
+        if (plan.kind === "wait") {
+          if (plan.line !== null) lines.set(thread.id, plan.line);
+        } else {
           const group = pins.get(plan.pin) ?? [];
           group.push({
             threadId: thread.id,
             runId: latest.id,
             pinned: candidate.pinnedAt !== null,
+            line: plan.line,
+            unsettle,
           });
           pins.set(plan.pin, group);
         }
@@ -511,6 +519,8 @@ export const makeSweep = Effect.gen(function* () {
     for (const group of pins.values()) {
       const chosen = group.find((entry) => pinned?.has(entry.threadId)) ?? group[0]!;
       wanted.add(chosen.threadId);
+      lines.set(chosen.threadId, chosen.line);
+      yield* chosen.unsettle;
       // Already pinned, by us or by the user.
       if (chosen.pinned || pinned.has(chosen.threadId)) continue;
       const added = yield* dispatch({

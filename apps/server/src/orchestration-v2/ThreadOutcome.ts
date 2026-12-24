@@ -2,8 +2,9 @@
  * What happens next to a thread whose work did not finish.
  *
  * A thread is open until its latest run completes or a person stops it, and an open thread always
- * has one next action: a continuation now, a dated retry, or one thing only the user can do.
+ * has one next action: a continuation now, a dated retry, or a sign-in only the user can do.
  * Failures are retried whatever they are called; their kind only picks which account goes next.
+ * A failure is never a reason to ask: what retrying cannot fix is ours to repair, not the user's.
  */
 import type {
   ModelSelection,
@@ -29,12 +30,16 @@ export const OUTCOME_RETRY_DELAYS_MS = [MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOU
 export const OUTCOME_ACCOUNT_COOLDOWN_MS = 15 * MINUTE;
 /** Long enough to sign in; after it the account is tried again. */
 export const OUTCOME_SIGN_IN_COOLDOWN_MS = HOUR;
-/** Automatic tries on one request before it stops and asks. */
+/** Automatic tries on one request before they slow to one a day. */
 export const OUTCOME_MAX_RETRIES = 6;
-export const OUTCOME_ASK_AFTER_MS = 24 * HOUR;
-/** Retries that reached a model and still failed: a limit can move on, anything else asks. */
+export const OUTCOME_SLOW_RETRY_MS = 24 * HOUR;
+/** A request still failing this long after it first did stays failed. */
+export const OUTCOME_STOP_AFTER_MS = 7 * 24 * HOUR;
+/** Retries that reached a model and still failed, before they slow to one a day. */
 export const OUTCOME_PAID_LIMIT_HOPS = 4;
-export const OUTCOME_PAID_RETRIES = 1;
+export const OUTCOME_PAID_RETRIES = 3;
+/** Tries that cost usage, slow ones included, before the request stays failed. */
+export const OUTCOME_PAID_MAX = 6;
 
 export const isStallInterrupt = (message: string | undefined) =>
   message?.startsWith("Interrupted idle run") === true;
@@ -63,7 +68,6 @@ export interface OutcomeRun {
 export interface OutcomeThread {
   readonly id: ThreadId;
   readonly selection: ModelSelection;
-  readonly createdByUser: boolean;
   /** A person settled it after it stopped. */
   readonly dismissed: boolean;
   /** Out of the list now, whoever filed it: a person, an agent or the app. */
@@ -82,12 +86,18 @@ export type ThreadOutcomePlan =
   | { readonly kind: "wait"; readonly untilMs: number; readonly line: string | null }
   | { readonly kind: "continue"; readonly selection: ModelSelection }
   /** `pin` names what is needed, so one pinned thread stands for every thread needing it. */
-  | { readonly kind: "ask"; readonly line: string; readonly pin: string | null };
+  | { readonly kind: "ask"; readonly line: string; readonly pin: string };
 
-type FailureKind = "limit" | "seat" | "signin" | "other";
+/** Leads every ask, and nothing else: the only line that may go in front of a title. */
+export const ASK_PREFIX = "Needs you: ";
+
+type FailureKind = "limit" | "seat" | "key" | "signin" | "other";
+
+/** Keys belong to the machine's setup. No sign-in fixes one, so the account is passed over. */
+const API_KEY = /api[ _-]?key/i;
 
 const SIGN_IN =
-  /\b(sign[- ]?in|signed out|log ?in|logged in|\/login|unauthenticated|unauthori[sz]ed|authentication credentials|oauth|api[ _-]?key)\b/i;
+  /\b(sign[- ]?in|signed out|log ?in|logged in|\/login|unauthenticated|unauthori[sz]ed|authentication credentials|oauth)\b/i;
 
 export function failureKind(failure: OrchestrationV2ProviderFailure | null): FailureKind {
   if (failure === null) return "other";
@@ -99,6 +109,7 @@ export function failureKind(failure: OrchestrationV2ProviderFailure | null): Fai
   ) {
     return "seat";
   }
+  if (API_KEY.test(failure.message)) return "key";
   // "Sign-in is in progress" clears by itself.
   if (SIGN_IN.test(failure.message) && !/in progress/i.test(failure.message)) return "signin";
   return "other";
@@ -164,32 +175,19 @@ export function planThreadOutcome(input: {
   const backlog = latest.endedAtMs < sinceMs - OUTCOME_BACKLOG_MS;
   // Old work already filed away (moved, duplicate, finished elsewhere) is not brought back.
   if (backlog && thread.filedAway) return NONE;
-  if (backlog && reset === null) {
-    return latest.endedAtMs >= sinceMs - OUTCOME_BACKLOG_LISTED_MS && thread.createdByUser
-      ? {
-          kind: "ask",
-          line: `Needs you: unfinished since ${format(latest.endedAtMs, { month: "short", day: "numeric" })}`,
-          pin: null,
-        }
-      : NONE;
-  }
+  if (backlog && reset === null) return NONE;
 
-  const paid = retries.filter((run) => run.reachedModel).length;
-  if (paid >= (kind === "limit" ? OUTCOME_PAID_LIMIT_HOPS : OUTCOME_PAID_RETRIES)) {
-    return {
-      kind: "ask",
-      line: "Needs you: failed again after a retry",
-      pin: `failed:${thread.id}`,
-    };
+  // A refused key or sign-in also leaves its error as a message, but no model ever answered.
+  const paid = retries.filter(
+    (run) => run.reachedModel && ["limit", "other"].includes(failureKind(run.failure)),
+  ).length;
+  // Out of tries, the thread keeps its plain failed status. Nothing here is the user's to fix.
+  if (paid >= OUTCOME_PAID_MAX || nowMs - thread.runs.at(-1)!.endedAtMs >= OUTCOME_STOP_AFTER_MS) {
+    return NONE;
   }
-
-  if (retries.length >= OUTCOME_MAX_RETRIES) {
-    return {
-      kind: "ask",
-      line: `Needs you: still failing after ${retries.length} tries`,
-      pin: `stuck:${thread.id}`,
-    };
-  }
+  const slow =
+    retries.length >= OUTCOME_MAX_RETRIES ||
+    paid >= (kind === "limit" ? OUTCOME_PAID_LIMIT_HOPS : OUTCOME_PAID_RETRIES);
 
   const seatBound = kind !== "other";
   // An account problem moves straight to another account; anything else first retries in place.
@@ -198,7 +196,7 @@ export function planThreadOutcome(input: {
     delayIndex < 0
       ? 0
       : OUTCOME_RETRY_DELAYS_MS[Math.min(delayIndex, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
-  const due = latest.endedAtMs + delay;
+  const due = latest.endedAtMs + (slow ? OUTCOME_SLOW_RETRY_MS : delay);
   if (nowMs < due) {
     return { kind: "wait", untilMs: due, line: `Retrying ${formatWhen(due, nowMs)}` };
   }
@@ -208,7 +206,9 @@ export function planThreadOutcome(input: {
     const runKind = failureKind(run.failure);
     if (run.selection === null || run.status !== "failed" || runKind === "other") continue;
     const cooldown =
-      runKind === "signin" ? OUTCOME_SIGN_IN_COOLDOWN_MS : OUTCOME_ACCOUNT_COOLDOWN_MS;
+      runKind === "signin" || runKind === "key"
+        ? OUTCOME_SIGN_IN_COOLDOWN_MS
+        : OUTCOME_ACCOUNT_COOLDOWN_MS;
     if (resetAtMs(run) > nowMs || nowMs - run.endedAtMs < cooldown) {
       excluded.add(run.selection.instanceId);
     }
@@ -232,7 +232,7 @@ export function planThreadOutcome(input: {
     const instanceId = latest.selection.instanceId;
     return {
       kind: "ask",
-      line: `Needs you: sign in to ${input.accountName(instanceId)}`,
+      line: `${ASK_PREFIX}sign in to ${input.accountName(instanceId)}`,
       pin: `signin:${instanceId}`,
     };
   }
@@ -241,14 +241,6 @@ export function planThreadOutcome(input: {
       kind: "wait",
       untilMs: reset,
       line: `Retrying ${formatWhen(reset, nowMs)} when limits reset`,
-    };
-  }
-  const oldest = thread.runs.at(-1)!;
-  if (nowMs - oldest.endedAtMs >= OUTCOME_ASK_AFTER_MS) {
-    return {
-      kind: "ask",
-      line: `Needs you: every account has refused since ${formatWhen(oldest.endedAtMs, nowMs)}`,
-      pin: "every-account-refused",
     };
   }
   return { kind: "wait", untilMs: nowMs + MINUTE, line: "Retrying when an account frees up" };
