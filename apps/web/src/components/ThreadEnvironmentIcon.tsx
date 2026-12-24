@@ -1,4 +1,5 @@
-import type { EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import type { MachineMark } from "../machineMarks";
 import { projectIconColorClassName } from "../projectIconColors";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";

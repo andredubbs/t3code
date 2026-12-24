@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 import { assignMachineMarks, MachineMarks } from "./machineMarks";

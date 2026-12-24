@@ -1,4 +1,6 @@
-import { EnvironmentMachineKind, ProjectIconColor, type EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import { ProjectIconColor } from "@t3tools/contracts/project";
 import * as Schema from "effect/Schema";
 
 export const MachineMark = Schema.Struct({

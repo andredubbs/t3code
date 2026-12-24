@@ -1,4 +1,5 @@
-import type { EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import { useGT, useMessages, T } from "gt-react";
 import { useState } from "react";
 import { PROJECT_ICON_COLORS } from "../../projectIconColors";

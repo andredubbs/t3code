@@ -1,10 +1,6 @@
-import {
-  AuthFilesystemReadScope,
-  AuthFilesystemWriteScope,
-  AuthSettingsWriteScope,
-  resolveEnvironmentMachineKind,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+import { AuthFilesystemReadScope, AuthFilesystemWriteScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import {
   readLocalStorageValue,

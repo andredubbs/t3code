@@ -13,8 +13,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { type ReactNode, useEffect, useEffectEvent, useId, useState } from "react";
 import { AuthRelayWriteScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import {
-  type EnvironmentMachineKind,
   connectReachabilityHelpUrl,
   formatConnectReachable,
 } from "@t3tools/contracts/environmentHttp";

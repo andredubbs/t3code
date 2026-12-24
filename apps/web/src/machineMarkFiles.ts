@@ -1,5 +1,5 @@
 import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { projectEnvironment } from "./state/projects";
 import type { MarkFiles } from "./sharedMachineMarks";

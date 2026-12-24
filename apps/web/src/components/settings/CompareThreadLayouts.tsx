@@ -1,5 +1,5 @@
 import { T, Var, useGT } from "gt-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { MachineMarkIcon } from "~/components/ThreadEnvironmentIcon";
 import { ThreadIdentity } from "~/components/sidebar/ThreadIdentity";

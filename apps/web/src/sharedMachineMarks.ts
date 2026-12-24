@@ -1,5 +1,6 @@
 import { randomUUID } from "./lib/utils";
-import { ProjectIconColor, type EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProjectIconColor } from "@t3tools/contracts/project";
 import * as Schema from "effect/Schema";
 import { MachineMark, type MachineMarks } from "./machineMarks";
 
