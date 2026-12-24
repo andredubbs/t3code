@@ -1,7 +1,7 @@
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
-import { providerModelKey, sortProviderModelItems } from "./modelOrdering";
+import { providerModelKey, sortProviderModelItems } from "@t3tools/client-runtime/model-ordering";
 
 const item = (instance: string, slug: string) => ({
   instanceId: ProviderInstanceId.make(instance),
