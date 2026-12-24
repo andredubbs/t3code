@@ -4761,7 +4761,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 options: [{ id: "thought_level", value: "high" }],
               },
             },
-            target: { providerInstanceId: antigravityId, model: "gemini-4-neon" },
+            target: {
+              providerInstanceId: antigravityId,
+              model: "gemini-4-neon",
+              tierReason: "test: deliberate frontier pick with a reason",
+            },
             expected: {
               instanceId: antigravityId,
               model: "gemini-4-neon",
@@ -4780,7 +4784,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 ],
               },
             },
-            target: { providerInstanceId: antigravityId, model: "gemini-4-neon" },
+            target: {
+              providerInstanceId: antigravityId,
+              model: "gemini-4-neon",
+              tierReason: "test: deliberate frontier pick with a reason",
+            },
             expected: {
               instanceId: antigravityId,
               model: "gemini-4-neon",
