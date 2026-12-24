@@ -1,4 +1,4 @@
-import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts/orchestrationV2";
 import { evaluateClientAcceptance, evaluateClientGuard } from "@t3tools/shared/promptUpgradeGuard";
 import { T, useGT } from "gt-react";
 import { FlagIcon, ListChecksIcon, LoaderCircleIcon, Undo2Icon } from "lucide-react";

@@ -1,10 +1,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import {
-  type DesktopWorkflowRecovery,
-  type DesktopWorkflowResult,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopWorkflowRecovery, DesktopWorkflowResult } from "@t3tools/contracts/ipc";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { LifeBuoyIcon, MessageCircleQuestionIcon } from "lucide-react";
