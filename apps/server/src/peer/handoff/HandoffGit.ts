@@ -163,6 +163,21 @@ export class HandoffGit extends Context.Service<
   {
     /** Whether `cwd` is a git checkout with a commit, which `pack` needs. */
     readonly canPack: (cwd: string) => Effect.Effect<boolean>;
+    readonly inspectSource: (
+      cwd: string,
+      folders: ReadonlyArray<{ readonly name: string; readonly path: string }>,
+    ) => Effect.Effect<
+      {
+        readonly branch: string | null;
+        readonly changedPaths: ReadonlyArray<string>;
+        readonly moreChangedPaths: boolean;
+        readonly ignoredPaths: ReadonlyArray<string>;
+        readonly moreIgnoredPaths: boolean;
+        readonly otherCheckouts: ReadonlyArray<string>;
+        readonly warning: string | null;
+      },
+      HandoffGitError
+    >;
     /**
      * Packages `cwd`'s branch and working tree into a bundle in `outDir`. Refuses when a
      * separate repository among `trackedFolders` has uncommitted changes the bundle leaves behind.
@@ -1079,6 +1094,65 @@ const make = Effect.gen(function* () {
       }
     },
   );
+
+  const inspectSource: HandoffGit["Service"]["inspectSource"] = Effect.fn(
+    "HandoffGit.inspectSource",
+  )(function* (cwd, folders) {
+    const root = yield* outPath(cwd, ["rev-parse", "--show-toplevel"]);
+    const [ignored, status, branch] = yield* Effect.all(
+      [
+        git(
+          root,
+          [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+          ],
+          { outputMode: "truncate", timeoutMs: 5_000 },
+        ),
+        git(
+          root,
+          [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+          ],
+          { outputMode: "truncate", timeoutMs: 5_000 },
+        ),
+        git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], { allowNonZeroExit: true }),
+      ],
+      { concurrency: 3 },
+    );
+    const ignoredPaths = ignored.stdout.split("\0").slice(0, -1);
+    const changedPaths = status.stdout
+      .split("\0")
+      .slice(0, -1)
+      .map((entry) => entry.slice(3));
+    const previewLimit = 20;
+    const other = folders.filter((folder) => folder.path !== root);
+    const clean = yield* Effect.result(
+      Effect.forEach(other, (folder) => requireCleanTrackedRepository(folder, root), {
+        concurrency: 4,
+        discard: true,
+      }),
+    );
+    return {
+      branch: branch.exitCode === 0 ? branch.stdout.trim() : null,
+      changedPaths: changedPaths.slice(0, previewLimit),
+      moreChangedPaths: status.stdoutTruncated || changedPaths.length > previewLimit,
+      ignoredPaths: ignoredPaths.slice(0, previewLimit),
+      moreIgnoredPaths: ignored.stdoutTruncated || ignoredPaths.length > previewLimit,
+      otherCheckouts: other.map(({ path }) => path),
+      warning: clean._tag === "Failure" ? clean.failure.message : null,
+    };
+  });
 
   const noHooksEnvFor = (topLevel: string) =>
     readConfiguredHookDisables(topLevel).pipe(
@@ -2370,7 +2444,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return HandoffGit.of({ canPack, pack, apply });
+  return HandoffGit.of({ canPack, inspectSource, pack, apply });
 });
 
 export const layer = Layer.effect(HandoffGit, make);

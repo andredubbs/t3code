@@ -1,3 +1,4 @@
+import { useRestoreWorkMoveDraft } from "../hooks/useRestoreWorkMoveDraft";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -705,6 +706,12 @@ export default function ChatView(props: ChatViewProps) {
   });
   const serverThreadProjection = useThreadOutline(routeThreadDetailRef);
   const serverProjection = serverThreadProjection?.projection ?? null;
+  useRestoreWorkMoveDraft(
+    environmentId,
+    threadId,
+    serverProjection?.thread.handoff,
+    serverProjection?.runs.length === 0 ? serverProjection.thread.moveDraft : undefined,
+  );
   // Only the shell-less fallback needs these; with a shell, the shell carries them.
   const fallbackDetailRef = serverThreadShell === null ? routeThreadDetailRef : null;
   const fallbackUpdatedAt = useThreadUpdatedAt(fallbackDetailRef);

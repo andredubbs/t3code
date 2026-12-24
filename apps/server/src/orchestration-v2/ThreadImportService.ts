@@ -90,6 +90,8 @@ export class ThreadImportService extends Context.Service<
         readonly runtimeMode: RuntimeMode;
         readonly interactionMode: ProviderInteractionMode;
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
+        /** Validates the reviewed destination only before creation. Retries confirm an existing import. */
+        readonly validate?: Effect.Effect<void, E>;
         /** Prepares the thread's checkout, only when this import creates the thread. */
         readonly workspace?: (threadId: ThreadId) => Effect.Effect<ImportedWorkspace, E>;
       },
@@ -144,6 +146,7 @@ const make = Effect.gen(function* () {
         let landed = existing;
         let workspace: ImportedWorkspace | undefined;
         if (existing === null) {
+          if (input.validate !== undefined) yield* input.validate;
           workspace = input.workspace === undefined ? undefined : yield* input.workspace(threadId);
           const now = yield* DateTime.now;
           const thread: OrchestrationV2AppThread = {
@@ -164,6 +167,15 @@ const make = Effect.gen(function* () {
             branchPullRequest: null,
             activeProviderThreadId: null,
             historyOrigin: "v1_import",
+            ...(input.reviewedMove?.draftText === undefined
+              ? {}
+              : {
+                  moveDraft: {
+                    environmentId: input.source.environmentId,
+                    threadId: input.source.threadId,
+                    text: input.reviewedMove.draftText,
+                  },
+                }),
             ...(workspace && input.subagentBranches?.length
               ? { movedSubagentBranches: input.subagentBranches.map(({ branch }) => branch) }
               : {}),
@@ -254,7 +266,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     input: Parameters<ThreadImportService["Service"]["importThread"]>[0],
   ): Effect.Effect<RunId | null> =>
-    input.continuationPrompt === undefined
+    input.continuationPrompt === undefined || input.reviewedMove !== undefined
       ? Effect.succeed(null)
       : threads
           .dispatch({

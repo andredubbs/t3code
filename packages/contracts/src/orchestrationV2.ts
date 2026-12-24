@@ -199,6 +199,13 @@ const OrchestrationV2ThreadHandoffBundle = Schema.Struct({
   snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
 });
 
+export const ReviewedThreadMove = Schema.Struct({
+  modelSelection: ModelSelection,
+  account: Schema.String.check(Schema.isMaxLength(2048)),
+  draftText: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120_000))),
+});
+export type ReviewedThreadMove = typeof ReviewedThreadMove.Type;
+
 /**
  * A thread moving to a linked environment. `pending` waits for the thread's turn to end;
  * `departing` takes no new runs; `departed` continues there as `threadId` and only reads here.
@@ -221,6 +228,7 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
+    reviewedMove: Schema.optionalKey(ReviewedThreadMove),
     confirmingImport: Schema.optionalKey(Schema.Literal(true)),
     sentBundle: Schema.optionalKey(OrchestrationV2ThreadHandoffBundle),
     sentScratch: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
@@ -652,6 +660,13 @@ export const OrchestrationV2AppThread = Schema.Struct({
   launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
+  moveDraft: Schema.optionalKey(
+    Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      text: Schema.String.check(Schema.isMaxLength(120_000)),
+    }),
+  ),
   /** Local branches from a previous move. The original child threads stay on the source. */
   movedSubagentBranches: Schema.optional(Schema.Array(GitRefName)),
   lineage: OrchestrationV2AppThreadLineage,

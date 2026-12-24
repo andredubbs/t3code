@@ -42,7 +42,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ProviderPoolLeaseService } from "../../../orchestration-v2/ProviderPoolAdmission.ts";
 import * as DateTime from "effect/DateTime";
-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { resolveNewThreadModelSelection, reviewedMoveModel } from "@t3tools/shared/usageLimits";
 import {
   resolveProjectFileBackedSetting,
   resolveProjectSettings,
@@ -928,9 +928,32 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 });
         // A moved thread keeps its group only where Thread groups is on.
         const { group, ...moved } = input;
+        const review = input.reviewedMove;
+        const validate =
+          review === undefined
+            ? undefined
+            : Effect.gen(function* () {
+                const current = reviewedMoveModel(
+                  OrchestrationMcp.withWorkspaceModels(yield* registry.getProviders, cwd),
+                  input.modelSelection,
+                );
+                if (current?.account !== review.account) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message:
+                      "The reviewed model account changed or is unavailable. Review the destination and try again.",
+                  });
+                }
+              });
         return yield* imports
           .importThread({
             ...moved,
+            ...(review === undefined
+              ? {}
+              : {
+                  modelSelection: { ...input.modelSelection, pinned: true },
+                }),
+            ...(validate === undefined ? {} : { validate }),
             projectId,
             ...(scope.threadGroups === true && group !== undefined ? { group } : {}),
             ...(worktreePath === undefined ? {} : { worktreePath }),

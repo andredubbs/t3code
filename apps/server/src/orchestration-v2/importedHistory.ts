@@ -11,6 +11,7 @@ export interface ImportedHistoryMessage {
   readonly role: "user" | "assistant" | "reasoning";
   readonly text: string;
   readonly createdAt: string;
+  readonly context?: OrchestrationV2ConversationMessage["context"];
 }
 
 /**
@@ -56,7 +57,12 @@ export function importedMessageEvents(input: {
       turnItemEvent({ ...common, type: "reasoning", text: input.message.text, streaming: false }),
     ];
   }
+  const context =
+    input.message.role === "user" && input.message.context
+      ? { context: input.message.context }
+      : {};
   const message: OrchestrationV2ConversationMessage = {
+    ...context,
     createdBy: input.message.role === "user" ? "user" : "agent",
     creationSource: "server",
     id: messageId,
@@ -77,6 +83,7 @@ export function importedMessageEvents(input: {
           createdBy: "user",
           creationSource: "server",
           type: "user_message",
+          ...context,
           messageId,
           inputIntent: "turn_start",
           text: input.message.text,

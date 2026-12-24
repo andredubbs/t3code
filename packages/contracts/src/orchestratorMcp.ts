@@ -1,3 +1,4 @@
+import { OrchestrationMessageContext } from "./composerContext.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -854,6 +855,7 @@ export type OrchestratorMcpProviderCapability = typeof OrchestratorMcpProviderCa
 export const OrchestratorMcpImportedMessage = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
   text: Schema.String.check(Schema.isMaxLength(200_000)),
+  context: Schema.optional(OrchestrationMessageContext),
   createdAt: IsoDateTime,
 });
 export type OrchestratorMcpImportedMessage = typeof OrchestratorMcpImportedMessage.Type;
@@ -908,6 +910,13 @@ export const OrchestratorMcpThreadImportInput = Schema.Struct({
     ).check(Schema.isMaxLength(MAX_HANDOFF_SUBAGENT_BRANCHES)),
   ),
   messages: Schema.Array(OrchestratorMcpImportedMessage).check(Schema.isMaxLength(2_000)),
+  /** A user-reviewed move imports a pinned account and leaves the thread idle. */
+  reviewedMove: Schema.optionalKey(
+    Schema.Struct({
+      account: Schema.String.check(Schema.isMaxLength(2048)),
+      draftText: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120_000))),
+    }),
+  ),
   /** Sent as the thread's first message here, so its agent picks up where it left off. */
   continuationPrompt: Schema.optional(OrchestratorMcpPrompt),
 });

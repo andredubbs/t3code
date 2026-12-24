@@ -1,4 +1,5 @@
 import {
+  ReviewedThreadMove,
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -1075,14 +1076,28 @@ const ThreadHandoffOption = Schema.Struct({
   reason: Schema.NullOr(Schema.String),
   projectSelectionRequired: Schema.optionalKey(Schema.Boolean),
   projectChoices: Schema.optionalKey(Schema.Array(ThreadHandoffProjectChoice)),
+  matchedProject: Schema.optionalKey(ThreadHandoffProjectChoice),
 });
 export type ThreadHandoffOption = typeof ThreadHandoffOption.Type;
 
+export const ThreadMoveSource = Schema.Struct({
+  cwd: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  changedPaths: Schema.Array(Schema.String),
+  moreChangedPaths: Schema.Boolean,
+  ignoredPaths: Schema.Array(Schema.String),
+  moreIgnoredPaths: Schema.Boolean,
+  otherCheckouts: Schema.Array(Schema.String),
+  warning: Schema.NullOr(Schema.String),
+});
+export type ThreadMoveSource = typeof ThreadMoveSource.Type;
+
 const WsThreadHandoffOptionsRpc = Rpc.make(WS_METHODS.threadHandoffOptions, {
-  payload: Schema.Struct({ threadId: ThreadId }),
+  payload: Schema.Struct({ threadId: ThreadId, inspectSource: Schema.optionalKey(Schema.Boolean) }),
   success: Schema.Struct({
     options: Schema.Array(ThreadHandoffOption),
     scratch: Schema.optionalKey(Schema.Boolean),
+    source: Schema.optionalKey(ThreadMoveSource),
   }),
   error: Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError]),
 });
@@ -1092,6 +1107,7 @@ const WsThreadHandoffStartRpc = Rpc.make(WS_METHODS.threadHandoffStart, {
     threadId: ThreadId,
     environmentId: EnvironmentId,
     projectId: Schema.optional(ProjectId),
+    reviewedMove: Schema.optionalKey(ReviewedThreadMove),
     /** The agent's request this accepts, when the move answers one. */
     turnItemId: Schema.optional(TurnItemId),
   }),

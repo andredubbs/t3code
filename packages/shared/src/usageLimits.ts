@@ -3229,6 +3229,36 @@ export function providerRouteLabel(
   return [...new Set([providerName, backend, account].filter(Boolean))].join(" / ");
 }
 
+export function reviewedMoveModel(providers: readonly ServerProvider[], selection: ModelSelection) {
+  const provider = providers.find(({ instanceId }) => instanceId === selection.instanceId);
+  const model = provider?.models.find(({ slug }) => slug === selection.model);
+  if (
+    !provider?.enabled ||
+    !provider.installed ||
+    provider.status === "error" ||
+    provider.status === "disabled" ||
+    provider.auth.status === "unauthenticated" ||
+    provider.availability === "unavailable" ||
+    !model ||
+    model.isLegacy ||
+    provider.subProviders?.some(
+      (backend) => backend.name === model.subProvider && backend.unavailableReason !== undefined,
+    )
+  )
+    return null;
+  const label = providerRouteLabel(provider, model);
+  const account = JSON.stringify([
+    label,
+    provider.driver,
+    provider.auth.email,
+    provider.auth.label,
+    provider.auth.profileId,
+    provider.auth.workspaceId,
+    provider.auth.endpoint,
+  ]);
+  return { account, label, model };
+}
+
 /** Use the host's configured DeepSeek route first, with the catalogued free route as a safe default. */
 export function resolveDeepSeekRoute(
   providers: readonly ServerProvider[],

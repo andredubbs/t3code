@@ -4533,10 +4533,14 @@ const layerWsRpc = (
               cwd,
             });
           }),
-          [WS_METHODS.threadHandoffOptions]: ({ threadId }) =>
-            Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
-              Effect.andThen(threadHandoff.options(threadId)),
-            ),
+          [WS_METHODS.threadHandoffOptions]: ({ threadId, inspectSource }) => {
+            const options = threadHandoff.options(threadId, inspectSource);
+            return Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
+              Effect.andThen(
+                inspectSource ? authorizeEffect(AuthOrchestrationOperateScope, options) : options,
+              ),
+            );
+          },
           [WS_METHODS.threadHandoffStart]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadHandoff.start(input)),

@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import {
   scopeProjectRef,
   scopedProjectKey,
@@ -6,11 +8,11 @@ import {
 } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { partitionThreadList } from "@t3tools/client-runtime/state/thread-list";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
-import { ArrowRightIcon, PlusIcon, RotateCcwIcon, SearchIcon } from "lucide-react";
+import { ArrowRightIcon, MonitorUpIcon, PlusIcon, RotateCcwIcon, SearchIcon } from "lucide-react";
 import { useState } from "react";
 
 import { isElectron } from "../env";
@@ -31,6 +33,8 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { providerRouteLabel, resolveDeepSeekRoute } from "@t3tools/shared/usageLimits";
+import { canMoveThreadsAtom } from "../state/threadHandoff";
+import { WorkThreadMoveDialog } from "./WorkThreadMoveDialog";
 import { NoProjectsHero } from "./NoProjectsHero";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import { Button } from "./ui/button";
@@ -57,6 +61,7 @@ export function WorkHome() {
   const openDraft = useNewThreadHandler();
   const { unsettleThread } = useThreadActions();
 
+  const [moving, setMoving] = useState<ScopedThreadRef | null>(null);
   const [view, setView] = useState<"active" | "settled">("active");
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(PAGE_SIZE);
@@ -117,8 +122,12 @@ export function WorkHome() {
     ...partition.pinnedThreads,
     ...partition.workingThreads,
     ...partition.activeThreads,
-  ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const settled = partition.settledThreads.filter(shelf.isListed);
+  ]
+    .filter((thread) => thread.handoff?.state !== "departed")
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const settled = partition.settledThreads.filter(
+    (thread) => thread.handoff?.state !== "departed" && shelf.isListed(thread),
+  );
   const settledFailed = useOlderSettledShelfGrowth(shelf, settled);
   const needle = query.trim().toLocaleLowerCase();
   const matches = (thread: EnvironmentThreadShell) => {
@@ -130,9 +139,10 @@ export function WorkHome() {
     );
   };
   const rows = (view === "active" ? active : settled).filter(matches);
-  const recent = [...active, ...partition.settledThreads].reduce<
-    EnvironmentThreadShell | undefined
-  >(
+  const recent = [
+    ...active,
+    ...partition.settledThreads.filter((thread) => thread.handoff?.state !== "departed"),
+  ].reduce<EnvironmentThreadShell | undefined>(
     (latest, thread) =>
       thread.lastVisitedAt &&
       (!latest?.lastVisitedAt || thread.lastVisitedAt > latest.lastVisitedAt)
@@ -212,6 +222,7 @@ export function WorkHome() {
       className="h-dvh min-h-0 overflow-hidden"
     >
       {isElectron ? <WorkspacePageHeader electron /> : null}
+      {moving ? <WorkThreadMoveDialog threadRef={moving} onClose={() => setMoving(null)} /> : null}
       <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
         <div className="mx-auto flex w-full max-w-5xl flex-col gap-8 px-5 py-8 sm:px-10 sm:py-12">
           <header>
@@ -269,6 +280,7 @@ export function WorkHome() {
                 </span>
                 <ArrowRightIcon className="size-4 shrink-0" />
               </Link>
+              <MoveButton thread={recent} onMove={setMoving} />
               {recent.settledOverride === "settled" ? restoreButton(recent) : null}
             </div>
           ) : null}
@@ -398,6 +410,7 @@ export function WorkHome() {
                       {threadContext(thread)}
                     </span>
                   </Link>
+                  <MoveButton thread={thread} onMove={setMoving} />
                   {view === "settled" ? restoreButton(thread) : null}
                 </li>
               ))}
@@ -419,6 +432,30 @@ export function WorkHome() {
         </div>
       </div>
     </SidebarInset>
+  );
+}
+
+function MoveButton({
+  thread,
+  onMove,
+}: {
+  readonly thread: EnvironmentThreadShell;
+  readonly onMove: (ref: ScopedThreadRef) => void;
+}) {
+  const gt = useGT();
+  const permitted = useAtomValue(canMoveThreadsAtom(thread.environmentId));
+  if (!permitted || thread.archivedAt !== null || !threadCanStartHandoff(thread.handoff))
+    return null;
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      aria-label={gt`Move thread ${{ title: thread.title }}`}
+      onClick={() => onMove(scopeThreadRef(thread.environmentId, thread.id))}
+    >
+      <MonitorUpIcon className="size-3.5" />
+      <T>Move</T>
+    </Button>
   );
 }
 

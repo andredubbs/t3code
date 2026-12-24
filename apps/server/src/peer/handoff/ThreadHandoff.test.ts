@@ -14,11 +14,14 @@ import {
   linkOriginIsFenced,
   OrchestrationV2TurnItem,
   type OrchestrationV2ThreadProjection,
+  ProviderDriverKind,
+  type ServerProvider,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
+import { reviewedMoveModel } from "@t3tools/shared/usageLimits";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -57,6 +60,7 @@ import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
@@ -226,6 +230,7 @@ const serveBox = (
   captured: Ref.Ref<ReadonlyArray<CapturedTurn>>,
   projects: ReadonlyArray<Project> = [projectAt("project:box", boxRepo)],
   descriptor = box,
+  providers?: Ref.Ref<ReadonlyArray<ServerProvider>>,
 ) =>
   Effect.gen(function* () {
     const core = yield* Layer.mergeAll(
@@ -272,12 +277,22 @@ const serveBox = (
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
+    const catalog =
+      providers === undefined
+        ? Layer.empty
+        : Layer.effect(
+            ProviderRegistry.ProviderRegistry,
+            Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
+              ProviderRegistry.ProviderRegistry.of({ ...real, getProviders: Ref.get(providers) }),
+            ),
+          ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
     const tools = Layer.mergeAll(
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
       McpHttpServer.layerAttachmentToolkit,
     ).pipe(
       Layer.provide(HandoffImport.layer.pipe(Layer.provide(HandoffGit.layer))),
+      Layer.provide(catalog),
       Layer.provide(layerBoxSupport),
       Layer.provide(layerCore),
       Layer.provide(layerUploads),
@@ -657,6 +672,117 @@ it.live.each([
           })
           .pipe(Effect.flip);
         expect(refused.message).toBe("This thread moved to Box. Continue it there.");
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "reviewed moves carry the draft without running it and confirm one destination after a lost reply",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { root, laptopRepo, boxRepo } = yield* makeRepos;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const provider: ServerProvider = {
+          instanceId: modelSelection.instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Destination account",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          checkedAt: "2026-10-01T00:00:00.000Z",
+          version: null,
+          auth: { status: "authenticated", label: "Box account" },
+          models: [
+            { slug: modelSelection.model, name: "GPT-5.4", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const catalog = yield* Ref.make<ReadonlyArray<ServerProvider>>([provider]);
+        const b = yield* serveBox(
+          boxRepo,
+          path.join(root, "box-state"),
+          turns,
+          undefined,
+          box,
+          catalog,
+        );
+        const dropped = yield* Ref.make(0);
+        const a = yield* makeLaptop(laptopRepo, turns, undefined, dropped);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, laptopRepo);
+        yield* fs.writeFileString(
+          path.join(laptopRepo, ".git", "info", "exclude"),
+          "machine-only.txt\n",
+        );
+        yield* fs.writeFileString(path.join(laptopRepo, "machine-only.txt"), "local data\n");
+        yield* fs.writeFileString(path.join(laptopRepo, "notes.md"), "# move this file\n");
+
+        const preview = yield* a.handoff.options(threadId, true);
+        expect(preview.options[0]?.matchedProject?.workspaceRoot).toBe(boxRepo);
+        expect(preview.source?.ignoredPaths).toEqual(["machine-only.txt"]);
+        expect(preview.source?.changedPaths).toEqual(["notes.md"]);
+        const account = reviewedMoveModel([provider], modelSelection)!.account;
+        const move = {
+          threadId,
+          environmentId: box.environmentId,
+          projectId: ProjectId.make("project:box"),
+          reviewedMove: { account, modelSelection, draftText: "Unsent draft on the laptop" },
+        };
+
+        yield* Ref.set(catalog, [
+          { ...provider, auth: { ...provider.auth, label: "Different account" } },
+        ]);
+        const refused = yield* a.handoff.start(move).pipe(Effect.flip);
+        expect(refused.message).toContain("reviewed model account changed");
+        expect((yield* b.orchestrator.getShellSnapshot()).threads).toHaveLength(0);
+        expect((yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff?.state).toBe(
+          "failed",
+        );
+
+        yield* Ref.set(catalog, [provider]);
+        yield* Ref.set(dropped, 2);
+        yield* a.handoff.start(move).pipe(Effect.flip);
+        expect((yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff?.state).toBe(
+          "departing",
+        );
+        yield* Ref.set(catalog, []);
+        yield* a.handoff.settle(threadId);
+        const moved = (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff;
+        if (moved?.state !== "departed") throw new Error("The move did not land");
+        expect((yield* b.orchestrator.getShellSnapshot()).threads).toHaveLength(1);
+        const there = yield* b.orchestrator.getThreadProjection(moved.threadId);
+        expect(there.thread.modelSelection).toEqual({ ...modelSelection, pinned: true });
+        expect(there.thread.moveDraft?.text).toBe("Unsent draft on the laptop");
+        expect(there.runs).toHaveLength(0);
+        expect(there.messages.some((message) => message.text.includes("LAPTOP_QUESTION"))).toBe(
+          true,
+        );
+        expect(there.messages.some((message) => message.text.includes("Unsent draft"))).toBe(false);
+        expect(yield* fs.exists(path.join(there.thread.worktreePath!, "machine-only.txt"))).toBe(
+          false,
+        );
+        expect(yield* fs.exists(path.join(there.thread.worktreePath!, "notes.md"))).toBe(true);
+
+        yield* Ref.set(catalog, [provider]);
+        yield* b.orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("command:send:reviewed-move"),
+          threadId: moved.threadId,
+          messageId: MessageId.make("message:reviewed-move"),
+          text: there.thread.moveDraft!.text,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* idle(b.orchestrator, moved.threadId);
+        const destinationTurn = (yield* Ref.get(turns)).at(-1);
+        expect(destinationTurn?.text).toContain("LAPTOP_QUESTION");
+        expect(destinationTurn?.text).toContain("Unsent draft on the laptop");
       }),
     ).pipe(Effect.provide(layerTestHost)),
 );
