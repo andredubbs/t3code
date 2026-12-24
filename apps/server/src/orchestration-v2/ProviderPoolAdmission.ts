@@ -1,10 +1,8 @@
 import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  type OrchestratorMcpTaskRole,
-  type ProviderOptionSelection,
-  ProviderOptionSelections,
-} from "@t3tools/contracts";
+import { ProviderOptionSelections } from "@t3tools/contracts/model";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { OrchestratorMcpTaskRole } from "@t3tools/contracts/orchestratorMcp";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
