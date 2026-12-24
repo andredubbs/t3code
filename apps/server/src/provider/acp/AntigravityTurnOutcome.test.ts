@@ -7,12 +7,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
-import {
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type OrchestrationV2ProviderFailure,
-} from "@t3tools/contracts/orchestrationV2";
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { limitRecoveryCommand } from "../../orchestration-v2/usageLimitRecovery.ts";
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";

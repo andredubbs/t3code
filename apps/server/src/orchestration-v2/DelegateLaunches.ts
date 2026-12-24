@@ -217,7 +217,11 @@ function updateLogin(account: Account, report: UsageReport) {
 }
 
 function sameAntigravityWindowId(candidateId: string, targetId: string) {
-  return candidateId === targetId || candidateId.endsWith(`-${targetId}`);
+  return (
+    candidateId === targetId ||
+    candidateId.endsWith(`-${targetId}`) ||
+    targetId.endsWith(`-${candidateId}`)
+  );
 }
 
 function pickScopedWindow(
