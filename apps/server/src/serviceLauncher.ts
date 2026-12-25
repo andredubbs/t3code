@@ -1580,7 +1580,7 @@ export class Launcher {
         if (lock !== undefined) this.#state = await readServiceState(this.#statePath);
         const frontDoorEnabled =
           this.#environment.T3_OUTER_FRONT_DOOR === "1" ||
-          (await pathExists(NodePath.join(this.#baseDir, "runtime", "front-door", "enabled")));
+          NodeFS.existsSync(NodePath.join(this.#baseDir, "runtime", "front-door", "enabled"));
         if (frontDoorEnabled && !this.#stopRequested) {
           const listenPort = Number(this.#environment.T3_FRONT_DOOR_PORT) || 3773;
           const listenHost = this.#environment.T3_FRONT_DOOR_HOST?.trim() || "127.0.0.1";
@@ -1862,11 +1862,13 @@ export class Launcher {
 
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
-    await this.#frontDoor?.setPhase("trial");
-    if (pending.dbPath !== undefined) {
+    if (this.#frontDoor !== undefined) {
+      await this.#frontDoor.setPhase("trial");
+      if (pending.dbPath !== undefined) {
       const ckpt = await checkpointWalPassiveBeforeStop(pending.dbPath);
       if (ckpt.ok && ckpt.durationMs >= 0) {
         this.#log(`[service-launcher] Pre-swap passive WAL checkpoint completed in ${ckpt.durationMs}ms (busy=${ckpt.busy}).\n`);
+      }
       }
     }
     try {
