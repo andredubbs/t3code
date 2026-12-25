@@ -14,7 +14,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { failureKind } from "./ThreadOutcome.ts";
 
-const RECENT_DAYS = 30;
 /** Apps name their commands with a bare id. Everything the server or an agent sends has a prefix. */
 const PERSON_COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-/i;
 
@@ -59,10 +58,10 @@ export function threadHome(
 }
 
 export const displacedThreads = Effect.fn("ThreadHome.displacedThreads")(function* (
-  known: ReadonlySet<ThreadId>,
+  sinceMs: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const since = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { days: RECENT_DAYS }));
+  const since = DateTime.formatIso(DateTime.makeUnsafe(sinceMs));
   const threads = yield* sql<{
     readonly thread_id: string;
     readonly project_id: string | null;
@@ -85,7 +84,7 @@ export const displacedThreads = Effect.fn("ThreadHome.displacedThreads")(functio
     yield* Effect.yieldNow;
     const threadId = ThreadId.make(thread.thread_id);
     const now = Option.getOrNull(decodeSelection(thread.selection));
-    if (now === null || known.has(threadId)) continue;
+    if (now === null) continue;
     const rows = yield* sql<{
       readonly occurred_at: string;
       readonly event_type: string;

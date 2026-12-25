@@ -63,6 +63,8 @@ export const MAX_AUTO_FALLBACK_AGE_MS = 15 * 60 * 1000;
 export const MAX_AUTO_FALLBACK_HOPS = 4;
 export const autoFallbackMessageId = (threadId: ThreadId, sourceRunId: OrchestrationV2Run["id"]) =>
   MessageId.make(`limit-fallback:${threadId}:${sourceRunId}`);
+const HOME_FIRST_READ_MS = 30 * 24 * 60 * 60 * 1000;
+const HOME_READ_OVERLAP_MS = 60 * 60 * 1000;
 export const MIN_AUTO_FALLBACK_RETURN_MS = 60 * 1000;
 export const AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT = 5;
 export const AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT = 5;
@@ -678,17 +680,52 @@ const makeSweep = Effect.gen(function* () {
   yield* forkParked(Stream.runForEach(queue.changes, () => due.invalidate));
   // Threads moved off their own model before moves were remembered, or by an agent rescuing them.
   if (sql !== undefined) {
+    // Reading a month of history takes seconds, so later starts read only what was active since.
+    const readFile =
+      path === undefined || serverConfig === undefined
+        ? undefined
+        : path.join(serverConfig.baseDir, "thread-homes-read");
+    const readAt = yield* DateTime.now;
+    const lastReadMs =
+      fs === undefined || readFile === undefined
+        ? Number.NaN
+        : yield* fs.readFileString(readFile).pipe(
+            Effect.map((text) => Date.parse(text.trim())),
+            Effect.orElseSucceed(() => Number.NaN),
+          );
+    const markRead =
+      fs === undefined || path === undefined || readFile === undefined
+        ? Effect.void
+        : writeFileStringAtomically({
+            filePath: readFile,
+            contents: `${DateTime.formatIso(readAt)}\n`,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          );
     yield* forkParked(
-      displacedThreads(new Set(pendingFallbackReturns.keys())).pipe(
+      displacedThreads(
+        Number.isFinite(lastReadMs)
+          ? lastReadMs - HOME_READ_OVERLAP_MS
+          : DateTime.toEpochMillis(readAt) - HOME_FIRST_READ_MS,
+      ).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.flatMap((records) =>
           Effect.gen(function* () {
             let added = 0;
             for (const record of records) {
-              if (pendingFallbackReturns.has(record.threadId)) continue;
+              const saved = pendingFallbackReturns.get(record.threadId);
+              // 2026-12-24: a move onto a stand-in was saved as if the stand-in were home.
+              if (
+                saved !== undefined &&
+                isSameSeatSelection(saved.originSelection, record.originSelection)
+              ) {
+                continue;
+              }
               pendingFallbackReturns.set(record.threadId, record);
               added += 1;
             }
+            yield* markRead;
             if (added === 0) return;
             yield* Effect.logInfo("orchestration-v2.limit-recovery.homes-found", {
               threadIds: records.map(({ threadId }) => threadId),
