@@ -1010,7 +1010,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         if (cmd.type === "message.dispatch") {
           assert.deepEqual(cmd.modelSelection, {
             instanceId: opencode.instanceId,
-            model: "opencode-go/iceman-contributor-free",
+            model: "opencode-go/beam-contributor",
           });
           assert.equal(cmd.manualContinuationOfRunId, candidate.latestRunId);
         }
