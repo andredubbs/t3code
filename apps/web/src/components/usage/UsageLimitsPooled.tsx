@@ -72,7 +72,6 @@ import {
 } from "@t3tools/shared/usageLimitsCopy";
 import {
   accountColumnsFitInline,
-  firstToReset,
   formatCompactDuration,
   hasHttpQuotaMeter,
   httpQuotaSubtitle,
@@ -86,7 +85,7 @@ import {
   poolHealthTone,
   shouldShowHttpAccountLabel,
   shouldShowRowRefreshAge,
-  soonestResetMs,
+  resetTime,
   type HttpQuotaWindow,
   type LimitHealthTone,
 } from "./usageLimitsSummary";
@@ -512,7 +511,10 @@ function SegmentTriggers({
           />
         }
       >
-        <div aria-hidden className="absolute inset-0 overflow-hidden rounded-full @xl/pool:rounded-md">
+        <div
+          aria-hidden
+          className="absolute inset-0 overflow-hidden rounded-full @xl/pool:rounded-md"
+        >
           <div
             aria-hidden
             className="absolute inset-y-0 left-0 overflow-hidden rounded-full @xl/pool:rounded-md"
@@ -644,6 +646,26 @@ function LegendChip({
   );
 }
 
+/** An account's own reset, as `["Sat 3:00 PM", "in 1d 15h"]`. */
+function useResetText() {
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    window: Parameters<typeof resetTime>[0],
+    checkedAt: string | undefined,
+    now: number,
+  ): readonly string[] => {
+    const reset = resetTime(window, checkedAt, now);
+    if (reset === null) return [];
+    if (reset.kind === "unused") return [gt`starts when used`];
+    const time = formatUpcomingTimestamp(reset.at, timestampFormat, now, undefined, m);
+    return reset.kind === "passed"
+      ? [gt`reset ${{ time }}`]
+      : [time, gt`in ${{ duration: reset.countdown }}`];
+  };
+}
+
 function PoolBar({
   pool,
   color,
@@ -656,6 +678,7 @@ function PoolBar({
   const restores = new Map(pool.resets.map((reset) => [reset.member.account.key, reset]));
   const gt = useGT();
   const inlineLegend = accountColumnsFitInline(pool.columns.length);
+  const resetText = useResetText();
   return (
     <div className="@container/pool min-w-0">
       <div
@@ -690,6 +713,28 @@ function PoolBar({
             </div>
           ) : null,
         )}
+        {/* Accounts reset at different times, so each says its own. A lone account's is in the label. */}
+        {pool.columns.length > 1
+          ? pool.columns.map(({ account, window }, position) =>
+              window ? (
+                <span
+                  key={account.key}
+                  data-limit-reset={account.key}
+                  style={{ gridColumn: position + 1, gridRow: 3 }}
+                  className={cn(
+                    "flex min-w-0 flex-wrap gap-x-1 text-2xs leading-tight text-muted-foreground tabular-nums @xl/pool:px-2",
+                    !inlineLegend && "hidden @xl/pool:flex",
+                  )}
+                >
+                  {resetText(window, account.limits.checkedAt, now).map((part, index, parts) => (
+                    <span key={part} className="whitespace-nowrap">
+                      {index < parts.length - 1 ? `${part},` : part}
+                    </span>
+                  ))}
+                </span>
+              ) : null,
+            )
+          : null}
       </div>
     </div>
   );
@@ -712,14 +757,11 @@ function PoolWindowRow({
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const gt = useGT();
-  const resetAt = soonestResetMs(pool, now);
-  const first = firstToReset(pool, now)?.account;
-  const resetText =
-    resetAt === null
-      ? null
-      : first?.displayName
-        ? gt`${{ account: accountLabel(first.driver, first.displayName) }} resets ${{ duration: formatCompactDuration(resetAt - now) }}`
-        : gt`resets ${{ duration: formatCompactDuration(resetAt - now) }}`;
+  const resets = useResetText();
+  const single = pool.columns.length === 1 ? pool.members[0] : undefined;
+  const resetText = single
+    ? resets(single.window, single.account.limits.checkedAt, now).join(", ")
+    : null;
   const tone = poolHealthTone(pool.remainingPercent, pool.pace);
   const displayed = usageLimitDisplayPercent(pool.remainingPercent, showUsed);
 
@@ -1130,7 +1172,7 @@ function HttpQuotaMeterCell({
   const gt = useGT();
   const m = useMessages();
   const remaining = remainingPercent(window);
-  const reset = formatResetsIn(window, now, m);
+  const reset = useResetText()(window, window.lastRefreshedAt ?? sourceCheckedAt, now).join(", ");
   const value = usageLimitDisplayPercent(remaining, showUsed);
   const hasMeter = hasHttpQuotaMeter(window);
   const basisText = window.valueText ?? (hasMeter ? `${value}%` : "");

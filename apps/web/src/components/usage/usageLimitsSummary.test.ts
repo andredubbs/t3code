@@ -3,7 +3,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   accountColumnsFitInline,
-  firstToReset,
   formatCompactDuration,
   httpQuotaSubtitle,
   isHttpWindowTight,
@@ -14,7 +13,7 @@ import {
   poolHealthTone,
   shouldShowHttpAccountLabel,
   shouldShowRowRefreshAge,
-  soonestResetMs,
+  resetTime,
   type HttpQuotaWindow,
 } from "./usageLimitsSummary";
 
@@ -83,7 +82,7 @@ describe("poolHealthTone and paceDeltaPercent", () => {
   });
 });
 
-describe("formatCompactDuration and soonestResetMs", () => {
+describe("formatCompactDuration", () => {
   it("drops trailing zero units", () => {
     const MIN = 60_000;
     const HOUR = 60 * MIN;
@@ -96,51 +95,38 @@ describe("formatCompactDuration and soonestResetMs", () => {
     expect(formatCompactDuration(3 * DAY)).toBe("3d");
     expect(formatCompactDuration(3 * DAY + 21 * HOUR)).toBe("3d 21h");
   });
+});
 
-  it("picks the earliest future reset that restores capacity", () => {
-    const now = Date.parse("2026-12-23T12:00:00.000Z");
-    const window = makeWindow({
-      id: "seven_day",
-      kind: "weekly",
-      label: "Weekly",
-      resets: [
-        { member: {} as never, at: now - 1000, restoresPercent: 50 },
-        { member: {} as never, at: now + 7_200_000, restoresPercent: 33 },
-        { member: {} as never, at: now + 3_600_000, restoresPercent: 0 },
-        { member: {} as never, at: now + 5_400_000, restoresPercent: 25 },
-      ],
+// Andrew, 2026-12-25: "Need all of them to have their actual reset clocks".
+describe("resetTime", () => {
+  const now = Date.parse("2026-12-25T05:30:00.000Z");
+  const checkedAt = new Date(now).toISOString();
+  const window = (usedPercent: number, inMinutes: number | null, kind: "session" | "weekly") => ({
+    kind,
+    usedPercent,
+    windowDurationMins: kind === "session" ? 300 : 10_080,
+    ...(inMinutes === null ? {} : { resetsAt: new Date(now + inMinutes * 60_000).toISOString() }),
+  });
+
+  it("gives an account its own time and countdown", () => {
+    expect(resetTime(window(100, 38 * 60, "weekly"), checkedAt, now)).toEqual({
+      kind: "at",
+      at: "2026-12-26T19:30:00.000Z",
+      countdown: "1d 14h",
     });
-    expect(soonestResetMs(window, now)).toBe(now + 5_400_000);
   });
 
-  it("names the account that resets first, unless they all reset together", () => {
-    const now = Date.parse("2026-12-25T01:30:00.000Z");
-    const row = (...times: (string | null)[]) => {
-      const members = times.map((resetsAt, index) => ({
-        account: { key: `a${index}` },
-        window: { resetsAt },
-      }));
-      return makeWindow({
-        id: "weekly",
-        kind: "weekly",
-        label: "Weekly",
-        members: members as never,
-        resets: [],
-      });
-    };
-    const gmail = "2026-12-25T20:13:12.000Z";
-    const icloud = "2026-12-26T22:32:25.000Z";
-    expect(firstToReset(row(icloud, gmail), now)?.account.key).toBe("a1");
-    expect(firstToReset(row(gmail, null), now)?.account.key).toBe("a0");
-    expect(firstToReset(row(gmail, "2026-12-25T20:13:40.000Z"), now)).toBeUndefined();
-    expect(firstToReset(row(gmail), now)).toBeUndefined();
-    expect(firstToReset(row(null, null), now)).toBeUndefined();
+  it("does not date a session window nobody has used", () => {
+    // Google sends no time for one. Codex sends five hours from whenever it was asked.
+    expect(resetTime(window(0, null, "session"), checkedAt, now)).toEqual({ kind: "unused" });
+    expect(resetTime(window(0, 300, "session"), checkedAt, now)).toEqual({ kind: "unused" });
+    expect(resetTime(window(0, 120, "session"), checkedAt, now)?.kind).toBe("at");
+    expect(resetTime(window(1, 300, "session"), checkedAt, now)?.kind).toBe("at");
   });
 
-  it("keeps up to four accounts aligned inline under the bar", () => {
-    expect(accountColumnsFitInline(2)).toBe(true);
-    expect(accountColumnsFitInline(4)).toBe(true);
-    expect(accountColumnsFitInline(5)).toBe(false);
+  it("says a reset has passed, and says nothing when there is no time to give", () => {
+    expect(resetTime(window(23, -1, "session"), checkedAt, now)?.kind).toBe("passed");
+    expect(resetTime(window(40, null, "weekly"), checkedAt, now)).toBeNull();
   });
 });
 

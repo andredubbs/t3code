@@ -1,4 +1,7 @@
-import type { HttpQuotaAccount } from "@t3tools/contracts/providerUsageLimits";
+import type {
+  HttpQuotaAccount,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts/providerUsageLimits";
 import {
   displayLimitWindows,
   type LimitPace,
@@ -86,32 +89,34 @@ export function formatCompactDuration(ms: number): string {
   return `${Math.max(1, minutes)}m`;
 }
 
-export function soonestResetMs(window: LimitPoolWindow, now: number): number | null {
-  let best: number | null = null;
-  for (const reset of window.resets) {
-    if (reset.at <= now || reset.restoresPercent <= 0) continue;
-    if (best === null || reset.at < best) best = reset.at;
-  }
-  if (best !== null) return best;
-  for (const member of window.members) {
-    if (!member.window.resetsAt) continue;
-    const at = Date.parse(member.window.resetsAt);
-    if (!Number.isFinite(at) || at <= now) continue;
-    if (best === null || at < best) best = at;
-  }
-  return best;
-}
+export type ResetTime =
+  | { readonly kind: "at"; readonly at: string; readonly countdown: string }
+  /** A window that opens on first use has no reset until then. */
+  | { readonly kind: "unused" }
+  /** The reset came after the last reading, so the percentage beside it is older than the reset. */
+  | { readonly kind: "passed"; readonly at: string };
 
-/** Whose reset a shared time is: undefined when every account in the row resets together. */
-export function firstToReset(window: LimitPoolWindow, now: number) {
-  const times = window.members.map((member) => {
-    const at = member.window.resetsAt ? Date.parse(member.window.resetsAt) : Number.NaN;
-    return at > now ? at : Number.NaN;
-  });
-  // Meters for one shared reset disagree by a few seconds. An unknown time (NaN) is never "together".
-  if (Math.max(...times) - Math.min(...times) < 5 * MINUTE) return undefined;
-  const at = soonestResetMs(window, now);
-  return at === null ? undefined : window.members[times.indexOf(at)];
+/** When one account's own limit resets. Null when its provider gives no time. */
+export function resetTime(
+  window: Pick<
+    ServerProviderUsageWindow,
+    "kind" | "usedPercent" | "resetsAt" | "windowDurationMins"
+  >,
+  checkedAt: string | undefined,
+  now: number,
+): ResetTime | null {
+  const at = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  if (window.kind === "session" && window.usedPercent === 0) {
+    // Codex dates an unused window from the moment it is asked, so that time only ever moves away.
+    // The reading can be a few minutes older than `checkedAt`.
+    const asked = checkedAt ? Date.parse(checkedAt) : now;
+    const length = (window.windowDurationMins ?? 300) * MINUTE;
+    if (!Number.isFinite(at) || at - asked > length - 10 * MINUTE) return { kind: "unused" };
+  }
+  if (!window.resetsAt || !Number.isFinite(at)) return null;
+  return at <= now
+    ? { kind: "passed", at: window.resetsAt }
+    : { kind: "at", at: window.resetsAt, countdown: formatCompactDuration(at - now) };
 }
 
 export interface PartitionedHttpWindows {

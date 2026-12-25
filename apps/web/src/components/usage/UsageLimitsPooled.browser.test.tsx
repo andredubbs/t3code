@@ -91,6 +91,35 @@ it.each([
   }).toEqual({ default: defaultBadge, second: secondBadge });
 });
 
+// Andrew, 2026-12-25: "Need all of them to have their actual reset clocks".
+it("gives every account in a row its own reset", async () => {
+  const providers = [
+    claude("claudeAgent", 88, "2026-01-03T00:00:00.000Z"),
+    claude("claudeAgent_2", 0, "2026-01-07T00:00:00.000Z"),
+  ];
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        now={badgeNow}
+        presentations={
+          new Map([
+            [
+              EnvironmentId.make("primary"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers } },
+            ],
+          ])
+        }
+      />
+    </RegistryContext.Provider>,
+  );
+  const resets = [...screen.container.querySelectorAll("[data-limit-reset]")].map(
+    ({ textContent }) => textContent,
+  );
+  expect(resets).toHaveLength(2);
+  expect(resets[0]).toContain("in 2d");
+  expect(resets[1]).toContain("in 6d");
+});
+
 const environmentId = EnvironmentId.make("primary");
 const checkedAt = "2026-12-19T20:30:00.000Z";
 const breakdownNow = Date.parse("2026-12-19T20:35:00.000Z");
@@ -430,13 +459,13 @@ it("renders calm controls without duplicate strips, orders weekly before session
   expect(controls.textContent).not.toMatch(/Tight\s*\(/);
   expect(controls.textContent).not.toContain("attention");
 
-  // Inside Codex card, Weekly row appears before 5-hour session row, with plain reset time and no ready count.
+  // Inside Codex card, Weekly row appears before 5-hour session row, with its own reset time and no ready count.
   const codexCard = screen.container.querySelector('[data-pool-card="codex"]')!;
   const windowLabels = [...codexCard.querySelectorAll("[data-limit-window]")].map((el) =>
     el.getAttribute("data-limit-window"),
   );
   expect(windowLabels).toEqual(["weekly", "session"]);
-  expect(codexCard.textContent).toContain("resets 3d");
+  expect(codexCard.textContent).toContain("in 3d");
   expect(codexCard.textContent).not.toContain("ready");
 
   // Duplicate "API & Credits" subheading under "Estate API & Credits" is suppressed.
