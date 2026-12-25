@@ -40,7 +40,8 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    if (input.isDevelopment && input.userDataDirectoryOverride !== undefined) {
+    // A second packaged app needs its own profile: the single-instance lock lives in it.
+    if (input.userDataDirectoryOverride !== undefined) {
       return path.resolve(input.userDataDirectoryOverride);
     }
     const names = input.isDevelopment

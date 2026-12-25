@@ -200,9 +200,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     resourcesPath,
     homeDirectory,
     appDataDirectory,
-    userDataDirectoryOverride: isDevelopment
-      ? Option.getOrUndefined(config.userDataDirectoryOverride)
-      : undefined,
+    userDataDirectoryOverride: Option.getOrUndefined(config.userDataDirectoryOverride),
     baseDir,
     configuredT3Home: config.t3Home,
     stateDir,
