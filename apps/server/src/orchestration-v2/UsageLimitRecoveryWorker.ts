@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ProjectId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2Command,
@@ -11,12 +11,14 @@ import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { threadTierCeiling } from "../tierAdmission.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
+import { upstreamFamily } from "@t3tools/shared/fallbackRoutes";
 import { sameModelSelection } from "@t3tools/shared/quotaQueue";
 import {
   type BridgePoolBucketStatus,
   exhaustedUsageWindow,
   findMatchingBridgeBucket,
   isBridgeBucketUnavailable,
+  isSeatDown,
   isPrimaryModelSelectionRecovered,
   type UsageLimitFallbackTrace,
   resolveUsageLimitFallbackSelectionWithTrace,
@@ -46,6 +48,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { RouteFacts } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { type MessageDispatch, offerHost, TurnRouter } from "./TurnRouter.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
@@ -158,6 +161,31 @@ export function hasOriginWindowRolledOverEarly(input: {
       return usedPct !== null && usedPct <= AUTO_FALLBACK_EARLY_RESET_MAX_USED_PCT;
     });
   });
+}
+
+/** Claude and picked models change machine before they change model. */
+export function prefersOtherHost(
+  own: ModelSelection | undefined,
+  replacement: ModelSelection | null,
+): own is ModelSelection {
+  if (own === undefined) return false;
+  if (replacement === null) return true;
+  const family = upstreamFamily(own.model);
+  return family === "claude" && upstreamFamily(replacement.model) !== family;
+}
+
+function seatReopensAt(input: {
+  readonly selection: ModelSelection;
+  readonly provider: ServerProvider | undefined;
+  readonly nowMs: number;
+  readonly bridgeBuckets: readonly BridgePoolBucketStatus[] | undefined;
+}): string | null {
+  const { selection, provider, nowMs } = input;
+  const window = exhaustedUsageWindow(provider, nowMs, selection.model);
+  if (window?.resetsAt) return window.resetsAt;
+  const bucket =
+    provider && findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model);
+  return bucket?.t3CooldownUntil ?? bucket?.resetAt ?? null;
 }
 
 export function limitFallbackReturnDecision(input: {
@@ -334,7 +362,6 @@ export function limitFallbackDecision(input: {
       thread.poolRefused !== true) ||
     !thread.latestRunId ||
     !thread.modelSelection ||
-    thread.modelSelection.pinned === true ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null
@@ -507,6 +534,8 @@ const makeSweep = Effect.gen(function* () {
     );
   const reportedMoves = yield* ReportedFallbackMoves;
   const facts = yield* RouteFacts;
+  const router = yield* TurnRouter;
+  const scope = yield* Effect.scope;
   const board = yield* WaitReasonBoard;
   const limitSources = Option.getOrUndefined(yield* Effect.serviceOption(UsageLimitSources));
   const pendingFallbackReturns = new Map<ThreadId, AutoFallbackOriginRecord>();
@@ -598,6 +627,106 @@ const makeSweep = Effect.gen(function* () {
     Stream.runForEach(settings.streamChanges, () =>
       Effect.sync(() => noFallbackRunIds.clear()).pipe(Effect.andThen(due.invalidate)),
     ),
+  );
+  router.onAnswer.add(due.invalidate);
+  router.primaryOf = (threadId) => pendingFallbackReturns.get(threadId)?.originSelection;
+  /** A new turn never has to fail first to learn that its account is out. */
+  const beforeStart = Effect.fn("UsageLimitRecoveryWorker.beforeStart")(function* (
+    command: MessageDispatch,
+  ) {
+    const preferences = yield* settings.getSettings;
+    const thread = yield* threads.getThreadShell(command.threadId);
+    if (
+      preferences.autoFallbackLimitedThreads !== true ||
+      preferences.quotaWaitQueue === true ||
+      thread === null ||
+      thread.activeRunId !== null ||
+      command.dispatchMode.type !== "start_immediately" ||
+      command.manualContinuationOfRunId !== undefined ||
+      command.restartContinuationOfRunId !== undefined ||
+      command.usageLimitContinuationOfRunId !== undefined
+    ) {
+      return command;
+    }
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const providers = providerRegistry === undefined ? [] : yield* providerRegistry.getProviders;
+    const bridgeBuckets = (pool === undefined ? null : yield* pool.getPoolStatus()) ?? undefined;
+    const reading = { providers, ...(bridgeBuckets === undefined ? {} : { bridgeBuckets }) };
+    const selected = command.modelSelection ?? thread.modelSelection;
+    const record = pendingFallbackReturns.get(command.threadId);
+    const standingIn =
+      record !== undefined &&
+      isSameSeatSelection(selected, record.fallbackSelection) &&
+      (selected.pinned === true) === (record.fallbackSelection.pinned === true);
+    if (standingIn) {
+      const back = limitFallbackReturnDecision({
+        record,
+        projection: yield* projections.getRuntimeRecoveryProjection(command.threadId),
+        nowMs,
+        settings: preferences,
+        originChangedAtMs: facts.changedAtMs(record.originSelection.instanceId),
+        ...reading,
+      });
+      if (back.action === "restore") {
+        pendingFallbackReturns.delete(command.threadId);
+        yield* persistFallbackReturns();
+        return { ...command, modelSelection: record.originSelection };
+      }
+    }
+    const provider = providers.find((entry) => entry.instanceId === selected.instanceId);
+    if (!isSeatDown({ selection: selected, provider, now: nowMs, ...reading })) return command;
+    refreshModelFamilies();
+    const tier = threadTierCeiling(command.threadId);
+    const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
+      current: selected,
+      settings: preferences,
+      projectId: thread.projectId,
+      now: nowMs,
+      lane: command.createdBy === "agent" ? "batch" : "interactive",
+      ...(tier === undefined ? {} : { tierIntent: tier }),
+      ...reading,
+    });
+    // Nothing here keeps the model: let the refusal ask the other machines.
+    if (
+      resolution === null ||
+      (router.moveHost !== undefined &&
+        !standingIn &&
+        prefersOtherHost(selected, resolution.selection))
+    ) {
+      return command;
+    }
+    yield* appendRoutingTrace(command.threadId, RunId.make(command.commandId), trace, nowMs);
+    pendingFallbackReturns.set(
+      command.threadId,
+      autoFallbackReturnRecord({
+        existing: standingIn ? record : undefined,
+        threadId: command.threadId,
+        projectId: thread.projectId,
+        origin: standingIn ? record.originSelection : selected,
+        fallback: resolution.selection,
+        usageLimitResetAt: seatReopensAt({ selection: selected, provider, nowMs, bridgeBuckets }),
+        nowMs,
+      }),
+    );
+    yield* persistFallbackReturns();
+    return { ...command, modelSelection: resolution.selection };
+  });
+  router.beforeStart = (command) =>
+    beforeStart(command).pipe(
+      Effect.timeout("2 seconds"),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not check a turn's account before it started.", {
+          threadId: command.threadId,
+          cause,
+        }).pipe(Effect.as(command)),
+      ),
+    );
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      router.onAnswer.delete(due.invalidate);
+      router.beforeStart = undefined;
+      router.primaryOf = undefined;
+    }),
   );
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
@@ -724,6 +853,19 @@ const makeSweep = Effect.gen(function* () {
             yield* appendRoutingTrace(thread.id, thread.latestRunId, decision.trace, nowMs);
           }
           command = decision.command;
+          // A Claude or picked model is worth another machine before it is worth another model.
+          if (
+            decision.trace !== null &&
+            !pendingFallbackReturns.has(thread.id) &&
+            prefersOtherHost(thread.modelSelection, decision.trace.selected) &&
+            (yield* offerHost(router, scope, {
+              threadId: thread.id,
+              runId: thread.latestRunId,
+              selection: thread.modelSelection,
+            })) === "asking"
+          ) {
+            continue;
+          }
           if (command === null) {
             noFallbackRunIds.add(thread.latestRunId);
           } else {

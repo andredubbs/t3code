@@ -38,6 +38,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadOutcomeWorker from "./ThreadOutcomeWorker.ts";
+import { TurnRouter } from "./TurnRouter.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -1141,6 +1142,89 @@ const minutesFromNow = (minutes: number) =>
 
 // The outcome check acts on state, whatever a failure is called: the last refusal from every
 // account used to leave the thread failed with nobody acting on it.
+effectIt.live("starts a new turn on a live account instead of failing on a spent one first", () =>
+  Effect.gen(function* () {
+    const bridge = yield* Effect.acquireDisposable(
+      Effect.promise(() =>
+        fakeBridge(
+          (body) => acquired(body.attemptId, String(body.exactTarget)),
+          () => ({
+            buckets: [instanceId, fallbackInstanceId].map((seat) => ({
+              id: seat,
+              seat,
+              providerInstanceId: seat,
+              models: [modelSelection.model],
+              status: "available",
+              availability: { remainingPercent: seat === instanceId ? 0 : 80 },
+            })),
+          }),
+        ),
+      ),
+    );
+    const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+    const runtime = outcomeRuntime(
+      "turn-starts-on-live-account",
+      [fakeAdapter("completed", starts), fakeAdapter("completed", starts, fallbackInstanceId)],
+      bridge.layer(),
+    );
+    const services = Layer.provideMerge(
+      UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void })),
+      ),
+      Layer.mergeAll(
+        outcomeServices,
+        Layer.effect(
+          ThreadManagement.ThreadManagementService,
+          Effect.map(Orchestrator.OrchestratorV2, ({ dispatch: send, getThreadShell }) =>
+            ThreadManagement.ThreadManagementService.of({
+              dispatch: send,
+              getThreadShell,
+            } as never),
+          ),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const router = yield* TurnRouter;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-pool-thread"),
+        threadId,
+        projectId: ProjectId.make("project:pool-test"),
+        title: "Pool test",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const routed = yield* router.beforeStart!({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("command:first"),
+        threadId,
+        messageId: MessageId.make("message:first"),
+        text: "Test a provider turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+      expect(routed.modelSelection).toMatchObject({ instanceId: fallbackInstanceId });
+      // The thread's own model is remembered, so this is a detour and not a new choice.
+      expect(router.primaryOf!(threadId)).toMatchObject({ instanceId });
+      yield* orchestrator.dispatch(routed);
+      yield* worker.drain();
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      expect(runs.map((run) => run.providerInstanceId)).toEqual([fallbackInstanceId]);
+      expect(runs[0]?.status).not.toBe("failed");
+    }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(services, runtime)));
+  }),
+);
+
 it("dates a retry when every account refuses, and finishes once one frees up", async () => {
   let open = false;
   await using bridge = await fakeBridge(
@@ -1222,7 +1306,7 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
   ]);
 });
 
-it("waits for a pinned seat already cooling down instead of requesting another turn", async () => {
+it("waits for a picked model while every account that has it is cooling down", async () => {
   let open = false;
   let cooldownUntil: string | null = null;
   await using bridge = await fakeBridge(
@@ -1237,16 +1321,14 @@ it("waits for a pinned seat already cooling down instead of requesting another t
             },
           },
     () => ({
-      buckets: [
-        {
-          id: "pool-test",
-          seat: instanceId,
-          providerInstanceId: instanceId,
-          models: [modelSelection.model],
-          status: "available",
-          t3CooldownUntil: cooldownUntil,
-        },
-      ],
+      buckets: [instanceId, fallbackInstanceId].map((seat) => ({
+        id: seat,
+        seat,
+        providerInstanceId: seat,
+        models: [modelSelection.model],
+        status: "available",
+        t3CooldownUntil: cooldownUntil,
+      })),
     }),
   );
   const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];

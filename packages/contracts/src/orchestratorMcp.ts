@@ -818,6 +818,11 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
       description: "Re-probe provider model catalogs.",
     }),
   ),
+  liveModel: Schema.optional(
+    Schema.Struct({ instanceId: Schema.String, model: Schema.String }).annotate({
+      description: "Answer only `live`: the account here that can run it now.",
+    }),
+  ),
 });
 export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitiesInput.Type;
 
@@ -995,6 +1000,10 @@ export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  /** For `liveModel`: the account that can take a turn now, or null. */
+  live: Schema.optional(
+    Schema.NullOr(Schema.Struct({ instanceId: Schema.String, model: Schema.String })),
+  ),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),

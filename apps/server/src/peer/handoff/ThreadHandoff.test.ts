@@ -46,6 +46,7 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import { TurnRouter } from "../../orchestration-v2/TurnRouter.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -520,6 +521,74 @@ const idle = (orchestrator: Orchestrator.OrchestratorV2["Service"], id: ThreadId
         (run) => !["queued", "starting", "running", "waiting", "preparing"].includes(run.status),
       ),
   );
+
+it.live(
+  "moves a refused thread, uncommitted work included, only to a machine whose account works",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { root, laptopRepo, boxRepo } = yield* makeRepos;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const account = (status: "authenticated" | "unauthenticated"): ServerProvider => ({
+          instanceId: modelSelection.instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          status: status === "authenticated" ? "ready" : "error",
+          version: null,
+          auth: { status },
+          checkedAt: "2026-12-25T00:00:00Z",
+          models: [
+            {
+              slug: modelSelection.model,
+              name: modelSelection.model,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        });
+        const accounts = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          account("unauthenticated"),
+        ]);
+        const b = yield* serveBox(
+          boxRepo,
+          path.join(root, "box-state"),
+          turns,
+          undefined,
+          undefined,
+          accounts,
+        );
+        const a = yield* makeLaptop(laptopRepo, turns);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, laptopRepo);
+        yield* fileSystem.writeFileString(path.join(laptopRepo, "app.ts"), "export const v = 9;\n");
+        yield* a.handoff.start_();
+        const router = yield* TurnRouter;
+        const ask = Effect.suspend(() => router.moveHost!(threadId, modelSelection));
+
+        // Signed out there too: the thread stays, with no failed move to clear away.
+        expect(yield* ask).toBe(false);
+        expect(
+          (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff,
+        ).toBeUndefined();
+
+        yield* Ref.set(accounts, [account("authenticated")]);
+        expect(yield* ask).toBe(true);
+        const moved = (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff;
+        expect(moved?.state).toBe("departed");
+        if (moved?.state !== "departed") return;
+        const there = yield* idle(b.orchestrator, moved.threadId);
+        expect(there.runs).toHaveLength(1);
+        expect(
+          yield* fileSystem.readFileString(path.join(there.thread.worktreePath!, "app.ts")),
+        ).toBe("export const v = 9;\n");
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
 
 it.live("finishes the original thread move after disconnecting during packaging", () =>
   Effect.scoped(

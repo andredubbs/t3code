@@ -69,7 +69,7 @@ import {
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ProviderInteractionMode,
   type RuntimeMode,
@@ -104,7 +104,11 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
-import { fallbackCostClass, isFreeOpenCodeModel } from "@t3tools/shared/usageLimits";
+import {
+  fallbackCostClass,
+  isFreeOpenCodeModel,
+  liveSeatForModel,
+} from "@t3tools/shared/usageLimits";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import { fileChangeOperation } from "@t3tools/shared/toolActivity";
 import {
@@ -3692,6 +3696,21 @@ const make = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
+      // Only this machine can say which of its sign-ins work, so another one asks instead of guessing.
+      const { liveModel } = input;
+      const live =
+        liveModel === undefined
+          ? undefined
+          : liveSeatForModel({
+              selection: {
+                instanceId: ProviderInstanceId.make(liveModel.instanceId),
+                model: liveModel.model,
+              },
+              providers: yield* loadProviders,
+              settings,
+              now: yield* Clock.currentTimeMillis,
+              bridgeBuckets: (yield* pool.getPoolStatus()) ?? undefined,
+            });
       const enabledForCaller = (provider: ServerProvider) =>
         parent === undefined ||
         resolveProjectProviderInstanceEnabled(
@@ -3789,6 +3808,11 @@ const make = Effect.gen(function* () {
         .split(/\s+/)
         .filter(Boolean);
       return {
+        ...(live === undefined
+          ? {}
+          : {
+              live: live === null ? null : { instanceId: live.instanceId, model: live.model },
+            }),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,

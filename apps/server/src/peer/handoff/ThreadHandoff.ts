@@ -29,6 +29,8 @@ import type {
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -45,7 +47,9 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
+import { OrchestratorToolkit } from "../../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import { TurnRouter } from "../../orchestration-v2/TurnRouter.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { importedThreadId } from "../../orchestration-v2/ThreadImportService.ts";
@@ -245,6 +249,7 @@ const make = Effect.gen(function* () {
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const crypto = yield* Digest.Digest;
   const forwarding = yield* PeerForwarding.PeerForwarding;
+  const router = yield* TurnRouter;
   const links = yield* PeerLinks.PeerLinks;
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
@@ -1574,6 +1579,61 @@ const make = Effect.gen(function* () {
     },
   );
 
+  /** For a refused thread: a machine whose own account runs its model, if the move can carry the whole folder. */
+  const moveToLiveSeat = Effect.fn("ThreadHandoff.moveToLiveSeat")(function* (
+    threadId: ThreadId,
+    selection: ModelSelection,
+  ) {
+    const { thread } = yield* threads.getThreadRecords(threadId, []);
+    if (
+      thread.archivedAt !== null ||
+      thread.handoff !== undefined ||
+      // One that just arrived is not passed on again, so two empty machines cannot trade it.
+      (isMovedThreadId(threadId) &&
+        DateTime.toEpochMillis(thread.createdAt) > (yield* Clock.currentTimeMillis) - 3_600_000) ||
+      (yield* subagentsStillWork(threadId))
+    ) {
+      return false;
+    }
+    const { options: targets, source } = yield* options(threadId, true);
+    if (
+      source !== undefined &&
+      (source.warning !== null || source.otherCheckouts.length > 0)
+    ) {
+      return false;
+    }
+    for (const target of targets) {
+      if (target.reason !== null) continue;
+      const answer = yield* forwarding
+        .call(
+          scopeFor(thread),
+          OrchestratorToolkit.tools.orchestrator_capabilities,
+          target.environmentId,
+          { liveModel: { instanceId: selection.instanceId, model: selection.model } },
+        )
+        .pipe(Effect.option);
+      if (Option.isNone(answer) || answer.value.live == null) continue;
+      const moved = yield* start({
+        threadId,
+        environmentId: target.environmentId,
+        ...(target.projectId === null ? {} : { projectId: target.projectId }),
+      }).pipe(Effect.result);
+      if (moved._tag === "Success" && moved.success.state !== "failed") {
+        yield* Effect.logInfo("Moved a refused thread to a machine with a working account.", {
+          threadId,
+          environment: target.label,
+          account: answer.value.live.instanceId,
+        });
+        return true;
+      }
+      // Nobody asked for this move, so a failed one leaves no card behind.
+      if (moved._tag === "Success") {
+        yield* cancel({ threadId, handoffId: moved.success.handoffId }).pipe(Effect.ignore);
+      }
+    }
+    return false;
+  });
+
   /** A pending move whose turn ended departs; one a restart cut short is settled. */
   const settle = Effect.fn("ThreadHandoff.settle")(
     function* (threadId: ThreadId) {
@@ -1630,41 +1690,60 @@ const make = Effect.gen(function* () {
   );
 
   const start_: ThreadHandoff["Service"]["start_"] = () =>
-    forkParked(
-      Effect.gen(function* () {
-        const snapshot = yield* projections.getPendingHandoffSnapshot().pipe(Effect.option);
-        // Moves a restart cut short, or that were waiting for a turn that ended meanwhile.
-        yield* Effect.forEach(
-          Option.getOrUndefined(snapshot)?.threadIds ?? [],
-          (threadId) => settle(threadId).pipe(Effect.forkIn(handoffs)),
-          { discard: true },
-        );
-        // Turns that ended from the snapshot on, during that sweep included, still settle.
-        const ended = Option.match(snapshot, {
-          onNone: () => threads.streamReactorEvents("lifecycle"),
-          onSome: ({ snapshotSequence }) =>
-            threads.streamReactorEvents("lifecycle", snapshotSequence),
-        });
-        yield* ended.pipe(
-          Stream.filter(
-            (event) =>
-              (event.type === "run.updated" &&
-                ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
-                  event.payload.status,
-                )) ||
-              // The sweep above skips archived threads, so their moves resume once unarchived.
-              event.type === "thread.unarchived",
-          ),
-          Stream.map((event) => event.threadId),
-          Stream.merge(
-            Stream.tick("30 seconds").pipe(
-              Stream.flatMap(() => Stream.fromIterable([...recovering.keys()])),
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        router.moveHost = (threadId, selection) =>
+          moveToLiveSeat(threadId, selection).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not move a refused thread.", { threadId, cause }).pipe(
+                Effect.as(false),
+              ),
             ),
-          ),
-          // Each thread settles on its own fiber: one stalled move must not hold up the others.
-          Stream.runForEach((threadId) => settle(threadId).pipe(Effect.forkIn(handoffs))),
-        );
-      }).pipe(Effect.ignoreCause({ log: true })),
+          );
+      }),
+      () =>
+        Effect.sync(() => {
+          router.moveHost = undefined;
+        }),
+    ).pipe(
+      Effect.andThen(
+        forkParked(
+          Effect.gen(function* () {
+            const snapshot = yield* projections.getPendingHandoffSnapshot().pipe(Effect.option);
+            // Moves a restart cut short, or that were waiting for a turn that ended meanwhile.
+            yield* Effect.forEach(
+              Option.getOrUndefined(snapshot)?.threadIds ?? [],
+              (threadId) => settle(threadId).pipe(Effect.forkIn(handoffs)),
+              { discard: true },
+            );
+            // Turns that ended from the snapshot on, during that sweep included, still settle.
+            const ended = Option.match(snapshot, {
+              onNone: () => threads.streamReactorEvents("lifecycle"),
+              onSome: ({ snapshotSequence }) =>
+                threads.streamReactorEvents("lifecycle", snapshotSequence),
+            });
+            yield* ended.pipe(
+              Stream.filter(
+                (event) =>
+                  (event.type === "run.updated" &&
+                    ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
+                      event.payload.status,
+                    )) ||
+                  // The sweep above skips archived threads, so their moves resume once unarchived.
+                  event.type === "thread.unarchived",
+              ),
+              Stream.map((event) => event.threadId),
+              Stream.merge(
+                Stream.tick("30 seconds").pipe(
+                  Stream.flatMap(() => Stream.fromIterable([...recovering.keys()])),
+                ),
+              ),
+              // Each thread settles on its own fiber: one stalled move must not hold up the others.
+              Stream.runForEach((threadId) => settle(threadId).pipe(Effect.forkIn(handoffs))),
+            );
+          }).pipe(Effect.ignoreCause({ log: true })),
+        ),
+      ),
     );
 
   return ThreadHandoff.of({ options, propose, start, cancel, adopt, start_, settle });

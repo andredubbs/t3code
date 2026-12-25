@@ -43,12 +43,15 @@ import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { readRestartPlan } from "./RestartPlan.ts";
 import { RouteFacts, RouteFactsFile } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { offerHost, TurnRouter } from "./TurnRouter.ts";
 import {
   affectsLimitRecovery,
   hasOriginWindowRolledOverEarly,
+  prefersOtherHost,
   ReportedFallbackMoves,
 } from "./UsageLimitRecoveryWorker.ts";
 import {
+  failureKind,
   formatWhen,
   isRecoveryMessageId,
   isStallInterrupt,
@@ -227,6 +230,10 @@ export const makeSweep = Effect.gen(function* () {
 
   // Every fact a parked turn can be waiting on arrives as a change, so nothing here polls.
   const due = DueHint.make();
+  const router = yield* TurnRouter;
+  const scope = yield* Effect.scope;
+  router.onAnswer.add(due.invalidate);
+  yield* Effect.addFinalizer(() => Effect.sync(() => router.onAnswer.delete(due.invalidate)));
   const observe = Effect.fnUntraced(function* (
     providers: ReadonlyArray<ServerProvider>,
     buckets?: ReadonlyArray<BridgePoolBucketStatus>,
@@ -562,6 +569,25 @@ export const makeSweep = Effect.gen(function* () {
               line: `Retrying ${formatWhen(cooldownUntil, nowMs)} when the account frees up`,
             };
           }
+        }
+
+        // The account is what failed: another machine may hold the same model on a working one.
+        if (
+          latest.selection !== null &&
+          latest.selection.instanceId === thread.selection.instanceId &&
+          failureKind(latest.failure) !== "other" &&
+          (plan.kind === "ask" ||
+            (plan.kind === "wait" && plan.line !== null) ||
+            plan.kind === "continue") &&
+          prefersOtherHost(thread.selection, plan.kind === "continue" ? plan.selection : null) &&
+          router.primaryOf?.(thread.id) === undefined &&
+          (yield* offerHost(router, scope, {
+            threadId: thread.id,
+            runId: latest.id,
+            selection: thread.selection,
+          })) === "asking"
+        ) {
+          return;
         }
 
         const summary =

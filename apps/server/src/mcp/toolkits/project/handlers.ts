@@ -40,6 +40,7 @@ import * as Repositories from "../../../sourceControl/SourceControlRepositorySer
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { TurnRouter } from "../../../orchestration-v2/TurnRouter.ts";
 import { ProviderPoolLeaseService } from "../../../orchestration-v2/ProviderPoolAdmission.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection, reviewedMoveModel } from "@t3tools/shared/usageLimits";
@@ -638,6 +639,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
       // `pinned: false` names a preference, not a choice: it starts on a live route when its own is
       // spent, and it may fall back later. Any other named model stays exactly as asked.
+      const router = yield* TurnRouter;
       const preferred =
         validatedModelSelection?.pinned === false && launchedModel === undefined
           ? validatedModelSelection
@@ -650,7 +652,12 @@ const launchesThread = McpToolAccess.startsThreads(
         (validatedModelSelection && preferred === undefined
           ? { ...validatedModelSelection, pinned: true }
           : undefined) ??
-        (preferred === undefined ? caller?.modelSelection : routing ? undefined : preferred) ??
+        // A child of a thread standing in on another model starts from the parent's own model.
+        (preferred === undefined
+          ? caller && (router.primaryOf?.(caller.id) ?? caller.modelSelection)
+          : routing
+            ? undefined
+            : preferred) ??
         (routing
           ? resolveNewThreadModelSelection({
               defaultSelection: preferred ?? routing.defaultModelSelection,

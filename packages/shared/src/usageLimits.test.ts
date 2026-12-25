@@ -31,6 +31,8 @@ import {
   fallbackCostClass,
   isPrimaryModelSelectionRecovered,
   type BridgePoolBucketStatus,
+  liveSeatForModel,
+  isSeatDown,
 } from "./usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
@@ -1965,7 +1967,10 @@ describe("automatic usage-limit fallback selection", () => {
       driver: ProviderDriverKind.make("opencode"),
       instanceId: ProviderInstanceId.make("opencode"),
       models: [
-        { slug: "opencode-go/iceman-contributor-free", name: "Iceman Contributor Free" } as ServerProvider["models"][number],
+        {
+          slug: "opencode-go/iceman-contributor-free",
+          name: "Iceman Contributor Free",
+        } as ServerProvider["models"][number],
         { slug: "opencode/iceman-free", name: "Iceman Free" } as ServerProvider["models"][number],
       ],
     };
@@ -1976,7 +1981,10 @@ describe("automatic usage-limit fallback selection", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: {
           ...enabledProviderInstances,
-          [opencodeProvider.instanceId]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+          [opencodeProvider.instanceId]: {
+            driver: ProviderDriverKind.make("opencode"),
+            enabled: true,
+          },
         },
         autoFallbackLimitedThreads: true,
         fallbackModelSelections: [
@@ -2000,16 +2008,62 @@ describe("automatic usage-limit fallback selection", () => {
       driver: ProviderDriverKind.make("opencode"),
       instanceId: ProviderInstanceId.make("opencode"),
       models: [
-        { slug: "opencode-go/iceman-contributor-free", name: "Iceman Contributor Free" } as ServerProvider["models"][number],
+        {
+          slug: "opencode-go/iceman-contributor-free",
+          name: "Iceman Contributor Free",
+        } as ServerProvider["models"][number],
       ],
     };
     const allSiblingsExhausted: BridgePoolBucketStatus[] = [
-      { id: "antigravity:gemini", seat: "antigravity", providerInstanceId: "antigravity", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G8", summary: "exhausted" }] },
-      { id: "antigravity-stunkcandy:gemini", seat: "antigravity-stunkcandy", providerInstanceId: "antigravity-stunkcandy", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G7", summary: "cooldown" }] },
-      { id: "antigravity-icloud:gemini", seat: "antigravity-icloud", providerInstanceId: "antigravity-icloud", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G8", summary: "exhausted" }] },
-      { id: "codex-cornell", seat: "codex-cornell", providerInstanceId: "codex-cornell", funding: "F2", remainingPercent: 0, blockers: [{ gate: "G7", summary: "cooldown" }] },
-      { id: "codex-gmail", seat: "codex-gmail", providerInstanceId: "codex-gmail", funding: "F2", remainingPercent: 80, blockers: [] },
-      { id: "opencode-go:iceman", seat: "opencode", providerInstanceId: "opencode", funding: "F0", remainingPercent: 100, models: ["opencode-go/iceman-contributor-free"], blockers: [] },
+      {
+        id: "antigravity:gemini",
+        seat: "antigravity",
+        providerInstanceId: "antigravity",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "antigravity-stunkcandy:gemini",
+        seat: "antigravity-stunkcandy",
+        providerInstanceId: "antigravity-stunkcandy",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "antigravity-icloud:gemini",
+        seat: "antigravity-icloud",
+        providerInstanceId: "antigravity-icloud",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G8", summary: "exhausted" }],
+      },
+      {
+        id: "codex-cornell",
+        seat: "codex-cornell",
+        providerInstanceId: "codex-cornell",
+        funding: "F2",
+        remainingPercent: 0,
+        blockers: [{ gate: "G7", summary: "cooldown" }],
+      },
+      {
+        id: "codex-gmail",
+        seat: "codex-gmail",
+        providerInstanceId: "codex-gmail",
+        funding: "F2",
+        remainingPercent: 80,
+        blockers: [],
+      },
+      {
+        id: "opencode-go:iceman",
+        seat: "opencode",
+        providerInstanceId: "opencode",
+        funding: "F0",
+        remainingPercent: 100,
+        models: ["opencode-go/iceman-contributor-free"],
+        blockers: [],
+      },
     ];
     const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
       current: { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
@@ -2018,7 +2072,10 @@ describe("automatic usage-limit fallback selection", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: {
           ...enabledProviderInstances,
-          [opencodeProvider.instanceId]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+          [opencodeProvider.instanceId]: {
+            driver: ProviderDriverKind.make("opencode"),
+            enabled: true,
+          },
         },
         autoFallbackLimitedThreads: true,
         fallbackModelSelections: [
@@ -2036,8 +2093,22 @@ describe("automatic usage-limit fallback selection", () => {
       model: "gpt-6.2-sol",
     });
     expect(trace.selectedTier).toBe("configured");
-    expect(trace.skipped.some((s) => s.instanceId === agIcloud.instanceId && s.tier === "sibling" && (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")))).toBe(true);
-    expect(trace.skipped.some((s) => s.instanceId === codexCornell.instanceId && s.tier === "configured" && (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")))).toBe(true);
+    expect(
+      trace.skipped.some(
+        (s) =>
+          s.instanceId === agIcloud.instanceId &&
+          s.tier === "sibling" &&
+          (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")),
+      ),
+    ).toBe(true);
+    expect(
+      trace.skipped.some(
+        (s) =>
+          s.instanceId === codexCornell.instanceId &&
+          s.tier === "configured" &&
+          (s.reason === "quota_exhausted" || s.reason.startsWith("bridge_blocked")),
+      ),
+    ).toBe(true);
   });
 
   it("allows Antigravity same-seat switch from exhausted 3P pool to healthy Gemini pool once, without looping", () => {
@@ -2344,9 +2415,7 @@ describe("automatic usage-limit fallback selection", () => {
         [agIcloud.instanceId]: { driver: agIcloud.driver, enabled: true, config: {} },
       },
       autoFallbackLimitedThreads: true,
-      fallbackModelSelections: [
-        { instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" },
-      ],
+      fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-neon" }],
     };
 
     // 3P exhausted on stunkcandy -> icloud 3P has 94% left despite icloud gemini-weekly at 99.5%
@@ -2801,10 +2870,20 @@ describe("return to primary needs headroom in every quota window (Dec 8 Muse bou
       instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
       driver: ProviderDriverKind.make("antigravity"),
       displayName: "stunkcandy",
-      models: [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
+      models: [
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      ],
       usageLimits: {
         checkedAt: new Date(now).toISOString(),
-        windows: [{ id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 4, resetsAt: iso(5 * 86_400_000) }],
+        windows: [
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 4,
+            resetsAt: iso(5 * 86_400_000),
+          },
+        ],
       },
     };
     const defaultSelection = {
@@ -3024,7 +3103,9 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
+        fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" },
+        ],
       },
       bridgeBuckets: buckets,
       preferFreeOpenCode: true,
@@ -3042,7 +3123,9 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
+        fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" },
+        ],
       },
       bridgeBuckets: buckets.map((bucket) =>
         bucket.funding === "F0"
@@ -3061,7 +3144,9 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: enabledProviderInstances,
         autoFallbackLimitedThreads: true,
-        fallbackModelSelections: [{ instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" }],
+        fallbackModelSelections: [
+          { instanceId: agStunkcandy.instanceId, model: "gemini-4-hydrogen" },
+        ],
       },
       excludedInstanceIds: new Set([opencodeFree.instanceId]),
       bridgeBuckets: buckets,
@@ -3097,9 +3182,21 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         blockers: [],
         windows: [
           { id: "antigravity-quota-summary-3p-5h", usedPercent: 100, remainingPercent: 0 },
-          { id: "antigravity-quota-summary-3p-weekly", usedPercent: 50.69, remainingPercent: 49.31 },
-          { id: "antigravity-quota-summary-gemini-5h", usedPercent: 58.65, remainingPercent: 41.35 },
-          { id: "antigravity-quota-summary-gemini-weekly", usedPercent: 85.4, remainingPercent: 14.6 },
+          {
+            id: "antigravity-quota-summary-3p-weekly",
+            usedPercent: 50.69,
+            remainingPercent: 49.31,
+          },
+          {
+            id: "antigravity-quota-summary-gemini-5h",
+            usedPercent: 58.65,
+            remainingPercent: 41.35,
+          },
+          {
+            id: "antigravity-quota-summary-gemini-weekly",
+            usedPercent: 85.4,
+            remainingPercent: 14.6,
+          },
         ],
       },
       {
@@ -3113,7 +3210,11 @@ describe("resolveUsageLimitFallbackSelection (preferFreeOpenCode)", () => {
         blockers: [],
         windows: [
           { id: "antigravity-quota-summary-3p-5h", usedPercent: 100, remainingPercent: 0 },
-          { id: "antigravity-quota-summary-gemini-weekly", usedPercent: 85.4, remainingPercent: 14.6 },
+          {
+            id: "antigravity-quota-summary-gemini-weekly",
+            usedPercent: 85.4,
+            remainingPercent: 14.6,
+          },
         ],
       },
     ];
@@ -3277,7 +3378,10 @@ describe("fallback family ceiling (model-families tiers)", () => {
     const settings = {
       ...DEFAULT_SERVER_SETTINGS,
       providerInstances: Object.fromEntries(
-        providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+        providers.map(({ instanceId, driver }) => [
+          instanceId,
+          { driver, enabled: true, config: {} },
+        ]),
       ),
       autoFallbackLimitedThreads: true,
       fallbackModelSelections: [opus, helium],
@@ -3314,7 +3418,10 @@ describe("fallback family ceiling (model-families tiers)", () => {
     const settings = {
       ...DEFAULT_SERVER_SETTINGS,
       providerInstances: Object.fromEntries(
-        providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+        providers.map(({ instanceId, driver }) => [
+          instanceId,
+          { driver, enabled: true, config: {} },
+        ]),
       ),
       autoFallbackLimitedThreads: true,
       fallbackModelSelections: [{ instanceId: antigravity.instanceId, model: "gemini-helium" }],
@@ -3353,7 +3460,10 @@ describe("fallback cost ceiling (Claude only from Claude)", () => {
   ) => ({
     ...DEFAULT_SERVER_SETTINGS,
     providerInstances: Object.fromEntries(
-      providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+      providers.map(({ instanceId, driver }) => [
+        instanceId,
+        { driver, enabled: true, config: {} },
+      ]),
     ),
     autoFallbackLimitedThreads: true,
     fallbackModelSelections: chain.map(({ instanceId, model }) => ({
@@ -3517,7 +3627,10 @@ describe("failover from a seat that cannot serve the model keeps the tier ceilin
   const settings = (fallbackModelSelections: ModelSelection[] = []) => ({
     ...DEFAULT_SERVER_SETTINGS,
     providerInstances: Object.fromEntries(
-      providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true, config: {} }]),
+      providers.map(({ instanceId, driver }) => [
+        instanceId,
+        { driver, enabled: true, config: {} },
+      ]),
     ),
     autoFallbackLimitedThreads: true,
     fallbackModelSelections,
@@ -3677,11 +3790,7 @@ describe("windowLimitsModel", () => {
 
 describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
   const now = Date.parse("2026-12-22T22:10:00.000Z");
-  const makeProv = (
-    id: string,
-    driver: string,
-    models: readonly string[],
-  ): ServerProvider =>
+  const makeProv = (id: string, driver: string, models: readonly string[]): ServerProvider =>
     provider({
       driver: ProviderDriverKind.make(driver),
       instanceId: ProviderInstanceId.make(id),
@@ -3703,8 +3812,18 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F2",
         remainingPercent: 0,
         windows: [
-          { id: "gemini-5h", kind: "session", usedPercent: 0, resetsAt: "2026-12-23T01:00:00.000Z" },
-          { id: "gemini-weekly", kind: "weekly", usedPercent: 100, resetsAt: "2026-12-25T20:13:00.000Z" },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            usedPercent: 0,
+            resetsAt: "2026-12-23T01:00:00.000Z",
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            usedPercent: 100,
+            resetsAt: "2026-12-25T20:13:00.000Z",
+          },
         ],
       },
       {
@@ -3714,8 +3833,18 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F2",
         remainingPercent: 45,
         windows: [
-          { id: "gemini-5h", kind: "session", usedPercent: 100, resetsAt: "2026-12-22T23:36:00.000Z" },
-          { id: "gemini-weekly", kind: "weekly", usedPercent: 55, resetsAt: "2026-12-26T20:00:00.000Z" },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            usedPercent: 100,
+            resetsAt: "2026-12-22T23:36:00.000Z",
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            usedPercent: 55,
+            resetsAt: "2026-12-26T20:00:00.000Z",
+          },
         ],
       },
       {
@@ -3725,8 +3854,18 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F2",
         remainingPercent: 92,
         windows: [
-          { id: "gemini-5h", kind: "session", usedPercent: 8, resetsAt: "2026-12-23T01:00:00.000Z" },
-          { id: "gemini-weekly", kind: "weekly", usedPercent: 8, resetsAt: "2026-12-26T20:00:00.000Z" },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            usedPercent: 8,
+            resetsAt: "2026-12-23T01:00:00.000Z",
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            usedPercent: 8,
+            resetsAt: "2026-12-26T20:00:00.000Z",
+          },
         ],
       },
       {
@@ -3738,7 +3877,12 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F1",
         remainingPercent: 48,
         windows: [
-          { id: "five_hour", kind: "session", usedPercent: 8, resetsAt: "2026-12-23T02:00:00.000Z" },
+          {
+            id: "five_hour",
+            kind: "session",
+            usedPercent: 8,
+            resetsAt: "2026-12-23T02:00:00.000Z",
+          },
           { id: "monthly", kind: "monthly", usedPercent: 52, resetsAt: "2027-01-01T00:00:00.000Z" },
         ],
       },
@@ -3803,8 +3947,18 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F2",
         remainingPercent: 85,
         windows: [
-          { id: "gemini-5h", kind: "session", usedPercent: 10, resetsAt: "2026-12-23T01:00:00.000Z" },
-          { id: "gemini-weekly", kind: "weekly", usedPercent: 15, resetsAt: "2026-12-26T20:00:00.000Z" },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            usedPercent: 10,
+            resetsAt: "2026-12-23T01:00:00.000Z",
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            usedPercent: 15,
+            resetsAt: "2026-12-26T20:00:00.000Z",
+          },
         ],
       },
       {
@@ -3814,8 +3968,18 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F2",
         remainingPercent: 45,
         windows: [
-          { id: "gemini-5h", kind: "session", usedPercent: 20, resetsAt: "2026-12-23T01:00:00.000Z" },
-          { id: "gemini-weekly", kind: "weekly", usedPercent: 55, resetsAt: "2026-12-26T20:00:00.000Z" },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            usedPercent: 20,
+            resetsAt: "2026-12-23T01:00:00.000Z",
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            usedPercent: 55,
+            resetsAt: "2026-12-26T20:00:00.000Z",
+          },
         ],
       },
       {
@@ -3827,7 +3991,12 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
         funding: "F1",
         remainingPercent: 40,
         windows: [
-          { id: "five_hour", kind: "session", usedPercent: 0, resetsAt: "2026-12-23T02:00:00.000Z" },
+          {
+            id: "five_hour",
+            kind: "session",
+            usedPercent: 0,
+            resetsAt: "2026-12-23T02:00:00.000Z",
+          },
           { id: "weekly", kind: "weekly", usedPercent: 60, resetsAt: "2026-12-27T00:00:00.000Z" },
         ],
       },
@@ -3875,7 +4044,10 @@ describe("smart quota-aware fallback and autoFallback=false exclusions", () => {
       b.id === "openrouter" ? b : { ...b, remainingPercent: 0 },
     );
     const paidFallback = resolveUsageLimitFallbackSelection({
-      current: { instanceId: opencode.instanceId, model: "commandcode/deepseek/deepseek-v4.1-flash" },
+      current: {
+        instanceId: opencode.instanceId,
+        model: "commandcode/deepseek/deepseek-v4.1-flash",
+      },
       providers: [omp, opencode, agGmail, agIcloud],
       settings,
       bridgeBuckets: exhaustedSubs,
@@ -3979,6 +4151,88 @@ describe("the chain computed for each turn", () => {
     expect(
       next("antigravity", helium, all, [{ ...route, scope: "upstream" }]).resolution?.selection,
     ).toMatchObject({ instanceId: "omp" });
+  });
+
+  it("switches a picked model's account, never the model", () => {
+    const pick = (instanceId: string, model: string) =>
+      resolveUsageLimitFallbackSelectionWithTrace({
+        current: { instanceId: ProviderInstanceId.make(instanceId), model, pinned: true },
+        providers,
+        settings,
+        now,
+        bridgeBuckets: all,
+      }).resolution?.selection;
+    expect(pick("antigravity", helium)).toEqual({
+      instanceId: "antigravity-icloud",
+      model: helium,
+      pinned: true,
+    });
+    // Nothing else here has it, so nothing else takes the turn.
+    expect(pick("opencode", zen)).toBeUndefined();
+  });
+
+  it("answers for another machine from its own sign-ins only", () => {
+    const sonnet = {
+      instanceId: ProviderInstanceId.make("claude-gmail"),
+      model: "claude-sonnet-5-6",
+    };
+    const claude = (id: string, change: Partial<ServerProvider>) => ({
+      ...seat(id, "claudeAgent", [sonnet.model]),
+      ...change,
+    });
+    const spent: Partial<ServerProvider> = {
+      usageLimits: {
+        checkedAt: "2026-12-24T21:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: "2026-12-26T20:00:00.000Z",
+          },
+        ],
+      },
+    };
+    const signedOut: Partial<ServerProvider> = {
+      status: "error",
+      auth: { status: "unauthenticated" },
+    };
+    const ask = (icloud: Partial<ServerProvider>) => {
+      const here = [claude("claude-gmail", spent), claude("claude-icloud", icloud)];
+      return liveSeatForModel({
+        selection: sonnet,
+        providers: here,
+        settings: {
+          ...settings,
+          providerInstances: Object.fromEntries(
+            here.map(({ instanceId, driver }) => [
+              instanceId,
+              { driver, enabled: true, config: {} },
+            ]),
+          ),
+        } as unknown as ServerSettings,
+        now,
+      });
+    };
+    expect(ask(signedOut)).toBeNull();
+    expect(ask({})).toMatchObject({ instanceId: "claude-icloud", model: sonnet.model });
+  });
+
+  it("knows a spent, held or signed-out seat before a turn is sent to it", () => {
+    const down = (change: Partial<ServerProvider>, bucket: Partial<BridgePoolBucketStatus> = {}) =>
+      isSeatDown({
+        selection: { instanceId: ProviderInstanceId.make("antigravity"), model: helium },
+        provider: { ...seat("antigravity", "antigravity", [helium]), ...change },
+        now,
+        bridgeBuckets: pool(["antigravity", helium, { providerInstanceId: "antigravity", ...bucket }]),
+      });
+    expect(down({})).toBe(false);
+    expect(down({}, { remainingPercent: 0 })).toBe(true);
+    expect(down({}, { t3CooldownUntil: "2026-12-25T20:00:00.000Z" })).toBe(true);
+    expect(down({ auth: { status: "unauthenticated" } })).toBe(true);
+    // A paid wallet is the user's own choice to spend, not a dead seat.
+    expect(down({}, { funding: "F3" })).toBe(false);
   });
 
   it("keeps a workhorse thread on a workhorse model when one is free", () => {

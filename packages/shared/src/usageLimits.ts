@@ -650,11 +650,7 @@ function usageHeadroom(
     // A sub-cap bounds one model family; the bucket's own remaining figure already carries it.
     if (window.kind === "sub_cap") continue;
     const resetIso = window.resetAt ?? window.resetsAt;
-    if (
-      resetIso &&
-      Number.isFinite(Date.parse(resetIso)) &&
-      Date.parse(resetIso) <= now
-    ) {
+    if (resetIso && Number.isFinite(Date.parse(resetIso)) && Date.parse(resetIso) <= now) {
       continue;
     }
     if (provider.driver === "antigravity") {
@@ -1186,7 +1182,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   const currentProvider = input.providers.find(
     (entry) => entry.instanceId === input.current.instanceId,
   );
-  if (input.current.pinned === true) return finish(null);
+  // A picked model is kept: only another account that lists it may take the turn.
+  const picked = input.current.pinned === true;
   // A fallback never introduces frontier: a frontier thread may stay frontier (same-model seats)
   // or step down; every other thread is capped at workhorse. A T3 thread does not record the tier
   // it was assigned, and cheap children often run a workhorse-tier task on a free model, so a
@@ -1501,7 +1498,12 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   // field opts in. The chain list and bridge discovery stay behind the cost ceiling, so rewriting
   // the chain cannot move work onto Claude. Delegated stall reroutes keep their free lanes.
   const chosen = input.settings?.fallbackModelSelection ?? null;
-  if (chosen !== null && input.preferFreeOpenCode !== true && !excluded.has(chosen.instanceId)) {
+  if (
+    !picked &&
+    chosen !== null &&
+    input.preferFreeOpenCode !== true &&
+    !excluded.has(chosen.instanceId)
+  ) {
     const provider = input.providers.find((entry) => entry.instanceId === chosen.instanceId);
     if (
       provider !== undefined &&
@@ -1531,7 +1533,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   }
 
   // Tier 0 (opt-in): Prefer free OpenCode lanes with capacity first (e.g. delegated stall reroutes).
-  if (!isAstra(input.current.model) && input.preferFreeOpenCode === true) {
+  if (!picked && !isAstra(input.current.model) && input.preferFreeOpenCode === true) {
     const freeOpenCode = resolveFreeOpenCodeFallback({
       providers: input.providers,
       settings: input.settings,
@@ -1555,10 +1557,14 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
   if (
     input.allowSiblingSeats !== false &&
     currentProvider !== undefined &&
-    !isAboveModelFamily(input.current.model, ceilingFamily)
+    (picked || !isAboveModelFamily(input.current.model, ceilingFamily))
   ) {
     const siblingProviders = input.providers.filter(
-      (candidate) => candidate.driver === currentProvider.driver,
+      (candidate) =>
+        candidate.driver === currentProvider.driver &&
+        // Agents behind one protocol are different harnesses, so each must list the model itself.
+        (candidate.driver !== "acpRegistry" ||
+          candidate.models.some((entry) => entry.slug === input.current.model)),
     );
     const usableSiblings: Array<{ readonly provider: ServerProvider; readonly remaining: number }> =
       [];
@@ -1631,12 +1637,15 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
           instanceId: bestSibling.provider.instanceId,
           model: input.current.model,
           ...(input.current.options === undefined ? {} : { options: input.current.options }),
+          ...(picked ? { pinned: true } : {}),
         },
         tier: "sibling",
         provider: bestSibling.provider,
       });
     }
   }
+
+  if (picked) return finish(null);
 
   // Tier 2: The chain computed for this turn. With one, no stored list is read.
   if (
@@ -1839,6 +1848,59 @@ export function isPrimaryModelSelectionRecovered(input: {
   // Every applicable window must have room: a free session window does not make up for an empty
   // weekly or monthly one, and returning to such a seat fails the next turn and falls back again.
   return headroom.percent >= (input.minHeadroomPercent ?? 5);
+}
+
+/** True when the account behind `selection` is known to refuse a turn sent now. */
+export function isSeatDown(input: {
+  readonly selection: ModelSelection;
+  readonly provider: ServerProvider | undefined;
+  readonly now: number;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+}): boolean {
+  const { selection, provider, now } = input;
+  if (provider === undefined) return false;
+  if (!canRouteAutomatically(provider)) return true;
+  const bucket = findMatchingBridgeBucket(input.bridgeBuckets, provider, selection.model);
+  const rollover = provider.driver === "codex" && hasActiveBridgeCreditOverflow(bucket);
+  if (!rollover && exhaustedUsageWindow(provider, now, selection.model) !== undefined) return true;
+  // A wallet is the user's to spend; only a wall or a hold makes any other bucket unusable.
+  return (
+    bucket !== undefined && !isPaidBridgeBucket(bucket) && isBridgeBucketUnavailable(bucket, now)
+  );
+}
+
+/** The account here that can run this exact model now, or null. What one machine tells another. */
+export function liveSeatForModel(input: {
+  readonly selection: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly settings: ServerSettings;
+  readonly now: number;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+}): ModelSelection | null {
+  const { selection, providers, now, bridgeBuckets } = input;
+  const own = providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (
+    own !== undefined &&
+    own.models.some((entry) => entry.slug === selection.model) &&
+    isUsableFallbackCandidate({
+      provider: own,
+      model: selection.model,
+      now,
+      settings: input.settings,
+      bridgeBuckets,
+    })
+  ) {
+    return { ...selection, pinned: true };
+  }
+  return (
+    resolveUsageLimitFallbackSelection({
+      current: { ...selection, pinned: true },
+      providers,
+      settings: input.settings,
+      now,
+      bridgeBuckets,
+    })?.selection ?? null
+  );
 }
 
 export function resolveNewThreadModelSelection(input: {
