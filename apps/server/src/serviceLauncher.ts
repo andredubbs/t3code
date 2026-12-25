@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { gcArtifactsAndHostRuntime } from "./storage/tieredArtifactStore.ts";
 import {
   checkpointWalPassiveBeforeStop,
   createOuterFrontDoor,
@@ -2575,6 +2576,16 @@ export async function pruneRuntimeArtifacts(
     const target = NodePath.join(backupRoot, entry.name);
     await NodeFSP.rm(target, { recursive: true, force: true }).catch(() => undefined);
     removed.push(`db-backup/${entry.name}`);
+  }
+  const gc = await gcArtifactsAndHostRuntime({
+    baseDir,
+    dbPath: NodePath.join(baseDir, "userdata", "statev2.sqlite"),
+    keepRotatedLogs: 5,
+    detachedOutputRetentionMs: 7 * 24 * 60 * 60 * 1_000,
+    pruneRuntimeStale: false,
+  }).catch(() => undefined);
+  if (gc && (gc.removedBlobs > 0 || gc.removedTempFiles > 0 || gc.removedDetachedOutputs > 0 || gc.removedRotatedLogs > 0)) {
+    log(`[service-launcher] Boundary GC: blobs=${gc.removedBlobs} temps=${gc.removedTempFiles} taskLogs=${gc.removedDetachedOutputs} rotatedLogs=${gc.removedRotatedLogs}\n`);
   }
   if (removed.length > 0) {
     log(`[service-launcher] Pruned ${removed.length} old runtime artifact(s): ${removed.join(", ")}\n`);
