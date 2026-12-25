@@ -6,6 +6,7 @@ import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -112,6 +113,67 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect("keeps a person's choice through a script, a file edit and a restart", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const opus = (effort: string) => ({
+        instanceId: ProviderInstanceId.make("claude-icloud"),
+        model: "claude-opus-5-6",
+        options: [{ id: "effort", value: effort }],
+      });
+      const readFile = fs
+        .readFileString(config.settingsPath)
+        .pipe(Effect.map((text) => JSON.parse(text)));
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateSettings({
+          defaultModelSelection: opus("low"),
+          chosenAt: "2026-12-24T20:10:25.358Z",
+        });
+        const after = yield* service.updateSettings({ defaultModelSelection: opus("high") });
+        assert.deepEqual(after.defaultModelSelection, opus("low"));
+        assert.deepEqual((yield* readFile).choices, {
+          defaultModelSelection: { value: opus("low"), at: "2026-12-24T20:10:25.358Z" },
+        });
+      }).pipe(Effect.provide(ServerSettingsModule.layer));
+
+      // What the November updater did: rewrite the whole file.
+      const file = yield* readFile;
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({ ...file, defaultModelSelection: opus("high") }),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        assert.deepEqual((yield* service.getSettings).defaultModelSelection, opus("low"));
+        // The account signs out: the choice waits, and nothing rewrites it.
+        const claude = {
+          instanceId: "claude-icloud",
+          enabled: true,
+          installed: true,
+          auth: { status: "unauthenticated" },
+          models: [],
+        } as unknown as ServerProvider;
+        yield* service.noteProviders([claude]);
+        assert.deepEqual((yield* service.getSettings).defaultModelSelection, opus("high"));
+        assert.deepEqual((yield* readFile).choices.defaultModelSelection.value, opus("low"));
+        yield* service.noteProviders([{ ...claude, auth: { status: "authenticated" } }]);
+        assert.deepEqual((yield* service.getSettings).defaultModelSelection, opus("low"));
+      }).pipe(Effect.provide(ServerSettingsModule.layer));
+    }).pipe(
+      Effect.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provideMerge(ManagedPolicy.layerTest()),
+          Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provideMerge(
+            Layer.fresh(ServerConfig.layerTest(process.cwd(), { prefix: "t3code-choices-test-" })),
+          ),
+        ),
+      ),
+    ),
+  );
+
   it.effect("persists and revokes one Codex tool approval without losing another", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

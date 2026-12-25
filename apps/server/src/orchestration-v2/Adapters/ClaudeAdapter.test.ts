@@ -712,6 +712,20 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
 
+  it("tells the launcher whether the effort was picked or filled in", () => {
+    const { options: _picked, ...unpicked } = CLAUDE_TEST_MODEL_SELECTION;
+    const said = (modelSelection: ModelSelection) =>
+      ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection,
+        nativeThreadId: "native-effort",
+        resume: false,
+        cwd: "/workspace",
+        environment: {},
+      }).env?.T3CODE_EFFORT_PICKED;
+    assert.equal(said({ ...unpicked, options: [{ id: "effort", value: "low" }] }), "1");
+    assert.equal(said(unpicked), "0");
+  });
+
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -2360,6 +2374,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         assert.deepStrictEqual((yield* opened()).env, {
           PATH: "/usr/bin",
           CLAUDE_CODE_ENABLE_CFC: "1",
+          T3CODE_EFFORT_PICKED: "1",
         });
         assert.deepStrictEqual(sharedEnv, { PATH: "/usr/bin" });
 

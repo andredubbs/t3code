@@ -118,7 +118,11 @@ import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { routineSpan } from "@t3tools/shared/observability";
-import { applyClaudePromptEffortPrefix, SLASH_COMMAND_PATTERN } from "@t3tools/shared/model";
+import {
+  applyClaudePromptEffortPrefix,
+  getModelSelectionStringOptionValue,
+  SLASH_COMMAND_PATTERN,
+} from "@t3tools/shared/model";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import {
@@ -3205,7 +3209,18 @@ export function makeClaudeQueryOptions(input: {
     ...(input.settings?.binaryPath
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
-    ...(environment === undefined ? {} : { env: environment }),
+    ...(environment === undefined
+      ? {}
+      : {
+          env: {
+            ...environment,
+            // An effort the user did not pick is still sent, as the model's default. A launcher
+            // with its own default needs to know which this is.
+            T3CODE_EFFORT_PICKED: getModelSelectionStringOptionValue(input.modelSelection, "effort")
+              ? "1"
+              : "0",
+          },
+        }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
     systemPrompt: {
       type: "preset" as const,

@@ -573,7 +573,8 @@ export const layer = Layer.effect(
       yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
     const manifestService = yield* ModelManifest.ModelManifest;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
-    const updateChecksEnabled = (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const updateChecksEnabled = serverSettings.getSettings.pipe(
       Effect.map((settings) => settings.enableProviderUpdateChecks),
       Effect.orElseSucceed(() => false),
     );
@@ -585,6 +586,13 @@ export const layer = Layer.effect(
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
       PubSub.shutdown,
+    );
+    const noteProviders = (providers: ReadonlyArray<ServerProvider>) =>
+      serverSettings.noteProviders(providers).pipe(Effect.ignoreCause({ log: true }));
+    yield* PubSub.subscribe(changesPubSub).pipe(
+      Effect.flatMap((changes) =>
+        Stream.fromSubscription(changes).pipe(Stream.runForEach(noteProviders), Effect.forkScoped),
+      ),
     );
 
     const bootInstances = yield* instanceRegistry.listInstances;

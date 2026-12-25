@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { chosenNewThreadHome } from "@t3tools/client-runtime/state/new-thread-home";
 import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
 import {
   isAtomCommandInterrupted,
@@ -51,6 +52,13 @@ export function createScratchProjectActions(input: {
   };
 
   const scratchEnvironmentId = (fallback: EnvironmentId | null): EnvironmentId | null => {
+    const configs = new Map(
+      [...input.environments()].flatMap(({ environmentId, serverConfig }) =>
+        serverConfig === null ? [] : [[environmentId, serverConfig] as const],
+      ),
+    );
+    const home = chosenNewThreadHome(configs)?.environmentId ?? null;
+    if (home !== null && scratchWorkspaceRootFor(home) !== null) return home;
     const local = input.localEnvironmentId();
     // Neither discovery nor reconnect grants permission to move a draft.
     if (input.primaryRequired || local !== null) return local;

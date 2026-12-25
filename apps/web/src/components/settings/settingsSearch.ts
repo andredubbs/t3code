@@ -333,6 +333,14 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "new-thread-home",
+    title: msg("Start in"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [msg("new thread default machine host project last used")],
+    environmentOnly: true,
+  },
+  {
     id: "default-model",
     title: msg("Default model"),
     to: "/settings/threads",

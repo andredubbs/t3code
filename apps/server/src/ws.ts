@@ -2599,7 +2599,17 @@ export const layerServerConfigWsRpc = (options: {
                   Effect.provide(deviceHostContext),
                 )
               : undefined;
-            const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
+            // What a person changes in an app is their choice. A script says so itself, or is not.
+            const chosenAt =
+              patch.chosenAt ??
+              (EnvironmentAuth.isScriptSession(currentSession)
+                ? undefined
+                : DateTime.formatIso(yield* DateTime.now));
+            const nextPatch = {
+              ...patch,
+              ...(deviceHosts ? { deviceHosts } : {}),
+              ...(chosenAt === undefined ? {} : { chosenAt }),
+            };
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);

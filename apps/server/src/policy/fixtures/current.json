@@ -28,6 +28,7 @@
     "defaultAutoPull": { "value": false, "locked": true },
     "defaultModelSelection": { "value": null, "locked": true },
     "defaultProjectScripts": { "value": [], "locked": true },
+    "newThreadHome": { "value": null, "locked": true },
     "defaultRuntimeMode": { "value": "approval-required", "locked": true },
     "defaultSidebarRowLayout": { "value": {}, "locked": true },
     "defaultSidebarRowLayoutSetAt": { "value": "", "locked": true },

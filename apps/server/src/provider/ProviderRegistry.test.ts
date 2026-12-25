@@ -1,4 +1,3 @@
-
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -443,6 +442,7 @@ function makeMutableServerSettingsService(
 
     return {
       start: Effect.void,
+      noteProviders: () => Effect.void,
       ready: Effect.void,
       getSettings: Ref.get(settingsRef),
       updateSettings: (patch) =>

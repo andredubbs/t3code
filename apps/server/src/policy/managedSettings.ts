@@ -25,7 +25,7 @@ const PROJECT_OVERRIDE_KEYS: ReadonlySet<string> = new Set(
 /**
  * Per-project stores; admins lock the top-level key and the lock reaches every project. The
  * telemetry level is each user's choice: a policy can turn telemetry off with `telemetry: false`
- * and can never raise it.
+ * and can never raise it. `choices` only records what the user set; the setting itself is lockable.
  */
 const UNMANAGEABLE_KEYS: ReadonlySet<string> = new Set([
   "projectSettingsOverrides",
@@ -34,6 +34,7 @@ const UNMANAGEABLE_KEYS: ReadonlySet<string> = new Set([
   "projectScriptOverrides",
   "telemetryTier",
   "telemetryTierUpdatedAt",
+  "choices",
 ]);
 
 /**

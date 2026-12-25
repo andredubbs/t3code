@@ -17,6 +17,7 @@ import { startBrowserProfileReporting } from "./browser/BrowserProfileReporter";
 import { startPreviewTitleRecording } from "./browserHistoryStore";
 import { setServerRelayTelemetry } from "./cloud/publicConfig";
 import { startClientErrorReporting } from "./lib/clientErrorReporting";
+import { startChoiceSync } from "./lib/choiceSync";
 import { startTelemetry } from "./lib/telemetryFleet";
 import {
   dismissChatOverlays,
@@ -336,6 +337,7 @@ export function startAppServices(): AppRouter {
     immediate: true,
   });
   startTelemetry();
+  startChoiceSync();
   startClientErrorReporting();
   startEnvironmentThemeRepaint();
   startThemeBackground();

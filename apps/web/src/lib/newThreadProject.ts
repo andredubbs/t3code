@@ -1,4 +1,5 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { resolveNewThreadHome } from "@t3tools/client-runtime/state/new-thread-home";
 import {
   projectHasReadyProvider,
   resolveNewThreadProject,
@@ -14,6 +15,10 @@ import { readProject, readProjects } from "../state/entities";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
 import { readEnvironmentScope } from "../state/session";
+
+/** Where the user said new threads start, or undefined to go on from the last one. */
+export const readNewThreadHome = (): EnvironmentProject | undefined =>
+  resolveNewThreadHome(readProjects(), appAtomRegistry.get(environmentServerConfigsAtom));
 
 /** Where a new thread opens when the user named `project` but not a machine. */
 export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {

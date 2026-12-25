@@ -19,7 +19,7 @@ import {
 } from "./hooks/useHandleNewThread";
 import { readLocalStorageValue } from "./hooks/useLocalStorage";
 import { getClientSettings } from "./hooks/useSettings";
-import { readNewThreadProject } from "./lib/newThreadProject";
+import { readNewThreadHome, readNewThreadProject } from "./lib/newThreadProject";
 import { resolveIndexLandingProject } from "./lib/indexLanding";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { readProjects, readThreadShell, readVisibleThreadShells } from "./state/entities";
@@ -45,7 +45,17 @@ export function pickHomeProject(input: {
   primaryHasSnapshot?: boolean;
   bootstrapped?: boolean;
   lastUsedProjectKey?: string | null;
+  /** Where the user said new threads start. It beats whatever was used last. */
+  home?: EnvironmentProject | undefined;
 }): EnvironmentProject | null {
+  // While machines are still connecting, wait for the chosen one rather than open another first.
+  if (
+    input.home &&
+    (input.bootstrapped === false ||
+      input.connectedEnvironmentIds.includes(input.home.environmentId))
+  ) {
+    return input.home;
+  }
   const phase = input.primary?.connection.phase ?? "available";
   const starting = phase === "available" || phase === "connecting";
   const primaryEnvironmentId = input.primary?.environmentId ?? null;
@@ -90,6 +100,7 @@ export function isHomeDraftOpen(router: AnyRouter): boolean {
       null,
       lastUsedProjectKeySchema,
     ),
+    home: readNewThreadHome(),
   });
   if (homeProject === null) return false;
   const project = readNewThreadProject(homeProject);

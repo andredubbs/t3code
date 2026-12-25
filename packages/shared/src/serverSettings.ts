@@ -34,6 +34,7 @@ import {
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { changedChoices, newestChoices, withChoices } from "./choices.ts";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
@@ -465,6 +466,8 @@ export function applyServerSettingsPatch(
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
+    choices: incomingChoices,
+    chosenAt: _chosenAt,
     ...patchForMerge
   } = patch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
@@ -680,6 +683,10 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
+    ...(incomingChoices !== undefined
+      ? { choices: newestChoices(current.choices, incomingChoices) }
+      : {}),
+    ...(patch.newThreadHome !== undefined ? { newThreadHome: patch.newThreadHome } : {}),
     ...(patch.defaultModelSelection !== undefined
       ? { defaultModelSelection: patch.defaultModelSelection }
       : {}),
@@ -795,6 +802,30 @@ export function applyServerSettingsPatch(
     ...nextWithReplacements,
     textGenerationModelSelection: createModelSelection(instanceId, model, options),
   };
+}
+
+/**
+ * Saves a change over the user's choices. `edit` works on the settings as the user sees them. A
+ * change they made (`chosenAt`) becomes a choice; any other change to a chosen setting has no
+ * effect. The usable choices are saved in place too, so a build without them still finds them.
+ */
+export function saveWithChoices(
+  current: ServerSettings,
+  providers: ReadonlyArray<ServerProvider>,
+  chosenAt: string | undefined,
+  edit: (seen: ServerSettings) => ServerSettings,
+): ServerSettings {
+  const seen = withChoices(current, providers);
+  const edited = edit(seen);
+  return withChoices(
+    chosenAt === undefined
+      ? edited
+      : {
+          ...edited,
+          choices: newestChoices(edited.choices, changedChoices(seen, edited, chosenAt)),
+        },
+    providers,
+  );
 }
 
 export function resolveModelPreferences(

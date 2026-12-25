@@ -10,6 +10,7 @@ import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ServerSettings } from "@t3tools/contracts/settings";
 import { mcpServerStartsEagerly } from "@t3tools/shared/agentTools";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
@@ -31,6 +32,8 @@ function cutInstructions(text: string, limit: number) {
 
 export function preferences(settings: ServerSettings) {
   const {
+    defaultModelSelection,
+    newThreadHome,
     environmentName,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
@@ -40,6 +43,8 @@ export function preferences(settings: ServerSettings) {
   } = settings;
   const instructions = cutInstructions(sourceControlWritingStyle.customInstructions, 4000);
   return {
+    defaultModelSelection,
+    newThreadHome,
     environmentName,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
@@ -330,7 +335,10 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         yield* check;
         const { settings } = yield* access;
         return preferences(
-          yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable)),
+          // An agent sets these because the user asked, so they hold like any other choice.
+          yield* settings
+            .updateSettings({ ...patch, chosenAt: DateTime.formatIso(yield* DateTime.now) })
+            .pipe(Effect.mapError(unavailable)),
         );
       });
       return yield* scope.thread === undefined

@@ -65,6 +65,9 @@ import {
 import { requestUrl } from "../requestUrl.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
+/** A token minted by `t3 auth session issue` or the `t3` command, so a script rather than a person. */
+export const isScriptSession = (session: { readonly subject: string }): boolean =>
+  session.subject === DEFAULT_SESSION_SUBJECT || session.subject === "cli";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
 /** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";

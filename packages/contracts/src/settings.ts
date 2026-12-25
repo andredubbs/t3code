@@ -729,6 +729,10 @@ export const ClientSettingsSchema = Schema.Struct({
   telemetryTier: SavedTelemetryTier,
   /** When the user made the choice, so a newer choice on a host is not lowered by an older one. */
   telemetryTierUpdatedAt: Schema.optionalKey(IsoDateTime),
+  /** When each setting that follows the user between apps was chosen. See choiceSync. */
+  choiceTimes: Schema.Record(Schema.String, IsoDateTime).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -1567,7 +1571,24 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+/** Where a new thread starts when nothing says otherwise. A null project is "No project" there. */
+export const NewThreadHome = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: Schema.NullOr(ProjectId),
+});
+export type NewThreadHome = typeof NewThreadHome.Type;
+
+/** One thing the user set, and when. See `@t3tools/shared/choices`. */
+export const Choice = Schema.Struct({ value: Schema.Unknown, at: IsoDateTime });
+export type Choice = typeof Choice.Type;
+export const Choices = Schema.Record(Schema.String, Choice);
+export type Choices = typeof Choices.Type;
+
 export const ServerSettings = Schema.Struct({
+  choices: Choices.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  newThreadHome: Schema.NullOr(NewThreadHome).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   autoFavorites: AutoFavoriteModels.pipe(
@@ -2395,6 +2416,11 @@ export const ServerSettingsPatch = Schema.Struct({
       halfLifeDays: Schema.optionalKey(AutoFavoriteModelsHalfLifeDays),
     }),
   ),
+  newThreadHome: Schema.optionalKey(Schema.NullOr(NewThreadHome)),
+  /** Another machine's choices. The newest of each key is kept. */
+  choices: Schema.optionalKey(Choices),
+  /** Set when a person made this change, so nothing automatic can undo it. */
+  chosenAt: Schema.optionalKey(IsoDateTime),
   providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
   // Applied under the settings service's write lock, only while still unset.
   migrateModelPreferences: Schema.optionalKey(

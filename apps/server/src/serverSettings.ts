@@ -52,11 +52,14 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
+import { withChoices } from "@t3tools/shared/choices";
 import {
   applyServerSettingsPatch,
+  saveWithChoices,
   setProjectMcpServer,
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
@@ -436,6 +439,11 @@ export class ServerSettingsService extends Context.Service<
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ServerSettingsError, R>;
 
+    /** What each account here can run, so a choice that cannot run here falls back when read. */
+    readonly noteProviders: (
+      providers: ReadonlyArray<ServerProvider>,
+    ) => Effect.Effect<void, ServerSettingsError>;
+
     readonly streamChanges: Stream.Stream<ServerSettings>;
 
     /** Subscribe before reading a snapshot to retain changes before lazy stream startup. */
@@ -493,7 +501,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        (currentSettings) =>
+          Effect.succeed(
+            saveWithChoices(currentSettings, [], patch.chosenAt, (seen) =>
+              applyServerSettingsPatch(seen, patch),
+            ),
+          ),
         guard,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
@@ -514,6 +527,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
+    noteProviders: () => Effect.void,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
@@ -1045,6 +1059,7 @@ function fallbackTextGenerationProvider(
 }
 
 const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "choices",
   "backgroundActivity",
   "automaticGitFetchInterval",
   "providerHealthRefreshInterval",
@@ -1184,9 +1199,10 @@ const make = Effect.gen(function* () {
     summary: managedPolicy,
   } = yield* ManagedPolicy.ManagedPolicy;
   // Locks are laid over every settings value that leaves this service, never persisted.
+  let providers: ReadonlyArray<ServerProvider> = [];
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
+      managedProviders.applyLimits(managed.applyLocks(withChoices(settings, providers))),
       managedProviders.isDriverAllowed,
     );
   const writeSemaphore = yield* Semaphore.make(1);
@@ -2012,7 +2028,11 @@ const make = Effect.gen(function* () {
         patch,
         (current) =>
           ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-            Effect.as(applyServerSettingsPatch(current, patch)),
+            Effect.as(
+              saveWithChoices(current, providers, patch.chosenAt, (seen) =>
+                applyServerSettingsPatch(seen, patch),
+              ),
+            ),
           ),
         guard,
       ),
@@ -2021,8 +2041,9 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return saveWithChoices(current, providers, patch.chosenAt, (seen) =>
+            applyProviderInstanceMutation(applyServerSettingsPatch(seen, patch), mutation),
+          );
         }),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
@@ -2036,6 +2057,20 @@ const make = Effect.gen(function* () {
           Effect.succeed(applyProjectSettingsOverridesUpdate(current, projectId, update)),
       ),
     withSettingsSnapshot,
+    noteProviders: (next) =>
+      Effect.suspend(() => {
+        const was = providers;
+        providers = next;
+        const source = materialized?.source;
+        if (
+          source === undefined ||
+          Equal.equals(withChoices(source, was), withChoices(source, next))
+        ) {
+          return Effect.void;
+        }
+        materialized = null;
+        return revalidateAndEmit;
+      }),
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
