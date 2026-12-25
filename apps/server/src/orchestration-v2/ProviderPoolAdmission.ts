@@ -131,17 +131,23 @@ const decodeDenial = Schema.decodeUnknownOption(
 const decodeRecommendations = Schema.decodeUnknownOption(
   Schema.Struct({ recommendations: Schema.Array(Schema.Unknown) }),
 );
+/** Per tier, the accounts to use next, best first. */
+const POOL_CHAINS = Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.Unknown)));
 const decodePoolStatus = Schema.decodeUnknownOption(
   Schema.Struct({
     buckets: Schema.Array(Schema.Unknown),
-    chains: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.Unknown))),
+    chains: POOL_CHAINS,
     interactiveReservePct: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
 type PoolStatusReply = Option.Option.Value<ReturnType<typeof decodePoolStatus>>;
 const decodeSentWalls = Schema.decodeUnknownOption(
   Schema.fromJsonString(
-    Schema.Struct({ updatedAt: Schema.String, buckets: Schema.Array(Schema.Unknown) }),
+    Schema.Struct({
+      updatedAt: Schema.String,
+      buckets: Schema.Array(Schema.Unknown),
+      chains: POOL_CHAINS,
+    }),
   ),
 );
 const decodePoolBucket = Schema.decodeUnknownOption(
@@ -497,21 +503,25 @@ const make = Effect.gen(function* () {
   const readSentWalls = Effect.gen(function* () {
     if (defaults === undefined) return undefined;
     const folder = path.join(path.dirname(defaults.keyFile), "peer-cooldowns");
-    const sent: Array<{ readonly updatedAt: string; readonly buckets: ReadonlyArray<unknown> }> =
-      [];
+    const sent: Array<Option.Option.Value<ReturnType<typeof decodeSentWalls>>> = [];
     for (const name of yield* fs.readDirectory(folder)) {
       if (!name.endsWith(".json")) continue;
       const walls = decodeSentWalls(yield* fs.readFileString(path.join(folder, name)));
       if (Option.isSome(walls)) sent.push(walls.value);
     }
-    const newest = sent.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    sent.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const newest = sent[0];
+    // A pool that has just started sends its walls before it has worked out a chain.
+    const chains = sent.find((walls) => Object.keys(walls.chains ?? {}).length > 0)?.chains;
     const nowMs = yield* Clock.currentTimeMillis;
     // A wall ends at its own reset, however long ago it was sent.
     const standing = newest?.buckets.filter((raw) => {
       const resetAt = Option.getOrUndefined(decodePoolBucket(raw))?.availability?.resetAt;
       return resetAt == null || Date.parse(resetAt) > nowMs;
     });
-    return standing === undefined || standing.length === 0 ? undefined : { buckets: standing };
+    return standing === undefined || standing.length === 0
+      ? undefined
+      : { buckets: standing, chains };
   }).pipe(Effect.orElseSucceed(() => undefined));
 
   const readPoolStatus = Effect.fn("ProviderPoolLeaseService.readPoolStatus")(

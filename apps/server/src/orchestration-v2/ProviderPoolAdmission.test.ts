@@ -22,7 +22,11 @@ const request = {
 
 const exhausted = () =>
   Response.json(
-    { rejectedAlternatives: [{ gate: "G8", reason: "quota_exhausted", evidence: { remainingPct: 0 } }] },
+    {
+      rejectedAlternatives: [
+        { gate: "G8", reason: "quota_exhausted", evidence: { remainingPct: 0 } },
+      ],
+    },
     { status: 503 },
   );
 const saturated = () =>
@@ -104,31 +108,34 @@ it.effect("retries the same attempt past a stale zero window without duplicate l
   );
 });
 
-it.effect("sends why a lease is pinned and the thread that started it; unknown stays absent", () => {
-  const bodies: Array<Record<string, unknown>> = [];
-  return withPool(
-    (_input, init) => {
-      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-      return admitted();
-    },
-    (pool) =>
-      Effect.gen(function* () {
-        yield* pool.acquireAttemptLease({
-          ...request,
-          attemptId: "attempt:child",
-          pinReason: "delegated_subagent",
-          parentThreadId: "thread:parent",
-        });
-        yield* pool.acquireAttemptLease({ ...request, attemptId: "attempt:plain" });
-        const child = bodies.find((body) => body.attemptId === "attempt:child");
-        const plain = bodies.find((body) => body.attemptId === "attempt:plain");
-        assert.strictEqual(child?.pinReason, "delegated_subagent");
-        assert.strictEqual(child?.parentThreadId, "thread:parent");
-        assert.notProperty(plain ?? {}, "pinReason");
-        assert.notProperty(plain ?? {}, "parentThreadId");
-      }),
-  );
-});
+it.effect(
+  "sends why a lease is pinned and the thread that started it; unknown stays absent",
+  () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    return withPool(
+      (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return admitted();
+      },
+      (pool) =>
+        Effect.gen(function* () {
+          yield* pool.acquireAttemptLease({
+            ...request,
+            attemptId: "attempt:child",
+            pinReason: "delegated_subagent",
+            parentThreadId: "thread:parent",
+          });
+          yield* pool.acquireAttemptLease({ ...request, attemptId: "attempt:plain" });
+          const child = bodies.find((body) => body.attemptId === "attempt:child");
+          const plain = bodies.find((body) => body.attemptId === "attempt:plain");
+          assert.strictEqual(child?.pinReason, "delegated_subagent");
+          assert.strictEqual(child?.parentThreadId, "thread:parent");
+          assert.notProperty(plain ?? {}, "pinReason");
+          assert.notProperty(plain ?? {}, "parentThreadId");
+        }),
+    );
+  },
+);
 
 it("names who chose the account from the run and its lineage", () => {
   const plain = {};
@@ -142,10 +149,7 @@ it("names who chose the account from the run and its lineage", () => {
     reason(plain, { relationshipToParent: null, workflowStep: true }),
     "workflow_step",
   );
-  assert.strictEqual(
-    reason({ restartContinuationOfRunId: "run:1" }, top),
-    "restart_continuation",
-  );
+  assert.strictEqual(reason({ restartContinuationOfRunId: "run:1" }, top), "restart_continuation");
   // An automatic switch after a usage limit outranks everything else: the router moved the work.
   assert.strictEqual(
     reason(
@@ -253,36 +257,85 @@ it.effect("cancelling a serial-queued attempt notifies /pool/release to dequeue 
   );
 });
 
-it.effect("an installed server with no pool setting still asks the bridge; other homes stay out", () =>
+it.effect(
+  "an installed server with no pool setting still asks the bridge; other homes stay out",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const userHome = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(userHome, ".config/t3-limits-bridge"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(userHome, ".config/t3-limits-bridge/management-key"),
+        "test-only",
+      );
+      const previous = process.env.HOME;
+      process.env.HOME = userHome;
+      yield* Effect.addFinalizer(() => Effect.sync(() => (process.env.HOME = previous)));
+      let calls = 0;
+      const acquire = (baseDir: string) =>
+        Admission.ProviderPoolLeaseService.use((pool) => pool.acquireAttemptLease(request)).pipe(
+          Effect.provide(
+            Admission.layer.pipe(
+              Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+              Layer.provide(ServerConfig.layerTest(userHome, baseDir)),
+            ),
+          ),
+          Effect.provideService(FetchHttpClient.Fetch, async () => {
+            calls++;
+            return admitted();
+          }),
+        );
+      const other = yield* acquire(yield* fs.makeTempDirectoryScoped());
+      assert.deepStrictEqual([other.kind, calls], ["bypassed", 0]);
+      const installed = yield* acquire(path.join(userHome, ".t3"));
+      assert.deepStrictEqual([installed.kind, calls], ["acquired", 1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a machine with no pool reads the walls and the chain the others sent", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const userHome = yield* fs.makeTempDirectoryScoped();
-    yield* fs.makeDirectory(path.join(userHome, ".config/t3-limits-bridge"), { recursive: true });
-    yield* fs.writeFileString(
-      path.join(userHome, ".config/t3-limits-bridge/management-key"),
-      "test-only",
-    );
+    const folder = path.join(userHome, ".config/t3-limits-bridge/peer-cooldowns");
+    yield* fs.makeDirectory(folder, { recursive: true });
+    const bucket = (id: string, remainingPercent: number | null) => ({
+      id,
+      seat: id,
+      providerInstanceId: id,
+      models: ["m"],
+      availability: { remainingPercent, resetAt: null },
+    });
+    const send = (host: string, updatedAt: string, chains: object) =>
+      fs.writeFileString(
+        path.join(folder, `${host}.json`),
+        JSON.stringify({ updatedAt, buckets: [bucket("spent", 0), bucket("live", null)], chains }),
+      );
+    yield* send("pro", "2026-01-01T00:00:00Z", {
+      workhorse: [{ bucket: "live", providerInstanceId: "live", model: "m", options: {} }],
+    });
+    yield* send("air", "2026-01-01T00:01:00Z", {});
     const previous = process.env.HOME;
     process.env.HOME = userHome;
     yield* Effect.addFinalizer(() => Effect.sync(() => (process.env.HOME = previous)));
-    let calls = 0;
-    const acquire = (baseDir: string) =>
-      Admission.ProviderPoolLeaseService.use((pool) => pool.acquireAttemptLease(request)).pipe(
-        Effect.provide(
-          Admission.layer.pipe(
-            Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
-            Layer.provide(ServerConfig.layerTest(userHome, baseDir)),
-          ),
+    const status = yield* Admission.ProviderPoolLeaseService.use((pool) =>
+      pool.getPoolStatus(),
+    ).pipe(
+      Effect.provide(
+        Admission.layer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+          Layer.provide(ServerConfig.layerTest(userHome, path.join(userHome, ".t3"))),
         ),
-        Effect.provideService(FetchHttpClient.Fetch, async () => {
-          calls++;
-          return admitted();
-        }),
-      );
-    const other = yield* acquire(yield* fs.makeTempDirectoryScoped());
-    assert.deepStrictEqual([other.kind, calls], ["bypassed", 0]);
-    const installed = yield* acquire(path.join(userHome, ".t3"));
-    assert.deepStrictEqual([installed.kind, calls], ["acquired", 1]);
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, async () => admitted()),
+    );
+    assert.deepStrictEqual(
+      status?.map(({ id, remainingPercent, routes }) => [id, remainingPercent, routes?.length]),
+      [
+        ["spent", 0, undefined],
+        ["live", null, 1],
+      ],
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
