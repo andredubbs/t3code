@@ -72,6 +72,7 @@ import {
 } from "@t3tools/shared/usageLimitsCopy";
 import {
   accountColumnsFitInline,
+  firstToReset,
   formatCompactDuration,
   hasHttpQuotaMeter,
   httpQuotaSubtitle,
@@ -712,8 +713,13 @@ function PoolWindowRow({
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const gt = useGT();
   const resetAt = soonestResetMs(pool, now);
+  const first = firstToReset(pool, now)?.account;
   const resetText =
-    resetAt !== null ? gt`resets ${{ duration: formatCompactDuration(resetAt - now) }}` : null;
+    resetAt === null
+      ? null
+      : first?.displayName
+        ? gt`${{ account: accountLabel(first.driver, first.displayName) }} resets ${{ duration: formatCompactDuration(resetAt - now) }}`
+        : gt`resets ${{ duration: formatCompactDuration(resetAt - now) }}`;
   const tone = poolHealthTone(pool.remainingPercent, pool.pace);
   const displayed = usageLimitDisplayPercent(pool.remainingPercent, showUsed);
 

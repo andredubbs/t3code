@@ -102,6 +102,18 @@ export function soonestResetMs(window: LimitPoolWindow, now: number): number | n
   return best;
 }
 
+/** Whose reset a shared time is: undefined when every account in the row resets together. */
+export function firstToReset(window: LimitPoolWindow, now: number) {
+  const times = window.members.map((member) => {
+    const at = member.window.resetsAt ? Date.parse(member.window.resetsAt) : Number.NaN;
+    return at > now ? at : Number.NaN;
+  });
+  // Meters for one shared reset disagree by a few seconds. An unknown time (NaN) is never "together".
+  if (Math.max(...times) - Math.min(...times) < 5 * MINUTE) return undefined;
+  const at = soonestResetMs(window, now);
+  return at === null ? undefined : window.members[times.indexOf(at)];
+}
+
 export interface PartitionedHttpWindows {
   readonly metered: readonly HttpQuotaWindow[];
   readonly wallets: readonly HttpQuotaWindow[];

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   accountColumnsFitInline,
+  firstToReset,
   formatCompactDuration,
   httpQuotaSubtitle,
   isHttpWindowTight,
@@ -110,6 +111,30 @@ describe("formatCompactDuration and soonestResetMs", () => {
       ],
     });
     expect(soonestResetMs(window, now)).toBe(now + 5_400_000);
+  });
+
+  it("names the account that resets first, unless they all reset together", () => {
+    const now = Date.parse("2026-12-25T01:30:00.000Z");
+    const row = (...times: (string | null)[]) => {
+      const members = times.map((resetsAt, index) => ({
+        account: { key: `a${index}` },
+        window: { resetsAt },
+      }));
+      return makeWindow({
+        id: "weekly",
+        kind: "weekly",
+        label: "Weekly",
+        members: members as never,
+        resets: [],
+      });
+    };
+    const gmail = "2026-12-25T20:13:12.000Z";
+    const icloud = "2026-12-26T22:32:25.000Z";
+    expect(firstToReset(row(icloud, gmail), now)?.account.key).toBe("a1");
+    expect(firstToReset(row(gmail, null), now)?.account.key).toBe("a0");
+    expect(firstToReset(row(gmail, "2026-12-25T20:13:40.000Z"), now)).toBeUndefined();
+    expect(firstToReset(row(gmail), now)).toBeUndefined();
+    expect(firstToReset(row(null, null), now)).toBeUndefined();
   });
 
   it("keeps up to four accounts aligned inline under the bar", () => {

@@ -42,6 +42,7 @@ import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-con
 import { useAtomValueWhileVisible } from "../home/home-route-visibility";
 import { ResetCredits } from "./UsageLimitsSection";
 import {
+  firstToReset,
   TIGHT_REMAINING_THRESHOLD,
   accountColumnsFitInline,
   formatCompactDuration,
@@ -203,8 +204,13 @@ function PoolWindowRow({
 
   const single = pool.columns.length === 1 ? pool.members[0] : undefined;
   const resetAt = soonestResetMs(pool, now);
+  const first = firstToReset(pool, now);
   const resetText =
-    resetAt !== null ? gt`resets ${{ duration: formatCompactDuration(resetAt - now) }}` : null;
+    resetAt === null
+      ? null
+      : first
+        ? gt`${{ account: accountName(first.account, m) }} resets ${{ duration: formatCompactDuration(resetAt - now) }}`
+        : gt`resets ${{ duration: formatCompactDuration(resetAt - now) }}`;
   const displayed = usageLimitDisplayPercent(pool.remainingPercent, showUsed);
   const quotaText = showUsed
     ? gt`${{ used: displayed }}% used`
