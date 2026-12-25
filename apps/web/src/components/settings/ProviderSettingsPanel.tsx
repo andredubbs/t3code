@@ -821,8 +821,8 @@ export function EnvironmentProviderSettings({
       projectIds.length > 0 ? projectIds : null,
       supportsProjectProviderOverrides,
     );
-    const siblingDisplayNames = (instancesByDriver.get(row.driver) ?? [])
-      .filter(([id]) => id !== row.instanceId)
+    const siblingDisplayNames = Object.entries(settings.providerInstances ?? {})
+      .filter(([id, sibling]) => sibling.driver === row.driver && id !== row.instanceId)
       .map(
         ([, sibling]) =>
           sibling.displayName?.trim() ||
