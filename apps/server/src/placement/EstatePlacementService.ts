@@ -407,6 +407,53 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
       }).pipe(Effect.orElseSucceed(() => null));
     });
 
+  const resolveEffectivePolicy = (
+    base: PlacementPolicy,
+    settings: ServerSettings | undefined,
+  ): PlacementPolicy => {
+    if (!settings) return base;
+    const rawHome = (
+      settings as {
+        newThreadHome?: { environmentId?: string; projectId?: string | null } | null;
+      }
+    ).newThreadHome;
+    const rawDefault = settings.defaultModelSelection;
+    const effortOption = rawDefault?.options?.find((opt) => opt.id === "effort")?.value;
+    const effort =
+      typeof effortOption === "string" && effortOption.trim().length > 0
+        ? effortOption
+        : base.preferredHome.effort;
+    const modelPreference: WorkModelPreference = rawDefault?.model
+      ? /deepseek/i.test(rawDefault.model)
+        ? "deepseek"
+        : /opus/i.test(rawDefault.model)
+          ? "opus-low"
+          : base.preferredHome.modelPreference
+      : base.preferredHome.modelPreference;
+    return {
+      ...base,
+      preferredHome: {
+        ...base.preferredHome,
+        ...(rawHome && typeof rawHome.environmentId === "string"
+          ? {
+              environmentId: rawHome.environmentId,
+              projectKind: rawHome.projectId == null ? "scratch" : "project",
+            }
+          : {}),
+        modelPreference,
+        effort,
+      },
+    };
+  };
+
+  const loadEffectivePolicy = (base: PlacementPolicy): Effect.Effect<PlacementPolicy> =>
+    Option.isSome(settingsSvc)
+      ? settingsSvc.value.getSettings.pipe(
+          Effect.map((settings) => resolveEffectivePolicy(base, settings)),
+          Effect.orElseSucceed(() => base),
+        )
+      : Effect.succeed(base);
+
   const decideLocally = (
     request: PlacementDecisionRequest,
     policy: PlacementPolicy,
@@ -414,8 +461,9 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
     stale: boolean,
   ): Effect.Effect<PlacementDecision> =>
     Effect.gen(function* () {
+      const effectivePolicy = yield* loadEffectivePolicy(policy);
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      const ttlMs = policy.authority.decisionTtlMs;
+      const ttlMs = effectivePolicy.authority.decisionTtlMs;
       const localSnap = yield* hostSnapshot();
       const hereId = localSnap.environmentId as EnvironmentId;
       const hereLabel = localSnap.label;
@@ -461,17 +509,27 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
       const hosts = allSnapshots.map(toHost);
       const placementProjects = allSnapshots.flatMap(toProjects);
 
+      const rawSettingsHome = Option.isSome(settingsSvc)
+        ? (
+            (yield* settingsSvc.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))) as
+              | { newThreadHome?: { environmentId?: string; projectId?: string | null } | null }
+              | undefined
+          )?.newThreadHome
+        : undefined;
+      const requestedProjectId =
+        request.projectId ??
+        (typeof rawSettingsHome?.projectId === "string" ? rawSettingsHome.projectId : undefined);
       const anchorProject =
-        (request.projectId
-          ? placementProjects.find((p) => p.projectId === request.projectId)
+        (requestedProjectId
+          ? placementProjects.find((p) => p.projectId === requestedProjectId)
           : undefined) ??
-        (request.projectKind === "scratch" || policy.preferredHome.projectKind === "scratch"
+        (request.projectKind === "scratch" || effectivePolicy.preferredHome.projectKind === "scratch"
           ? placementProjects.find(
               (p) =>
                 p.isScratch &&
                 !p.archived &&
-                (!policy.preferredHome.environmentId ||
-                  p.environmentId === policy.preferredHome.environmentId),
+                (!effectivePolicy.preferredHome.environmentId ||
+                  p.environmentId === effectivePolicy.preferredHome.environmentId),
             ) ?? placementProjects.find((p) => p.isScratch && !p.archived)
           : undefined) ??
         placementProjects.find((p) => !p.archived);
@@ -499,7 +557,7 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
       }
 
       const pref = normalizeModelPreference(
-        request.modelPreference ?? policy.preferredHome.modelPreference,
+        request.modelPreference ?? effectivePolicy.preferredHome.modelPreference,
       );
       const launch = pickWorkLaunchHost({
         anchorProject,
@@ -507,8 +565,9 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
         hosts,
         preference: pref,
         preferredHostId:
-          (request.preferredEnvironmentId ?? policy.preferredHome.environmentId) as EnvironmentId,
-        policy,
+          (request.preferredEnvironmentId ??
+            effectivePolicy.preferredHome.environmentId) as EnvironmentId,
+        policy: effectivePolicy,
         now: nowMs,
       });
 

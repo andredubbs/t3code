@@ -188,4 +188,75 @@ describe("EstatePlacementService", () => {
       NodeFs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("prefers ServerSettings.newThreadHome and defaultModelSelection over policy fallback", async () => {
+    const tmpDir = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "t3-placement-test-"));
+    const cachePath = NodePath.join(tmpDir, "last-good.json");
+    try {
+      const airSettings = Layer.succeed(
+        ServerSettingsService.ServerSettingsService,
+        {
+          getSettings: Effect.succeed({
+            newThreadHome: {
+              environmentId: "e21e6594-c99d-41f1-8f78-006860103dca",
+              projectId: "proj-air",
+            },
+            defaultModelSelection: {
+              instanceId: "claude-personal",
+              model: "claude-opus-5-6",
+              options: [{ id: "effort", value: "medium" }],
+              pinned: false,
+            },
+            fallbackModelSelections: [],
+            providerInstances: {},
+            projectSettings: {},
+            projectSettingsOverrides: {},
+          }),
+        } as unknown as ServerSettingsService.ServerSettingsService["Service"],
+      );
+      const mockProjects = Layer.succeed(
+        ProjectService.ProjectService,
+        {
+          snapshot: Effect.succeed({
+            projects: [
+              {
+                id: "proj-air",
+                title: "Air App",
+                workspaceRoot: "/Users/andrewfuller/Projects/air-app",
+                repositoryIdentity: null,
+                archivedAt: null,
+              },
+            ],
+          }),
+        } as unknown as ProjectService.ProjectService["Service"],
+      );
+      const mockEnv = Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        {
+          getEnvironmentId: Effect.succeed("cf5fc6c4-d041-4457-93eb-81085af40d05" as never),
+          getDescriptor: Effect.succeed({
+            environmentId: "cf5fc6c4-d041-4457-93eb-81085af40d05",
+            label: "VPS",
+          } as never),
+        } as ServerEnvironment.ServerEnvironment["Service"],
+      );
+      const program = Effect.gen(function* () {
+        const placement = yield* EstatePlacementService;
+        const decision = yield* placement.decide({ kind: "launch" });
+        expect(decision.projectId).toBe("proj-air");
+        expect(decision.landingLine).toContain("Opus (medium)");
+      }).pipe(
+        Effect.provide(
+          makeTestLayer(cachePath).pipe(
+            Layer.provide(airSettings),
+            Layer.provide(mockProjects),
+            Layer.provide(mockEnv),
+          ),
+        ),
+      );
+      await Effect.runPromise(program);
+    } finally {
+      NodeFs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
