@@ -11,7 +11,7 @@ import type {
   UsageLimitSourceSnapshot,
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts/providerUsageLimits";
-import { type FailedRoute, sharesFailure } from "./fallbackRoutes.ts";
+import { type FailedRoute, sharesFailure, upstreamFamily } from "./fallbackRoutes.ts";
 import { isAboveModelFamily, type ModelFamily, modelFamilyOf } from "./modelFamilies.ts";
 import {
   type ServerProviderSlashCommand,
@@ -1278,6 +1278,12 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         skip("above_tier");
       } else if (isBelowFallbackFloor(input.current.model, model)) {
         skip("below_tier");
+      } else if (
+        upstreamFamily(model) === "claude" &&
+        upstreamFamily(input.current.model) !== "claude"
+      ) {
+        // Whoever bills it: Antigravity carries Claude too, and only a Claude thread may reach it.
+        skip("claude_only_from_claude");
       } else if (
         isPricierFallback({
           current: input.current,

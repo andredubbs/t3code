@@ -3905,7 +3905,7 @@ describe("the chain computed for each turn", () => {
   const providers = [
     seat("opencode", "opencode", [zen]),
     seat("omp", "acpRegistry", [pass, "cline-pass/claude-opus-5-5"]),
-    seat("antigravity", "antigravity", [helium]),
+    seat("antigravity", "antigravity", [helium, "claude-sonnet-5-5"]),
     seat("antigravity-icloud", "antigravity", [helium]),
     seat("claude-icloud", "claudeAgent", ["claude-sonnet-5-6"]),
     seat("codex-cornell", "codex", ["gpt-6.2-sol"]),
@@ -4033,13 +4033,25 @@ describe("the chain computed for each turn", () => {
       expect(resolution).toBeNull();
       return trace.skipped.map(({ reason }) => reason);
     };
-    expect(reasons(["claude-icloud", "claude-sonnet-5-6"])).toEqual(["pricier_tier"]);
+    expect(reasons(["claude-icloud", "claude-sonnet-5-6"])).toEqual(["claude_only_from_claude"]);
+    expect(reasons(["antigravity", "claude-sonnet-5-5"])).toEqual(["claude_only_from_claude"]);
     expect(reasons(["omp", pass, { funding: "F3" }])).toEqual(["bridge_paid_bucket"]);
     expect(
       reasons(["codex-cornell", "gpt-6.2-sol", { t3CooldownUntil: "2027-01-31T23:59:00.000Z" }]),
     ).toEqual(["bridge_cooldown"]);
     expect(reasons(["omp", "cline-pass/claude-opus-5-5"])).toEqual(["above_tier"]);
     expect(reasons(["antigravity", "subq-savant-1.4"])).toEqual(["named_use_only"]);
+  });
+
+  it("lets a Claude thread reach Claude through another account", () => {
+    const viaGoogle = pool(["antigravity", "claude-sonnet-5-5"]).map((bucket) => ({
+      ...bucket,
+      routes: bucket.routes!.map((route) => ({ ...route, family: "workhorse" as const })),
+    }));
+    expect(next("claude-icloud", "claude-sonnet-5-6", viaGoogle).resolution?.selection).toEqual({
+      instanceId: "antigravity",
+      model: "claude-sonnet-5-5",
+    });
   });
 
   it("tries an unproven route only after every proven one", () => {
