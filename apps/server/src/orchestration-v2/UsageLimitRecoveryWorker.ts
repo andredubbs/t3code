@@ -55,7 +55,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { RouteFacts } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { offerHost, TurnRouter, type TurnStart, type TurnRouterParts } from "./TurnRouter.ts";
+import { offerHost, TurnRouter, type TurnStart } from "./TurnRouter.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
@@ -759,7 +759,10 @@ const makeSweep = Effect.gen(function* () {
    * to 24 2026, turns moved to another account of the same model failed far more often than turns that stayed.
    */
   const startOn = Effect.fn("UsageLimitRecoveryWorker.startOn")(function* (
-    input: Parameters<NonNullable<TurnRouterParts["startOn"]>>[0],
+    input: Pick<TurnStart, "createdBy"> & {
+      readonly selection: ModelSelection;
+      readonly projectId: ProjectId;
+    },
   ) {
     const { selection, projectId, createdBy } = input;
     const preferences = yield* settings.getSettings;
@@ -893,19 +896,9 @@ const makeSweep = Effect.gen(function* () {
         }).pipe(Effect.as(command)),
       ),
     );
-  router.startOn = (input) =>
-    startOn(input).pipe(
-      Effect.timeout("2 seconds"),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Could not choose which account a new thread starts on.", {
-          cause,
-        }).pipe(Effect.as(input.selection)),
-      ),
-    );
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       router.onAnswer.delete(due.invalidate);
-      router.startOn = undefined;
       router.beforeStart = undefined;
       router.primaryOf = undefined;
     }),

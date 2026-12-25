@@ -182,12 +182,12 @@ it.effect(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       let asked = 0;
-      router.startOn = ({ selection }) =>
+      router.beforeStart = (command) =>
         Effect.sync(() => {
           asked += 1;
-          return { ...selection, instanceId: expiring };
+          return { ...command, modelSelection: { instanceId: expiring, model: "gpt-5.4" } };
         });
-      yield* Effect.addFinalizer(() => Effect.sync(() => void (router.startOn = undefined)));
+      yield* Effect.addFinalizer(() => Effect.sync(() => void (router.beforeStart = undefined)));
       const create = (id: string, withMessage: boolean) =>
         threads.dispatch({
           type: "thread.create",

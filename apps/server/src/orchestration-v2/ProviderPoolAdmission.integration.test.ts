@@ -1355,13 +1355,28 @@ effectIt.live(
         ]);
         // An agent that names an account gets that account.
         const named = { ...modelSelection, instanceId: fallbackInstanceId, pinned: true };
-        const projectId = ProjectId.make("project:pool-test");
-        expect(yield* router.startOn!({ selection: named, projectId, createdBy: "agent" })).toBe(
-          named,
-        );
-        expect(
-          yield* router.startOn!({ selection: named, projectId, createdBy: "user" }),
-        ).toMatchObject({ instanceId, pinned: true });
+        const create = (createdBy: "agent" | "user") =>
+          router.beforeStart!<Extract<TurnStart, { type: "thread.create" }>>({
+            type: "thread.create",
+            commandId: CommandId.make(`create-named-${createdBy}`),
+            threadId: ThreadId.make(`thread:named-${createdBy}`),
+            projectId: ProjectId.make("project:pool-test"),
+            title: "Named",
+            modelSelection: named,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            initialMessage: {
+              messageId: MessageId.make(`message:named-${createdBy}`),
+              text: "Test a provider turn",
+              attachments: [],
+            },
+            createdBy,
+            creationSource: "web",
+          });
+        expect((yield* create("agent")).modelSelection).toBe(named);
+        expect((yield* create("user")).modelSelection).toMatchObject({ instanceId, pinned: true });
       }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(services, runtime)));
     }),
 );
