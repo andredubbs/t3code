@@ -38,7 +38,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadOutcomeWorker from "./ThreadOutcomeWorker.ts";
-import { TurnRouter } from "./TurnRouter.ts";
+import { TurnRouter, type TurnStart } from "./TurnRouter.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -1202,7 +1202,7 @@ effectIt.live("starts a new turn on a live account instead of failing on a spent
         createdBy: "user",
         creationSource: "web",
       });
-      const routed = yield* router.beforeStart!({
+      const routed = yield* router.beforeStart!<Extract<TurnStart, { type: "message.dispatch" }>>({
         type: "message.dispatch",
         createdBy: "user",
         creationSource: "web",
@@ -1221,6 +1221,34 @@ effectIt.live("starts a new turn on a live account instead of failing on a spent
       const { runs } = yield* orchestrator.getThreadProjection(threadId);
       expect(runs.map((run) => run.providerInstanceId)).toEqual([fallbackInstanceId]);
       expect(runs[0]?.status).not.toBe("failed");
+
+      // A new thread's first message travels in the command that creates it.
+      const newThreadId = ThreadId.make("thread:new-on-live-account");
+      const created = yield* router.beforeStart!({
+        type: "thread.create",
+        commandId: CommandId.make("create-with-message"),
+        threadId: newThreadId,
+        projectId: ProjectId.make("project:pool-test"),
+        title: "New on a live account",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        initialMessage: {
+          messageId: MessageId.make("message:new-first"),
+          text: "Test a provider turn",
+          attachments: [],
+        },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(created.modelSelection).toMatchObject({ instanceId: fallbackInstanceId });
+      expect(router.primaryOf!(newThreadId)).toMatchObject({ instanceId });
+      yield* orchestrator.dispatch(created);
+      yield* worker.drain();
+      const first = yield* orchestrator.getThreadProjection(newThreadId);
+      expect(first.runs.map((run) => run.providerInstanceId)).toEqual([fallbackInstanceId]);
     }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(services, runtime)));
   }),
 );

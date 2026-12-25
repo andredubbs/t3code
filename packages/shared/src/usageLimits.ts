@@ -1945,6 +1945,15 @@ export function resolveNewThreadModelSelection(input: {
     (canRouteAutomatically(provider) && !window && !bridgeExhausted && !antigravityNearEmpty)
   )
     return unchanged;
+  // The server starts the turn on a live route and remembers this model as the thread's own.
+  // Naming the stand-in here would make it the thread's own instead. A switched-off default has
+  // nothing to come back to.
+  if (
+    input.settings?.autoFallbackLimitedThreads === true &&
+    input.settings.quotaWaitQueue !== true &&
+    provider.enabled
+  )
+    return unchanged;
 
   const hasChainOrAutoFallback =
     input.settings?.autoFallbackLimitedThreads === true ||

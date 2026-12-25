@@ -99,7 +99,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
-import { TurnRouter } from "./TurnRouter.ts";
+import { startsTurn, TurnRouter } from "./TurnRouter.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -952,7 +952,7 @@ const make = Effect.gen(function* () {
 
   /** A resent command keeps the account it first started on. */
   const onLiveSeat = (command: Parameters<ThreadManagementServiceShape["dispatch"]>[0]) =>
-    command.type !== "message.dispatch" || router.beforeStart === undefined
+    !startsTurn(command) || router.beforeStart === undefined
       ? Effect.succeed(command)
       : receipts.getByCommandId(command.commandId).pipe(
           Effect.orElseSucceed(() => Option.none()),

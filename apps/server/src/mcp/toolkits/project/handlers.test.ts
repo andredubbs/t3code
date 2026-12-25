@@ -1126,7 +1126,7 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
   ),
 );
 
-it.effect("a preferred model starts on a live route when its own is spent; a named one stays", () =>
+it.effect("a spent preferred model stays the new thread's own, for the turn to come back to", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const launched: ThreadLaunch.ThreadLaunchInput[] = [];
@@ -1176,7 +1176,7 @@ it.effect("a preferred model starts on a live route when its own is spent; a nam
       });
       yield* call("t3_thread_launch", { projectId, title: "Named", modelSelection: spent });
       expect(launched.map(({ modelSelection }) => modelSelection)).toEqual([
-        live,
+        { ...spent, pinned: false },
         { ...spent, pinned: true },
       ]);
     }),

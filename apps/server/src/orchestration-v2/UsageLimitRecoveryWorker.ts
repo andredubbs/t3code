@@ -48,7 +48,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { RouteFacts } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { type MessageDispatch, offerHost, TurnRouter } from "./TurnRouter.ts";
+import { offerHost, TurnRouter, type TurnStart } from "./TurnRouter.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
@@ -188,6 +188,8 @@ function seatReopensAt(input: {
   return bucket?.t3CooldownUntil ?? bucket?.resetAt ?? null;
 }
 
+const SWITCH_SETTLES_MS = 10_000;
+
 export function limitFallbackReturnDecision(input: {
   readonly record: AutoFallbackOriginRecord;
   readonly projection: Pick<
@@ -202,6 +204,10 @@ export function limitFallbackReturnDecision(input: {
   readonly originChangedAtMs?: number;
 }): FallbackReturnDecision {
   const { record, projection, nowMs, providers, settings } = input;
+  // The switch is written down just before the turn that makes it.
+  if (nowMs - record.switchedAtMs < SWITCH_SETTLES_MS) {
+    return { action: "keep" };
+  }
   if (projection === null || projection.thread === undefined) {
     return { action: "drop" };
   }
@@ -631,28 +637,32 @@ const makeSweep = Effect.gen(function* () {
   router.onAnswer.add(due.invalidate);
   router.primaryOf = (threadId) => pendingFallbackReturns.get(threadId)?.originSelection;
   /** A new turn never has to fail first to learn that its account is out. */
-  const beforeStart = Effect.fn("UsageLimitRecoveryWorker.beforeStart")(function* (
-    command: MessageDispatch,
-  ) {
+  const beforeStart = Effect.fn("UsageLimitRecoveryWorker.beforeStart")(function* <
+    C extends TurnStart,
+  >(command: C) {
     const preferences = yield* settings.getSettings;
     const thread = yield* threads.getThreadShell(command.threadId);
     if (
       preferences.autoFallbackLimitedThreads !== true ||
       preferences.quotaWaitQueue === true ||
-      thread === null ||
-      thread.activeRunId !== null ||
-      command.dispatchMode.type !== "start_immediately" ||
-      command.manualContinuationOfRunId !== undefined ||
-      command.restartContinuationOfRunId !== undefined ||
-      command.usageLimitContinuationOfRunId !== undefined
+      (command.type === "message.dispatch" &&
+        (thread === null ||
+          thread.activeRunId !== null ||
+          (command.dispatchMode.type !== "start_immediately" &&
+            command.dispatchMode.type !== "defer_start") ||
+          command.manualContinuationOfRunId !== undefined ||
+          command.restartContinuationOfRunId !== undefined ||
+          command.usageLimitContinuationOfRunId !== undefined))
     ) {
       return command;
     }
+    const projectId = command.type === "thread.create" ? command.projectId : thread?.projectId;
+    const selected = command.modelSelection ?? thread?.modelSelection;
+    if (projectId === undefined || selected === undefined) return command;
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const providers = providerRegistry === undefined ? [] : yield* providerRegistry.getProviders;
     const bridgeBuckets = (pool === undefined ? null : yield* pool.getPoolStatus()) ?? undefined;
     const reading = { providers, ...(bridgeBuckets === undefined ? {} : { bridgeBuckets }) };
-    const selected = command.modelSelection ?? thread.modelSelection;
     const record = pendingFallbackReturns.get(command.threadId);
     const standingIn =
       record !== undefined &&
@@ -680,7 +690,7 @@ const makeSweep = Effect.gen(function* () {
     const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
       current: selected,
       settings: preferences,
-      projectId: thread.projectId,
+      projectId,
       now: nowMs,
       lane: command.createdBy === "agent" ? "batch" : "interactive",
       ...(tier === undefined ? {} : { tierIntent: tier }),
@@ -701,7 +711,7 @@ const makeSweep = Effect.gen(function* () {
       autoFallbackReturnRecord({
         existing: standingIn ? record : undefined,
         threadId: command.threadId,
-        projectId: thread.projectId,
+        projectId,
         origin: standingIn ? record.originSelection : selected,
         fallback: resolution.selection,
         usageLimitResetAt: seatReopensAt({ selection: selected, provider, nowMs, bridgeBuckets }),

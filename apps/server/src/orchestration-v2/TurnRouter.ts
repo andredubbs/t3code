@@ -5,15 +5,21 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
-export type MessageDispatch = Extract<
+/** A command that starts a turn. A new thread carries its first message in the command that creates it. */
+export type TurnStart = Extract<
   OrchestrationV2Command,
-  { readonly type: "message.dispatch" }
+  { readonly type: "message.dispatch" | "thread.create" }
 >;
+
+export const startsTurn = (command: { readonly type: string }): command is TurnStart =>
+  command.type === "message.dispatch" ||
+  (command.type === "thread.create" &&
+    (command as TurnStart & { type: "thread.create" }).initialMessage !== undefined);
 
 /** Joins sending, recovering and moving, whose layers cannot see each other. A missing part changes nothing. */
 export interface TurnRouterParts {
   /** Puts a turn on a live seat before it starts. */
-  beforeStart?: ((command: MessageDispatch) => Effect.Effect<MessageDispatch>) | undefined;
+  beforeStart?: (<C extends TurnStart>(command: C) => Effect.Effect<C>) | undefined;
   /** The thread's own model while it stands in on another. */
   primaryOf?: ((threadId: ThreadId) => ModelSelection | undefined) | undefined;
   /** Moves the thread to a linked machine whose own accounts can run `selection`. */

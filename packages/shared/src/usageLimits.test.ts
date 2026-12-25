@@ -2579,8 +2579,8 @@ describe("automatic usage-limit fallback selection", () => {
     expect(resolved).toBeNull();
   });
 
-  it("uses sibling seats and ordered fallback chains for new threads when default is exhausted", () => {
-    const resolved = resolveNewThreadModelSelection({
+  it("leaves a spent default as the new thread's own model, and replaces one that is switched off", () => {
+    const input = {
       defaultSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
       fallbackSelection: { instanceId: codexCornell.instanceId, model: "gpt-6.2-sol" },
       providers: [
@@ -2603,6 +2603,15 @@ describe("automatic usage-limit fallback selection", () => {
         ],
       },
       now,
+    };
+    expect(resolveNewThreadModelSelection(input)).toEqual({
+      selection: input.defaultSelection,
+      fallback: null,
+    });
+    const [seat, ...others] = input.providers;
+    const resolved = resolveNewThreadModelSelection({
+      ...input,
+      providers: [{ ...seat!, enabled: false }, ...others],
     });
     expect(resolved.selection).toEqual({
       instanceId: agStunkcandy.instanceId,
@@ -4225,7 +4234,11 @@ describe("the chain computed for each turn", () => {
         selection: { instanceId: ProviderInstanceId.make("antigravity"), model: helium },
         provider: { ...seat("antigravity", "antigravity", [helium]), ...change },
         now,
-        bridgeBuckets: pool(["antigravity", helium, { providerInstanceId: "antigravity", ...bucket }]),
+        bridgeBuckets: pool([
+          "antigravity",
+          helium,
+          { providerInstanceId: "antigravity", ...bucket },
+        ]),
       });
     expect(down({})).toBe(false);
     expect(down({}, { remainingPercent: 0 })).toBe(true);
@@ -4250,21 +4263,21 @@ describe("the chain computed for each turn", () => {
     ).toMatchObject({ instanceId: "omp" });
   });
 
-  it("starts preferred work on a live route when the account behind its harness is spent", () => {
-    const start = (left: number) =>
-      resolveNewThreadModelSelection({
-        defaultSelection: { instanceId: ProviderInstanceId.make("omp"), model: pass },
-        fallbackSelection: null,
-        providers,
-        settings,
-        now,
-        // The harness itself always reads available; the pass it carries is what runs out.
-        bridgeBuckets: [
-          { id: "omp", seat: "omp", providerInstanceId: "omp", models: ["*"], status: "available" },
-          { id: "clinepass", seat: "clinepass", models: [pass], remainingPercent: left },
-          ...pool(["antigravity", helium]),
-        ],
-      }).selection;
+  it("sees a spent account behind a harness that still reads available", () => {
+    const current = { instanceId: ProviderInstanceId.make("omp"), model: pass };
+    const start = (left: number) => {
+      // The harness itself always reads available; the pass it carries is what runs out.
+      const bridgeBuckets = [
+        { id: "omp", seat: "omp", providerInstanceId: "omp", models: ["*"], status: "available" },
+        { id: "clinepass", seat: "clinepass", models: [pass], remainingPercent: left },
+        ...pool(["antigravity", helium]),
+      ];
+      const provider = providers.find((entry) => entry.instanceId === current.instanceId);
+      return isSeatDown({ selection: current, provider, now, bridgeBuckets })
+        ? resolveUsageLimitFallbackSelection({ current, providers, settings, now, bridgeBuckets })
+            ?.selection
+        : current;
+    };
     expect(start(20)).toMatchObject({ instanceId: "omp" });
     expect(start(0)).toMatchObject({ instanceId: "antigravity", model: helium });
   });
