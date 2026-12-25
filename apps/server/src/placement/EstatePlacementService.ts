@@ -3,18 +3,16 @@ import * as NodeFs from "node:fs";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 
-import type {
-  EnvironmentId,
-  ProjectId,
-} from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
   PlacementConfirmRequest,
   PlacementDecision,
   PlacementDecisionRequest,
+  PlacementHostSnapshot,
 } from "@t3tools/contracts/environmentHttp";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import {
   DEFAULT_EMPTY_POLICY,
   evaluateAutomaticMove,
@@ -26,6 +24,7 @@ import {
   type WorkPlacementHost,
   type WorkPlacementProject,
 } from "@t3tools/shared/workPlacement";
+import type { BridgePoolBucketStatus } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,6 +33,7 @@ import * as Option from "effect/Option";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ProviderPoolLeaseService } from "../orchestration-v2/ProviderPoolAdmission.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -66,11 +66,27 @@ interface PolicyCache {
   policy: PlacementPolicy;
 }
 
+export interface PlacementCallOptions {
+  readonly forwarded?: boolean | undefined;
+}
+
 function readJsonFileSync(path: string): unknown {
   try {
     return JSON.parse(NodeFs.readFileSync(path, "utf8"));
   } catch {
     return null;
+  }
+}
+
+function writeJsonFileAtomicSync(path: string, value: unknown): void {
+  try {
+    const dir = NodePath.dirname(path);
+    NodeFs.mkdirSync(dir, { recursive: true });
+    const tmp = NodePath.join(dir, `.${NodePath.basename(path)}.${process.pid}.${Date.now()}.tmp`);
+    NodeFs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+    NodeFs.renameSync(tmp, path);
+  } catch {
+    // Best-effort cache write must never break placement.
   }
 }
 
@@ -102,6 +118,32 @@ export function sampleLocalHostHealth(): HostHealthSample {
   return { loadPerCpu, diskFreeBytes, diskFreePct };
 }
 
+/** Keep only non-secret routing fields when sharing host snapshots over peer links. */
+function sanitizeSettingsForPlacement(settings: ServerSettings | undefined): unknown {
+  if (!settings) return null;
+  const rawInstances = (settings as { providerInstances?: Record<string, Record<string, unknown>> })
+    .providerInstances;
+  const providerInstances: Record<string, { driver?: unknown; enabled?: unknown; displayName?: unknown }> =
+    {};
+  if (rawInstances && typeof rawInstances === "object") {
+    for (const [id, entry] of Object.entries(rawInstances)) {
+      if (!entry || typeof entry !== "object") continue;
+      providerInstances[id] = {
+        ...(entry.driver !== undefined ? { driver: entry.driver } : {}),
+        ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+        ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
+      };
+    }
+  }
+  return {
+    defaultModelSelection: settings.defaultModelSelection ?? null,
+    fallbackModelSelection: settings.fallbackModelSelection ?? null,
+    fallbackModelSelections: settings.fallbackModelSelections ?? [],
+    projectSettingsOverrides: settings.projectSettingsOverrides ?? {},
+    providerInstances,
+  };
+}
+
 function normalizeModelPreference(raw: string | undefined): WorkModelPreference {
   if (raw === "deepseek") return "deepseek";
   if (raw === "opus-low") return "opus-low";
@@ -120,12 +162,44 @@ function decisionKey(request: PlacementDecisionRequest): string {
   ]);
 }
 
+function isPlacementDecision(value: unknown): value is PlacementDecision {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { decisionId?: unknown }).decisionId === "string" &&
+    typeof (value as { landingLine?: unknown }).landingLine === "string" &&
+    typeof (value as { action?: unknown }).action === "string"
+  );
+}
+
+function isPlacementHostSnapshot(value: unknown): value is PlacementHostSnapshot {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { environmentId?: unknown }).environmentId === "string" &&
+    Array.isArray((value as { providers?: unknown }).providers) &&
+    Array.isArray((value as { projects?: unknown }).projects)
+  );
+}
+
 export class EstatePlacementService extends Context.Service<
   EstatePlacementService,
   {
     readonly loadPolicy: () => Effect.Effect<PlacementPolicy>;
-    readonly decide: (request: PlacementDecisionRequest) => Effect.Effect<PlacementDecision>;
-    readonly confirm: (input: PlacementConfirmRequest) => Effect.Effect<PlacementDecision>;
+    readonly setDraining: (active: boolean) => Effect.Effect<void>;
+    readonly isDraining: () => Effect.Effect<boolean>;
+    readonly hostSnapshot: () => Effect.Effect<PlacementHostSnapshot>;
+    readonly fetchPeerHostSnapshot: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<PlacementHostSnapshot | null>;
+    readonly decide: (
+      request: PlacementDecisionRequest,
+      options?: PlacementCallOptions,
+    ) => Effect.Effect<PlacementDecision>;
+    readonly confirm: (
+      input: PlacementConfirmRequest,
+      options?: PlacementCallOptions,
+    ) => Effect.Effect<PlacementDecision>;
     readonly evaluateMoveWithLivePool: (input: {
       readonly sourceLabel: string;
       readonly sourceBlockedReason: string | null;
@@ -144,12 +218,15 @@ export class EstatePlacementService extends Context.Service<
   }
 >()("t3/placement/EstatePlacementService") {}
 
-export const makeEstatePlacementService = Effect.gen(function* () {
+export const makeEstatePlacementService = (options?: { readonly cachePath?: string }) =>
+  Effect.gen(function* () {
+  const cachePath = options?.cachePath ?? DEFAULT_CACHE_PATH;
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const providersSvc = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const projectsSvc = yield* Effect.serviceOption(ProjectService.ProjectService);
   const settingsSvc = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
   const poolSvc = yield* Effect.serviceOption(ProviderPoolLeaseService);
+  const peerLinksSvc = yield* Effect.serviceOption(PeerLinks.PeerLinks);
 
   const policyCache: PolicyCache = {
     policyMtimeMs: -2,
@@ -157,21 +234,30 @@ export const makeEstatePlacementService = Effect.gen(function* () {
     policy: DEFAULT_EMPTY_POLICY,
   };
   const held = new Map<string, HeldDecisionEntry>();
+  let draining = false;
 
-  const loadPolicy = Effect.sync((): PlacementPolicy => {
-    const pMtime = fileMtimeSync(DEFAULT_POLICY_PATH);
-    const lMtime = fileMtimeSync(DEFAULT_LIMITS_PATH);
-    if (pMtime === policyCache.policyMtimeMs && lMtime === policyCache.limitsMtimeMs) {
-      return policyCache.policy;
-    }
-    const rawPolicy = readJsonFileSync(DEFAULT_POLICY_PATH);
-    const rawLimits = readJsonFileSync(DEFAULT_LIMITS_PATH);
-    const merged = mergePolicyWithLimits(rawPolicy, rawLimits);
-    policyCache.policyMtimeMs = pMtime;
-    policyCache.limitsMtimeMs = lMtime;
-    policyCache.policy = merged;
-    return merged;
-  });
+  const loadPolicy = (): Effect.Effect<PlacementPolicy> =>
+    Effect.sync((): PlacementPolicy => {
+      const pMtime = fileMtimeSync(DEFAULT_POLICY_PATH);
+      const lMtime = fileMtimeSync(DEFAULT_LIMITS_PATH);
+      if (pMtime === policyCache.policyMtimeMs && lMtime === policyCache.limitsMtimeMs) {
+        return policyCache.policy;
+      }
+      const rawPolicy = readJsonFileSync(DEFAULT_POLICY_PATH);
+      const rawLimits = readJsonFileSync(DEFAULT_LIMITS_PATH);
+      const merged = mergePolicyWithLimits(rawPolicy, rawLimits);
+      policyCache.policyMtimeMs = pMtime;
+      policyCache.limitsMtimeMs = lMtime;
+      policyCache.policy = merged;
+      return merged;
+    });
+
+  const setDraining = (active: boolean): Effect.Effect<void> =>
+    Effect.sync(() => {
+      draining = active;
+    });
+
+  const isDraining = (): Effect.Effect<boolean> => Effect.sync(() => draining);
 
   const pruneHeld = (nowMs: number) => {
     for (const [id, entry] of held) {
@@ -185,235 +271,381 @@ export const makeEstatePlacementService = Effect.gen(function* () {
   };
 
   const readLastGoodCache = (key: string): PlacementDecision | null => {
-    const raw = readJsonFileSync(DEFAULT_CACHE_PATH);
+    const raw = readJsonFileSync(cachePath);
     if (!raw || typeof raw !== "object") return null;
     const entry = (raw as Record<string, unknown>)[key];
-    if (!entry || typeof entry !== "object") return null;
-    return entry as PlacementDecision;
+    return isPlacementDecision(entry) ? entry : null;
   };
 
-  const writeLastGoodCache = (key: string, decision: PlacementDecision) =>
-    Effect.gen(function* () {
-      const existing = readJsonFileSync(DEFAULT_CACHE_PATH);
+  const writeLastGoodCache = (key: string, decision: PlacementDecision): Effect.Effect<void> =>
+    Effect.sync(() => {
+      const existing = readJsonFileSync(cachePath);
       const map =
-        existing && typeof existing === "object" ? { ...(existing as Record<string, unknown>) } : {};
+        existing && typeof existing === "object"
+          ? { ...(existing as Record<string, unknown>) }
+          : {};
       map[key] = decision;
-      yield* writeFileStringAtomically(DEFAULT_CACHE_PATH, JSON.stringify(map, null, 2)).pipe(
-        Effect.ignore,
-      );
+      writeJsonFileAtomicSync(cachePath, map);
     });
 
-  const decideLocally = Effect.fn("EstatePlacementService.decideLocally")(function* (
-    request: PlacementDecisionRequest,
-    policy: PlacementPolicy,
-    source: "authority" | "local",
-  ) {
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const ttlMs = policy.authority.decisionTtlMs;
-    const hereId = Option.isSome(environment)
-      ? yield* environment.value.getEnvironmentId
-      : ("local" as EnvironmentId);
-    const hereLabel = Option.isSome(environment)
-      ? ((yield* environment.value.getServerConfig).environment.label ?? policy.preferredHome.label)
-      : policy.preferredHome.label;
-    const providers: ReadonlyArray<ServerProvider> = Option.isSome(providersSvc)
-      ? yield* providersSvc.value.getProviders
-      : [];
-    const settings = Option.isSome(settingsSvc)
-      ? yield* settingsSvc.value.getSettings
-      : undefined;
-    const bridgeBuckets = Option.isSome(poolSvc)
-      ? ((yield* poolSvc.value.getPoolStatus()) ?? undefined)
-      : undefined;
-    const allProjects = Option.isSome(projectsSvc)
-      ? yield* projectsSvc.value.listProjects.pipe(Effect.orElseSucceed(() => []))
-      : [];
-
-    const placementProjects: WorkPlacementProject[] = allProjects.map((project) => ({
-      environmentId: hereId,
-      projectId: project.id,
-      title: project.title,
-      workspaceRoot: project.workspaceRoot,
-      repositoryIdentity: project.repositoryIdentity?.canonicalKey ?? null,
-      isScratch: project.workspaceRoot.endsWith("/.t3/scratch"),
-      archived: project.archivedAt != null,
-    }));
-
-    const localHost: WorkPlacementHost = {
-      environmentId: hereId,
-      label: hereLabel,
-      connected: true,
-      health: sampleLocalHostHealth(),
-      providers,
-      settings,
-      bridgeBuckets,
-    };
-
-    const anchorProject =
-      (request.projectId
-        ? placementProjects.find((p) => p.projectId === request.projectId)
-        : undefined) ??
-      (request.projectKind === "scratch" || policy.preferredHome.projectKind === "scratch"
-        ? placementProjects.find((p) => p.isScratch && !p.archived)
-        : undefined) ??
-      placementProjects.find((p) => !p.archived);
-
-    const decisionId = NodeCrypto.randomUUID();
-    const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + ttlMs).toISOString();
-
-    if (!anchorProject) {
+  const readLocalIdentity = Effect.gen(function* () {
+    const policy = yield* loadPolicy();
+    if (Option.isNone(environment)) {
       return {
-        decisionId,
-        createdAt,
-        expiresAt,
-        source,
-        stale: false,
-        action: "waiting" as const,
-        environmentId: null,
-        hostLabel: null,
-        projectId: null,
-        modelSelection: null,
-        startCleanSession: false,
-        landingLine: `Waiting on ${hereLabel}: no matching project available.`,
-        reason: "no matching project available",
+        environmentId: "local" as EnvironmentId,
+        label: policy.preferredHome.label,
       };
     }
-
-    const pref = normalizeModelPreference(
-      request.modelPreference ?? policy.preferredHome.modelPreference,
-    );
-    const launch = pickWorkLaunchHost({
-      anchorProject,
-      projects: placementProjects,
-      hosts: [localHost],
-      preference: pref,
-      preferredHostId:
-        (request.preferredEnvironmentId ?? policy.preferredHome.environmentId) as EnvironmentId,
-      policy,
-      now: nowMs,
-    });
-
-    if (!launch.ok) {
-      return {
-        decisionId,
-        createdAt,
-        expiresAt,
-        source,
-        stale: false,
-        action: "waiting" as const,
-        environmentId: null,
-        hostLabel: hereLabel,
-        projectId: anchorProject.projectId,
-        modelSelection: null,
-        startCleanSession: false,
-        landingLine: launch.reason,
-        reason: launch.reason,
-      };
-    }
-
+    const descriptor = yield* environment.value.getDescriptor;
     return {
-      decisionId,
-      createdAt,
-      expiresAt,
-      source,
-      stale: false,
-      action: "launch" as const,
-      environmentId: launch.host.environmentId,
-      hostLabel: launch.host.label,
-      projectId: launch.project.projectId,
-      modelSelection:
-        request.pinned === true
-          ? { ...launch.route.selection, pinned: true }
-          : launch.route.selection,
-      startCleanSession: false,
-      landingLine: launch.reason,
-      reason: null,
+      environmentId: descriptor.environmentId,
+      label: descriptor.label ?? policy.preferredHome.label,
     };
   });
 
-  const decide: EstatePlacementService["Service"]["decide"] = Effect.fn(
-    "EstatePlacementService.decide",
-  )(function* (request) {
-    const policy = yield* loadPolicy;
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const key = decisionKey(request);
-    const source: "authority" | "local" =
-      policy.authority.role === "vps" ? "authority" : "local";
+  const hostSnapshot = (): Effect.Effect<PlacementHostSnapshot> =>
+    Effect.gen(function* () {
+      const { environmentId, label } = yield* readLocalIdentity;
+      const providers: ReadonlyArray<ServerProvider> = Option.isSome(providersSvc)
+        ? yield* providersSvc.value.getProviders
+        : [];
+      const settings = Option.isSome(settingsSvc)
+        ? yield* settingsSvc.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      const bridgeBuckets = Option.isSome(poolSvc)
+        ? ((yield* poolSvc.value.getPoolStatus()) ?? [])
+        : [];
+      const allProjects = Option.isSome(projectsSvc)
+        ? yield* projectsSvc.value.snapshot.pipe(
+            Effect.map((snap) => snap.projects),
+            Effect.orElseSucceed(() => []),
+          )
+        : [];
+      const health = sampleLocalHostHealth();
+      return {
+        environmentId,
+        label,
+        draining,
+        health: {
+          loadPerCpu: health.loadPerCpu ?? null,
+          diskFreeBytes: health.diskFreeBytes ?? null,
+          diskFreePct: health.diskFreePct ?? null,
+        },
+        providers,
+        projects: allProjects.map((project) => ({
+          environmentId,
+          projectId: project.id,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          repositoryIdentity: project.repositoryIdentity?.canonicalKey ?? null,
+          isScratch: project.workspaceRoot.endsWith("/.t3/scratch"),
+          archived: project.archivedAt != null,
+        })),
+        settings: sanitizeSettingsForPlacement(settings),
+        bridgeBuckets,
+        connectorHubKey: null,
+      };
+    });
 
-    const computed = yield* decideLocally(request, policy, source).pipe(
-      Effect.catch(() => {
-        const cached = readLastGoodCache(key);
-        if (cached) {
-          return Effect.succeed({
-            ...cached,
-            decisionId: NodeCrypto.randomUUID(),
-            createdAt: new Date(nowMs).toISOString(),
-            expiresAt: new Date(nowMs + policy.authority.decisionTtlMs).toISOString(),
-            source: "cache" as const,
-            stale: true,
+  const fetchPeerHostSnapshot = (
+    peerId: EnvironmentId,
+  ): Effect.Effect<PlacementHostSnapshot | null> =>
+    Effect.gen(function* () {
+      if (Option.isNone(peerLinksSvc)) return null;
+      const policy = yield* loadPolicy();
+      const resolved = yield* peerLinksSvc.value
+        .resolve(peerId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (!resolved) return null;
+      const fetched = yield* Effect.tryPromise({
+        try: async () => {
+          const response = await fetch(`${resolved.url}/api/placement/host`, {
+            method: "GET",
+            headers: {
+              authorization: `Bearer ${resolved.token}`,
+              accept: "application/json",
+            },
+            signal: AbortSignal.timeout(policy.authority.timeoutMs),
           });
+          if (!response.ok) return null;
+          const json: unknown = await response.json();
+          return isPlacementHostSnapshot(json) ? json : null;
+        },
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      return fetched;
+    });
+
+  const forwardToAuthority = (
+    path: "/api/placement/decide" | "/api/placement/confirm",
+    body: unknown,
+    policy: PlacementPolicy,
+  ): Effect.Effect<PlacementDecision | null> =>
+    Effect.gen(function* () {
+      if (Option.isNone(peerLinksSvc) || !policy.authority.environmentId) return null;
+      const resolved = yield* peerLinksSvc.value
+        .resolve(policy.authority.environmentId as EnvironmentId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (!resolved) return null;
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const response = await fetch(`${resolved.url}${path}`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${resolved.token}`,
+              "content-type": "application/json",
+              "x-t3-placement-forwarded": "1",
+            },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(policy.authority.timeoutMs),
+          });
+          if (!response.ok) return null;
+          const json: unknown = await response.json();
+          return isPlacementDecision(json) ? json : null;
+        },
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+    });
+
+  const decideLocally = (
+    request: PlacementDecisionRequest,
+    policy: PlacementPolicy,
+    source: "authority" | "local",
+    stale: boolean,
+  ): Effect.Effect<PlacementDecision> =>
+    Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const ttlMs = policy.authority.decisionTtlMs;
+      const localSnap = yield* hostSnapshot();
+      const hereId = localSnap.environmentId as EnvironmentId;
+      const hereLabel = localSnap.label;
+
+      // Gather linked peer snapshots so the authority evaluates across the full estate.
+      const peerSnapshots: PlacementHostSnapshot[] = [];
+      if (Option.isSome(peerLinksSvc)) {
+        const names = yield* peerLinksSvc.value.names.pipe(Effect.orElseSucceed(() => []));
+        const fetched = yield* Effect.forEach(
+          names.filter((peer) => peer.environmentId !== hereId),
+          (peer) => fetchPeerHostSnapshot(peer.environmentId),
+          { concurrency: 4 },
+        );
+        for (const snap of fetched) {
+          if (snap) peerSnapshots.push(snap);
         }
-        return Effect.succeed({
-          decisionId: NodeCrypto.randomUUID(),
-          createdAt: new Date(nowMs).toISOString(),
-          expiresAt: new Date(nowMs + policy.authority.decisionTtlMs).toISOString(),
-          source: "local" as const,
-          stale: true,
+      }
+
+      const toHost = (snap: PlacementHostSnapshot): WorkPlacementHost => ({
+        environmentId: snap.environmentId as EnvironmentId,
+        label: snap.label,
+        connected: true,
+        draining: snap.draining,
+        health: snap.health,
+        providers: snap.providers as ReadonlyArray<ServerProvider>,
+        settings: (snap.settings ?? undefined) as ServerSettings | undefined,
+        bridgeBuckets: snap.bridgeBuckets as ReadonlyArray<BridgePoolBucketStatus>,
+        connectorHubKey: snap.connectorHubKey,
+      });
+
+      const toProjects = (snap: PlacementHostSnapshot): WorkPlacementProject[] =>
+        snap.projects.map((p: PlacementHostSnapshot["projects"][number]) => ({
+          environmentId: p.environmentId as EnvironmentId,
+          projectId: p.projectId as ProjectId,
+          title: p.title,
+          workspaceRoot: p.workspaceRoot,
+          repositoryIdentity: p.repositoryIdentity,
+          isScratch: p.isScratch,
+          archived: p.archived,
+        }));
+
+      const allSnapshots = [localSnap, ...peerSnapshots];
+      const hosts = allSnapshots.map(toHost);
+      const placementProjects = allSnapshots.flatMap(toProjects);
+
+      const anchorProject =
+        (request.projectId
+          ? placementProjects.find((p) => p.projectId === request.projectId)
+          : undefined) ??
+        (request.projectKind === "scratch" || policy.preferredHome.projectKind === "scratch"
+          ? placementProjects.find(
+              (p) =>
+                p.isScratch &&
+                !p.archived &&
+                (!policy.preferredHome.environmentId ||
+                  p.environmentId === policy.preferredHome.environmentId),
+            ) ?? placementProjects.find((p) => p.isScratch && !p.archived)
+          : undefined) ??
+        placementProjects.find((p) => !p.archived);
+
+      const decisionId = NodeCrypto.randomUUID();
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + ttlMs).toISOString();
+
+      if (!anchorProject) {
+        return {
+          decisionId,
+          createdAt,
+          expiresAt,
+          source,
+          stale,
           action: "waiting" as const,
           environmentId: null,
           hostLabel: null,
           projectId: null,
           modelSelection: null,
           startCleanSession: false,
-          landingLine: "Placement service temporarily unavailable.",
-          reason: "authority unavailable and no cached decision",
-        });
-      }),
-    );
+          landingLine: `Waiting on ${hereLabel}: no matching project available.`,
+          reason: "no matching project available",
+        };
+      }
 
-    if (!computed.stale && computed.action === "launch") {
-      yield* writeLastGoodCache(key, computed);
-    }
-    pruneHeld(nowMs);
-    held.set(computed.decisionId, {
-      decision: computed,
-      request,
-      expiresAtMs: Date.parse(computed.expiresAt),
+      const pref = normalizeModelPreference(
+        request.modelPreference ?? policy.preferredHome.modelPreference,
+      );
+      const launch = pickWorkLaunchHost({
+        anchorProject,
+        projects: placementProjects,
+        hosts,
+        preference: pref,
+        preferredHostId:
+          (request.preferredEnvironmentId ?? policy.preferredHome.environmentId) as EnvironmentId,
+        policy,
+        now: nowMs,
+      });
+
+      if (!launch.ok) {
+        return {
+          decisionId,
+          createdAt,
+          expiresAt,
+          source,
+          stale,
+          action: "waiting" as const,
+          environmentId: null,
+          hostLabel: hereLabel,
+          projectId: anchorProject.projectId,
+          modelSelection: null,
+          startCleanSession: false,
+          landingLine: launch.reason,
+          reason: launch.reason,
+        };
+      }
+
+      return {
+        decisionId,
+        createdAt,
+        expiresAt,
+        source,
+        stale,
+        action: "launch" as const,
+        environmentId: launch.host.environmentId,
+        hostLabel: launch.host.label,
+        projectId: launch.project.projectId,
+        modelSelection:
+          request.pinned === true
+            ? { ...launch.route.selection, pinned: true }
+            : launch.route.selection,
+        startCleanSession: false,
+        landingLine: launch.reason,
+        reason: null,
+      };
     });
-    return computed;
-  });
 
-  const confirm: EstatePlacementService["Service"]["confirm"] = Effect.fn(
-    "EstatePlacementService.confirm",
-  )(function* (input) {
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    pruneHeld(nowMs);
-    const prior = held.get(input.decisionId);
-    const req = input.request ?? prior?.request;
-    if (!req) {
-      return yield* decide({ kind: "launch" });
-    }
-    // Re-evaluate live truth at send time so a host starting drain or exhausting a seat
-    // between preview and send always lands on the updated answer and returns that line.
-    const fresh = yield* decide(req);
-    const changed =
-      prior === undefined ||
-      prior.decision.environmentId !== fresh.environmentId ||
-      prior.decision.projectId !== fresh.projectId ||
-      prior.decision.landingLine !== fresh.landingLine;
-    return { ...fresh, changed };
-  });
+  const decide: EstatePlacementService["Service"]["decide"] = (request, options) =>
+    Effect.gen(function* () {
+      const policy = yield* loadPolicy();
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const key = decisionKey(request);
+      const { environmentId: hereId } = yield* readLocalIdentity;
+      const isAuthority =
+        policy.authority.role !== "vps" ||
+        !policy.authority.environmentId ||
+        hereId === policy.authority.environmentId;
 
-  const evaluateMoveWithLivePool: EstatePlacementService["Service"]["evaluateMoveWithLivePool"] =
-    Effect.fn("EstatePlacementService.evaluateMoveWithLivePool")(function* (input) {
-      const policy = yield* loadPolicy;
+      let computed: PlacementDecision;
+      if (!isAuthority && !options?.forwarded) {
+        const remote = yield* forwardToAuthority("/api/placement/decide", request, policy);
+        if (remote) {
+          computed = { ...remote, source: "authority", stale: false };
+        } else {
+          const cached = readLastGoodCache(key);
+          if (cached) {
+            computed = {
+              ...cached,
+              decisionId: NodeCrypto.randomUUID(),
+              createdAt: new Date(nowMs).toISOString(),
+              expiresAt: new Date(nowMs + policy.authority.decisionTtlMs).toISOString(),
+              source: "cache",
+              stale: true,
+            };
+          } else {
+            computed = yield* decideLocally(request, policy, "local", true);
+          }
+        }
+      } else {
+        computed = yield* decideLocally(request, policy, isAuthority ? "authority" : "local", false);
+      }
+
+      if (!computed.stale && computed.action === "launch") {
+        yield* writeLastGoodCache(key, computed);
+      }
+      pruneHeld(nowMs);
+      held.set(computed.decisionId, {
+        decision: computed,
+        request,
+        expiresAtMs: Date.parse(computed.expiresAt),
+      });
+      return computed;
+    });
+
+  const confirm: EstatePlacementService["Service"]["confirm"] = (input, options) =>
+    Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      pruneHeld(nowMs);
+      const prior = held.get(input.decisionId);
+      const req = input.request ?? prior?.request;
+      if (!req) {
+        return yield* decide({ kind: "launch" }, options);
+      }
+      const policy = yield* loadPolicy();
+      const { environmentId: hereId } = yield* readLocalIdentity;
+      const isAuthority =
+        policy.authority.role !== "vps" ||
+        !policy.authority.environmentId ||
+        hereId === policy.authority.environmentId;
+
+      let fresh: PlacementDecision;
+      if (!isAuthority && !options?.forwarded) {
+        const remote = yield* forwardToAuthority(
+          "/api/placement/confirm",
+          { decisionId: input.decisionId, request: req },
+          policy,
+        );
+        fresh = remote
+          ? { ...remote, source: "authority", stale: false }
+          : yield* decide(req, { forwarded: true });
+      } else {
+        fresh = yield* decide(req, options);
+      }
+
+      const changed =
+        prior === undefined ||
+        prior.decision.environmentId !== fresh.environmentId ||
+        prior.decision.projectId !== fresh.projectId ||
+        prior.decision.landingLine !== fresh.landingLine;
+      return { ...fresh, changed };
+    });
+
+  const evaluateMoveWithLivePool: EstatePlacementService["Service"]["evaluateMoveWithLivePool"] = (
+    input,
+  ) =>
+    Effect.gen(function* () {
+      const policy = yield* loadPolicy();
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const sourceProviders: ReadonlyArray<ServerProvider> = Option.isSome(providersSvc)
         ? yield* providersSvc.value.getProviders
         : [];
       const sourceSettings = Option.isSome(settingsSvc)
-        ? yield* settingsSvc.value.getSettings
+        ? yield* settingsSvc.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
         : undefined;
       const bridgeBuckets = Option.isSome(poolSvc)
         ? ((yield* poolSvc.value.getPoolStatus()) ?? undefined)
@@ -431,10 +663,14 @@ export const makeEstatePlacementService = Effect.gen(function* () {
 
   return EstatePlacementService.of({
     loadPolicy,
+    setDraining,
+    isDraining,
+    hostSnapshot,
+    fetchPeerHostSnapshot,
     decide,
     confirm,
     evaluateMoveWithLivePool,
   });
-});
+  });
 
-export const layer = Layer.effect(EstatePlacementService, makeEstatePlacementService);
+export const layer = Layer.effect(EstatePlacementService, makeEstatePlacementService());

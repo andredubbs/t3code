@@ -1769,112 +1769,146 @@ const make = Effect.gen(function* () {
     const waiting: Array<{ threadId: string; to?: string; reason?: string }> = [];
     const activeMidTurn: Array<{ threadId: string; to?: string; reason?: string }> = [];
     const placementSvc = yield* Effect.serviceOption(EstatePlacement.EstatePlacementService);
-    const listed = yield* projections.listActiveThreads().pipe(Effect.orElseSucceed(() => []));
-    for (const entry of listed) {
-      const threadId = entry.id;
-      const records = yield* threads.getThreadRecords(threadId, ["runs"]).pipe(Effect.option);
-      if (Option.isNone(records)) continue;
-      const { thread, runs } = records.value;
-      if (thread.archivedAt !== null) continue;
-      if (
-        thread.handoff?.state === "pending" ||
-        thread.handoff?.state === "departing" ||
-        thread.handoff?.state === "departed"
-      ) {
-        continue;
-      }
-      const busy = runs.some((run) =>
-        ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some((status) => status === run.status),
-      );
-      if (busy) {
-        activeMidTurn.push({ threadId, reason: "current turn is still running" });
-        continue;
-      }
-      if (thread.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin)) {
-        tied.push({ threadId, reason: "thread arrived over a limited link" });
-        continue;
-      }
-      const hasPendingSubagent = yield* subagentsStillWork(threadId);
-      if (hasPendingSubagent) {
-        tied.push({ threadId, reason: "waiting on a running subagent" });
-        continue;
-      }
-      const inspected = yield* options(threadId, true).pipe(Effect.option);
-      if (Option.isNone(inspected)) {
-        waiting.push({ threadId, reason: "could not inspect move options" });
-        continue;
-      }
-      if (Option.isSome(placementSvc)) {
-        const decision = yield* placementSvc.value.evaluateMoveWithLivePool({
+    const runDrain = Effect.gen(function* () {
+      const peerSnapshotCache = new Map<
+        EnvironmentId,
+        Effect.Success<ReturnType<EstatePlacement.EstatePlacementService["Service"]["fetchPeerHostSnapshot"]>>
+      >();
+      const getPeerSnapshot = Effect.fnUntraced(function* (envId: EnvironmentId) {
+        if (Option.isNone(placementSvc)) return null;
+        if (peerSnapshotCache.has(envId)) return peerSnapshotCache.get(envId) ?? null;
+        const snap = yield* placementSvc.value.fetchPeerHostSnapshot(envId);
+        peerSnapshotCache.set(envId, snap);
+        return snap;
+      });
+      const listed = yield* projections.listActiveThreads().pipe(Effect.orElseSucceed(() => []));
+      for (const entry of listed) {
+        const threadId = entry.id;
+        const records = yield* threads.getThreadRecords(threadId, ["runs"]).pipe(Effect.option);
+        if (Option.isNone(records)) continue;
+        const { thread, runs } = records.value;
+        if (thread.archivedAt !== null) continue;
+        if (
+          thread.handoff?.state === "pending" ||
+          thread.handoff?.state === "departing" ||
+          thread.handoff?.state === "departed"
+        ) {
+          continue;
+        }
+        const busy = runs.some((run) =>
+          ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some((status) => status === run.status),
+        );
+        if (busy) {
+          activeMidTurn.push({ threadId, reason: "current turn is still running" });
+          continue;
+        }
+        if (thread.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin)) {
+          tied.push({ threadId, reason: "thread arrived over a limited link" });
+          continue;
+        }
+        const hasPendingSubagent = yield* subagentsStillWork(threadId);
+        if (hasPendingSubagent) {
+          tied.push({ threadId, reason: "waiting on a running subagent" });
+          continue;
+        }
+        const inspected = yield* options(threadId, true).pipe(Effect.option);
+        if (Option.isNone(inspected)) {
+          waiting.push({ threadId, reason: "could not inspect move options" });
+          continue;
+        }
+        if (Option.isSome(placementSvc)) {
+          const peerOptions = yield* Effect.forEach(inspected.value.options, (candidate) =>
+            Effect.gen(function* () {
+              const snap = yield* getPeerSnapshot(candidate.environmentId);
+              return {
+                environmentId: candidate.environmentId,
+                label: candidate.label,
+                projectId: candidate.projectId,
+                reason: candidate.reason,
+                projectSelectionRequired: candidate.projectSelectionRequired,
+                ...(snap
+                  ? {
+                      connected: true,
+                      draining: snap.draining,
+                      health: snap.health,
+                      providers: snap.providers as ReadonlyArray<never>,
+                      settings: (snap.settings ?? undefined) as undefined,
+                      bridgeBuckets: snap.bridgeBuckets as ReadonlyArray<never>,
+                      connectorHubKey: snap.connectorHubKey,
+                    }
+                  : { providers: [] as ReadonlyArray<never> }),
+              };
+            }),
+          );
+          const decision = yield* placementSvc.value.evaluateMoveWithLivePool({
+            sourceLabel: "this host",
+            sourceBlockedReason: "restarting for an update",
+            sourceHostBlocked: true,
+            modelSelection: thread.modelSelection,
+            isActiveTurn: false,
+            sourceInspection: inspected.value.source,
+            peerOptions,
+          });
+          if (decision.action === "tied") {
+            tied.push({ threadId, reason: decision.reason });
+            continue;
+          }
+          if (decision.action === "waiting" || decision.action === "stay") {
+            waiting.push({ threadId, reason: decision.reason });
+            continue;
+          }
+          if (decision.action === "move") {
+            const started = yield* start({
+              threadId,
+              environmentId: decision.targetEnvironmentId,
+              projectId: decision.targetProjectId,
+              reviewedMove: decision.reviewedMove,
+            }).pipe(Effect.result);
+            if (started._tag === "Success") {
+              moved.push({ threadId, to: decision.targetLabel });
+            } else {
+              waiting.push({ threadId, reason: started.failure.message });
+            }
+            continue;
+          }
+        }
+        const tie = threadLocalTieReason({
           sourceLabel: "this host",
-          sourceBlockedReason: "restarting for an update",
-          sourceHostBlocked: true,
-          modelSelection: thread.modelSelection,
           isActiveTurn: false,
           sourceInspection: inspected.value.source,
-          peerOptions: inspected.value.options.map((candidate) => ({
-            environmentId: candidate.environmentId,
-            label: candidate.label,
-            projectId: candidate.projectId,
-            reason: candidate.reason,
-            projectSelectionRequired: candidate.projectSelectionRequired,
-            providers: [],
-          })),
         });
-        if (decision.action === "tied") {
-          tied.push({ threadId, reason: decision.reason });
+        if (tie) {
+          tied.push({ threadId, reason: tie });
           continue;
         }
-        if (decision.action === "waiting" || decision.action === "stay") {
-          waiting.push({ threadId, reason: decision.reason });
+        const peer = inspected.value.options.find(
+          (candidate) =>
+            candidate.reason === null &&
+            candidate.projectId !== null &&
+            candidate.projectSelectionRequired !== true,
+        );
+        if (!peer || !peer.projectId) {
+          waiting.push({ threadId, reason: "no reachable peer matches this checkout" });
           continue;
         }
-        if (decision.action === "move") {
-          const started = yield* start({
-            threadId,
-            environmentId: decision.targetEnvironmentId,
-            projectId: decision.targetProjectId,
-            reviewedMove: decision.reviewedMove,
-          }).pipe(Effect.result);
-          if (started._tag === "Success") {
-            moved.push({ threadId, to: decision.targetLabel });
-          } else {
-            waiting.push({ threadId, reason: started.failure.message });
-          }
-          continue;
+        const started = yield* start({
+          threadId,
+          environmentId: peer.environmentId,
+          projectId: peer.projectId,
+        }).pipe(Effect.result);
+        if (started._tag === "Success") {
+          moved.push({ threadId, to: peer.label });
+        } else {
+          waiting.push({ threadId, reason: started.failure.message });
         }
       }
-      const tie = threadLocalTieReason({
-        sourceLabel: "this host",
-        isActiveTurn: false,
-        sourceInspection: inspected.value.source,
-      });
-      if (tie) {
-        tied.push({ threadId, reason: tie });
-        continue;
-      }
-      const peer = inspected.value.options.find(
-        (candidate) =>
-          candidate.reason === null &&
-          candidate.projectId !== null &&
-          candidate.projectSelectionRequired !== true,
-      );
-      if (!peer || !peer.projectId) {
-        waiting.push({ threadId, reason: "no reachable peer matches this checkout" });
-        continue;
-      }
-      const started = yield* start({
-        threadId,
-        environmentId: peer.environmentId,
-        projectId: peer.projectId,
-      }).pipe(Effect.result);
-      if (started._tag === "Success") {
-        moved.push({ threadId, to: peer.label });
-      } else {
-        waiting.push({ threadId, reason: started.failure.message });
-      }
+      return { moved, tied, waiting, activeMidTurn };
+    });
+    if (Option.isSome(placementSvc)) {
+      yield* placementSvc.value.setDraining(true);
+      return yield* runDrain.pipe(Effect.ensuring(placementSvc.value.setDraining(false)));
     }
-    return { moved, tied, waiting, activeMidTurn };
+    return yield* runDrain;
   });
 
   return ThreadHandoff.of({

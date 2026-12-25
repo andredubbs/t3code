@@ -1229,6 +1229,33 @@ export const PlacementDecision = Schema.Struct({
 });
 export type PlacementDecision = typeof PlacementDecision.Type;
 
+export const PlacementHostSnapshot = Schema.Struct({
+  environmentId: TrimmedNonEmptyString,
+  label: Schema.String,
+  draining: Schema.Boolean,
+  health: Schema.Struct({
+    loadPerCpu: Schema.NullOr(Schema.Number),
+    diskFreeBytes: Schema.NullOr(Schema.Number),
+    diskFreePct: Schema.NullOr(Schema.Number),
+  }),
+  providers: Schema.Array(Schema.Unknown),
+  projects: Schema.Array(
+    Schema.Struct({
+      environmentId: TrimmedNonEmptyString,
+      projectId: TrimmedNonEmptyString,
+      title: Schema.String,
+      workspaceRoot: Schema.String,
+      repositoryIdentity: Schema.NullOr(Schema.String),
+      isScratch: Schema.Boolean,
+      archived: Schema.Boolean,
+    }),
+  ),
+  settings: Schema.NullOr(Schema.Unknown),
+  bridgeBuckets: Schema.Array(Schema.Unknown),
+  connectorHubKey: Schema.NullOr(Schema.String),
+});
+export type PlacementHostSnapshot = typeof PlacementHostSnapshot.Type;
+
 class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
   .add(
     HttpApiEndpoint.post("clientPairing", "/api/peer-link/client-pairing", {
@@ -1246,6 +1273,17 @@ class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
     HttpApiEndpoint.post("drain", "/api/handoff/drain", {
       headers: OptionalBearerHeaders,
       success: EnvironmentHandoffDrainResult,
+      error: [
+        EnvironmentHttpUnauthorizedError,
+        EnvironmentHttpForbiddenError,
+        EnvironmentHttpInternalServerError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("placementHost", "/api/placement/host", {
+      headers: OptionalBearerHeaders,
+      success: PlacementHostSnapshot,
       error: [
         EnvironmentHttpUnauthorizedError,
         EnvironmentHttpForbiddenError,

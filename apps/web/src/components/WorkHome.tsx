@@ -17,6 +17,8 @@ import { ArrowRightIcon, MonitorUpIcon, PlusIcon, RotateCcwIcon, SearchIcon } fr
 import { useEffect, useState } from "react";
 import type { PlacementDecision } from "@t3tools/contracts/environmentHttp";
 
+import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary";
+import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -35,7 +37,7 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { fallbackCandidateRejectionReason } from "@t3tools/shared/usageLimits";
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { canMoveThreadsAtom } from "../state/threadHandoff";
 import { WorkThreadMoveDialog } from "./WorkThreadMoveDialog";
 import { NoProjectsHero } from "./NoProjectsHero";
@@ -117,19 +119,26 @@ export function WorkHome() {
   // Ask the single server placement authority; Work never decides host/seat client-side.
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/placement/decide", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(placementRequest),
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? (res.json() as Promise<PlacementDecision>) : null))
-      .then((next) => {
-        if (next) setDecision(next);
-      })
-      .catch(() => {
+    void (async () => {
+      try {
+        const token = isElectron ? await readDesktopPrimaryBearerToken() : null;
+        const res = await fetch(resolvePrimaryEnvironmentHttpUrl("/api/placement/decide"), {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(placementRequest),
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const next = (await res.json()) as PlacementDecision;
+        setDecision(next);
+      } catch {
         // Keep last good decision visible on a transient network blip.
-      });
+      }
+    })();
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, now]);
@@ -219,9 +228,14 @@ export function WorkHome() {
     setError(null);
     let confirmed = decision;
     if (decision?.decisionId) {
-      const next = await fetch("/api/placement/confirm", {
+      const token = isElectron ? await readDesktopPrimaryBearerToken().catch(() => null) : null;
+      const next = await fetch(resolvePrimaryEnvironmentHttpUrl("/api/placement/confirm"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        credentials: "include",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ decisionId: decision.decisionId, request: placementRequest }),
       })
         .then((res) => (res.ok ? (res.json() as Promise<PlacementDecision>) : null))

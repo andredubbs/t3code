@@ -36,6 +36,7 @@ export interface PlacementPolicy {
   readonly schema: string;
   readonly authority: {
     readonly role: string;
+    readonly environmentId: string | null;
     readonly url: string | null;
     readonly timeoutMs: number;
     readonly decisionTtlMs: number;
@@ -65,7 +66,7 @@ export interface PlacementPolicy {
  */
 export const DEFAULT_EMPTY_POLICY: PlacementPolicy = {
   schema: "estate-placement-policy/v1",
-  authority: { role: "local", url: null, timeoutMs: 3000, decisionTtlMs: 30_000 },
+  authority: { role: "local", environmentId: null, url: null, timeoutMs: 3000, decisionTtlMs: 30_000 },
   preferredHome: {
     environmentId: null,
     label: "local",
@@ -165,6 +166,7 @@ export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): P
     schema: typeof p.schema === "string" ? p.schema : DEFAULT_EMPTY_POLICY.schema,
     authority: {
       role: typeof auth.role === "string" ? auth.role : DEFAULT_EMPTY_POLICY.authority.role,
+      environmentId: typeof auth.environmentId === "string" ? auth.environmentId : null,
       url: typeof auth.url === "string" ? auth.url : null,
       timeoutMs: asNumber(auth.timeoutMs, DEFAULT_EMPTY_POLICY.authority.timeoutMs),
       decisionTtlMs: asNumber(auth.decisionTtlMs, DEFAULT_EMPTY_POLICY.authority.decisionTtlMs),

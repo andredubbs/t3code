@@ -124,6 +124,40 @@ export const layer = HttpApiBuilder.group(
         }),
       )
       .handle(
+        "placementHost",
+        Effect.fn("environment.peerLink.placementHost")(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          yield* noStore;
+          const session = yield* auth.authenticateHttpRequest(request).pipe(
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+              Effect.fail(
+                new EnvironmentHttpUnauthorizedError({
+                  message: "Authentication required for placement host status.",
+                }),
+              ),
+            ),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+              Effect.fail(
+                new EnvironmentHttpInternalServerError({
+                  message: "The session could not be checked.",
+                }),
+              ),
+            ),
+          );
+          if (!session.scopes.includes(AuthOrchestrationReadScope)) {
+            return yield* new EnvironmentHttpForbiddenError({
+              message: "Orchestration read scope is required for placement host status.",
+            });
+          }
+          if (Option.isNone(placement)) {
+            return yield* new EnvironmentHttpInternalServerError({
+              message: "Placement service is unavailable on this server.",
+            });
+          }
+          return yield* placement.value.hostSnapshot();
+        }),
+      )
+      .handle(
         "placementDecide",
         Effect.fn("environment.peerLink.placementDecide")(function* (args) {
           const request = yield* HttpServerRequest.HttpServerRequest;
@@ -154,7 +188,9 @@ export const layer = HttpApiBuilder.group(
               message: "Placement service is unavailable on this server.",
             });
           }
-          return yield* placement.value.decide(args.payload);
+          return yield* placement.value.decide(args.payload, {
+            forwarded: request.headers["x-t3-placement-forwarded"] === "1",
+          });
         }),
       )
       .handle(
@@ -188,7 +224,9 @@ export const layer = HttpApiBuilder.group(
               message: "Placement service is unavailable on this server.",
             });
           }
-          return yield* placement.value.confirm(args.payload);
+          return yield* placement.value.confirm(args.payload, {
+            forwarded: request.headers["x-t3-placement-forwarded"] === "1",
+          });
         }),
       );
   }),

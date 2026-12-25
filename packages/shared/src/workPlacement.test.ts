@@ -368,6 +368,7 @@ describe("unified policy-driven placement", () => {
             windows: [
               {
                 id: "seven_day",
+                kind: "weekly",
                 label: "Weekly",
                 usedPercent: 100,
                 resetsAt: new Date(NOW + 86_400_000).toISOString(),
