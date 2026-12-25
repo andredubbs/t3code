@@ -30,6 +30,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { upstreamFamily } from "@t3tools/shared/fallbackRoutes";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1596,10 +1597,7 @@ const make = Effect.gen(function* () {
       return false;
     }
     const { options: targets, source } = yield* options(threadId, true);
-    if (
-      source !== undefined &&
-      (source.warning !== null || source.otherCheckouts.length > 0)
-    ) {
+    if (source !== undefined && (source.warning !== null || source.otherCheckouts.length > 0)) {
       return false;
     }
     for (const target of targets) {
@@ -1609,7 +1607,16 @@ const make = Effect.gen(function* () {
           scopeFor(thread),
           OrchestratorToolkit.tools.orchestrator_capabilities,
           target.environmentId,
-          { liveModel: { instanceId: selection.instanceId, model: selection.model } },
+          {
+            liveModel: {
+              instanceId: selection.instanceId,
+              model: selection.model,
+              // A picked or Claude model moves for itself, never to be replaced on arrival.
+              ...(selection.pinned === true || upstreamFamily(selection.model) === "claude"
+                ? {}
+                : { orBest: true }),
+            },
+          },
         )
         .pipe(Effect.option);
       if (Option.isNone(answer) || answer.value.live == null) continue;

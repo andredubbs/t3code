@@ -138,6 +138,12 @@ const decodePoolStatus = Schema.decodeUnknownOption(
     interactiveReservePct: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
+type PoolStatusReply = Option.Option.Value<ReturnType<typeof decodePoolStatus>>;
+const decodeSentWalls = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ updatedAt: Schema.String, buckets: Schema.Array(Schema.Unknown) }),
+  ),
+);
 const decodePoolBucket = Schema.decodeUnknownOption(
   Schema.Struct({
     id: Schema.String,
@@ -487,13 +493,38 @@ const make = Effect.gen(function* () {
     };
   });
 
+  /** With no pool here, the accounts the other machines last said are out. Their own sign-ins are never in it. */
+  const readSentWalls = Effect.gen(function* () {
+    if (defaults === undefined) return undefined;
+    const folder = path.join(path.dirname(defaults.keyFile), "peer-cooldowns");
+    const sent: Array<{ readonly updatedAt: string; readonly buckets: ReadonlyArray<unknown> }> =
+      [];
+    for (const name of yield* fs.readDirectory(folder)) {
+      if (!name.endsWith(".json")) continue;
+      const walls = decodeSentWalls(yield* fs.readFileString(path.join(folder, name)));
+      if (Option.isSome(walls)) sent.push(walls.value);
+    }
+    const newest = sent.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const nowMs = yield* Clock.currentTimeMillis;
+    // A wall ends at its own reset, however long ago it was sent.
+    const standing = newest?.buckets.filter((raw) => {
+      const resetAt = Option.getOrUndefined(decodePoolBucket(raw))?.availability?.resetAt;
+      return resetAt == null || Date.parse(resetAt) > nowMs;
+    });
+    return standing === undefined || standing.length === 0 ? undefined : { buckets: standing };
+  }).pipe(Effect.orElseSucceed(() => undefined));
+
   const readPoolStatus = Effect.fn("ProviderPoolLeaseService.readPoolStatus")(
     function* () {
       const key = yield* readKey;
-      if (key === undefined) return null;
-      const response = yield* get(key, "status?chain=1");
-      if (response.status !== 200) return null;
-      const parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
+      let parsed: PoolStatusReply | undefined;
+      if (key === undefined) {
+        parsed = yield* readSentWalls;
+      } else {
+        const response = yield* get(key, "status?chain=1");
+        if (response.status !== 200) return null;
+        parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
+      }
       if (parsed === undefined) return null;
       const routes = new Map<string, Array<BridgePoolRoute>>();
       for (const family of ["low-cost", "workhorse", "frontier"] as const) {
@@ -751,8 +782,7 @@ const make = Effect.gen(function* () {
           (entry.reason === "cooldown" || entry.reason.endsWith("_cooldown")),
       );
       const quotaUnverifiedRejection = rejections.find(
-        (entry) =>
-          entry.reason === "quota_unverified" || entry.reason === "stale",
+        (entry) => entry.reason === "quota_unverified" || entry.reason === "stale",
       );
       return {
         kind: "denied",

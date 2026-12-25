@@ -3710,6 +3710,7 @@ const make = Effect.gen(function* () {
               settings,
               now: yield* Clock.currentTimeMillis,
               bridgeBuckets: (yield* pool.getPoolStatus()) ?? undefined,
+              orBest: liveModel.orBest,
             });
       const enabledForCaller = (provider: ServerProvider) =>
         parent === undefined ||

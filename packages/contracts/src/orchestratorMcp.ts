@@ -819,8 +819,12 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
     }),
   ),
   liveModel: Schema.optional(
-    Schema.Struct({ instanceId: Schema.String, model: Schema.String }).annotate({
-      description: "Answer only `live`: the account here that can run it now.",
+    Schema.Struct({
+      instanceId: Schema.String,
+      model: Schema.String,
+      orBest: Schema.optional(Schema.Boolean),
+    }).annotate({
+      description: "Answer `live`: the account here that can run it now. `orBest`: or replace it.",
     }),
   ),
 });

@@ -877,6 +877,9 @@ const OPENCODE_FREE_FALLBACK_MODELS = [
   "opencode-go/beam-contributor",
 ] as const;
 
+/** For jobs that ask for them by name, never an ordinary thread's fallback. */
+const NAMED_USE_ONLY = /subq|iceman/i;
+
 function openCodeFreeModelFallback(input: {
   readonly current: ModelSelection;
   readonly provider: ServerProvider;
@@ -902,6 +905,7 @@ function openCodeFreeModelFallback(input: {
     .filter(
       (model) =>
         model !== input.current.model &&
+        !NAMED_USE_ONLY.test(model) &&
         !input.excludedModels?.has(model) &&
         !(zenCapped && model.startsWith("opencode/")) &&
         isUsableFallbackCandidate({
@@ -1292,8 +1296,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         skip("pricier_tier");
       } else if (/^cline-pass\//i.test(model) && modelFamilyOf(model) !== "low-cost") {
         skip("cline_pass_cheap_only");
-      } else if (/subq|iceman/i.test(model)) {
-        // Both are for jobs that ask for them by name, never an ordinary thread's fallback.
+      } else if (NAMED_USE_ONLY.test(model)) {
         skip("named_use_only");
       } else {
         const reason = fallbackCandidateRejectionReason({
@@ -1876,6 +1879,8 @@ export function liveSeatForModel(input: {
   readonly settings: ServerSettings;
   readonly now: number;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  /** Nobody picked this model, so this machine's best route may stand in for it. */
+  readonly orBest?: boolean | undefined;
 }): ModelSelection | null {
   const { selection, providers, now, bridgeBuckets } = input;
   const own = providers.find((entry) => entry.instanceId === selection.instanceId);
@@ -1892,15 +1897,19 @@ export function liveSeatForModel(input: {
   ) {
     return { ...selection, pinned: true };
   }
-  return (
+  const resolve = (pinned: boolean) =>
     resolveUsageLimitFallbackSelection({
-      current: { ...selection, pinned: true },
+      current: {
+        instanceId: selection.instanceId,
+        model: selection.model,
+        ...(pinned ? { pinned } : {}),
+      },
       providers,
       settings: input.settings,
       now,
       bridgeBuckets,
-    })?.selection ?? null
-  );
+    })?.selection ?? null;
+  return resolve(true) ?? (input.orBest === true ? resolve(false) : null);
 }
 
 export function resolveNewThreadModelSelection(input: {
