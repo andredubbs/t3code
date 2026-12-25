@@ -1,4 +1,4 @@
-import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
@@ -18,6 +18,14 @@ export const startsTurn = (command: { readonly type: string }): command is TurnS
 
 /** Joins sending, recovering and moving, whose layers cannot see each other. A missing part changes nothing. */
 export interface TurnRouterParts {
+  /** The account a thread with no turns yet should start on. Never another model. */
+  startOn?:
+    | ((input: {
+        readonly selection: ModelSelection;
+        readonly projectId: ProjectId;
+        readonly createdBy: MessageDispatch["createdBy"];
+      }) => Effect.Effect<ModelSelection>)
+    | undefined;
   /** Puts a turn on a live seat before it starts. */
   beforeStart?: (<C extends TurnStart>(command: C) => Effect.Effect<C>) | undefined;
   /** The thread's own model while it stands in on another. */

@@ -202,6 +202,14 @@ export interface BridgePoolRoute {
   readonly unproven?: boolean | undefined;
 }
 
+/** One account's place when the leftover that disappears first is spent first. The pool ranks; nothing here re-ranks. */
+export interface PoolSpendOrder {
+  readonly pool: string;
+  readonly providerInstanceId: string;
+  /** Equal ranks mean there is no reason to prefer one. */
+  readonly rank: number;
+}
+
 export interface BridgePoolBucketStatus {
   readonly id: string;
   readonly seat: string;
@@ -239,6 +247,8 @@ export interface BridgePoolBucketStatus {
     | undefined;
   /** This bucket's places in the chain the pool computed for the reading. */
   readonly routes?: readonly BridgePoolRoute[] | undefined;
+  /** The whole pool's spending order, the same on every bucket of one reading. */
+  readonly spendFirst?: readonly PoolSpendOrder[] | undefined;
 }
 
 export type PoolLane = "interactive" | "batch";
@@ -740,6 +750,56 @@ function canRouteAutomatically(provider: ServerProvider): boolean {
     provider.auth.status !== "unauthenticated" &&
     isProviderAvailable(provider)
   );
+}
+
+/** Undefined for an account the pool left out of the order: held, spent, or never read. */
+function spendRank(
+  bridgeBuckets: readonly BridgePoolBucketStatus[] | undefined,
+  provider: ServerProvider,
+  model: string,
+): number | undefined {
+  const pool =
+    provider.driver === "antigravity"
+      ? antigravityModelPool(model)
+      : provider.driver === "claudeAgent"
+        ? "claude"
+        : provider.driver;
+  return bridgeBuckets
+    ?.find((bucket) => bucket.spendFirst !== undefined)
+    ?.spendFirst?.find(
+      (entry) => entry.pool === pool && entry.providerInstanceId === provider.instanceId,
+    )?.rank;
+}
+
+/**
+ * The account a thread should start on: the same model, on the account whose leftover disappears first.
+ * For a thread with no turns yet. Later, moving would cost it the conversation its account holds.
+ */
+export function spendFirstSelection(input: {
+  readonly selection: ModelSelection;
+  readonly providers: readonly ServerProvider[];
+  readonly settings?: ServerSettings | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly now: number;
+  readonly bridgeBuckets?: readonly BridgePoolBucketStatus[] | undefined;
+  readonly lane?: PoolLane | undefined;
+}): ModelSelection {
+  const { selection, providers, bridgeBuckets } = input;
+  const own = providers.find((entry) => entry.instanceId === selection.instanceId);
+  const ownRank = own && spendRank(bridgeBuckets, own, selection.model);
+  if (own === undefined || ownRank === undefined) return selection;
+  let best:
+    | { readonly rank: number; readonly instanceId: ModelSelection["instanceId"] }
+    | undefined;
+  for (const provider of providers) {
+    if (provider.driver !== own.driver) continue;
+    const rank = spendRank(bridgeBuckets, provider, selection.model);
+    if (rank === undefined || rank >= (best?.rank ?? ownRank)) continue;
+    if (fallbackCandidateRejectionReason({ ...input, provider, model: selection.model }) === null) {
+      best = { rank, instanceId: provider.instanceId };
+    }
+  }
+  return best === undefined ? selection : { ...selection, instanceId: best.instanceId };
 }
 
 export function fallbackCandidateRejectionReason(input: {
@@ -1551,8 +1611,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
     }
   }
 
-  // Tier 1: Healthy sibling seats for the exact same driver & model (highest headroom first,
-  // breaking ties by the user's explicit fallbackModelSelections order before instanceId).
+  // Tier 1: Healthy sibling seats for the exact same driver & model (the leftover that disappears
+  // first, as the pool ranks it, then highest headroom, breaking ties by the user's explicit fallbackModelSelections order before instanceId).
   // Staying on the same model across a healthy sibling seat beats cross-provider or free-model downgrades
   // while strictly respecting excludedInstanceIds so no seat is retried within the same incident.
   // A sibling seat keeps the current model, so it is only a fallback when that model is within
@@ -1569,8 +1629,11 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
         (candidate.driver !== "acpRegistry" ||
           candidate.models.some((entry) => entry.slug === input.current.model)),
     );
-    const usableSiblings: Array<{ readonly provider: ServerProvider; readonly remaining: number }> =
-      [];
+    const usableSiblings: Array<{
+      readonly provider: ServerProvider;
+      readonly remaining: number;
+      readonly rank: number;
+    }> = [];
     for (const candidate of siblingProviders) {
       if (excluded.has(candidate.instanceId)) {
         if (candidate.instanceId !== input.current.instanceId) {
@@ -1612,6 +1675,8 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       }
       usableSiblings.push({
         provider: candidate,
+        rank:
+          spendRank(input.bridgeBuckets, candidate, input.current.model) ?? Number.MAX_SAFE_INTEGER,
         remaining: remainingHeadroomPercent(
           candidate,
           input.current.model,
@@ -1627,6 +1692,7 @@ export function resolveUsageLimitFallbackSelectionWithTrace(input: {
       }
     }
     usableSiblings.sort((left, right) => {
+      if (left.rank !== right.rank) return left.rank - right.rank;
       if (right.remaining !== left.remaining) return right.remaining - left.remaining;
       const leftRank = configuredOrder.get(left.provider.instanceId) ?? Number.MAX_SAFE_INTEGER;
       const rightRank = configuredOrder.get(right.provider.instanceId) ?? Number.MAX_SAFE_INTEGER;

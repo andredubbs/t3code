@@ -64,6 +64,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { TurnRouter } from "./TurnRouter.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -169,6 +170,62 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("initialMessage");
   expect(stamped).not.toHaveProperty("workflowRun");
 });
+
+it.effect(
+  "a thread created with its first message starts on the account the router chooses",
+  () => {
+    const picked = ProviderInstanceId.make("codex_full");
+    const expiring = ProviderInstanceId.make("codex_expiring");
+    const layer = makeLayer({ adapters: [makeStubAdapter(picked), makeStubAdapter(expiring)] });
+    return Effect.gen(function* () {
+      const router = yield* TurnRouter;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      let asked = 0;
+      router.startOn = ({ selection }) =>
+        Effect.sync(() => {
+          asked += 1;
+          return { ...selection, instanceId: expiring };
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(() => void (router.startOn = undefined)));
+      const create = (id: string, withMessage: boolean) =>
+        threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`command:start-on:${id}`),
+          threadId: ThreadId.make(`thread:start-on:${id}`),
+          projectId: ProjectId.make("project:start-on"),
+          title: "Start on",
+          modelSelection: { instanceId: picked, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+          ...(withMessage
+            ? {
+                initialMessage: {
+                  messageId: MessageId.make(`message:start-on:${id}`),
+                  text: "Hello",
+                  attachments: [],
+                },
+              }
+            : {}),
+        });
+      yield* create("with-message", true);
+      yield* create("with-message", true); // resent: keeps the account it first started on
+      const { thread, runs } = yield* orchestrator.getThreadProjection(
+        ThreadId.make("thread:start-on:with-message"),
+      );
+      expect(thread.modelSelection).toMatchObject({ instanceId: expiring, model: "gpt-5.4" });
+      expect(runs.map((run) => run.providerInstanceId)).toEqual([expiring]);
+      yield* create("empty", false); // placed when its first message comes
+      const empty = yield* orchestrator.getThreadProjection(ThreadId.make("thread:start-on:empty"));
+      expect(empty.thread.modelSelection.instanceId).toBe(picked);
+      expect(asked).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
 
 it.effect(
   "refuses continuation dispatch on a project-disabled instance but allows replaying an accepted command",

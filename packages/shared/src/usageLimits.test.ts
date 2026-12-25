@@ -27,6 +27,7 @@ import {
   unshownFailedHubAccounts,
   intervalCapacity,
   resolveUsageLimitFallbackSelection,
+  spendFirstSelection,
   resolveUsageLimitFallbackSelectionWithTrace,
   fallbackCostClass,
   isPrimaryModelSelectionRecovered,
@@ -1934,6 +1935,97 @@ describe("automatic usage-limit fallback selection", () => {
     expect(intervalCapacity(input)).toEqual({ resumeAt: resetAt });
     input.bridgeBuckets[0]!.remainingPercent = 100;
     expect(intervalCapacity(input)).toBeNull();
+  });
+
+  describe("the leftover that disappears first is spent first", () => {
+    const order = (...entries: ReadonlyArray<readonly [string, string, number]>) => [
+      {
+        id: "any",
+        seat: "any",
+        spendFirst: entries.map(([pool, providerInstanceId, rank]) => ({
+          pool,
+          providerInstanceId,
+          rank,
+        })),
+      },
+    ];
+    const icloudFirst = order(
+      ["gemini", agIcloud.instanceId, 0],
+      ["gemini", agStunkcandy.instanceId, 1],
+      ["3p", agStunkcandy.instanceId, 0],
+    );
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: enabledProviderInstances,
+      autoFallbackLimitedThreads: true,
+    };
+    const start = (
+      instanceId: ServerProvider["instanceId"],
+      bridgeBuckets: ReturnType<typeof order>,
+      overrides: { readonly model?: string; readonly off?: ServerProvider["instanceId"] } = {},
+    ) =>
+      spendFirstSelection({
+        selection: {
+          instanceId,
+          model: overrides.model ?? "gemini-4-neon",
+          options: [{ id: "thought_level", value: "high" }],
+          pinned: true,
+        },
+        providers,
+        settings:
+          overrides.off === undefined
+            ? settings
+            : {
+                ...settings,
+                providerInstances: {
+                  ...enabledProviderInstances,
+                  [overrides.off]: {
+                    ...enabledProviderInstances[overrides.off]!,
+                    autoFallback: false,
+                  },
+                },
+              },
+        now,
+        bridgeBuckets,
+      });
+
+    it("starts a thread on it, with the same model, options and pick", () => {
+      expect(start(agStunkcandy.instanceId, icloudFirst)).toEqual({
+        instanceId: agIcloud.instanceId,
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+        pinned: true,
+      });
+      expect(start(agIcloud.instanceId, icloudFirst).instanceId).toBe(agIcloud.instanceId);
+    });
+
+    it("leaves the account alone on a tie, without an order, or when it is itself left out of it", () => {
+      const tie = order(["gemini", agIcloud.instanceId, 0], ["gemini", agStunkcandy.instanceId, 0]);
+      const held = order(["gemini", agIcloud.instanceId, 0]);
+      for (const buckets of [tie, held, order()]) {
+        expect(start(agStunkcandy.instanceId, buckets).instanceId).toBe(agStunkcandy.instanceId);
+      }
+    });
+
+    it("never starts on an account that is switched off for automatic use", () => {
+      expect(
+        start(agStunkcandy.instanceId, icloudFirst, { off: agIcloud.instanceId }).instanceId,
+      ).toBe(agStunkcandy.instanceId);
+    });
+
+    it("decides which account a spent thread moves to, ahead of how full each one is", () => {
+      const resolved = resolveUsageLimitFallbackSelection({
+        current: { instanceId: agGmail.instanceId, model: "gemini-4-neon", pinned: true },
+        providers,
+        settings,
+        now,
+        bridgeBuckets: icloudFirst,
+      });
+      expect(resolved?.selection).toMatchObject({
+        instanceId: agIcloud.instanceId,
+        model: "gemini-4-neon",
+      });
+    });
   });
 
   it("prefers healthy sibling seats (same driver & model) ordered by highest headroom and preserves options when no ordered chain is set", () => {

@@ -951,17 +951,36 @@ const make = Effect.gen(function* () {
   };
 
   /** A resent command keeps the account it first started on. */
-  const onLiveSeat = (command: Parameters<ThreadManagementServiceShape["dispatch"]>[0]) =>
-    !startsTurn(command) || router.beforeStart === undefined
-      ? Effect.succeed(command)
-      : receipts.getByCommandId(command.commandId).pipe(
+  const onLiveSeat = (
+    command: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
+  ): Effect.Effect<Parameters<ThreadManagementServiceShape["dispatch"]>[0]> =>
+    command.type === "thread.create" &&
+    command.initialMessage !== undefined &&
+    router.startOn !== undefined
+      ? receipts.getByCommandId(command.commandId).pipe(
           Effect.orElseSucceed(() => Option.none()),
           Effect.flatMap((receipt) =>
-            Option.isSome(receipt) || router.beforeStart === undefined
+            Option.isSome(receipt) || router.startOn === undefined
               ? Effect.succeed(command)
-              : router.beforeStart(command),
+              : router
+                  .startOn({
+                    selection: command.modelSelection,
+                    projectId: command.projectId,
+                    createdBy: command.createdBy,
+                  })
+                  .pipe(Effect.map((modelSelection) => ({ ...command, modelSelection }))),
           ),
-        );
+        )
+      : !startsTurn(command) || router.beforeStart === undefined
+        ? Effect.succeed(command)
+        : receipts.getByCommandId(command.commandId).pipe(
+            Effect.orElseSucceed(() => Option.none()),
+            Effect.flatMap((receipt) =>
+              Option.isSome(receipt) || router.beforeStart === undefined
+                ? Effect.succeed(command)
+                : router.beforeStart(command),
+            ),
+          );
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = ensureCommandTranscripts(command).pipe(

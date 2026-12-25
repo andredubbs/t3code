@@ -137,6 +137,7 @@ const decodePoolStatus = Schema.decodeUnknownOption(
   Schema.Struct({
     buckets: Schema.Array(Schema.Unknown),
     chains: POOL_CHAINS,
+    spendFirst: Schema.optional(Schema.Array(Schema.Unknown)),
     interactiveReservePct: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
@@ -147,8 +148,17 @@ const decodeSentWalls = Schema.decodeUnknownOption(
       updatedAt: Schema.String,
       buckets: Schema.Array(Schema.Unknown),
       chains: POOL_CHAINS,
+      spendFirst: Schema.optional(Schema.Array(Schema.Unknown)),
     }),
   ),
+);
+const decodeSpendOrder = Schema.decodeUnknownOption(
+  Schema.Struct({
+    pool: Schema.String,
+    providerInstanceId: Schema.String,
+    rank: Schema.Number,
+    endsAt: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
 );
 const decodePoolBucket = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -519,9 +529,14 @@ const make = Effect.gen(function* () {
       const resetAt = Option.getOrUndefined(decodePoolBucket(raw))?.availability?.resetAt;
       return resetAt == null || Date.parse(resetAt) > nowMs;
     });
+    // A place in the order ends at the refill it was about.
+    const spendFirst = (newest?.spendFirst ?? []).filter((raw) => {
+      const endsAt = Option.getOrUndefined(decodeSpendOrder(raw))?.endsAt;
+      return endsAt == null || Date.parse(endsAt) > nowMs;
+    });
     return standing === undefined || standing.length === 0
       ? undefined
-      : { buckets: standing, chains };
+      : { buckets: standing, chains, spendFirst };
   }).pipe(Effect.orElseSucceed(() => undefined));
 
   const readPoolStatus = Effect.fn("ProviderPoolLeaseService.readPoolStatus")(
@@ -536,6 +551,9 @@ const make = Effect.gen(function* () {
         parsed = Option.getOrUndefined(decodePoolStatus(yield* response.json));
       }
       if (parsed === undefined) return null;
+      const spendFirst = (parsed.spendFirst ?? []).flatMap((raw) =>
+        Option.toArray(decodeSpendOrder(raw)),
+      );
       const routes = new Map<string, Array<BridgePoolRoute>>();
       for (const family of ["low-cost", "workhorse", "frontier"] as const) {
         for (const [rank, raw] of (parsed.chains?.[family] ?? []).entries()) {
@@ -563,6 +581,7 @@ const make = Effect.gen(function* () {
             id: bucket.id,
             seat: bucket.seat,
             ...(routes.has(bucket.id) ? { routes: routes.get(bucket.id) } : {}),
+            ...(spendFirst.length === 0 ? {} : { spendFirst }),
             ...(bucket.providerInstanceId === undefined
               ? {}
               : { providerInstanceId: bucket.providerInstanceId }),

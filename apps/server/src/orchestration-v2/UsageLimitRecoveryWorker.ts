@@ -22,6 +22,7 @@ import {
   isPrimaryModelSelectionRecovered,
   type UsageLimitFallbackTrace,
   resolveUsageLimitFallbackSelectionWithTrace,
+  spendFirstSelection,
 } from "@t3tools/shared/usageLimits";
 import { routineSpan } from "@t3tools/shared/observability";
 import * as Context from "effect/Context";
@@ -48,7 +49,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
 import { RouteFacts } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { offerHost, TurnRouter, type TurnStart } from "./TurnRouter.ts";
+import { offerHost, TurnRouter, type TurnStart, type TurnRouterParts } from "./TurnRouter.ts";
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
@@ -636,6 +637,42 @@ const makeSweep = Effect.gen(function* () {
   );
   router.onAnswer.add(due.invalidate);
   router.primaryOf = (threadId) => pendingFallbackReturns.get(threadId)?.originSelection;
+  /**
+   * A thread starts on the account whose leftover disappears first. Only its first turn is placed this way: from Dec 10
+   * to 24 2026, turns moved to another account of the same model failed far more often than turns that stayed.
+   */
+  const startOn = Effect.fn("UsageLimitRecoveryWorker.startOn")(function* (
+    input: Parameters<NonNullable<TurnRouterParts["startOn"]>>[0],
+  ) {
+    const { selection, projectId, createdBy } = input;
+    const preferences = yield* settings.getSettings;
+    if (
+      preferences.autoFallbackLimitedThreads !== true ||
+      pool === undefined ||
+      providerRegistry === undefined ||
+      // An agent that names an account means that account: seat checks and sign-in proofs depend on it.
+      (createdBy !== "user" && selection.pinned === true)
+    ) {
+      return selection;
+    }
+    const placed = spendFirstSelection({
+      selection,
+      projectId,
+      settings: preferences,
+      providers: yield* providerRegistry.getProviders,
+      bridgeBuckets: (yield* pool.getPoolStatus()) ?? undefined,
+      now: DateTime.toEpochMillis(yield* DateTime.now),
+      lane: createdBy === "agent" ? "batch" : "interactive",
+    });
+    if (placed.instanceId !== selection.instanceId) {
+      yield* Effect.logInfo("Started a thread on the account whose leftover disappears first.", {
+        model: selection.model,
+        from: selection.instanceId,
+        to: placed.instanceId,
+      });
+    }
+    return placed;
+  });
   /** A new turn never has to fail first to learn that its account is out. */
   const beforeStart = Effect.fn("UsageLimitRecoveryWorker.beforeStart")(function* <
     C extends TurnStart,
@@ -684,7 +721,15 @@ const makeSweep = Effect.gen(function* () {
       }
     }
     const provider = providers.find((entry) => entry.instanceId === selected.instanceId);
-    if (!isSeatDown({ selection: selected, provider, now: nowMs, ...reading })) return command;
+    if (!isSeatDown({ selection: selected, provider, now: nowMs, ...reading })) {
+      if (thread.latestRunId !== null) return command;
+      const modelSelection = yield* startOn({
+        selection: selected,
+        projectId: thread.projectId,
+        createdBy: command.createdBy,
+      });
+      return modelSelection === selected ? command : { ...command, modelSelection };
+    }
     refreshModelFamilies();
     const tier = threadTierCeiling(command.threadId);
     const { resolution, trace } = resolveUsageLimitFallbackSelectionWithTrace({
@@ -731,9 +776,19 @@ const makeSweep = Effect.gen(function* () {
         }).pipe(Effect.as(command)),
       ),
     );
+  router.startOn = (input) =>
+    startOn(input).pipe(
+      Effect.timeout("2 seconds"),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not choose which account a new thread starts on.", {
+          cause,
+        }).pipe(Effect.as(input.selection)),
+      ),
+    );
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       router.onAnswer.delete(due.invalidate);
+      router.startOn = undefined;
       router.beforeStart = undefined;
       router.primaryOf = undefined;
     }),

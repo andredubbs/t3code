@@ -1253,6 +1253,116 @@ effectIt.live("starts a new turn on a live account instead of failing on a spent
   }),
 );
 
+effectIt.live(
+  "starts a thread on the account whose leftover goes first, then leaves it there",
+  () =>
+    Effect.gen(function* () {
+      let first: string = fallbackInstanceId;
+      const bridge = yield* Effect.acquireDisposable(
+        Effect.promise(() =>
+          fakeBridge(
+            (body) => acquired(body.attemptId, String(body.exactTarget)),
+            () => ({
+              buckets: [instanceId, fallbackInstanceId].map((seat) => ({
+                id: seat,
+                seat,
+                providerInstanceId: seat,
+                models: [modelSelection.model],
+                status: "available",
+                availability: { remainingPercent: seat === instanceId ? 98 : 52 },
+              })),
+              spendFirst: [instanceId, fallbackInstanceId].map((seat) => ({
+                pool: "codex",
+                providerInstanceId: seat,
+                rank: seat === first ? 0 : 1,
+              })),
+            }),
+          ),
+        ),
+      );
+      const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+      const runtime = outcomeRuntime(
+        "thread-starts-on-expiring-account",
+        [fakeAdapter("completed", starts), fakeAdapter("completed", starts, fallbackInstanceId)],
+        bridge.layer(),
+      );
+      const services = Layer.provideMerge(
+        UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void })),
+        ),
+        Layer.mergeAll(
+          outcomeServices,
+          Layer.effect(
+            ThreadManagement.ThreadManagementService,
+            Effect.map(Orchestrator.OrchestratorV2, ({ dispatch: send, getThreadShell }) =>
+              ThreadManagement.ThreadManagementService.of({
+                dispatch: send,
+                getThreadShell,
+              } as never),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const router = yield* TurnRouter;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-pool-thread"),
+          threadId,
+          projectId: ProjectId.make("project:pool-test"),
+          title: "Pool test",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const message = (id: string) => ({
+          type: "message.dispatch" as const,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          commandId: CommandId.make(`command:${id}`),
+          threadId,
+          messageId: MessageId.make(`message:${id}`),
+          text: "Test a provider turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" as const },
+        });
+        const routed = yield* router.beforeStart!(message("first"));
+        expect(routed.modelSelection).toMatchObject({ instanceId: fallbackInstanceId });
+        // This is where the thread lives now, not a detour to come back from.
+        expect(router.primaryOf!(threadId)).toBeUndefined();
+        yield* orchestrator.dispatch(routed);
+        yield* worker.drain();
+        // The order turns round, and the conversation stays on the account that holds it.
+        first = instanceId;
+        const next = yield* router.beforeStart!(message("second"));
+        expect(next.modelSelection).toBeUndefined();
+        yield* orchestrator.dispatch(next);
+        yield* worker.drain();
+        const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+        expect(thread.modelSelection.instanceId).toBe(fallbackInstanceId);
+        expect(runs.map((run) => run.providerInstanceId)).toEqual([
+          fallbackInstanceId,
+          fallbackInstanceId,
+        ]);
+        // An agent that names an account gets that account.
+        const named = { ...modelSelection, instanceId: fallbackInstanceId, pinned: true };
+        const projectId = ProjectId.make("project:pool-test");
+        expect(yield* router.startOn!({ selection: named, projectId, createdBy: "agent" })).toBe(
+          named,
+        );
+        expect(
+          yield* router.startOn!({ selection: named, projectId, createdBy: "user" }),
+        ).toMatchObject({ instanceId, pinned: true });
+      }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(services, runtime)));
+    }),
+);
+
 it("dates a retry when every account refuses, and finishes once one frees up", async () => {
   let open = false;
   await using bridge = await fakeBridge(
