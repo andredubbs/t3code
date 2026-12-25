@@ -85,6 +85,7 @@ export const updateHandoffDeadline = Effect.fn("DesktopHomeOwner.updateHandoffDe
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const { baseDir } = yield* DesktopEnvironment.DesktopEnvironment;
+    if (typeof baseDir !== "string") return undefined;
     const marker = yield* fs
       .readFileString(path.join(baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE))
       .pipe(Effect.flatMap(decodeUpdateMarker), Effect.option);
