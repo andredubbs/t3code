@@ -36,11 +36,13 @@ export interface TurnRouterParts {
     | undefined;
   /** One question per refused run: asked once, answered once. */
   readonly asked: Map<RunId, "asking" | "stay">;
+  /** One thread moves at a time, so the other machine is tried by one before the rest follow. */
+  moving: boolean;
   readonly onAnswer: Set<Effect.Effect<void>>;
 }
 
 export const TurnRouter = Context.Reference<TurnRouterParts>("t3/orchestration-v2/TurnRouter", {
-  defaultValue: () => ({ asked: new Map(), onAnswer: new Set() }),
+  defaultValue: () => ({ asked: new Map(), moving: false, onAnswer: new Set() }),
 });
 
 /** Asks once per refused run. "asking" holds the thread; the answer wakes the workers, and "stay" falls back here. */
@@ -57,6 +59,8 @@ export const offerHost = Effect.fn("TurnRouter.offerHost")(function* (
   if (moveHost === undefined) return "stay" as const;
   const answer = asked.get(input.runId);
   if (answer !== undefined) return answer;
+  if (router.moving) return "asking" as const;
+  router.moving = true;
   if (asked.size > 500) asked.clear();
   asked.set(input.runId, "asking");
   yield* moveHost(input.threadId, input.selection).pipe(
@@ -68,6 +72,7 @@ export const offerHost = Effect.fn("TurnRouter.offerHost")(function* (
     ),
     Effect.andThen((moved) =>
       Effect.gen(function* () {
+        router.moving = false;
         // A moved thread takes no more turns here, so its answer can stay.
         if (!moved) asked.set(input.runId, "stay");
         yield* Effect.forEach(onAnswer, (wake) => wake, { discard: true });

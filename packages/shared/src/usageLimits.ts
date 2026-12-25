@@ -448,7 +448,7 @@ function resolveFreeOpenCodeFallback(input: {
 
 const NON_PAID_FUNDING_TIERS = new Set<string>(["F0", "F1", "F2"]);
 
-function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
+export function isPaidBridgeBucket(bucket: BridgePoolBucketStatus): boolean {
   if (bucket.funding === "F3") return true;
   if (bucket.chargeType != null && /metered|payg|api_credit|usage_based/i.test(bucket.chargeType)) {
     return true;

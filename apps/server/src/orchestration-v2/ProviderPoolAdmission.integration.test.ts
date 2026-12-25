@@ -37,6 +37,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderPoolAdmission from "./ProviderPoolAdmission.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { makeReleaseQueue, ReleaseQueue } from "./ReleaseQueue.ts";
 import * as ThreadOutcomeWorker from "./ThreadOutcomeWorker.ts";
 import { TurnRouter, type TurnStart } from "./TurnRouter.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -1126,6 +1127,7 @@ const outcomeRuntime = (
   );
 };
 const outcomeServices = Layer.mergeAll(
+  Layer.sync(ReleaseQueue, makeReleaseQueue),
   ServerSettings.layerTest(outcomeSettings),
   Layer.effect(
     ThreadManagement.ThreadManagementService,
@@ -1443,6 +1445,130 @@ it("dates a retry when every account refuses, and finishes once one frees up", a
     expect.stringContaining("Test a provider turn"),
   ]);
 });
+
+// 2026-12-20: one restart sent 97 interrupted turns to six dead accounts at once and 92 failed.
+effectIt.live("sends one waiting turn first, then the rest in the order people need them", () =>
+  Effect.gen(function* () {
+    let answer: "shut" | "refuses" | "open" = "shut";
+    const bridge = yield* Effect.acquireDisposable(
+      Effect.promise(() =>
+        fakeBridge(
+          (body) =>
+            answer === "open"
+              ? acquired(body.attemptId, String(body.exactTarget))
+              : {
+                  status: 503,
+                  body: {
+                    reason: "exact_target_ineligible",
+                    message: "No eligible capacity for this turn — account: awaiting observation.",
+                  },
+                },
+          () => ({
+            buckets: [
+              {
+                id: "pool-test",
+                seat: instanceId,
+                providerInstanceId: instanceId,
+                models: [modelSelection.model],
+                status: answer === "shut" ? "unavailable" : "available",
+              },
+            ],
+          }),
+        ),
+      ),
+    );
+    const starts: ProviderAdapter.ProviderAdapterTurnInput[] = [];
+    const runtime = outcomeRuntime(
+      "thread-outcome-release-order",
+      [fakeAdapter("completed", starts)],
+      bridge.layer(),
+    );
+    const onlyAccount = Layer.mergeAll(
+      outcomeServices,
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([account(instanceId)]),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const board = yield* WaitReasonBoard;
+      const queue = yield* ReleaseQueue;
+      const sweep = yield* ThreadOutcomeWorker.makeSweep;
+      const waiting = [
+        { name: "automation", createdBy: "agent", source: "mcp" },
+        { name: "older", createdBy: "user", source: "web" },
+        { name: "picked", createdBy: "user", source: "web", pinned: true },
+        { name: "phone", createdBy: "user", source: "mobile" },
+      ] as const;
+      for (const { name, createdBy, source, ...rest } of waiting) {
+        const id = ThreadId.make(`thread:${name}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${name}`),
+          threadId: id,
+          projectId: ProjectId.make("project:pool-test"),
+          title: name,
+          modelSelection: { ...modelSelection, ...rest },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy,
+          creationSource: source,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send:${name}`),
+          threadId: id,
+          messageId: MessageId.make(`message:${name}`),
+          text: name,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy,
+          creationSource: source,
+        });
+        yield* worker.drain();
+      }
+      const refusedOnce = bridge.acquisitions.length;
+      let minute = 3;
+      const next = Effect.suspend(() => minutesFromNow(minute++)).pipe(
+        Effect.flatMap(sweep),
+        Effect.andThen(worker.drain()),
+      );
+      const line = (name: string) => board.outcome(ThreadId.make(`thread:${name}`));
+      yield* next;
+      expect(bridge.acquisitions).toHaveLength(refusedOnce);
+
+      // A half fix: the account reads open and still refuses. One turn finds out for everyone.
+      answer = "refuses";
+      yield* next;
+      yield* next;
+      yield* next;
+      expect(bridge.acquisitions).toHaveLength(refusedOnce + 1);
+      expect(bridge.acquisitions.at(-1)).toMatchObject({ threadId: "thread:phone" });
+      expect(line("automation")).toMatch(/^Waiting for .+ to open$/);
+
+      answer = "shut";
+      yield* next;
+      answer = "open";
+      yield* next;
+      expect(starts).toHaveLength(1);
+      expect(line("picked")).toMatch(/^Next in line for /);
+      expect(line("automation")).toMatch(/^In line for .+, 2 ahead$/);
+      for (let pass = 0; pass < 8 && starts.length < 4; pass += 1) {
+        yield* Stream.runHead(queue.changes).pipe(Effect.timeoutOption("250 millis"));
+        yield* next;
+      }
+      expect(starts.map(({ threadId: id }) => id)).toEqual([
+        "thread:phone",
+        "thread:picked",
+        "thread:older",
+        "thread:automation",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(onlyAccount, runtime)));
+  }),
+);
 
 it("waits for a picked model while every account that has it is cooling down", async () => {
   let open = false;

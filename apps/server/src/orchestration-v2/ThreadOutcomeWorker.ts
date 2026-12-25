@@ -19,6 +19,7 @@ import {
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -32,6 +33,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { ServerConfig } from "../config.ts";
 import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -40,6 +42,14 @@ import { threadTierCeiling } from "../tierAdmission.ts";
 import { UsageLimitSources } from "../usage/UsageLimitSources.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
+import {
+  byPlace,
+  type ReleasePlace,
+  releasePlace,
+  spareAllowanceAt,
+  supersededBy,
+} from "./ReleaseOrder.ts";
+import { ReleaseQueue } from "./ReleaseQueue.ts";
 import { readRestartPlan } from "./RestartPlan.ts";
 import { RouteFacts, RouteFactsFile } from "./RouteFacts.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -57,6 +67,7 @@ import {
   isStallInterrupt,
   OUTCOME_BACKLOG_LISTED_MS,
   OUTCOME_BACKLOG_MS,
+  OUTCOME_FILED_STALE_MS,
   type OutcomeRun,
   outcomeCommandPrefix,
   outcomeMessageId,
@@ -67,8 +78,12 @@ import {
 import { WaitReasonBoard } from "./WaitReasonBoard.ts";
 
 export const OUTCOME_SWEEP_MS = 30_000;
+/** The gap while turns stand in line, so an accepted one is followed soon. */
+const OUTCOME_DRAIN_SWEEP_MS = 5_000;
 /** Continuations started per sweep, so a bad hour cannot open every thread at once. */
 export const OUTCOME_STARTS_PER_SWEEP = 2;
+const HOST_MOVE_AFTER_MS = 5 * 60_000;
+const HOST_LINE = "Waiting for this machine to catch up";
 const STRETCH_LIMIT = 12;
 /** An unchanged thread is read again this often, for facts that do not touch its row. */
 const CANDIDATE_CACHE_MS = 5 * 60_000;
@@ -136,6 +151,8 @@ interface ThreadRow {
 /** A settle written by a client is the user's; the server's and agents' are not a dismissal. */
 const SOFTWARE_COMMAND = /^(server:|mcp:|command:mcp:|thread-settle:|settle-|thread-outcome:)/;
 
+const AGENT_COMMAND = /^(command:)?mcp:/;
+
 const UNFINISHED = new Set(["failed", "interrupted", "cancelled"]);
 const LIVE = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
@@ -146,6 +163,13 @@ interface Candidate {
   readonly pinnedAt: string | null;
 }
 
+/** A turn cleared to run again, in line for its account. */
+interface Ready {
+  readonly candidate: Candidate;
+  readonly selection: ModelSelection;
+  readonly unsettle: Effect.Effect<boolean>;
+}
+
 export const makeSweep = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -153,6 +177,8 @@ export const makeSweep = Effect.gen(function* () {
   const board = yield* WaitReasonBoard;
   const moves = yield* ReportedFallbackMoves;
   const facts = yield* RouteFacts;
+  const queue = yield* ReleaseQueue;
+  const hostResources = Option.getOrUndefined(yield* Effect.serviceOption(HostResources));
   const orchestrator = Option.getOrUndefined(
     yield* Effect.serviceOption(Orchestrator.OrchestratorV2),
   );
@@ -239,6 +265,7 @@ export const makeSweep = Effect.gen(function* () {
     buckets?: ReadonlyArray<BridgePoolBucketStatus>,
   ) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    queue.providers(providers);
     const configs = (yield* settings.getSettings).providerInstances;
     if (!facts.observe({ providers, configs, buckets }, nowMs)) return;
     yield* saveFacts;
@@ -251,9 +278,28 @@ export const makeSweep = Effect.gen(function* () {
     effect.pipe(Effect.ignoreCause({ log: true }));
   if (orchestrator !== undefined) {
     yield* onChange(orchestrator.streamReactorEvents("withTurnItems"), (event) =>
-      affectsLimitRecovery(event) ? due.invalidate : Effect.void,
+      Effect.gen(function* () {
+        yield* queue.learn(event, DateTime.toEpochMillis(yield* DateTime.now));
+        if (affectsLimitRecovery(event)) yield* due.invalidate;
+      }),
     );
+    yield* onChange(queue.changes, () => due.invalidate);
+    queue.listen();
   }
+  // Reading the machine's load costs a sample every few seconds, so only while a turn is stopped.
+  let watchingHost: Fiber.Fiber<void> | undefined;
+  const watchHost = Effect.fnUntraced(function* (stopped: boolean) {
+    if (hostResources === undefined || stopped === (watchingHost !== undefined)) return;
+    if (watchingHost !== undefined) {
+      const watching = watchingHost;
+      watchingHost = undefined;
+      yield* Fiber.interrupt(watching);
+      return;
+    }
+    watchingHost = yield* Stream.runForEach(hostResources.pressure, (pressure) =>
+      Effect.flatMap(DateTime.now, (now) => queue.host(pressure, DateTime.toEpochMillis(now))),
+    ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
+  });
   if (providerRegistry !== undefined) {
     // What is true at startup is the baseline that later changes are measured against.
     yield* logged(
@@ -370,15 +416,27 @@ export const makeSweep = Effect.gen(function* () {
     const settled = body.settledOverride === "settled";
     let dismissed = false;
     if (settled) {
-      const [event] = yield* sql<{ readonly command_id: string | null }>`
-        SELECT command_id FROM orchestration_events
+      const [event] = yield* sql<{
+        readonly command_id: string | null;
+        readonly occurred_at: string;
+      }>`
+        SELECT command_id, occurred_at FROM orchestration_events
         WHERE application_event_version = 2 AND aggregate_kind = 'thread'
           AND stream_id = ${threadId} AND event_type = 'thread.settled'
         ORDER BY sequence DESC LIMIT 1
       `;
       // A thread with no settle event was created hidden, which dismisses nothing.
-      dismissed = event?.command_id != null && !SOFTWARE_COMMAND.test(event.command_id);
+      dismissed =
+        event?.command_id != null &&
+        (!SOFTWARE_COMMAND.test(event.command_id) ||
+          // An agent that filed it after it stopped was done with it, unless it only just stopped.
+          (AGENT_COMMAND.test(event.command_id) &&
+            Date.parse(event.occurred_at) > latest.endedAtMs &&
+            nowMs - latest.endedAtMs > OUTCOME_FILED_STALE_MS));
     }
+    const superseded = yield* supersededBy(ThreadId.make(threadId), latest.endedAtMs).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
     const [request] = yield* sql<{ readonly found: number }>`
       SELECT 1 AS found FROM orchestration_v2_projection_runtime_requests
       WHERE thread_id = ${threadId} AND status = 'pending' LIMIT 1
@@ -404,6 +462,7 @@ export const makeSweep = Effect.gen(function* () {
         waitingOnInput: request !== undefined,
         armedResumeAtMs: resetAtMs > nowMs ? resetAtMs : null,
         parentTold: parent !== undefined,
+        superseded,
         runs,
       },
     } satisfies Candidate;
@@ -434,6 +493,7 @@ export const makeSweep = Effect.gen(function* () {
     );
 
   let lastSweepMs = Number.NEGATIVE_INFINITY;
+  let gapMs = OUTCOME_SWEEP_MS;
   // Reading a few hundred threads takes seconds on a large database, and most never change.
   const cache = new Map<
     string,
@@ -447,7 +507,7 @@ export const makeSweep = Effect.gen(function* () {
     at?: number,
   ) {
     const nowMs = at ?? DateTime.toEpochMillis(yield* DateTime.now);
-    if (nowMs - lastSweepMs < OUTCOME_SWEEP_MS) return;
+    if (nowMs - lastSweepMs < gapMs) return;
     if (at === undefined && (yield* due.isIdle(nowMs))) return;
     lastSweepMs = nowMs;
     const readVersion = yield* due.version;
@@ -471,6 +531,26 @@ export const makeSweep = Effect.gen(function* () {
       }>
     >();
     let starts = 0;
+    const ready: Array<Ready> = [];
+    let stopped = false;
+    const announceDecision = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      runId: RunId,
+      decision: string,
+      incident?: string,
+    ) {
+      if (announced.get(threadId) === decision) return;
+      announced.set(threadId, decision);
+      if (decision === "none") return;
+      yield* Effect.logInfo("orchestration-v2.thread-outcome.decision", {
+        threadId,
+        runId,
+        decision,
+        ...(incident === undefined ? {} : { incident }),
+      });
+    });
+    const accountName = (instanceId: string) =>
+      providers.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId;
 
     if (pinned === null) {
       pinned = new Map(
@@ -486,9 +566,11 @@ export const makeSweep = Effect.gen(function* () {
             thread,
             nowMs,
             sinceMs,
-            accountName: (instanceId) =>
-              providers.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId,
-            routeChangedAtMs: facts.changedAtMs,
+            accountName,
+            seatRefusals: queue.refusals(),
+            ranSince: queue.ranSince,
+            wasStrainedAt: queue.wasStrainedAt,
+            routeMovedSince: facts.movedSince,
             serverChangedAtMs: facts.serverChangedAtMs(),
             reopenedEarly: (originSelection, originResetAtMs) =>
               hasOriginWindowRolledOverEarly({
@@ -553,7 +635,7 @@ export const makeSweep = Effect.gen(function* () {
           if (candidate === null) return;
           plan = planFor(candidate);
         }
-        const { thread, projectId, settled } = candidate;
+        const { thread, settled } = candidate;
         const latest = thread.runs[0]!;
 
         if (plan.kind === "continue") {
@@ -590,25 +672,20 @@ export const makeSweep = Effect.gen(function* () {
           return;
         }
 
-        const summary =
-          plan.kind === "continue" ? `continue on ${plan.selection.instanceId}` : null;
-        const decision =
-          summary ??
-          (plan.kind === "wait" || plan.kind === "ask" ? `${plan.kind} ${plan.line}` : "none");
-        if (announced.get(thread.id) !== decision) {
-          announced.set(thread.id, decision);
-          if (plan.kind !== "none") {
-            yield* Effect.logInfo("orchestration-v2.thread-outcome.decision", {
-              threadId: thread.id,
-              runId: latest.id,
-              decision,
-              ...(plan.kind === "wait" && plan.incident !== undefined
-                ? { incident: plan.incident }
-                : {}),
-            });
-          }
+        if (plan.kind !== "continue") {
+          yield* announceDecision(
+            thread.id,
+            latest.id,
+            plan.kind !== "none"
+              ? `${plan.kind} ${plan.line}`
+              : thread.superseded === null
+                ? "none"
+                : `dropped, ${thread.superseded}`,
+            plan.kind === "wait" ? plan.incident : undefined,
+          );
         }
         if (plan.kind === "none") return;
+        stopped = true;
 
         // Waiting is quiet: a filed thread comes back when it starts or truly needs the user.
         const unsettle = settled
@@ -621,47 +698,7 @@ export const makeSweep = Effect.gen(function* () {
           : Effect.succeed(true);
 
         if (plan.kind === "continue") {
-          if (starts >= OUTCOME_STARTS_PER_SWEEP) return;
-          starts += 1;
-          yield* unsettle;
-          const origin = thread.selection;
-          const moved =
-            plan.selection.instanceId !== origin.instanceId ||
-            plan.selection.model !== origin.model;
-          const started = yield* dispatch({
-            type: "message.dispatch",
-            // A rejected command id stays rejected, so each minute may ask again. The run can
-            // only be continued while it is the latest, so this never starts it twice.
-            commandId: CommandId.make(
-              `${outcomeCommandPrefix(latest.id)}${Math.floor(nowMs / 60_000)}`,
-            ),
-            messageId: MessageId.make(outcomeMessageId(latest.id)),
-            threadId: thread.id,
-            manualContinuationOfRunId: latest.id,
-            modelSelection: plan.selection,
-            text: "",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "agent",
-            creationSource: "server",
-            notification: {
-              source: { kind: "system" },
-              outcome: "updated",
-              summary: "Retried because the last run did not finish",
-            },
-          });
-          // The move is borrowed: the thread goes back to its own account once it is idle there.
-          if (started && moved) {
-            moves.push({
-              threadId: thread.id,
-              projectId,
-              origin,
-              fallback: plan.selection,
-              usageLimitResetAt:
-                latest.failure?.class === "usage_limit" ? (latest.failure.resetAt ?? null) : null,
-              nowMs,
-            });
-          }
+          ready.push({ candidate, selection: plan.selection, unsettle });
           return;
         }
         if (plan.kind === "wait") {
@@ -684,6 +721,128 @@ export const makeSweep = Effect.gen(function* () {
         ),
       );
     }
+
+    const start = Effect.fnUntraced(function* ({ candidate, selection, unsettle }: Ready) {
+      const { thread, projectId } = candidate;
+      const latest = thread.runs[0]!;
+      const origin = thread.selection;
+      yield* unsettle;
+      queue.started(thread.id, selection, failureKind(latest.failure), nowMs);
+      const started = yield* dispatch({
+        type: "message.dispatch",
+        // A rejected command id stays rejected, so each minute may ask again. The run can
+        // only be continued while it is the latest, so this never starts it twice.
+        commandId: CommandId.make(
+          `${outcomeCommandPrefix(latest.id)}${Math.floor(nowMs / 60_000)}`,
+        ),
+        messageId: MessageId.make(outcomeMessageId(latest.id)),
+        threadId: thread.id,
+        manualContinuationOfRunId: latest.id,
+        modelSelection: selection,
+        text: "",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "system" },
+          outcome: "updated",
+          summary: "Retried because the last run did not finish",
+        },
+      });
+      if (!started) queue.notStarted(thread.id);
+      // The move is borrowed: the thread goes back to its own account once it is idle there.
+      if (
+        started &&
+        (selection.instanceId !== origin.instanceId || selection.model !== origin.model)
+      ) {
+        moves.push({
+          threadId: thread.id,
+          projectId,
+          origin,
+          fallback: selection,
+          usageLimitResetAt:
+            latest.failure?.class === "usage_limit" ? (latest.failure.resetAt ?? null) : null,
+          nowMs,
+        });
+      }
+    });
+
+    const line: Array<Ready & { readonly place: ReleasePlace; readonly failedAtMs: number }> = [];
+    for (const entry of ready) {
+      const { thread } = entry.candidate;
+      const place = yield* releasePlace(thread.id, nowMs).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        // A place that cannot be read costs the thread its turn in line, never its restart.
+        Effect.orElseSucceed((): ReleasePlace => ({ rank: 2, personAtMs: 0 })),
+      );
+      line.push({ ...entry, place, failedAtMs: thread.runs[0]!.endedAtMs });
+    }
+    line.sort(byPlace);
+    const ahead = new Map<string, number>();
+    const waitingFirst = new Set<string>();
+    for (const entry of line) {
+      const { thread } = entry.candidate;
+      const latest = thread.runs[0]!;
+      const { instanceId, model } = entry.selection;
+      const account = accountName(instanceId);
+      const before = ahead.get(instanceId) ?? 0;
+      let reason: string | null = null;
+      const strainedSinceMs = queue.strainedSinceMs();
+      if (strainedSinceMs !== null) {
+        // A build spikes the load for a minute or two. A move is for a machine that stays full.
+        const moveAtMs = strainedSinceMs + HOST_MOVE_AFTER_MS;
+        if (nowMs >= moveAtMs) {
+          const { selection } = thread;
+          yield* offerHost(router, scope, { threadId: thread.id, runId: latest.id, selection });
+        } else {
+          wakeAtMs = Math.min(wakeAtMs, moveAtMs);
+        }
+        reason = HOST_LINE;
+      } else {
+        const answer = queue.ask({
+          selection: entry.selection,
+          kind: failureKind(latest.failure),
+          movedSince: (atMs) => facts.movedSince(instanceId, atMs),
+          nowMs,
+        });
+        const spareAtMs =
+          entry.place.rank < 3
+            ? nowMs
+            : spareAllowanceAt(
+                providers.find((provider) => provider.instanceId === instanceId),
+                model,
+                nowMs,
+              );
+        if (!answer.open) {
+          if (answer.atMs !== undefined) wakeAtMs = Math.min(wakeAtMs, answer.atMs);
+          reason =
+            answer.why === "crash"
+              ? `Waiting for ${account} to answer again`
+              : before === 0
+                ? `Next in line for ${account}`
+                : `In line for ${account}, ${before} ahead`;
+        } else if (starts >= OUTCOME_STARTS_PER_SWEEP || (entry.place.rank === 3 && before > 0)) {
+          reason = `In line for ${account}${before === 0 ? "" : `, ${before} ahead`}`;
+        } else if (spareAtMs > nowMs) {
+          wakeAtMs = Math.min(wakeAtMs, spareAtMs);
+          reason = `Waiting for ${account} to have room to spare`;
+        }
+      }
+      if (reason !== null) {
+        ahead.set(instanceId, before + 1);
+        if (entry.place.rank < 2) waitingFirst.add(instanceId);
+        lines.set(thread.id, reason);
+        yield* announceDecision(thread.id, latest.id, `queued ${reason}`);
+        continue;
+      }
+      starts += 1;
+      yield* announceDecision(thread.id, latest.id, `continue on ${instanceId}`);
+      yield* start(entry);
+    }
+    queue.setWaitingFirst(waitingFirst);
+    gapMs = line.length > starts ? OUTCOME_DRAIN_SWEEP_MS : OUTCOME_SWEEP_MS;
+    yield* watchHost(stopped);
 
     // One pinned thread stands for every thread that needs the same thing.
     const wanted = new Set<ThreadId>();

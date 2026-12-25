@@ -81,6 +81,7 @@ import {
   scheduledTaskEffectiveSendMode,
   scheduledTaskThreadMode,
 } from "@t3tools/contracts/scheduledTask";
+import { severeHostPressureKinds } from "@t3tools/contracts/resourceTelemetry";
 import { SECRET_REQUEST_UNSAVED_NOTE } from "@t3tools/contracts/secretRequest";
 import {
   isProviderAvailable,
@@ -165,6 +166,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -3698,20 +3700,25 @@ const make = Effect.gen(function* () {
       );
       // Only this machine can say which of its sign-ins work, so another one asks instead of guessing.
       const { liveModel } = input;
+      const hostResources = yield* Effect.serviceOption(HostResources);
       const live =
         liveModel === undefined
           ? undefined
-          : liveSeatForModel({
-              selection: {
-                instanceId: ProviderInstanceId.make(liveModel.instanceId),
-                model: liveModel.model,
-              },
-              providers: yield* loadProviders,
-              settings,
-              now: yield* Clock.currentTimeMillis,
-              bridgeBuckets: (yield* pool.getPoolStatus()) ?? undefined,
-              orBest: liveModel.orBest,
-            });
+          : // A machine that is choking itself takes nobody else's work.
+            Option.isSome(hostResources) &&
+              severeHostPressureKinds(yield* hostResources.value.readPressure).length > 0
+            ? null
+            : liveSeatForModel({
+                selection: {
+                  instanceId: ProviderInstanceId.make(liveModel.instanceId),
+                  model: liveModel.model,
+                },
+                providers: yield* loadProviders,
+                settings,
+                now: yield* Clock.currentTimeMillis,
+                bridgeBuckets: (yield* pool.getPoolStatus()) ?? undefined,
+                orBest: liveModel.orBest,
+              });
       const enabledForCaller = (provider: ServerProvider) =>
         parent === undefined ||
         resolveProjectProviderInstanceEnabled(

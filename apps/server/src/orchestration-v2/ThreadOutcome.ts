@@ -5,6 +5,7 @@ import { type FailedRoute, failureScope } from "@t3tools/shared/fallbackRoutes";
 import * as DateTime from "effect/DateTime";
 
 import { isRetryablePoolRefusal } from "./PoolDenialFailure.ts";
+import type { SeatRefusal } from "./ReleaseQueue.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -22,6 +23,8 @@ export const OUTCOME_MAX_RETRIES = 6;
 /** Refusals before any model ran cost nothing, so each route in a long chain gets its try. */
 export const OUTCOME_MAX_REFUSALS = 10;
 export const OUTCOME_SLOW_RETRY_MS = 24 * HOUR;
+/** A turn an agent filed away while it waited is still tried this long, and then is not wanted. */
+export const OUTCOME_FILED_STALE_MS = 24 * HOUR;
 /** A request still failing this long after it first did stays failed. */
 export const OUTCOME_STOP_AFTER_MS = 7 * 24 * HOUR;
 /** Retries that reached a model and still failed, before they slow to one a day. */
@@ -66,6 +69,8 @@ export interface OutcomeThread {
   readonly armedResumeAtMs: number | null;
   /** A delegated child whose parent already has the result. */
   readonly parentTold: boolean;
+  /** Where its work went, when it moved, was carried on or was started again somewhere else. */
+  readonly superseded: string | null;
   /** The unfinished runs since the last completed one, newest first. */
   readonly runs: ReadonlyArray<OutcomeRun>;
 }
@@ -86,7 +91,7 @@ export type ThreadOutcomePlan =
 /** Leads every ask, and nothing else: the only line that may go in front of a title. */
 export const ASK_PREFIX = "Needs you: ";
 
-type FailureKind = "limit" | "seat" | "key" | "signin" | "other";
+export type FailureKind = "limit" | "seat" | "key" | "signin" | "other";
 
 /** The shared record of each kind of refusal. Closing one is a reason to look at its turns again. */
 export const REFUSAL_INCIDENTS: Readonly<Record<Exclude<FailureKind, "other">, string>> = {
@@ -126,7 +131,7 @@ function refusalLine(kind: FailureKind, account: string): string {
   return `Waiting for ${account} to open`;
 }
 
-const resetAtMs = (run: OutcomeRun): number => {
+const resetAtMs = (run: Pick<OutcomeRun, "failure">): number => {
   const value = run.failure?.resetAt;
   return value == null ? Number.NaN : Date.parse(value);
 };
@@ -152,13 +157,19 @@ export function planThreadOutcome(input: {
     failures: ReadonlyArray<FailedRoute>,
   ) => ModelSelection | null;
   readonly accountName: (instanceId: string) => string;
-  /** When anything a refusal on this account depended on last changed. */
-  readonly routeChangedAtMs: (instanceId: string, incident: string) => number;
+  /** True when what a refusal on this account at `atMs` depended on is different now. */
+  readonly routeMovedSince: (instanceId: string, atMs: number, incident: string) => boolean;
   readonly serverChangedAtMs: number;
   /** A live reading shows the window that refused this run has already reopened. */
   readonly reopenedEarly: (selection: ModelSelection, resetAtMs: number) => boolean;
   /** True when `selection` would meet the same failure. */
   readonly sharesFailure: (failed: FailedRoute, selection: ModelSelection) => boolean;
+  /** What accounts last told other threads. One refusal is enough for everyone waiting on it. */
+  readonly seatRefusals: ReadonlyArray<SeatRefusal>;
+  /** True when any thread's turn got through on this account and model after `atMs`. */
+  readonly ranSince: (selection: ModelSelection, atMs: number) => boolean;
+  /** True when the machine was choking at that moment, which is no fault of the turn or its route. */
+  readonly wasStrainedAt: (ms: number) => boolean;
 }): ThreadOutcomePlan {
   const { thread, nowMs, sinceMs } = input;
   const latest = thread.runs[0];
@@ -168,6 +179,7 @@ export function planThreadOutcome(input: {
     thread.dismissed ||
     thread.waitingOnInput ||
     thread.parentTold ||
+    thread.superseded !== null ||
     (thread.snoozedUntilMs !== null && thread.snoozedUntilMs > nowMs)
   ) {
     return NONE;
@@ -214,7 +226,10 @@ export function planThreadOutcome(input: {
   // Nothing says when a crash or a dropped stream is worth another try, so only those back off.
   const delay = slow
     ? OUTCOME_SLOW_RETRY_MS
-    : seatBound || retries.length === 0
+    : seatBound ||
+        retries.length === 0 ||
+        input.serverChangedAtMs > latest.endedAtMs ||
+        input.wasStrainedAt(latest.endedAtMs)
       ? 0
       : OUTCOME_RETRY_DELAYS_MS[Math.min(retries.length, OUTCOME_RETRY_DELAYS_MS.length - 1)]!;
   const due = latest.endedAtMs + delay;
@@ -223,12 +238,17 @@ export function planThreadOutcome(input: {
   }
 
   // A refusal stands until what it depended on changes, never for a set time.
-  const stands = (run: OutcomeRun, refusal: Exclude<FailureKind, "other">, at: ModelSelection) => {
+  const stands = (
+    run: Pick<OutcomeRun, "failure" | "endedAtMs">,
+    refusal: Exclude<FailureKind, "other">,
+    at: ModelSelection,
+  ) => {
+    if (input.ranSince(at, run.endedAtMs)) return false;
     const resetMs = resetAtMs(run);
     if (resetMs > nowMs) return !input.reopenedEarly(at, resetMs);
     if (resetMs > run.endedAtMs) return false;
     return (
-      input.routeChangedAtMs(at.instanceId, REFUSAL_INCIDENTS[refusal]) <= run.endedAtMs &&
+      !input.routeMovedSince(at.instanceId, run.endedAtMs, REFUSAL_INCIDENTS[refusal]) &&
       // Facts can change where nobody can see them, so even a silent account is asked once a day.
       nowMs - run.endedAtMs < OUTCOME_SLOW_RETRY_MS
     );
@@ -244,20 +264,42 @@ export function planThreadOutcome(input: {
     if (run.selection === null || run.status !== "failed" || refusal === "other") continue;
     if (stands(run, refusal, run.selection)) exclude(run, run.selection);
   }
+  const told = input.seatRefusals.filter((refusal) => {
+    const why = failureKind(refusal.failure);
+    return why !== "other" && stands(refusal, why, refusal.selection);
+  });
+  /** Another thread was just refused there. A limit can be one model's, so only the same model counts. */
+  const shutAt = (selection: ModelSelection) =>
+    told.find(
+      ({ route }) =>
+        (route.model === selection.model || route.scope === "credential") &&
+        input.sharesFailure(route, selection),
+    );
   const changedByUser =
     latest.selection !== null &&
     (latest.selection.instanceId !== thread.selection.instanceId ||
       latest.selection.model !== thread.selection.model);
   // The thread's own route comes first whenever no standing refusal covers it.
-  const inPlace =
+  const wanted =
     seatBound || changedByUser
       ? !failures.some((failed) => input.sharesFailure(failed, thread.selection))
-      : retries.length === 0;
-  if (!inPlace && !seatBound && latest.selection !== null) {
+      : retries.length === 0 || input.wasStrainedAt(latest.endedAtMs);
+  if (!wanted && !seatBound && latest.selection !== null) {
     exclude(latest, latest.selection);
   }
-  const selection = inPlace ? thread.selection : input.pickAccount(excluded, failures);
-  if (selection !== null) return { kind: "continue", selection };
+  let shutUntil = Number.POSITIVE_INFINITY;
+  let selection = wanted ? thread.selection : input.pickAccount(excluded, failures);
+  // Each pass rules out one more refused route, so this ends once none of them is left.
+  for (const _ of told) {
+    const shut = selection === null ? undefined : shutAt(selection);
+    if (shut === undefined) break;
+    excluded.add(shut.route.instanceId);
+    failures.push(shut.route);
+    const until = resetAtMs(shut);
+    if (until > nowMs) shutUntil = Math.min(shutUntil, until);
+    selection = input.pickAccount(excluded, failures);
+  }
+  if (selection !== null && shutAt(selection) === undefined) return { kind: "continue", selection };
 
   if (kind === "signin" && latest.selection !== null) {
     const instanceId = latest.selection.instanceId;
@@ -267,11 +309,12 @@ export function planThreadOutcome(input: {
       pin: `signin:${instanceId}`,
     };
   }
-  if (reset !== null) {
+  const reopens = Math.min(reset ?? Number.POSITIVE_INFINITY, shutUntil);
+  if (Number.isFinite(reopens)) {
     return {
       kind: "wait",
-      untilMs: reset,
-      line: `Retrying ${formatWhen(reset, nowMs)} when limits reset`,
+      untilMs: reopens,
+      line: `Retrying ${formatWhen(reopens, nowMs)} when limits reset`,
       incident: REFUSAL_INCIDENTS.limit,
     };
   }

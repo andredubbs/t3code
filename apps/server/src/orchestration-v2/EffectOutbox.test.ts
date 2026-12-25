@@ -34,6 +34,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { makeReleaseQueue, ReleaseQueue } from "./ReleaseQueue.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import {
   makeProviderSession,
@@ -313,6 +314,58 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
       assert.equal(yield* claim, "effect:plan-elsewhere");
     }).pipe(Effect.scoped, Effect.provide(layerIsolatedOutbox)),
   );
+
+  // 2026-12-20: 97 interrupted turns went back to six dead accounts together and 92 failed.
+  it.effect("restarts one turn on an account and the rest once it gets through", () => {
+    const releases = makeReleaseQueue();
+    return Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      releases.listen();
+      const names = ["one", "two", "three"];
+      for (const name of names) {
+        const id = `run:line-${name}`;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+          VALUES (${id}, ${`thread:line-${name}`}, 1, 'codex', 'interrupted', '2026-12-20T17:08:00.000Z',
+            '{"modelSelection":{"instanceId":"codex","model":"astra"}}', 'codex')
+        `;
+      }
+      yield* outbox.enqueue(
+        names.map((name) => ({
+          id: `effect:line-${name}`,
+          commandId: CommandId.make(`command:line-${name}`),
+          threadId: ThreadId.make(`thread:line-${name}`),
+          request: {
+            type: "provider-runtime.continue" as const,
+            sourceRunId: RunId.make(`run:line-${name}`),
+          },
+        })),
+      );
+      const claim = Effect.map(outbox.claimNext({ workerId: "line", lane: "turns" }), (effect) =>
+        Option.isSome(effect) ? effect.value.id : null,
+      );
+      assert.equal(yield* claim, "effect:line-one");
+      assert.isNull(yield* claim);
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt({ lane: "turns" })));
+      const threadId = ThreadId.make("thread:line-one");
+      yield* releases.learn(
+        {
+          type: "turn-item.updated",
+          threadId,
+          payload: { type: "reasoning", runId: RunId.make("run:line-one-again"), threadId },
+        } as never,
+        1,
+      );
+      assert.equal(yield* claim, "effect:line-three");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerIsolatedOutbox.pipe(Layer.provide(Layer.succeed(ReleaseQueue, releases))),
+      ),
+    );
+  });
 
   it.effect("fails an effect type this build does not know from the housekeeping lane", () =>
     Effect.gen(function* () {

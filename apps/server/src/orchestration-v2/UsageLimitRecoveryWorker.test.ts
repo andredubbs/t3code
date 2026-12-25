@@ -51,6 +51,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
+import { makeReleaseQueue, ReleaseQueue } from "./ReleaseQueue.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import {
@@ -483,7 +484,12 @@ function makeProvider(
       driver === "antigravity"
         ? [
             { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
-            { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", isCustom: false, capabilities: null },
+            {
+              slug: "gemini-4-hydrogen",
+              name: "Gemini 4 Hydrogen",
+              isCustom: false,
+              capabilities: null,
+            },
           ]
         : [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
     slashCommands: [],
@@ -645,7 +651,9 @@ describe("limitFallbackCommand automatic failover", () => {
     });
 
     it("leaves a refusal alone when the router did not put the thread on that seat", () => {
-      const onlyHop = [{ id: run2, providerInstanceId: ProviderInstanceId.make("antigravity-icloud") }];
+      const onlyHop = [
+        { id: run2, providerInstanceId: ProviderInstanceId.make("antigravity-icloud") },
+      ];
       assert.isNull(
         limitFallbackCommand({
           thread: refused("antigravity-icloud"),
@@ -659,7 +667,9 @@ describe("limitFallbackCommand automatic failover", () => {
 
     it("is not a candidate unless the candidate query marked the seat unavailable", () => {
       const thread = { ...refused("antigravity-icloud") } as {
-        -readonly [K in keyof ProjectionStore.ProjectionLimitRecoveryCandidate]: ProjectionStore.ProjectionLimitRecoveryCandidate[K];
+        -readonly [
+          K in keyof ProjectionStore.ProjectionLimitRecoveryCandidate
+        ]: ProjectionStore.ProjectionLimitRecoveryCandidate[K];
       };
       delete thread.seatUnavailable;
       assert.isNull(limitFallbackCommand({ thread, nowMs, providers, settings, runs: chain }));
@@ -669,7 +679,9 @@ describe("limitFallbackCommand automatic failover", () => {
       const hops = [1, 2, 3, 4, 5].map((n) => RunId.make(`run:h${n}`));
       const longChain = hops.map((id, index) => ({
         id,
-        providerInstanceId: ProviderInstanceId.make(index % 2 === 0 ? "antigravity" : "antigravity-icloud"),
+        providerInstanceId: ProviderInstanceId.make(
+          index % 2 === 0 ? "antigravity" : "antigravity-icloud",
+        ),
         ...(index === 0 ? {} : { manualContinuationOfRunId: hops[index - 1]! }),
       }));
       assert.isNull(
@@ -726,6 +738,7 @@ describe("limitFallbackCommand automatic failover", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getLimitRecoveryCandidates: () =>
                 Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
@@ -810,6 +823,7 @@ describe("limitFallbackCommand automatic failover", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getLimitRecoveryCandidates: () =>
                 Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
@@ -980,6 +994,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getLimitRecoveryCandidates: () =>
                 Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
@@ -1184,22 +1199,19 @@ describe("auto-fallback primary model return", () => {
       originSelection.model,
       100,
     );
-    const decide = (originChangedAtMs: number, projection = makeProjection()) =>
+    const decide = (originRepaired: boolean, projection = makeProjection()) =>
       limitFallbackReturnDecision({
         record,
         projection,
         nowMs,
         providers: [unmetered],
         settings,
-        originChangedAtMs,
+        originRepaired,
       }).action;
-    assert.equal(decide(record.switchedAtMs - 1), "keep");
-    assert.equal(decide(record.switchedAtMs + 1), "restore");
+    assert.equal(decide(false), "keep");
+    assert.equal(decide(true), "restore");
     // Filing a thread away does not make the stand-in its home.
-    assert.equal(
-      decide(record.switchedAtMs + 1, makeProjection({ settledOverride: "settled" })),
-      "keep",
-    );
+    assert.equal(decide(true, makeProjection({ settledOverride: "settled" })), "keep");
   });
 
   // 2026-12-19: the user lowered the fallback's effort; the return switched the thread anyway.

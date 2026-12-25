@@ -15,6 +15,9 @@ import {
   planThreadOutcome,
 } from "./ThreadOutcome.ts";
 import { makeRouteFacts } from "./RouteFacts.ts";
+import { spareAllowanceAt } from "./ReleaseOrder.ts";
+import { makeReleaseQueue, type SeatRefusal } from "./ReleaseQueue.ts";
+import { threadHome } from "./ThreadHome.ts";
 import { makeWaitReasonBoard } from "./WaitReasonBoard.ts";
 import { withWaitReason } from "./WaitReasonStream.ts";
 
@@ -50,6 +53,10 @@ const plan = (
     readonly changedAtMs?: Readonly<Record<string, number>>;
     readonly serverChangedAtMs?: number;
     readonly reopened?: boolean;
+    readonly superseded?: string;
+    readonly strained?: boolean;
+    readonly ran?: boolean;
+    readonly seatRefusals?: ReadonlyArray<SeatRefusal>;
   } = {},
 ) => {
   const thread: OutcomeThread = {
@@ -61,6 +68,7 @@ const plan = (
     waitingOnInput: false,
     armedResumeAtMs: null,
     parentTold: false,
+    superseded: input.superseded ?? null,
     runs: runs.map((run, index) => (index === runs.length - 1 ? { ...run, recovery: false } : run)),
   };
   return planThreadOutcome({
@@ -68,8 +76,11 @@ const plan = (
     nowMs,
     sinceMs,
     accountName: (instanceId) => instanceId,
-    routeChangedAtMs: (instanceId) =>
-      Math.max(input.changedAtMs?.[instanceId] ?? 0, input.serverChangedAtMs ?? 0),
+    routeMovedSince: (instanceId, atMs) =>
+      Math.max(input.changedAtMs?.[instanceId] ?? 0, input.serverChangedAtMs ?? 0) > atMs,
+    seatRefusals: input.seatRefusals ?? [],
+    ranSince: () => input.ran === true,
+    wasStrainedAt: () => input.strained === true,
     serverChangedAtMs: input.serverChangedAtMs ?? 0,
     reopenedEarly: () => input.reopened === true,
     sharesFailure: (failure, selection) => failure.instanceId === selection.instanceId,
@@ -249,21 +260,140 @@ it("dates only real changes to an account, across restarts", () => {
   see(1, "a", "unavailable");
   // Another probe with the same answer, and a pool that said nothing, are not news.
   expect([see(2, "a", "unavailable"), see(3, "a")]).toEqual([false, false]);
-  expect(facts.changedAtMs("omp")).toBe(1);
+  expect(facts.movedSince("omp", 1)).toBe(false);
   see(4, "a", "available");
-  expect(facts.changedAtMs("omp")).toBe(4);
+  expect([facts.movedSince("omp", 3), facts.movedSince("omp", 4)]).toEqual([true, false]);
   see(5, "b");
-  expect(facts.changedAtMs("omp")).toBe(5);
+  expect(facts.movedSince("omp", 4)).toBe(true);
+  // 2026-12-24: ten accounts read as changed while the pool restarted, and nothing had.
+  see(6, "a");
+  expect([facts.movedSince("omp", 4), facts.movedSince("omp", 5)]).toEqual([false, true]);
+  see(7, "a", "unavailable");
+  expect(facts.movedSince("omp", 6)).toBe(false);
 
   const restarted = makeRouteFacts();
   restarted.load(facts.file(), "v1", 100);
-  expect(restarted.changedAtMs("omp")).toBe(5);
+  expect(restarted.movedSince("omp", 6)).toBe(false);
   restarted.incidentClosed("t3-provider-authentication", 50);
-  expect(restarted.changedAtMs("omp", "t3-provider-authentication")).toBe(50);
-  expect(restarted.changedAtMs("omp", "t3-pool-refused-turn")).toBe(5);
+  expect(restarted.movedSince("omp", 49, "t3-provider-authentication")).toBe(true);
+  expect(restarted.movedSince("omp", 49, "t3-pool-refused-turn")).toBe(false);
   const updated = makeRouteFacts();
   updated.load(facts.file(), "v2", 100);
-  expect(updated.changedAtMs("omp")).toBe(100);
+  expect(updated.movedSince("omp", 99)).toBe(true);
+});
+
+it("lets another thread's refusal stand for this one until the account changes", () => {
+  const at = sinceMs + HOUR;
+  const seatRefusals = [
+    {
+      route: { instanceId: "omp", model: "cheap", scope: "quota" as const },
+      failure: { class: "usage_limit" as const, message: "Spent", code: null, retryable: null },
+      selection: home,
+      endedAtMs: at,
+    },
+  ];
+  const mine = [failed(at - HOUR, "dropped", { reachedModel: false })];
+  const only = { accounts: [home], seatRefusals };
+  expect(plan(mine, at + 60_000, only)).toMatchObject({ kind: "wait" });
+  expect(plan(mine, at + 60_000, { seatRefusals })).toMatchObject({ selection: other });
+  expect(plan(mine, at + 60_000, { ...only, changedAtMs: { omp: at + 1 } })).toMatchObject({
+    kind: "continue",
+  });
+  // A turn that got through there answers it too, whoever sent it.
+  expect(plan(mine, at + 60_000, { ...only, ran: true })).toMatchObject({ kind: "continue" });
+  expect(plan(mine, at + 60_000, { superseded: "moved to another machine" })).toEqual({
+    kind: "none",
+  });
+});
+
+it.effect("counts turns that dropped together once, and holds nothing over from an old build", () =>
+  Effect.gen(function* () {
+    const queue = makeReleaseQueue();
+    const drop = (name: string, nowMs: number) =>
+      Effect.gen(function* () {
+        const run = {
+          id: RunId.make(name),
+          threadId: ThreadId.make(name),
+          rootNodeId: null,
+          status: "running",
+          modelSelection: home,
+          userMessageId: name,
+        };
+        yield* queue.learn({ type: "run.updated", payload: run } as never, nowMs);
+        yield* queue.learn(
+          {
+            type: "turn-item.updated",
+            payload: {
+              type: "error",
+              status: "failed",
+              runId: run.id,
+              threadId: run.threadId,
+              failure: { class: "provider_error", message: "socket closed" },
+            },
+          } as never,
+          nowMs,
+        );
+      });
+    const ask = (nowMs: number, moved = false) =>
+      queue.ask({ selection: home, kind: "other", movedSince: () => moved, nowMs }).open;
+    for (const name of ["a", "b", "c", "d"]) yield* drop(name, 1);
+    expect([ask(30_000), ask(30_000, true), ask(61_000)]).toEqual([false, true, true]);
+    queue.started(ThreadId.make("a"), home, "other", 61_000);
+    expect(ask(61_000)).toBe(false);
+    yield* drop("a", 62_000);
+    expect([ask(122_001), ask(62_000 + 5 * 60_000)]).toEqual([false, true]);
+  }),
+);
+
+it("does not back off from a failure the machine caused", () => {
+  const at = sinceMs + HOUR;
+  const runs = [failed(at, "socket closed"), failed(at - 60_000, "socket closed")];
+  expect(plan(runs, at + 3 * 60_000)).toMatchObject({ kind: "wait" });
+  expect(plan(runs, at + 3 * 60_000, { strained: true })).toMatchObject({
+    kind: "continue",
+    selection: home,
+  });
+});
+
+it("finds a thread's own model in its history", () => {
+  const astra = { ...on("codex"), model: "astra" };
+  const opus = { ...on("claude"), model: "opus", pinned: true };
+  const by = (who: "person" | "software" | "harness", selection: typeof opus | typeof astra) => ({
+    atMs: 1,
+    selection,
+    by: who,
+  });
+  const rescued = [by("person", astra), by("software", opus)];
+  expect(threadHome(rescued)).toMatchObject({ home: astra });
+  // The app sends the model already shown with every message. That is not a choice.
+  expect(threadHome([...rescued, by("person", { ...opus, pinned: false })])).toMatchObject({
+    home: astra,
+  });
+  expect(threadHome([by("person", astra), by("person", opus)])).toBeNull();
+  expect(threadHome([by("person", home), by("harness", { ...home, pinned: true })])).toMatchObject({
+    home,
+  });
+});
+
+it("holds work nobody waits for until its window has room to spare", () => {
+  const now = Date.parse("2026-12-24T12:00:00.000Z");
+  const provider = (usedPercent: number) =>
+    ({
+      driver: "claudeAgent",
+      usageLimits: {
+        windows: [
+          {
+            id: "five_hour",
+            kind: "session",
+            usedPercent,
+            resetsAt: "2026-12-24T14:30:00.000Z",
+            windowDurationMins: 300,
+          },
+        ],
+      },
+    }) as unknown as ServerProvider;
+  expect(spareAllowanceAt(provider(40), "opus", now)).toBe(now);
+  expect(spareAllowanceAt(provider(60), "opus", now)).toBe(now + 30 * 60_000);
 });
 
 it.effect("puts only an ask in front of a title, never a retry", () =>

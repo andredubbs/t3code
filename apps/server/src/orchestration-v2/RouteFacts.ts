@@ -21,8 +21,16 @@ const RouteFact = Schema.Struct({
   setup: Schema.Number,
   /** Which of the pool's buckets were open, or null before the pool was first read. */
   pool: Schema.NullOr(Schema.String),
+  /** Since when `setup` has held. */
   changedAtMs: Schema.Number,
+  /** When one of its buckets last went from shut to open. */
+  openedAtMs: Schema.optionalKey(Schema.Number),
+  /** The setups before this one, newest first, to tell a repair from a check that failed once. */
+  earlier: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ setup: Schema.Number, sinceMs: Schema.Number })),
+  ),
 });
+const EARLIER_KEPT = 8;
 export const RouteFactsFile = Schema.Struct({
   serverVersion: Schema.String,
   serverChangedAtMs: Schema.Number,
@@ -60,14 +68,17 @@ const poolOf = (
     .sort()
     .join(" ");
 
+const openBuckets = (pool: string | null) =>
+  new Set((pool ?? "").split(" ").filter((bucket) => bucket.endsWith(":open")));
+
 export interface RouteFactsShape {
   readonly load: (saved: RouteFactsFile | null, serverVersion: string, nowMs: number) => void;
   /** Takes in a reading. True when any account's facts moved. */
   readonly observe: (reading: RouteReading, nowMs: number) => boolean;
   /** A fix landed for one kind of failure, so refusals of that kind are worth one more try. */
   readonly incidentClosed: (key: string, atMs: number) => void;
-  /** The latest moment anything a refusal on this account depended on changed. */
-  readonly changedAtMs: (instanceId: string, incident?: string) => number;
+  /** True when what a refusal at `atMs` depended on is different now. A blip and back is not. */
+  readonly movedSince: (instanceId: string, atMs: number, incident?: string) => boolean;
   readonly serverChangedAtMs: () => number;
   readonly file: () => RouteFactsFile;
   readonly announce: Effect.Effect<void>;
@@ -92,17 +103,28 @@ export function makeRouteFacts(): RouteFactsShape {
       for (const provider of providers) {
         const known = routes[provider.instanceId];
         const setup = setupOf(provider, configs[provider.instanceId]);
+        const read =
+          buckets === undefined ? undefined : poolOf(provider.instanceId, buckets, nowMs);
+        // A pool that forgets an account it knew is restarting, which says nothing about the account.
         const pool =
-          buckets === undefined
-            ? (known?.pool ?? null)
-            : poolOf(provider.instanceId, buckets, nowMs);
+          read === undefined || (read === "" && known?.pool) ? (known?.pool ?? null) : read;
         if (known?.setup === setup && known.pool === pool) continue;
         // Learning the pool's state for the first time is not a change in it.
-        const changed = known === undefined || known.setup !== setup || known.pool !== null;
+        const were = openBuckets(known?.pool ?? pool);
+        const opened = [...openBuckets(pool)].some((bucket) => !were.has(bucket));
+        const same = known?.setup === setup;
         routes[provider.instanceId] = {
           setup,
           pool,
-          changedAtMs: changed ? nowMs : known.changedAtMs,
+          changedAtMs: same ? known.changedAtMs : nowMs,
+          openedAtMs: opened ? nowMs : (known?.openedAtMs ?? 0),
+          earlier:
+            same || known === undefined
+              ? (known?.earlier ?? [])
+              : [
+                  { setup: known.setup, sinceMs: known.changedAtMs },
+                  ...(known.earlier ?? []),
+                ].slice(0, EARLIER_KEPT),
         };
         moved = true;
       }
@@ -110,12 +132,16 @@ export function makeRouteFacts(): RouteFactsShape {
       return moved;
     },
     incidentClosed: (key, atMs) => void closed.set(key, atMs),
-    changedAtMs: (instanceId, incident) =>
-      Math.max(
-        current.serverChangedAtMs,
-        current.routes[instanceId]?.changedAtMs ?? 0,
-        incident === undefined ? 0 : (closed.get(incident) ?? 0),
-      ),
+    movedSince: (instanceId, atMs, incident) => {
+      if (current.serverChangedAtMs > atMs) return true;
+      if (incident !== undefined && (closed.get(incident) ?? 0) > atMs) return true;
+      const route = current.routes[instanceId];
+      if (route === undefined) return false;
+      if ((route.openedAtMs ?? 0) > atMs) return true;
+      if (route.changedAtMs <= atMs) return false;
+      const then = route.earlier?.find(({ sinceMs }) => sinceMs <= atMs);
+      return then?.setup !== route.setup;
+    },
     serverChangedAtMs: () => current.serverChangedAtMs,
     file: () => current,
     announce: PubSub.publish(moves, undefined).pipe(Effect.asVoid),

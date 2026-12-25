@@ -11,6 +11,7 @@ import { refreshModelFamilies } from "../modelFamilyProjection.ts";
 import { threadTierCeiling } from "../tierAdmission.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
+import { modelFamilyOf, modelFamilyRank } from "@t3tools/shared/modelFamilies";
 import { upstreamFamily } from "@t3tools/shared/fallbackRoutes";
 import { sameModelSelection } from "@t3tools/shared/quotaQueue";
 import {
@@ -19,6 +20,7 @@ import {
   findMatchingBridgeBucket,
   isBridgeBucketUnavailable,
   isSeatDown,
+  isPaidBridgeBucket,
   isPrimaryModelSelectionRecovered,
   type UsageLimitFallbackTrace,
   resolveUsageLimitFallbackSelectionWithTrace,
@@ -34,10 +36,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { ServerConfig } from "../config.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { recoveryPacing } from "./RecoveryPacing.ts";
+import { byPlace, releasePlace, spareAllowanceAt } from "./ReleaseOrder.ts";
+import { ReleaseQueue } from "./ReleaseQueue.ts";
+import { displacedThreads } from "./ThreadHome.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -94,7 +100,13 @@ export const ReportedFallbackMoves = Context.Reference<
 export type FallbackReturnDecision =
   | { readonly action: "drop" }
   | { readonly action: "keep" }
-  | { readonly action: "restore"; readonly command: OrchestrationV2Command };
+  | {
+      readonly action: "restore";
+      readonly command: Extract<
+        OrchestrationV2Command,
+        { readonly type: ReturnType<typeof modelSelectionCommandType> }
+      >;
+    };
 
 function isSameSeatSelection(
   a: { readonly instanceId: string; readonly model: string },
@@ -191,6 +203,18 @@ function seatReopensAt(input: {
 
 const SWITCH_SETTLES_MS = 10_000;
 
+/** Going home to another account must stay on a subscription, even while the pool is silent. */
+function isPaidSeat(
+  provider: ServerProvider,
+  model: string,
+  buckets: readonly BridgePoolBucketStatus[] | undefined,
+) {
+  const bucket = findMatchingBridgeBucket(buckets, provider, model);
+  return bucket === undefined
+    ? /api|credit/i.test(`${provider.instanceId} ${provider.auth.type ?? ""}`)
+    : isPaidBridgeBucket(bucket);
+}
+
 export function limitFallbackReturnDecision(input: {
   readonly record: AutoFallbackOriginRecord;
   readonly projection: Pick<
@@ -201,8 +225,10 @@ export function limitFallbackReturnDecision(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings: ServerSettingsShape;
   readonly bridgeBuckets?: readonly BridgePoolBucketStatus[];
-  /** When the original account's key, sign-in, setup or pool state last changed. */
-  readonly originChangedAtMs?: number;
+  /** The original account's key, sign-in, setup or pool state changed since the thread left it. */
+  readonly originRepaired?: boolean;
+  /** True while a stand-in as good as the thread's own model should leave this account to others. */
+  readonly yieldsTo?: (selection: ModelSelection) => boolean;
 }): FallbackReturnDecision {
   const { record, projection, nowMs, providers, settings } = input;
   // The switch is written down just before the turn that makes it.
@@ -217,7 +243,10 @@ export function limitFallbackReturnDecision(input: {
     return { action: "drop" };
   }
   // A same-seat fallback (e.g. a limit resume on the origin model) has nothing to return to.
-  if (isSameSeatSelection(record.originSelection, record.fallbackSelection)) {
+  if (
+    isSameSeatSelection(record.originSelection, record.fallbackSelection) &&
+    (record.originSelection.pinned === true) === (record.fallbackSelection.pinned === true)
+  ) {
     return { action: "drop" };
   }
   // Any change since the switch, effort included, is the user's choice and is kept. A composer
@@ -244,41 +273,64 @@ export function limitFallbackReturnDecision(input: {
   // said no (Muse Code, 2026-12-08: a 5-hour window read 0% used while the weekly one ran to Dec 13),
   // unless a live quota window has genuinely rolled over to a later reset period with fresh headroom
   // (e.g. an account/seat reset early before the originally reported reset timestamp).
-  if (
+  const { originSelection, fallbackSelection } = record;
+  const originShut =
     record.originResetAtMs !== undefined &&
     nowMs < record.originResetAtMs &&
     !hasOriginWindowRolledOverEarly({
-      originSelection: record.originSelection,
+      originSelection,
       originResetAtMs: record.originResetAtMs,
       providers,
       ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
-    })
-  ) {
+    });
+  const own = providers.find((entry) => entry.instanceId === originSelection.instanceId);
+  const elsewhere =
+    own === undefined || fallbackSelection.model === originSelection.model
+      ? []
+      : providers.filter(
+          (entry) =>
+            entry.driver === own.driver &&
+            entry.instanceId !== own.instanceId &&
+            entry.models.some(({ slug }) => slug === originSelection.model) &&
+            !isPaidSeat(entry, originSelection.model, input.bridgeBuckets),
+        );
+  // Its own account first, then another subscription that runs the same model.
+  const home = [
+    ...(originShut ? [] : [originSelection]),
+    ...elsewhere.map(({ instanceId }) => ({ ...originSelection, instanceId })),
+  ].find((selection) =>
+    isPrimaryModelSelectionRecovered({
+      selection,
+      providers,
+      now: nowMs,
+      settings,
+      projectId: record.projectId ?? thread.projectId,
+      ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
+      minHeadroomPercent: AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT,
+      repaired: input.originRepaired === true && selection === originSelection,
+    }),
+  );
+  if (home === undefined) {
     return { action: "keep" };
   }
-  const recovered = isPrimaryModelSelectionRecovered({
-    selection: record.originSelection,
-    providers,
-    now: nowMs,
-    settings,
-    projectId: record.projectId ?? thread.projectId,
-    ...(input.bridgeBuckets === undefined ? {} : { bridgeBuckets: input.bridgeBuckets }),
-    minHeadroomPercent: AUTO_FALLBACK_RETURN_MIN_HEADROOM_PCT,
-    repaired: (input.originChangedAtMs ?? 0) > record.switchedAtMs,
-  });
-  if (!recovered) {
+  // Work done on a lesser model was often redone, and work on an equal one was built on. So a thread
+  // on a lesser one goes home at once, and one on an equal one after the turns that need the account.
+  const content =
+    modelFamilyRank(modelFamilyOf(fallbackSelection.model)) >=
+    modelFamilyRank(modelFamilyOf(originSelection.model));
+  if (content && input.yieldsTo?.(home) === true) {
     return { action: "keep" };
   }
-  const type = modelSelectionCommandType(thread.providerInstanceId, record.originSelection);
+  const type = modelSelectionCommandType(thread.providerInstanceId, home);
   return {
     action: "restore",
     command: {
       type,
       threadId: thread.id,
       commandId: CommandId.make(
-        `limit-fallback-return:${thread.id}:${record.switchedAtMs}:${record.originSelection.instanceId}`,
+        `limit-fallback-return:${thread.id}:${record.switchedAtMs}:${home.instanceId}`,
       ),
-      modelSelection: record.originSelection,
+      modelSelection: home,
     },
   };
 }
@@ -541,6 +593,8 @@ const makeSweep = Effect.gen(function* () {
     );
   const reportedMoves = yield* ReportedFallbackMoves;
   const facts = yield* RouteFacts;
+  const queue = yield* ReleaseQueue;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const router = yield* TurnRouter;
   const scope = yield* Effect.scope;
   const board = yield* WaitReasonBoard;
@@ -621,6 +675,32 @@ const makeSweep = Effect.gen(function* () {
       Effect.sync(() => noFallbackRunIds.clear()).pipe(Effect.andThen(due.invalidate)),
     ),
   );
+  yield* forkParked(Stream.runForEach(queue.changes, () => due.invalidate));
+  // Threads moved off their own model before moves were remembered, or by an agent rescuing them.
+  if (sql !== undefined) {
+    yield* forkParked(
+      displacedThreads(new Set(pendingFallbackReturns.keys())).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.flatMap((records) =>
+          Effect.gen(function* () {
+            let added = 0;
+            for (const record of records) {
+              if (pendingFallbackReturns.has(record.threadId)) continue;
+              pendingFallbackReturns.set(record.threadId, record);
+              added += 1;
+            }
+            if (added === 0) return;
+            yield* Effect.logInfo("orchestration-v2.limit-recovery.homes-found", {
+              threadIds: records.map(({ threadId }) => threadId),
+            });
+            yield* persistFallbackReturns();
+            yield* due.invalidate;
+          }),
+        ),
+        Effect.ignoreCause({ log: true }),
+      ),
+    );
+  }
   const whileAway = Effect.suspend(() =>
     pendingFallbackReturns.size > 0 ? due.invalidate : Effect.void,
   );
@@ -711,13 +791,13 @@ const makeSweep = Effect.gen(function* () {
         projection: yield* projections.getRuntimeRecoveryProjection(command.threadId),
         nowMs,
         settings: preferences,
-        originChangedAtMs: facts.changedAtMs(record.originSelection.instanceId),
+        originRepaired: facts.movedSince(record.originSelection.instanceId, record.switchedAtMs),
         ...reading,
       });
       if (back.action === "restore") {
         pendingFallbackReturns.delete(command.threadId);
         yield* persistFallbackReturns();
-        return { ...command, modelSelection: record.originSelection };
+        return { ...command, modelSelection: back.command.modelSelection };
       }
     }
     const provider = providers.find((entry) => entry.instanceId === selected.instanceId);
@@ -887,10 +967,27 @@ const makeSweep = Effect.gen(function* () {
 
     let acted = false;
     const pass = beginPass(nowMs);
-    // The projection is in thread ID order. Prefer older failures to fresh ones.
     const age = (t: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
       DateTime.toEpochMillis(t.latestRunCompletedAt ?? t.updatedAt);
-    for (const thread of [...candidates].sort((a, b) => age(a) - age(b))) {
+    const places = new Map<ThreadId, Effect.Success<ReturnType<typeof releasePlace>>>();
+    if (sql !== undefined && candidates.length > 1) {
+      for (const { id } of candidates) {
+        const place = yield* releasePlace(id, nowMs).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.option,
+        );
+        if (Option.isSome(place)) places.set(id, place.value);
+      }
+    }
+    const inLine = candidates
+      .map((thread) => ({
+        thread,
+        failedAtMs: age(thread),
+        place: places.get(thread.id) ?? { rank: 2 as const, personAtMs: 0 },
+      }))
+      .sort(byPlace);
+    let queueWakeAtMs = Number.POSITIVE_INFINITY;
+    for (const { thread } of inLine) {
       let command: OrchestrationV2Command | null = null;
       let isFallbackDispatch = false;
       if (
@@ -976,6 +1073,19 @@ const makeSweep = Effect.gen(function* () {
             });
           }
           if (decision !== "admit") continue;
+          const kind = thread.lastErrorClass === "usage_limit" ? "limit" : "seat";
+          const answer = queue.ask({
+            selection: target,
+            kind,
+            movedSince: (atMs) => facts.movedSince(target.instanceId, atMs),
+            nowMs,
+          });
+          // The outcome worker shows its place in line, and starts it if this one never can.
+          if (!answer.open || queue.strainedSinceMs() !== null) {
+            if (!answer.open) queueWakeAtMs = Math.min(queueWakeAtMs, answer.atMs ?? Infinity);
+            continue;
+          }
+          queue.started(thread.id, target, kind, nowMs);
         }
       }
       acted = true;
@@ -1022,6 +1132,7 @@ const makeSweep = Effect.gen(function* () {
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.sync(() => {
+            queue.notStarted(thread.id);
             if (isFallbackDispatch && thread.latestRunId) {
               noFallbackRunIds.add(thread.latestRunId);
             }
@@ -1053,7 +1164,17 @@ const makeSweep = Effect.gen(function* () {
             providers,
             settings: preferences,
             ...(bridgeBuckets === null ? {} : { bridgeBuckets }),
-            originChangedAtMs: facts.changedAtMs(record.originSelection.instanceId),
+            originRepaired: facts.movedSince(
+              record.originSelection.instanceId,
+              record.switchedAtMs,
+            ),
+            yieldsTo: ({ instanceId, model }) =>
+              queue.hasWaitingFirst(instanceId) ||
+              spareAllowanceAt(
+                providers.find((entry) => entry.instanceId === instanceId),
+                model,
+                nowMs,
+              ) > nowMs,
           });
           if (decision.action === "drop") {
             pendingFallbackReturns.delete(threadId);
@@ -1071,7 +1192,10 @@ const makeSweep = Effect.gen(function* () {
               ),
             );
             if (restored) {
-              returned.set(threadId, `Back on ${modelLabel(providers, record.originSelection)}`);
+              returned.set(
+                threadId,
+                `Back on ${modelLabel(providers, decision.command.modelSelection)}`,
+              );
               pendingFallbackReturns.delete(threadId);
               originsDirty = true;
               acted = true;
@@ -1109,7 +1233,7 @@ const makeSweep = Effect.gen(function* () {
           ),
         )
       : Infinity;
-    const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt, pass.wakeAt);
+    const wakeAt = Math.min(recoveryWakeAt ?? Infinity, returnWakeAt, pass.wakeAt, queueWakeAtMs);
     yield* due.record(readVersion, wakeAt, nowMs);
   });
 });
