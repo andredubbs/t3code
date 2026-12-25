@@ -1,4 +1,4 @@
-import type { HttpPoolModelBreakdown } from "@t3tools/contracts";
+import type { HttpPoolModelBreakdown } from "@t3tools/contracts/providerUsageLimits";
 import {
   CHATGPT_USAGE_URL,
   collectExternalUsageLinks,

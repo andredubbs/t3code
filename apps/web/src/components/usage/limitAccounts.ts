@@ -3,7 +3,8 @@
 //
 // A limit belongs to an account. These give Limits every account once, by its own name, whichever
 // machines are signed in to it.
-import { PROVIDER_DISPLAY_NAMES, type ServerProvider } from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   collectHttpQuotaSources,
   collectLimitAccounts,

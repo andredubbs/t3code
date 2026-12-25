@@ -1,4 +1,4 @@
-import type { HttpQuotaAccount } from "@t3tools/contracts";
+import type { HttpQuotaAccount } from "@t3tools/contracts/providerUsageLimits";
 import {
   displayLimitWindows,
   remainingPercent,
