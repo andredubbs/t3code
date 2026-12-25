@@ -722,10 +722,10 @@ const makeSweep = Effect.gen(function* () {
     }
     const provider = providers.find((entry) => entry.instanceId === selected.instanceId);
     if (!isSeatDown({ selection: selected, provider, now: nowMs, ...reading })) {
-      if (thread.latestRunId !== null) return command;
+      if (thread?.latestRunId != null) return command;
       const modelSelection = yield* startOn({
         selection: selected,
-        projectId: thread.projectId,
+        projectId,
         createdBy: command.createdBy,
       });
       return modelSelection === selected ? command : { ...command, modelSelection };

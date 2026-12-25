@@ -1321,7 +1321,7 @@ effectIt.live(
           createdBy: "user",
           creationSource: "web",
         });
-        const message = (id: string) => ({
+        const message = (id: string): Extract<TurnStart, { type: "message.dispatch" }> => ({
           type: "message.dispatch" as const,
           createdBy: "user" as const,
           creationSource: "web" as const,

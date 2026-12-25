@@ -23,7 +23,7 @@ export interface TurnRouterParts {
     | ((input: {
         readonly selection: ModelSelection;
         readonly projectId: ProjectId;
-        readonly createdBy: MessageDispatch["createdBy"];
+        readonly createdBy: TurnStart["createdBy"];
       }) => Effect.Effect<ModelSelection>)
     | undefined;
   /** Puts a turn on a live seat before it starts. */
