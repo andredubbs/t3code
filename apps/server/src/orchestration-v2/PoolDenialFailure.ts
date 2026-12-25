@@ -25,11 +25,17 @@ export type PoolDenialInput = {
 /** Refusals that describe T3's own routing setup, not the account's quota. */
 const UNCONFIGURED_TARGET_REASON = "exact_target_not_configured";
 
+/** Global pause switched on by the user: never a usage limit, never routed around. */
+const GLOBAL_PAUSED_REASON = "global_paused";
+
 /** The only reason that means a quota window was actually spent. */
 const QUOTA_EXHAUSTED_REASON = "quota_exhausted";
 
 const UNCONFIGURED_TARGET_MESSAGE =
   "This model's account is not configured in the provider pool, so the turn never started. Pick a different model, or point this model at a pool account the router knows.";
+
+const GLOBAL_PAUSED_MESSAGE =
+  "Fleet routing is paused. Resume with t3-pause resume.";
 
 /**
  * Classifies a pool refusal for the thread's failure record.
@@ -41,6 +47,13 @@ const UNCONFIGURED_TARGET_MESSAGE =
  * evidence that a quota window is spent.
  */
 export function classifyPoolDenialFailure(denial: PoolDenialInput): PoolDenialVerdict {
+  if (denial.reason === GLOBAL_PAUSED_REASON) {
+    return {
+      class: "provider_error",
+      retryable: false,
+      message: denial.message?.trim() || GLOBAL_PAUSED_MESSAGE,
+    };
+  }
   if (denial.reason === UNCONFIGURED_TARGET_REASON) {
     return {
       class: "provider_error",

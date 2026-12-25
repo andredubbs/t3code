@@ -429,6 +429,10 @@ export function limitFallbackDecision(input: {
   ) {
     return { command: null, trace: null };
   }
+  // Never route around a user-initiated global fleet pause.
+  if (input.bridgeBuckets?.some((b) => b.blockers?.some((blk) => blk.summary === "global_paused"))) {
+    return { command: null, trace: null };
+  }
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
     return { command: null, trace: null };
   }
@@ -506,8 +510,8 @@ export function limitFallbackDecision(input: {
         outcome: "updated",
         summary:
           thread.seatUnavailable === true || thread.poolRefused === true
-            ? `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} could not serve ${thread.modelSelection.model}`
-            : `Auto-switched to ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit`,
+            ? `Answered by ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} could not serve ${thread.modelSelection.model}.`
+            : `Answered by ${targetLabel} (${fallback.selection.model}) after ${sourceLabel} hit usage limit.`,
       },
     },
     trace,

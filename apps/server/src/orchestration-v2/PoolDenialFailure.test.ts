@@ -127,4 +127,17 @@ describe("classifyPoolDenialFailure", () => {
     });
     expect(verdict.class).toBe("provider_error");
   });
+
+  it("never treats a user-initiated global pause as a usage limit or retryable failure", () => {
+    const verdict = classifyPoolDenialFailure({
+      reason: "global_paused",
+      message: "Fleet routing is paused (Away stop). Resume with t3-pause resume.",
+      resetAt: null,
+    });
+    expect(verdict).toEqual({
+      class: "provider_error",
+      retryable: false,
+      message: "Fleet routing is paused (Away stop). Resume with t3-pause resume.",
+    });
+  });
 });
