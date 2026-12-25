@@ -6,6 +6,35 @@
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
+
+export const DEFAULT_MCP_RELAY_PORT = 3774;
+
+/**
+ * Deterministic loopback port per keeper socket so harnesses reconnect to the same
+ * endpoint across keeper and server restarts. Isolated test homes get distinct hash ports.
+ */
+export function resolveStableRelayPort(
+  socketPath: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const configured = Number(env.T3_MCP_RELAY_PORT);
+  if (Number.isInteger(configured) && configured > 0 && configured < 65536) {
+    return configured;
+  }
+  const normalized = NodePath.resolve(socketPath).replaceAll("\\", "/");
+  if (normalized.endsWith("/.t3/runtime/provider-keeper/1.sock")) {
+    return DEFAULT_MCP_RELAY_PORT;
+  }
+  const hash = NodeCrypto.createHash("sha256").update(normalized).digest();
+  return 47000 + (hash.readUInt16BE(0) % 1000);
+}
+
+export interface StartRelayOptions {
+  readonly port?: number;
+  readonly keepAlive?: boolean;
+  readonly onListen?: (port: number) => void;
+}
 
 /** Tools that take `clientRequestId`: sending one twice has one effect. */
 const DEDUPED = new Set([
@@ -30,7 +59,7 @@ interface Session {
 
 const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_MS));
 
-export function startRelay(upstream: () => URL | undefined) {
+export function startRelay(upstream: () => URL | undefined, options: StartRelayOptions = {}) {
   const sessions = new Map<string, Session>();
 
   const send = (
@@ -226,11 +255,25 @@ export function startRelay(upstream: () => URL | undefined) {
     handle(request, response).catch(() => response.destroy());
   });
   server.requestTimeout = 0;
-  return new Promise<number>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.unref();
-      resolve((server.address() as { port: number }).port);
+  const listenOnce = (port: number) =>
+    new Promise<number>((resolve, reject) => {
+      const onError = (error: NodeJS.ErrnoException) => reject(error);
+      server.once("error", onError);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", onError);
+        if (options.keepAlive !== true) {
+          server.unref();
+        }
+        const bound = (server.address() as { port: number }).port;
+        options.onListen?.(bound);
+        resolve(bound);
+      });
     });
+  const preferred = options.port ?? 0;
+  return listenOnce(preferred).catch((error: NodeJS.ErrnoException) => {
+    if (preferred !== 0 && error.code === "EADDRINUSE") {
+      return listenOnce(0);
+    }
+    throw error;
   });
 }

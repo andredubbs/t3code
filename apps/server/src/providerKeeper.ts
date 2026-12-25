@@ -6,9 +6,10 @@
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeNet from "node:net";
 
-import { startRelay } from "./providerKeeperRelay.ts";
+import { resolveStableRelayPort, startRelay } from "./providerKeeperRelay.ts";
 
 export const KEEPER_PROTOCOL = 1;
 
@@ -123,6 +124,26 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
   const watchers = new Set<NodeNet.Socket>();
   let upstream: URL | undefined;
   let relay: Promise<number> | undefined;
+  let relayPort: number | undefined;
+  const relayStatePath = NodePath.join(NodePath.dirname(socketPath), "relay.json");
+  const writeRelayState = (port: number) => {
+    try {
+      const tmp = `${relayStatePath}.tmp.${process.pid}`;
+      NodeFS.writeFileSync(
+        tmp,
+        JSON.stringify({
+          pid: process.pid,
+          port,
+          upstream: upstream?.href ?? null,
+          updatedAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+      NodeFS.renameSync(tmp, relayStatePath);
+    } catch (error) {
+      log("relay state write failed", String(error));
+    }
+  };
 
   const log = (...parts: unknown[]) => console.error(new Date().toISOString(), ...parts);
   const frame = (socket: NodeNet.Socket, value: unknown) => {
@@ -132,7 +153,10 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
   const armIdleExit = () => {
     if (idle) clearTimeout(idle);
     idle = undefined;
-    if (held.size === 0) idle = setTimeout(() => process.exit(0), options.idleExitMs);
+    // Keep the keeper alive while it serves an active MCP tool relay so cached endpoints stay live.
+    if (held.size === 0 && relay === undefined) {
+      idle = setTimeout(() => process.exit(0), options.idleExitMs);
+    }
   };
 
   /** With no server left to come back to, stop it rather than let an unwatched agent spend. */
@@ -593,11 +617,33 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
           }
           if (message.op === "relay") {
             upstream = new URL(message.upstream);
-            relay ??= startRelay(() => upstream);
-            void relay.then((port) => {
-              frame(socket, { t: "relay", port });
-              socket.end();
+            if (relayPort !== undefined) writeRelayState(relayPort);
+            relay ??= startRelay(() => upstream, {
+              port: resolveStableRelayPort(socketPath),
+              keepAlive: true,
+              onListen: (port) => {
+                relayPort = port;
+                writeRelayState(port);
+              },
+            }).catch((error) => {
+              relay = undefined;
+              relayPort = undefined;
+              armIdleExit();
+              throw error;
             });
+            armIdleExit();
+            void relay.then(
+              (port) => {
+                relayPort = port;
+                writeRelayState(port);
+                frame(socket, { t: "relay", port });
+                socket.end();
+              },
+              (error) => {
+                log("relay failed", String(error));
+                socket.end();
+              },
+            );
             return;
           }
           if (message.op === "watch") {
@@ -665,6 +711,10 @@ export function runKeeper(socketPath: string, options: { orphanMs: number; idleE
     for (const entry of held.values()) signalGroup(entry, "SIGTERM");
     try {
       NodeFS.unlinkSync(socketPath);
+    } catch {}
+    try {
+      const current = JSON.parse(NodeFS.readFileSync(relayStatePath, "utf8")) as { pid?: number };
+      if (current.pid === process.pid) NodeFS.unlinkSync(relayStatePath);
     } catch {}
     process.exit(0);
   };

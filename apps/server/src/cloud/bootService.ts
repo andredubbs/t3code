@@ -10,6 +10,8 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as Path from "effect/Path";
 import * as Random from "effect/Random";
 import * as Schedule from "effect/Schedule";
@@ -350,8 +352,27 @@ const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: 
 const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
   path.join(localAppData, "t3code", BOOT_SERVICE_TASK_FILE);
 
+const launchdSystemPlistPath = (path: Path.Path) =>
+  path.join("/Library/LaunchDaemons", BOOT_SERVICE_PLIST_FILE);
+
 const launchdPlistPath = (path: Path.Path, homeDir: string) =>
   path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
+
+const resolveLaunchdDomainAndPath = (
+  path: Path.Path,
+  homeDir: string,
+  uid: number | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) => {
+  const systemPath = launchdSystemPlistPath(path);
+  const useSystem =
+    env.T3_BOOT_SERVICE_DOMAIN === "system" || NodeFS.existsSync(systemPath);
+  return {
+    domainTarget: useSystem ? "system" : `gui/${uid ?? 0}`,
+    unitPath: useSystem ? systemPath : launchdPlistPath(path, homeDir),
+    isSystem: useSystem,
+  };
+};
 
 function systemdManager(input: {
   readonly path: Path.Path;
@@ -444,8 +465,7 @@ function launchdManager(input: {
   readonly uid: number;
   readonly environmentPath: string;
 }): BootServiceManager {
-  const unitPath = launchdPlistPath(input.path, input.homeDir);
-  const domainTarget = `gui/${input.uid}`;
+  const { unitPath, domainTarget } = resolveLaunchdDomainAndPath(input.path, input.homeDir, input.uid);
   const serviceTarget = `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
   // Unloaded jobs may reject bootout/enable. Bootstrap starts RunAtLoad/KeepAlive jobs; kickstart would restart them.
   return {
@@ -1306,9 +1326,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
     Option.isSome(result) && result.value.code === 0;
+  const macLaunchd = resolveLaunchdDomainAndPath(path, homeDir, uid);
   const launchdJobState = probe("launchctl", [
     "print",
-    `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
+    `${macLaunchd.domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
   ]).pipe(
     Effect.map((result) => {
       if (succeeded(result)) return "loaded";
@@ -1319,7 +1340,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const launchdJobLoaded = Effect.map(launchdJobState, (state) => state === "loaded");
   const readLaunchdProblems = Effect.fn("cloud.boot_service.read_launchd_problems")(function* () {
     const [loaded, disabled] = yield* Effect.all(
-      [launchdJobLoaded, probe("launchctl", ["print-disabled", `gui/${uid}`])],
+      [launchdJobLoaded, probe("launchctl", ["print-disabled", macLaunchd.domainTarget])],
       { concurrency: "unbounded" },
     );
     const problems: BootServiceProblem[] = [];
@@ -1460,14 +1481,29 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           readOnly: true,
         });
         try {
+          const pauseMarker = NodePath.join(input.baseDir, "runtime", "update-drain-pause");
+          const drainPaused = (() => {
+            try {
+              const stat = NodeFS.statSync(pauseMarker);
+              return Date.now() - stat.mtimeMs < 15 * 60_000;
+            } catch {
+              return false;
+            }
+          })();
+          const runStatuses = drainPaused
+            ? "('preparing','starting','running','waiting')"
+            : "('queued','preparing','starting','running','waiting')";
+          const workflowStatuses = drainPaused
+            ? "('preparing','starting','running','waiting')"
+            : "('queued','preparing','starting','running','waiting','pending')";
           return !!db
             .prepare(`
             SELECT 1 FROM orchestration_v2_projection_runs
-            WHERE status IN ('queued','preparing','starting','running','waiting')
+            WHERE status IN ${runStatuses}
             UNION ALL SELECT 1 FROM orchestration_v2_effect_outbox
             WHERE status IN ('pending','running') AND effect_type='provider-runtime.continue'
             UNION ALL SELECT 1 FROM workflow_runs
-            WHERE status IN ('queued','preparing','starting','running','waiting','pending')
+            WHERE status IN ${workflowStatuses}
             LIMIT 1`)
             .get();
         } finally {

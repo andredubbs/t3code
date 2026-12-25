@@ -1,5 +1,6 @@
 /* oxlint-disable effecttsgo/node-builtin-import -- tokens are saved synchronously so a restart right after cannot lose one */
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -167,14 +168,46 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     ? `http://${getHttpMcpEndpointHost(httpServer.address.address)}:${httpServer.address.port}/mcp`
     : "http://127.0.0.1/mcp";
 
+  const isLoopbackReachable = (urlString: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      try {
+        const parsed = new URL(urlString);
+        const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+        const socket = NodeNet.createConnection({ host: parsed.hostname, port });
+        const finish = (ok: boolean) => {
+          socket.removeAllListeners();
+          socket.destroy();
+          resolve(ok);
+        };
+        socket.setTimeout(250, () => finish(false));
+        socket.once("connect", () => finish(true));
+        socket.once("error", () => finish(false));
+      } catch {
+        resolve(false);
+      }
+    });
+
   // Held agents outlive this server, so they reach its tools by way of the keeper.
-  const relay = held
+  let cachedRelay = held
     ? yield* Effect.promise(() => held.relay(endpoint).catch(() => undefined))
     : undefined;
-  if (held && relay === undefined) {
+  if (held && cachedRelay === undefined) {
     yield* Effect.logWarning("No tool relay; held agents will lose tools across a restart");
   }
-  const relayed = relay ?? endpoint;
+  const resolveLiveEndpoint = Effect.fn("McpSessionRegistry.resolveLiveEndpoint")(function* () {
+    if (!held) return endpoint;
+    if (cachedRelay !== undefined && (yield* Effect.promise(() => isLoopbackReachable(cachedRelay!)))) {
+      return cachedRelay;
+    }
+    const refreshed = yield* Effect.promise(() => held.relay(endpoint).catch(() => undefined));
+    if (refreshed !== undefined && (yield* Effect.promise(() => isLoopbackReachable(refreshed)))) {
+      cachedRelay = refreshed;
+      return refreshed;
+    }
+    cachedRelay = undefined;
+    yield* Effect.logWarning("Keeper tool relay unreachable; using direct MCP endpoint", { endpoint });
+    return endpoint;
+  });
 
   const hashToken = (token: string) =>
     digest
@@ -212,6 +245,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
         return { records: next };
       });
+      const liveEndpoint = yield* resolveLiveEndpoint();
       yield* keep;
       return {
         config: {
@@ -219,7 +253,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           threadId: scope.thread.threadId,
           providerSessionId,
           providerInstanceId: scope.thread.providerInstanceId,
-          endpoint: relayed,
+          endpoint: liveEndpoint,
           authorizationHeader: `Bearer ${rawToken}`,
           browserToolsAvailable: scope.capabilities.has("preview"),
           capabilities: scope.capabilities,

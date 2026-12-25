@@ -85,6 +85,7 @@ import {
 } from "./BackgroundCompaction.ts";
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
+import { readRecentDetachedTaskSummary } from "../process/detachedTaskShim.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -2445,7 +2446,28 @@ export const layer: Layer.Layer<
           ];
           // Rolling back every earlier run (editing the only message) leaves nothing to carry
           // over: the fresh session needs no summary, and an empty one shows as a handoff.
-          if (items.length === 0) return undefined;
+          const homeDir = process.env.T3CODE_HOME?.trim() || `${process.env.HOME ?? ""}/.t3`;
+          const detachedSummary = readRecentDetachedTaskSummary(homeDir, input.threadId);
+          if (items.length === 0 && detachedSummary === undefined) return undefined;
+          const recoveryItems =
+            detachedSummary === undefined
+              ? items
+              : [
+                  ...items,
+                  {
+                    id: `detached-tasks:${run.id}` as typeof items[number]["id"],
+                    threadId: input.threadId,
+                    runId: run.id,
+                    ordinal: Number.MAX_SAFE_INTEGER,
+                    type: "command_execution" as const,
+                    status: "completed" as const,
+                    title: "Detached background tasks",
+                    input: "detached-tasks-journal",
+                    output: detachedSummary,
+                    exitCode: 0,
+                    updatedAt: yield* DateTime.now,
+                  } as typeof items[number],
+                ];
           const transferId = yield* idAllocator.allocate.contextTransfer({
             sourceThreadId: projection.thread.id,
             targetThreadId: projection.thread.id,
@@ -2463,7 +2485,7 @@ export const layer: Layer.Layer<
             coveredRunOrdinals: { from, to },
             strategy: "full_thread_summary",
             runs,
-            items,
+            items: recoveryItems,
             createdAt,
           });
           return { handoff, transferId, createdAt };

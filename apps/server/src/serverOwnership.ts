@@ -131,9 +131,15 @@ const bootServiceForStateDir = Effect.fn("bootServiceForStateDir")(
     const homeDir = yield* HostProcess.HomeDirectory;
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* ProcessRunner.ProcessRunner;
+    const systemDaemonPath = NodePath.join("/Library/LaunchDaemons", BOOT_SERVICE_PLIST_FILE);
+    const macSystemDaemon =
+      platform === "darwin" &&
+      (env.T3_BOOT_SERVICE_DOMAIN === "system" || (yield* fs.exists(systemDaemonPath)));
     const unitPath =
       platform === "darwin"
-        ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
+        ? macSystemDaemon
+          ? systemDaemonPath
+          : NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
         : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
     if (baseDir === undefined) return undefined;
@@ -165,10 +171,11 @@ const bootServiceForStateDir = Effect.fn("bootServiceForStateDir")(
       });
     let loaded: boolean;
     if (platform === "darwin") {
+      const domainTarget = macSystemDaemon ? "system" : `gui/${uid}`;
       loaded =
-        (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
+        (yield* run("launchctl", ["print", `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
       if (!loaded) {
-        const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
+        const disabled = yield* run("launchctl", ["print-disabled", domainTarget]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
           disabled.code !== 0 ||

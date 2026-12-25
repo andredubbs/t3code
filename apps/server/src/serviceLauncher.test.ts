@@ -1,3 +1,7 @@
+import { pruneRuntimeArtifacts, verifyTrialHealth } from "./serviceLauncher.ts";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import * as NodeHttp from "node:http";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- models the service manager reading disk through the launcher's Promise callback.
@@ -224,6 +228,7 @@ setInterval(() => {}, 1_000);
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           backupSpaceProbe: { readFreeBytes: () => Promise.resolve(1024 ** 4) },
           readStartFreeBytes: async (directory) => {
             if (scenario === "stop" && directory === root) {
@@ -249,6 +254,7 @@ setInterval(() => {}, 1_000);
               }
             }
           },
+          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             spawnCount += 1;
             child.on("message", (message) => {
@@ -622,6 +628,7 @@ process.exit(0);
         const expected = renderBootServiceUnit(unitPlan(root, "1.1.0"));
         const createLauncher = Effect.gen(function* () {
           return new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)), {
+            verifyTrial: async () => ({ ok: true }),
             serviceUnit: unit,
           });
         });
@@ -713,10 +720,12 @@ process.exit(0);
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           stateDirOwnerPollMs: 10,
           writeLog: (line) => {
             if (line.includes("owns this T3 home")) refused.resolve();
           },
+          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             spawnCount += 1;
             child.once("message", () => owned.resolve());
@@ -797,11 +806,13 @@ process.exit(0);
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
           {
-            stateDirOwnerPollMs: 10,
+            verifyTrial: async () => ({ ok: true }),
+          stateDirOwnerPollMs: 10,
             writeLog: (line) => {
               if (line.includes("owns this T3 home")) refused.resolve();
             },
-            onChildSpawn: (child) => {
+            verifyTrial: async () => ({ ok: true }),
+          onChildSpawn: (child) => {
               child.on("message", (message) => {
                 if (message === "active") active.resolve();
               });
@@ -918,7 +929,7 @@ if (context.update?.status === "pending") {
       const launcher = new Launcher(
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
-        { serviceUnit: unit },
+        { verifyTrial: async () => ({ ok: true }), serviceUnit: unit },
       );
       const failure = yield* Effect.promise(() =>
         launcher.run().then(
@@ -936,7 +947,7 @@ if (context.update?.status === "pending") {
           const fresh = new Launcher(
             root,
             yield* Effect.promise(() => readServiceState(statePath)),
-            { serviceUnit: unit },
+            { verifyTrial: async () => ({ ok: true }), serviceUnit: unit },
           );
           const running = fresh.run();
           yield* Effect.promise(() => fresh.stop("SIGTERM"));
@@ -1103,8 +1114,10 @@ setInterval(() => {}, 1_000);
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           backupSpaceProbe: { readFreeBytes: () => Promise.resolve(1024 ** 4) },
           readStartFreeBytes: () => Promise.resolve(1024 ** 4),
+          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             trial ??= child;
             child.on("message", (message) => {
@@ -1193,6 +1206,7 @@ if (context.update?.status === "pending") {
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           serviceUnit: unit,
           environment: yield* Effect.promise(() => readServiceEnvironment(root)),
         },
@@ -1259,7 +1273,7 @@ if (context.update?.status === "pending") {
       );
 
       const state = yield* Effect.promise(() => readServiceState(statePath));
-      yield* Effect.promise(() => expect(new Launcher(root, state).run()).rejects.toThrow(backup));
+      yield* Effect.promise(() => expect(new Launcher(root, state, { verifyTrial: async () => ({ ok: true }) }).run()).rejects.toThrow(backup));
       assert.equal(yield* fs.readFileString(dbPath), "live database");
       assert.equal(yield* fs.readFileString(`${dbPath}-wal`), "live WAL");
       assert.equal(yield* fs.readFileString(`${dbPath}-shm`), "live SHM");
@@ -1324,6 +1338,7 @@ if (context.update?.status === "pending") {
         const launcher = new Launcher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
+          { verifyTrial: async () => ({ ok: true }) },
         );
         yield* Effect.promise(() =>
           launcher.run().then(
@@ -1359,7 +1374,7 @@ if (context.update?.status === "pending") {
           );
         }
         // A service manager can restart the launcher repeatedly if the old server cannot boot.
-        const restarted = new Launcher(root, state);
+        const restarted = new Launcher(root, state, { verifyTrial: async () => ({ ok: true }) });
         yield* Effect.promise(() => restarted.run().catch(() => undefined));
         assert.equal(yield* fs.readFileString(snapshot), original);
       }),
@@ -1561,6 +1576,7 @@ require("node:fs").copyFileSync(source, destination);
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           backupSpaceProbe: { canClone: async () => canClone, cloneBlocksReads: async () => false },
         },
       );
@@ -1678,6 +1694,7 @@ if (context.update?.status === "pending") {
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
           {
+            verifyTrial: async () => ({ ok: true }),
             backupSpaceProbe: {
               readFreeBytes: async () => {
                 assert.isFalse(NodeFS.existsSync(retained));
@@ -1758,6 +1775,7 @@ setInterval(() => {}, 1_000);
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             child.on("message", (message) => {
               if (message === "replied") replied.resolve();
@@ -1820,6 +1838,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           lockPath,
           stopChildOverIpc: true,
           // The update request proves the child is up; refusing it leaves the server running.
@@ -1901,6 +1920,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
+          verifyTrial: async () => ({ ok: true }),
           stopChildOverIpc: true,
           backupSpaceProbe: {
             readFreeBytes: () => Promise.resolve(1024 ** 4),
@@ -1960,7 +1980,9 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
       yield* Effect.promise(() => writeServiceState(statePath, pending));
       const spawned: Array<string> = [];
       const launcher = new Launcher(root, pending, {
-        onChildSpawn: (child) => {
+          verifyTrial: async () => ({ ok: true }),
+        verifyTrial: async () => ({ ok: true }),
+          onChildSpawn: (child) => {
           spawned.push(child.spawnargs.join(" "));
         },
       });
@@ -2054,6 +2076,7 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
         } as const;
         yield* Effect.promise(() => writeServiceState(statePath, pending));
         const launcher = new Launcher(root, pending, {
+          verifyTrial: async () => ({ ok: true }),
           backupSpaceProbe: { canClone: async () => false },
         });
         yield* Effect.promise(() =>
@@ -2109,6 +2132,7 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
       yield* Effect.promise(() => writeServiceState(statePath, pending));
       const lines: Array<string> = [];
       const launcher = new Launcher(root, pending, {
+          verifyTrial: async () => ({ ok: true }),
         backupSpaceProbe: { canClone: async () => false },
         writeLog: (line) => lines.push(line),
       });
@@ -2184,4 +2208,47 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
       );
     }),
   );
+
+  it("verifyTrialHealth rejects broken MCP listener and pruneRuntimeArtifacts retains active and fallback", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sl-verify-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(root, "userdata"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(root, "runtime", "versions", "2.0.0"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(root, "runtime", "versions", "1.9.0"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(root, "runtime", "versions", "1.8.0"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(root, "runtime", "parity-stale"), { recursive: true });
+
+      const server = NodeHttp.createServer((req, res) => {
+        if (req.url === "/.well-known/t3/environment") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ serverVersion: "2.0.0" }));
+        } else {
+          res.writeHead(500);
+          res.end("mcp broken");
+        }
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as { port: number }).port;
+      NodeFS.writeFileSync(
+        NodePath.join(root, "userdata", "server-runtime.json"),
+        JSON.stringify({ serverVersion: "2.0.0", port }),
+      );
+      const bad = await verifyTrialHealth({
+        baseDir: root,
+        version: "2.0.0",
+        signal: new AbortController().signal,
+        timeoutMs: 600,
+        environment: { T3_SERVICE_VERIFY_SKIP_RELAY: "1" },
+      });
+      expect(bad.ok).toBe(false);
+      server.close();
+
+      const removed = await pruneRuntimeArtifacts(root, ["2.0.0", "1.9.0"]);
+      expect([...removed].sort()).toEqual(["parity-stale", "versions/1.8.0"]);
+      expect(NodeFS.existsSync(NodePath.join(root, "runtime", "versions", "2.0.0"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(root, "runtime", "versions", "1.9.0"))).toBe(true);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

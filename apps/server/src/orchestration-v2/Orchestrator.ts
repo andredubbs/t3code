@@ -157,6 +157,12 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
+import * as NodeFS from "node:fs";
+import {
+  acknowledgeDetachedTask,
+  readOrAdvanceServerEpoch,
+  reconcileDetachedTasks,
+} from "../process/detachedTaskShim.ts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
@@ -3096,6 +3102,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
+      // Pause dispatching new queued runs briefly while an update drains in-flight turns.
+      if (options?.userStarted !== true) {
+        const drainPaused = yield* Effect.sync(() => {
+          const homeDir = process.env.T3CODE_HOME?.trim() || `${process.env.HOME ?? ""}/.t3`;
+          try {
+            const stat = NodeFS.statSync(`${homeDir}/runtime/update-drain-pause`);
+            return Date.now() - stat.mtimeMs < 15 * 60_000;
+          } catch {
+            return false;
+          }
+        });
+        if (drainPaused) return;
+      }
       const recentRuns: ProjectionRecordFilter["recentCommandRuns"] = {
         omitOlderCompletedRuns: true,
         keepRunIds: [options?.failedRunId, options?.endedRunId, options?.queuedRunId].flatMap(
@@ -4612,6 +4631,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const resumeQueuedRuns = Effect.gen(function* () {
+    // Advance server epoch and reconcile any detached background tasks (live or completed during
+    // a swap/rollback) from the append-only journal outside statev2.sqlite before resuming queues.
+    yield* Effect.sync(() => {
+      const homeDir = process.env.T3CODE_HOME?.trim() || `${process.env.HOME ?? ""}/.t3`;
+      const serverEpoch = readOrAdvanceServerEpoch(homeDir);
+      const reconciled = reconcileDetachedTasks(homeDir, serverEpoch);
+      for (const missed of reconciled.missedCompletions) {
+        acknowledgeDetachedTask(homeDir, missed.taskId, serverEpoch, "completed");
+      }
+      for (const orphan of reconciled.orphaned) {
+        acknowledgeDetachedTask(homeDir, orphan.taskId, serverEpoch, "orphaned");
+      }
+      return { serverEpoch, reconciled };
+    }).pipe(
+      Effect.tap(({ serverEpoch, reconciled }) =>
+        reconciled.live.length > 0 ||
+        reconciled.missedCompletions.length > 0 ||
+        reconciled.orphaned.length > 0
+          ? Effect.logInfo("Reconciled detached tasks before resuming queued runs", {
+              serverEpoch,
+              live: reconciled.live.length,
+              missedCompletions: reconciled.missedCompletions.length,
+              orphaned: reconciled.orphaned.length,
+            })
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to reconcile detached task journal", { cause }),
+      ),
+    );
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {

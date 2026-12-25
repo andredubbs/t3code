@@ -217,8 +217,11 @@ async function serviceUnitFromEnvironment(
   const home = env.HOME?.trim();
   if (!home) return undefined;
   if (unitName.endsWith(".plist")) {
+    const systemPath = NodePath.join("/Library/LaunchDaemons", unitName);
+    const useSystem =
+      env.T3_BOOT_SERVICE_DOMAIN === "system" || (await pathExists(systemPath));
     return {
-      path: NodePath.join(home, "Library", "LaunchAgents", unitName),
+      path: useSystem ? systemPath : NodePath.join(home, "Library", "LaunchAgents", unitName),
       reload: () => Promise.resolve(),
     };
   }
@@ -1516,6 +1519,7 @@ export class Launcher {
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
+  readonly #verifyTrial: (input: TrialHealthCheckInput) => Promise<TrialHealthResult>;
 
   constructor(
     baseDir: string,
@@ -1535,6 +1539,7 @@ export class Launcher {
       readonly lockPath?: string;
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
       readonly stopChildOverIpc?: boolean;
+      readonly verifyTrial?: (input: TrialHealthCheckInput) => Promise<TrialHealthResult>;
     } = {},
   ) {
     this.#baseDir = baseDir;
@@ -1550,6 +1555,7 @@ export class Launcher {
     this.#lockPath = options.lockPath;
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
+    this.#verifyTrial = options.verifyTrial ?? verifyTrialHealth;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -2054,6 +2060,10 @@ export class Launcher {
       throw new Error("Trial child reported prepared for an unexpected update.");
     }
     this.#clearTimer();
+    // Persist committed state before replying so the child sees the durable protocol state
+    // and lifts its activation gate to open HTTP/MCP and connect the relay. Keep the
+    // pre-migration DB snapshot intact until all live health checks pass so a failed trial
+    // rolls back both binary and database cleanly.
     const committed = terminalUpdate({ pending, status: "committed" });
     const next: ServiceState = {
       ...this.#state,
@@ -2062,15 +2072,37 @@ export class Launcher {
     };
     await this.#selectState(next);
     child.role = "active";
-    // The commit is already durable, so answer before the cleanup: the trial waits only
-    // 30 seconds for this reply, and dropping the backup can take longer than that.
-    try {
-      await sendMessage(child.process, { type: "committed", updateId: committed.id }).catch(
-        () => undefined,
+    await sendMessage(child.process, { type: "committed", updateId: committed.id }).catch(
+      () => undefined,
+    );
+    const health = await this.#verifyTrial({
+      baseDir: this.#baseDir,
+      version: pending.targetVersion,
+      signal: this.#stopSignal.signal,
+      environment: this.#environment,
+    }).catch((error: unknown): TrialHealthResult => ({
+      ok: false,
+      reason: `verify-threw:${error instanceof Error ? error.message : String(error)}`,
+    }));
+    if (this.#stopRequested) return;
+    if (!health.ok) {
+      this.#log(
+        `[service-launcher] Trial t3@${pending.targetVersion} failed health verification (${health.reason}); rolling back binary and database.\n`,
       );
-    } finally {
+      await this.#returnToPrevious(pending, "rolled-back", health.reason, child);
+      return;
+    }
+    try {
       await this.#discardDatabaseBackup(committed.id).catch(() => undefined);
+    } finally {
       await this.#repointServiceUnit(committed.targetVersion);
+      await pruneRuntimeArtifacts(
+        this.#baseDir,
+        [committed.targetVersion, committed.fromVersion],
+        this.#serviceUnit?.path,
+        (line) => this.#log(line),
+      ).catch(() => undefined);
+      await clearDrainPause(this.#baseDir);
     }
   }
 
@@ -2269,11 +2301,223 @@ export class Launcher {
       await this.#startChild(next.activeVersion, "active", outcome);
     } finally {
       await this.#repointServiceUnit(next.activeVersion);
+      await clearDrainPause(this.#baseDir);
     }
   }
 }
 
 /** Task Scheduler cannot set variables or redirect output, so a Windows task passes them as flags. */
+
+export type TrialHealthResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+export interface TrialHealthCheckInput {
+  readonly baseDir: string;
+  readonly version: string;
+  readonly signal: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly environment?: Readonly<NodeJS.ProcessEnv>;
+}
+
+const DEFAULT_TRIAL_VERIFY_TIMEOUT_MS = 60_000;
+const TRIAL_VERIFY_POLL_MS = 250;
+const DRAIN_PAUSE_FILE = "update-drain-pause";
+
+async function clearDrainPause(baseDir: string): Promise<void> {
+  await NodeFSP.rm(NodePath.join(baseDir, "runtime", DRAIN_PAUSE_FILE), { force: true }).catch(
+    () => undefined,
+  );
+}
+
+async function fetchStatusCode(
+  url: string,
+  signal: AbortSignal,
+  timeoutMs = 3_000,
+): Promise<{ readonly status: number; readonly body: string } | undefined> {
+  try {
+    const response = await fetch(url, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    });
+    const body = await response.text().catch(() => "");
+    return { status: response.status, body };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Verifies the real live surfaces of a trial server before committing the update
+ * and discarding the pre-migration database snapshot:
+ *  1. server-runtime.json reports the target version and a loopback port.
+ *  2. HTTP listener serves 200 on /.well-known/t3/environment for that version.
+ *  3. Local MCP endpoint /mcp is live and auth-gated (HTTP 401).
+ *  4. When T3 Connect is configured and unrevoked, connectTunnel.unreachable is false.
+ */
+export async function verifyTrialHealth(
+  input: TrialHealthCheckInput,
+): Promise<TrialHealthResult> {
+  const env = input.environment ?? process.env;
+  const envTimeout = Number(env.T3_SERVICE_VERIFY_TIMEOUT_MS);
+  const timeoutMs =
+    input.timeoutMs ??
+    (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_TRIAL_VERIFY_TIMEOUT_MS);
+  const skipRelay = env.T3_SERVICE_VERIFY_SKIP_RELAY === "1";
+  const runtimeStatePath = NodePath.join(input.baseDir, "userdata", "server-runtime.json");
+  const connectConfigPath = NodePath.join(
+    input.baseDir,
+    "userdata",
+    "secrets",
+    "cloud-endpoint-runtime-config.bin",
+  );
+  const connectRevokedPath = NodePath.join(
+    input.baseDir,
+    "userdata",
+    "secrets",
+    "cloud-link-revoked.bin",
+  );
+  const requireRelay =
+    !skipRelay &&
+    (await pathExists(connectConfigPath)) &&
+    !(await pathExists(connectRevokedPath));
+
+  const deadline = Date.now() + timeoutMs;
+  let lastReason = "runtime-state-missing";
+  while (Date.now() < deadline) {
+    if (input.signal.aborted) {
+      return { ok: false, reason: "verify-aborted" };
+    }
+    const raw = await NodeFSP.readFile(runtimeStatePath, "utf8").catch(() => undefined);
+    if (raw === undefined) {
+      lastReason = "runtime-state-missing";
+    } else {
+      let state: {
+        readonly serverVersion?: unknown;
+        readonly port?: unknown;
+        readonly connectTunnel?: { readonly unreachable?: unknown } | null;
+      };
+      try {
+        state = JSON.parse(raw) as typeof state;
+      } catch {
+        state = {};
+      }
+      const port = typeof state.port === "number" ? state.port : undefined;
+      if (state.serverVersion !== input.version || port === undefined || port <= 0) {
+        lastReason = `runtime-version-mismatch:${String(state.serverVersion ?? "none")}`;
+      } else {
+        const discovery = await fetchStatusCode(
+          `http://127.0.0.1:${port}/.well-known/t3/environment`,
+          input.signal,
+        );
+        if (discovery === undefined || discovery.status !== 200) {
+          lastReason = `listener-check-failed:${discovery?.status ?? "unreachable"}`;
+        } else {
+          let discoveredVersion: string | undefined;
+          try {
+            const parsed = JSON.parse(discovery.body) as { readonly serverVersion?: unknown };
+            if (typeof parsed.serverVersion === "string") discoveredVersion = parsed.serverVersion;
+          } catch {}
+          if (discoveredVersion !== undefined && discoveredVersion !== input.version) {
+            lastReason = `listener-version-mismatch:${discoveredVersion}`;
+          } else {
+            const mcp = await fetchStatusCode(`http://127.0.0.1:${port}/mcp`, input.signal);
+            if (mcp === undefined || mcp.status !== 401) {
+              lastReason = `mcp-check-failed:${mcp?.status ?? "unreachable"}`;
+            } else if (
+              requireRelay &&
+              (!state.connectTunnel || state.connectTunnel.unreachable !== false)
+            ) {
+              lastReason = "relay-check-failed:unreachable";
+            } else {
+              const relayStatePath = NodePath.join(
+                input.baseDir,
+                "runtime",
+                "provider-keeper",
+                "relay.json",
+              );
+              const relayRaw = await NodeFSP.readFile(relayStatePath, "utf8").catch(() => undefined);
+              if (relayRaw !== undefined) {
+                let relayPort: number | undefined;
+                try {
+                  const parsed = JSON.parse(relayRaw) as { readonly port?: unknown };
+                  if (typeof parsed.port === "number" && parsed.port > 0) relayPort = parsed.port;
+                } catch {}
+                if (relayPort !== undefined) {
+                  const relayProbe = await fetchStatusCode(
+                    `http://127.0.0.1:${relayPort}/mcp`,
+                    input.signal,
+                  );
+                  if (relayProbe === undefined || relayProbe.status !== 401) {
+                    lastReason = `mcp-relay-check-failed:${relayProbe?.status ?? "unreachable"}`;
+                    await new Promise((resolve) => setTimeout(resolve, TRIAL_VERIFY_POLL_MS));
+                    continue;
+                  }
+                }
+              }
+              return { ok: true };
+            }
+          }
+        }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, TRIAL_VERIFY_POLL_MS));
+  }
+  return { ok: false, reason: lastReason };
+}
+
+/**
+ * Immediately prunes older staged runtimes and stale launcher artifacts down to
+ * the active version, one fallback version, and any version named by the unit file.
+ */
+export async function pruneRuntimeArtifacts(
+  baseDir: string,
+  keepVersions: ReadonlyArray<string>,
+  unitPath?: string,
+  log: (line: string) => void = () => undefined,
+): Promise<ReadonlyArray<string>> {
+  const keep = new Set(keepVersions.filter((v) => v.length > 0));
+  if (unitPath !== undefined) {
+    const contents = await NodeFSP.readFile(unitPath, "utf8").catch(() => undefined);
+    if (contents !== undefined) {
+      const match = /runtime[\/]versions[\/]([^\/\s"<]+)/.exec(contents);
+      if (match?.[1]) keep.add(match[1]);
+    }
+  }
+  const removed: Array<string> = [];
+  const runtimeDir = NodePath.join(baseDir, "runtime");
+  const versionsDir = NodePath.join(runtimeDir, "versions");
+  const versionEntries = await NodeFSP.readdir(versionsDir, { withFileTypes: true }).catch(
+    () => [],
+  );
+  for (const entry of versionEntries) {
+    if (keep.has(entry.name)) continue;
+    const target = NodePath.join(versionsDir, entry.name);
+    await NodeFSP.rm(target, { recursive: true, force: true }).catch(() => undefined);
+    removed.push(`versions/${entry.name}`);
+  }
+  const runtimeEntries = await NodeFSP.readdir(runtimeDir, { withFileTypes: true }).catch(
+    () => [],
+  );
+  for (const entry of runtimeEntries) {
+    if (!entry.name.startsWith("parity-")) continue;
+    const target = NodePath.join(runtimeDir, entry.name);
+    await NodeFSP.rm(target, { recursive: true, force: true }).catch(() => undefined);
+    removed.push(entry.name);
+  }
+  const backupRoot = NodePath.join(runtimeDir, "db-backup");
+  const backupEntries = await NodeFSP.readdir(backupRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of backupEntries) {
+    if (!entry.name.endsWith(".retained")) continue;
+    const target = NodePath.join(backupRoot, entry.name);
+    await NodeFSP.rm(target, { recursive: true, force: true }).catch(() => undefined);
+    removed.push(`db-backup/${entry.name}`);
+  }
+  if (removed.length > 0) {
+    log(`[service-launcher] Pruned ${removed.length} old runtime artifact(s): ${removed.join(", ")}\n`);
+  }
+  return removed;
+}
+
 export interface LauncherOptions {
   readonly baseDir?: string | undefined;
   readonly logFile?: string | undefined;
