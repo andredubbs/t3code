@@ -7,6 +7,48 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettings } from "@t3tools/contracts/settings";
 
 import { resolveProjectSettings } from "./projectSettings.ts";
+
+/** Regenerable build, dependency, and cache directories skipped on move and never treated as local ties. */
+export const REGENERABLE_IGNORED_SEGMENTS: ReadonlySet<string> = new Set([
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "target",
+  ".venv",
+  "venv",
+  ".expo",
+  "Pods",
+  ".cache",
+  ".vite-plus",
+  "DerivedData",
+  ".turbo",
+  "__pycache__",
+  ".DS_Store",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".gradle",
+  "coverage",
+  ".parcel-cache",
+  ".nuxt",
+  ".svelte-kit",
+]);
+
+/** Return true when an ignored path is regenerable build/cache state rather than real local config. */
+export function isRegenerableIgnoredPath(relPath: string): boolean {
+  const cleaned = relPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (cleaned === "") return true;
+  return cleaned.split("/").some((segment) => REGENERABLE_IGNORED_SEGMENTS.has(segment));
+}
+
+/** Rewrite absolute checkout paths from a source host (e.g. macOS) to repo-relative paths. */
+export function normalizeRepoRelativeText(text: string, sourceRoot: string | null | undefined): string {
+  if (!sourceRoot || !text) return text;
+  const trimmed = sourceRoot.replace(/\/+$/, "");
+  if (trimmed === "" || trimmed === "/") return text;
+  // Replace exact `<sourceRoot>/` occurrences first, leaving bare references repo-relative (".").
+  return text.split(`${trimmed}/`).join("");
+}
 import {
   type BridgePoolBucketStatus,
   fallbackCandidateRejectionReason,
@@ -332,6 +374,7 @@ export type WorkLaunchDecision =
       readonly project: WorkPlacementProject;
       readonly route: WorkLaunchRoute;
       readonly reason: string;
+      readonly hydrateRepo?: boolean | undefined;
     }
   | {
       readonly ok: false;
@@ -713,6 +756,36 @@ export function pickWorkLaunchHost(input: {
     eligible.push({ host, project, route });
   }
 
+  if (eligible.length === 0 && anchorProject.repositoryIdentity?.trim()) {
+    // Allow new project threads to land on a healthy host without the repo yet (read-only hydrate).
+    const matchedEnvIds = new Set(matchingProjects.map((project) => project.environmentId));
+    for (const host of hosts) {
+      if (matchedEnvIds.has(host.environmentId)) continue;
+      if (!host.connected || host.draining) continue;
+      if (evaluateHostPressure(host.health, policy).starved) continue;
+      if (!host.settings) continue;
+      const route = routeForPreference({
+        preference,
+        providers: host.providers,
+        settings: host.settings,
+        projectId: anchorProject.projectId,
+        bridgeBuckets: host.bridgeBuckets,
+        policy,
+        now,
+      });
+      if (!route) continue;
+      const effortSuffix = preference === "opus-low" ? ` (${policy.preferredHome.effort})` : "";
+      return {
+        ok: true,
+        host,
+        project: { ...anchorProject, environmentId: host.environmentId },
+        route,
+        hydrateRepo: true,
+        reason: `Lands on ${host.label} / ${providerRouteLabel(route.provider, { name: route.modelName, slug: route.selection.model } as never)} / ${route.modelName}${effortSuffix} (will hydrate repo)`,
+      };
+    }
+  }
+
   if (eligible.length === 0) {
     const modelLabel =
       preference === "deepseek"
@@ -870,11 +943,13 @@ export function threadLocalTieReason(input: {
     if (sourceInspection.warning) {
       return `Tied to ${sourceLabel}: ${sourceInspection.warning}`;
     }
-    if (sourceInspection.ignoredPaths.length > 0 || sourceInspection.moreIgnoredPaths) {
-      return `Tied to ${sourceLabel}: ignored local files stay on this machine.`;
-    }
-    if (sourceInspection.otherCheckouts.length > 0) {
-      return `Tied to ${sourceLabel}: extra local worktrees stay on this machine.`;
+    const realIgnored = sourceInspection.ignoredPaths.filter(
+      (entry) => !isRegenerableIgnoredPath(entry),
+    );
+    if (realIgnored.length > 0) {
+      // Non-regenerable local files (e.g. .env.local) stay on the source; report clearly
+      // only when they are not merely build/dependency caches.
+      return `Tied to ${sourceLabel}: local config files (${realIgnored.slice(0, 3).join(", ")}) stay on this machine.`;
     }
   }
   return null;

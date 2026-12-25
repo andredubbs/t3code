@@ -21,6 +21,27 @@ import * as VcsProcess from "../../vcs/VcsProcess.ts";
 /** A bundle larger than one upload can carry is refused; push the branch first. */
 export const MAX_HANDOFF_BUNDLE_BYTES = 50 * 1024 * 1024;
 
+/** Single untracked file cutoff (empirical active max on Pro is 1.32 MiB). */
+export const MAX_UNTRACKED_ASSET_BYTES = 10 * 1024 * 1024;
+
+/** Heavy regenerable directories excluded from untracked snapshots even if unignored. */
+const HEAVY_UNTRACKED_SEGMENTS: ReadonlySet<string> = new Set([
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "target",
+  ".venv",
+  "venv",
+  ".expo",
+  "Pods",
+  ".cache",
+  ".vite-plus",
+  "DerivedData",
+  ".turbo",
+  "__pycache__",
+]);
+
 const SUBMODULE_CHECKOUT_TIMEOUT_MS = 120_000;
 const MAX_SUBMODULE_DEPTH = 16;
 
@@ -215,6 +236,25 @@ export class HandoffGit extends Context.Service<
       { readonly branch: string | null; readonly undo: Effect.Effect<void> },
       HandoffGitError
     >;
+    /** Return the branch's upstream remote URL (else `origin`), or null if none exists. */
+    readonly readBaseRemoteUrl: (
+      cwd: string,
+      branch?: string | null | undefined,
+    ) => Effect.Effect<string | null>;
+    /**
+     * Retire a departed isolated linked worktree into the shared worktree hygiene ledger.
+     * Never removes the primary/shared checkout or pushes anything externally.
+     */
+    readonly retireWorktree: (input: {
+      readonly worktreePath: string;
+      readonly primaryRepoRoot: string;
+      readonly handoffId: string;
+      readonly destinationEnvironmentId: string;
+      readonly destinationThreadId: string;
+      readonly expectedTip: string;
+      readonly branch: string | null;
+      readonly ledgerPath?: string | undefined;
+    }) => Effect.Effect<{ readonly retired: boolean; readonly recoveryRef: string | null }>;
   }
 >()("t3/peer/handoff/HandoffGit") {}
 
@@ -1245,8 +1285,39 @@ const make = Effect.gen(function* () {
       } else {
         yield* git(topLevel, [...NO_HOOKS_ARGS, "read-tree", tip], { env });
       }
+      // Inspect untracked files before adding: skip heavy build/dependency caches even if
+      // unignored, and refuse single untracked blobs over MAX_UNTRACKED_ASSET_BYTES.
+      const untrackedRaw = yield* git(
+        topLevel,
+        [...NO_HOOKS_ARGS, "ls-files", "-z", "--others", "--exclude-standard"],
+        { env, allowNonZeroExit: true, outputMode: "truncate" },
+      );
+      const excludeUntracked: Array<string> = [];
+      if (untrackedRaw.exitCode === 0 && untrackedRaw.stdout.length > 0) {
+        for (const rel of untrackedRaw.stdout.split("\0")) {
+          if (rel === "") continue;
+          const segments = rel.replace(/\\/g, "/").split("/");
+          if (segments.some((seg) => HEAVY_UNTRACKED_SEGMENTS.has(seg))) {
+            excludeUntracked.push(rel);
+            continue;
+          }
+          const info = yield* fileSystem.lstat(path.join(topLevel, rel)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (info && info.type === "File" && Number(info.size) > MAX_UNTRACKED_ASSET_BYTES) {
+            return yield* new HandoffGitStepError({
+              step: "add",
+              detail: `Untracked file ${rel} (${Math.ceil(Number(info.size) / 1024 / 1024)} MiB) exceeds the ${MAX_UNTRACKED_ASSET_BYTES / 1024 / 1024} MiB handoff asset cutoff. Move or gitignore it, then move again.`,
+            });
+          }
+        }
+      }
       // `:/` is the whole working tree, wherever in it the thread's checkout sits.
-      yield* git(topLevel, [...NO_HOOKS_ARGS, "add", "--all", "--", ":/"], { env });
+      const addPathspecs =
+        excludeUntracked.length === 0
+          ? [":/"]
+          : [":/", ...excludeUntracked.slice(0, 200).map((rel) => `:!${rel}`)];
+      yield* git(topLevel, [...NO_HOOKS_ARGS, "add", "--all", "--", ...addPathspecs], { env });
       // `add --all` skips ignored paths that HEAD lacks, even when the user force-added them.
       // A directory now at a force-added path would pull in every ignored file beneath it.
       const onDisk = yield* Effect.filter(forceAdded, (entry) =>
@@ -2299,7 +2370,25 @@ const make = Effect.gen(function* () {
               previous === null ||
               (yield* ok(repoRoot, ["merge-base", "--is-ancestor", previous, commit]));
             if (!canAdvance) {
-              return yield* new HandoffBranchDivergedError({ branch: name });
+              const retiredPrefix = `refs/t3code/handoff-retired/${name}/`;
+              const hasRetiredGen =
+                name === targetBranch &&
+                previous !== null &&
+                (yield* git(
+                  repoRoot,
+                  ["for-each-ref", "--count=1", "--format=%(refname)", retiredPrefix],
+                  { allowNonZeroExit: true },
+                )).stdout.trim() !== "";
+              if (hasRetiredGen && previous !== null) {
+                // Round-trip move (e.g. Pro -> Air -> Pro after local commit/amend/rebase):
+                // only replace a branch that this repo previously retired via handoff.
+                const archiveRef = `${retiredPrefix}${input.handoffId.slice(0, 8)}`;
+                yield* git(repoRoot, [...NO_HOOKS_ARGS, "update-ref", archiveRef, previous], {
+                  env: noHooksEnv,
+                }).pipe(Effect.ignore);
+              } else {
+                return yield* new HandoffBranchDivergedError({ branch: name });
+              }
             }
             // Register undo only for a successful compare-and-swap. A later change wins.
             const restore = previous === null ? ["-d", ref, commit] : [ref, previous, commit];
@@ -2444,7 +2533,118 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return HandoffGit.of({ canPack, inspectSource, pack, apply });
+  const retireWorktree: HandoffGit["Service"]["retireWorktree"] = Effect.fn(
+    "HandoffGit.retireWorktree",
+  )(function* (input) {
+    const worktreePath = path.resolve(input.worktreePath);
+    const primaryRepoRoot = path.resolve(input.primaryRepoRoot);
+    // Never retire the primary or shared checkout.
+    if (worktreePath === primaryRepoRoot) {
+      return { retired: false, recoveryRef: null };
+    }
+    const exists = yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false));
+    if (!exists) {
+      return { retired: false, recoveryRef: null };
+    }
+    const lstat = yield* fileSystem.lstat(worktreePath).pipe(Effect.orElseSucceed(() => null));
+    if (!lstat || lstat.type === "SymbolicLink") {
+      return { retired: false, recoveryRef: null };
+    }
+    // Check live lock files before retiring.
+    const adminDir = yield* outPath(worktreePath, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-dir",
+    ]).pipe(Effect.orElseSucceed(() => ""));
+    if (
+      adminDir !== "" &&
+      (yield* fileSystem
+        .exists(path.join(adminDir, "index.lock"))
+        .pipe(Effect.orElseSucceed(() => false)))
+    ) {
+      return { retired: false, recoveryRef: null };
+    }
+    const noHooksEnv = yield* noHooksEnvFor(primaryRepoRoot).pipe(
+      Effect.orElseSucceed(() => ({}) as NodeJS.ProcessEnv),
+    );
+    const commonDir = yield* commonDirOf(primaryRepoRoot).pipe(
+      Effect.orElseSucceed(() => primaryRepoRoot),
+    );
+    return yield* repoLocks
+      .withLock(
+        commonDir,
+        Effect.gen(function* () {
+          const slug = (input.branch ?? "detached").replace(/[^A-Za-z0-9._/-]+/g, "-");
+          const recoveryRef = `refs/t3code/handoff-retired/${slug}/${input.handoffId.slice(0, 8)}`;
+          yield* git(
+            primaryRepoRoot,
+            [...NO_HOOKS_ARGS, "update-ref", recoveryRef, input.expectedTip],
+            { env: noHooksEnv },
+          ).pipe(Effect.ignore);
+          yield* git(
+            primaryRepoRoot,
+            [...NO_HOOKS_ARGS, "worktree", "remove", "--force", worktreePath],
+            { env: noHooksEnv },
+          );
+          // Release the branch ref if it still points to the retired tip so a return move
+          // lands on the exact same branch name without collision.
+          if (input.branch !== null) {
+            const ref = `refs/heads/${input.branch}`;
+            const current = yield* git(
+              primaryRepoRoot,
+              ["rev-parse", "--verify", "--quiet", ref],
+              { allowNonZeroExit: true },
+            );
+            if (current.exitCode === 0 && current.stdout.trim() === input.expectedTip) {
+              yield* git(
+                primaryRepoRoot,
+                [...NO_HOOKS_ARGS, "update-ref", "-d", ref, input.expectedTip],
+                { env: noHooksEnv },
+              ).pipe(Effect.ignore);
+            }
+          }
+          const home = yield* HostProcess.HomeDirectory;
+          const ledgerPath =
+            input.ledgerPath ??
+            path.join(home, ".local", "state", "squishd-worktree-hygiene", "handoff-ledger.jsonl");
+          const receipt = JSON.stringify({
+            schema: "t3-handoff-worktree-ledger/v1",
+            main_repo: primaryRepoRoot,
+            worktree_path: worktreePath,
+            branch_or_detached: input.branch ? `refs/heads/${input.branch}` : "detached",
+            head_sha: input.expectedTip,
+            handoff_id: input.handoffId,
+            destination_environment_id: input.destinationEnvironmentId,
+            destination_thread_id: input.destinationThreadId,
+            recovery_ref: recoveryRef,
+            retired_at: new Date().toISOString(),
+          });
+          yield* fileSystem
+            .makeDirectory(path.dirname(ledgerPath), { recursive: true })
+            .pipe(Effect.ignore);
+          yield* fileSystem
+            .writeFileString(ledgerPath, `${receipt}\n`, { flag: "a" })
+            .pipe(Effect.ignore);
+          return { retired: true, recoveryRef };
+        }),
+      )
+      .pipe(Effect.orElseSucceed(() => ({ retired: false, recoveryRef: null })));
+  });
+
+  const readBaseRemoteUrlPublic: HandoffGit["Service"]["readBaseRemoteUrl"] = (cwd, branch) =>
+    outPath(cwd, ["rev-parse", "--show-toplevel"]).pipe(
+      Effect.flatMap((root) => readBaseRemoteUrl(root, branch ?? null)),
+      Effect.orElseSucceed(() => null),
+    );
+
+  return HandoffGit.of({
+    canPack,
+    inspectSource,
+    pack,
+    apply,
+    retireWorktree,
+    readBaseRemoteUrl: readBaseRemoteUrlPublic,
+  });
 });
 
 export const layer = Layer.effect(HandoffGit, make);

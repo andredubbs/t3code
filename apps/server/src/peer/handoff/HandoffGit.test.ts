@@ -2217,4 +2217,174 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
       }),
     ),
   );
+
+  it.effect(
+    "round-trips a dirty worktree Pro -> Air -> Pro with ledger retirement and diverged return",
+    () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-roundtrip-" });
+        const origin = path.join(root, "origin.git");
+        const proRepo = path.join(root, "pro");
+        const airRepo = path.join(root, "air");
+        const proWt1 = path.join(root, "pro-wt-gen1");
+        const airWt = path.join(root, "air-wt-gen1");
+        const proWt2 = path.join(root, "pro-wt-gen2");
+        const outDir = path.join(root, "bundles");
+        const ledgerPath = path.join(root, "handoff-ledger.jsonl");
+        yield* fileSystem.makeDirectory(outDir, { recursive: true });
+
+        yield* sh(root, ["init", "--bare", "--quiet", "--initial-branch=main", origin]);
+        yield* sh(root, ["clone", "--quiet", origin, proRepo]);
+        yield* fileSystem.writeFileString(path.join(proRepo, "app.ts"), "export const v = 0;\n");
+        yield* sh(proRepo, ["add", "."]);
+        yield* sh(proRepo, ["commit", "--quiet", "-m", "base"]);
+        yield* sh(proRepo, ["push", "--quiet", "origin", "main"]);
+        yield* sh(root, ["clone", "--quiet", origin, airRepo]);
+
+        // Round 1: Pro isolated worktree with unpushed commit + staged + unstaged + untracked.
+        yield* sh(proRepo, ["worktree", "add", "--quiet", "-b", "feat/roundtrip", proWt1, "main"]);
+        yield* fileSystem.writeFileString(path.join(proWt1, "app.ts"), "export const v = 1;\n");
+        yield* sh(proWt1, ["add", "app.ts"]);
+        yield* sh(proWt1, ["commit", "--quiet", "-m", "pro local commit"]);
+        yield* fileSystem.writeFileString(path.join(proWt1, "staged.ts"), "export const s = 1;\n");
+        yield* sh(proWt1, ["add", "staged.ts"]);
+        yield* fileSystem.writeFileString(path.join(proWt1, "app.ts"), "export const v = 2;\n");
+        yield* fileSystem.writeFileString(path.join(proWt1, "note.txt"), "untracked-gen1\n");
+        // Heavy unignored build dir must be skipped from the snapshot.
+        yield* fileSystem.makeDirectory(path.join(proWt1, "node_modules", "pkg"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(proWt1, "node_modules", "pkg", "index.js"),
+          "module.exports = 1;\n",
+        );
+
+        const packed1 = yield* handoff.pack({ cwd: proWt1, handoffId: "gen1-move", outDir });
+        assert.isTrue(packed1.bundleBytes < HandoffGit.MAX_HANDOFF_BUNDLE_BYTES);
+        // Apply on Air.
+        const appliedAir = yield* handoff.apply({
+          repoRoot: airRepo,
+          worktreePath: airWt,
+          handoffId: "gen1-move",
+          bundlePath: packed1.bundlePath,
+          branch: packed1.branch,
+          tip: packed1.tip,
+          snapshot: packed1.snapshot,
+        });
+        assert.strictEqual(appliedAir.branch, "feat/roundtrip");
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(airWt, "app.ts")),
+          "export const v = 2;\n",
+        );
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(airWt, "note.txt")),
+          "untracked-gen1\n",
+        );
+        assert.isFalse(yield* fileSystem.exists(path.join(airWt, "node_modules", "pkg", "index.js")));
+        assert.include(yield* status(airWt), "A  staged.ts");
+
+        // Retire Pro's isolated worktree into the hygiene ledger.
+        const retired = yield* handoff.retireWorktree({
+          worktreePath: proWt1,
+          primaryRepoRoot: proRepo,
+          handoffId: "gen1-move",
+          destinationEnvironmentId: "air-env",
+          destinationThreadId: "air-thread",
+          expectedTip: packed1.tip,
+          branch: packed1.branch,
+          ledgerPath,
+        });
+        assert.isTrue(retired.retired);
+        assert.isNotNull(retired.recoveryRef);
+        assert.isFalse(yield* fileSystem.exists(proWt1));
+        const ledgerRaw = yield* fileSystem.readFileString(ledgerPath);
+        const ledgerEntry = JSON.parse(ledgerRaw.trim()) as Record<string, string>;
+        assert.strictEqual(ledgerEntry.handoff_id, "gen1-move");
+        assert.strictEqual(ledgerEntry.destination_thread_id, "air-thread");
+
+        // Nothing pushed to origin during move.
+        const originBranches = yield* sh(root, [
+          "--git-dir",
+          origin,
+          "for-each-ref",
+          "--format=%(refname)",
+          "refs/heads",
+        ]);
+        assert.notInclude(originBranches, "feat/roundtrip");
+
+        // Round 2: On Air, amend the local commit (creating a diverged history!) + new edits.
+        yield* fileSystem.writeFileString(path.join(airWt, "app.ts"), "export const v = 3;\n");
+        yield* sh(airWt, ["add", "app.ts"]);
+        yield* sh(airWt, ["commit", "--quiet", "--amend", "-m", "air amended commit"]);
+        yield* fileSystem.writeFileString(path.join(airWt, "note.txt"), "untracked-gen2\n");
+        yield* fileSystem.writeFileString(path.join(airWt, "air-only.ts"), "export const a = 1;\n");
+
+        // Pack on Air and return to Pro where the old worktree/branch used to live.
+        const packed2 = yield* handoff.pack({ cwd: airWt, handoffId: "gen2-move", outDir });
+        const appliedPro = yield* handoff.apply({
+          repoRoot: proRepo,
+          worktreePath: proWt2,
+          handoffId: "gen2-move",
+          bundlePath: packed2.bundlePath,
+          branch: packed2.branch,
+          tip: packed2.tip,
+          snapshot: packed2.snapshot,
+        });
+        assert.strictEqual(appliedPro.branch, "feat/roundtrip");
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(proWt2, "app.ts")),
+          "export const v = 3;\n",
+        );
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(proWt2, "note.txt")),
+          "untracked-gen2\n",
+        );
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(proWt2, "air-only.ts")),
+          "export const a = 1;\n",
+        );
+        // Primary Pro checkout remained untouched on main.
+        assert.strictEqual(
+          yield* fileSystem.readFileString(path.join(proRepo, "app.ts")),
+          "export const v = 0;\n",
+        );
+      }),
+    ),
+  );
+
+  it.effect("refuses untracked files exceeding the 10 MiB handoff asset cutoff", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-asset-cutoff-" });
+        const repo = path.join(root, "repo");
+        const outDir = path.join(root, "bundles");
+        yield* fileSystem.makeDirectory(repo, { recursive: true });
+        yield* fileSystem.makeDirectory(outDir, { recursive: true });
+        yield* sh(root, ["init", "--quiet", "--initial-branch=main", repo]);
+        yield* fileSystem.writeFileString(path.join(repo, "a.ts"), "export const a = 1;\n");
+        yield* sh(repo, ["add", "."]);
+        yield* sh(repo, ["commit", "--quiet", "-m", "init"]);
+
+        yield* fileSystem.writeFile(
+          path.join(repo, "huge.bin"),
+          new Uint8Array(HandoffGit.MAX_UNTRACKED_ASSET_BYTES + 1024),
+        );
+        const exit = yield* Effect.result(
+          handoff.pack({ cwd: repo, handoffId: "too-big", outDir }),
+        );
+        assert.strictEqual(exit._tag, "Failure");
+        if (exit._tag === "Failure") {
+          assert.include(exit.failure.message, "huge.bin");
+          assert.include(exit.failure.message, "10 MiB");
+        }
+      }),
+    ),
+  );
 });

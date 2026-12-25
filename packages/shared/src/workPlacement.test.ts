@@ -14,9 +14,12 @@ import {
   exactRouteMatches,
   hasConnectorParity,
   isHeldProviderInstance,
+  isRegenerableIgnoredPath,
   mergePolicyWithLimits,
+  normalizeRepoRelativeText,
   pickWorkLaunchHost,
   preservesBillingTier,
+  threadLocalTieReason,
   type PlacementPolicy,
   type WorkPlacementHost,
   type WorkPlacementProject,
@@ -407,6 +410,102 @@ describe("unified policy-driven placement", () => {
     if (decision.action === "switch_seat") {
       expect(decision.providerInstanceId).toBe("claude-personal");
       expect(decision.startCleanSession).toBe(true);
+    }
+  });
+});
+
+describe("workspace portability helpers", () => {
+  it("ignores regenerable build and cache folders when checking local ties", () => {
+    expect(isRegenerableIgnoredPath("node_modules/")).toBe(true);
+    expect(isRegenerableIgnoredPath("apps/web/.next/cache")).toBe(true);
+    expect(isRegenerableIgnoredPath(".env.local")).toBe(false);
+
+    expect(
+      threadLocalTieReason({
+        sourceLabel: "Pro",
+        isActiveTurn: false,
+        sourceInspection: {
+          cwd: "/Users/andrewfuller/Work/repo",
+          branch: "feat/move",
+          changedPaths: ["src/index.ts"],
+          moreChangedPaths: false,
+          ignoredPaths: ["node_modules/", "dist/", ".DS_Store"],
+          moreIgnoredPaths: false,
+          otherCheckouts: ["/Users/andrewfuller/Work/other"],
+          warning: null,
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      threadLocalTieReason({
+        sourceLabel: "Pro",
+        isActiveTurn: false,
+        sourceInspection: {
+          cwd: "/Users/andrewfuller/Work/repo",
+          branch: "feat/move",
+          changedPaths: [],
+          moreChangedPaths: false,
+          ignoredPaths: ["node_modules/", ".env.local"],
+          moreIgnoredPaths: false,
+          otherCheckouts: [],
+          warning: null,
+        },
+      }),
+    ).toContain(".env.local");
+  });
+
+  it("rewrites absolute source checkout paths to repo-relative paths", () => {
+    expect(
+      normalizeRepoRelativeText(
+        "Edited /Users/andrewfuller/Work/t3code/apps/server/src/foo.ts and /Users/andrewfuller/Work/t3code/README.md",
+        "/Users/andrewfuller/Work/t3code",
+      ),
+    ).toBe("Edited apps/server/src/foo.ts and README.md");
+  });
+
+  it("lands a new project thread on a healthy host without the repo yet when Pro is draining", () => {
+    const proProject: WorkPlacementProject = {
+      environmentId: "pro" as EnvironmentId,
+      projectId: "proj-pro" as ProjectId,
+      title: "my-app",
+      workspaceRoot: "/Users/andrewfuller/Projects/my-app",
+      repositoryIdentity: "github.com/andredubbs/my-app",
+    };
+    const decision = pickWorkLaunchHost({
+      anchorProject: proProject,
+      projects: [proProject],
+      hosts: [
+        {
+          environmentId: "pro" as EnvironmentId,
+          label: "Pro",
+          connected: true,
+          draining: true,
+          providers: [claudePersonal()],
+          settings: settingsWith({
+            "claude-personal": { driver: "claudeAgent", enabled: true },
+          }),
+        },
+        {
+          environmentId: "vps" as EnvironmentId,
+          label: "VPS",
+          connected: true,
+          providers: [claudePersonal()],
+          settings: settingsWith({
+            "claude-personal": { driver: "claudeAgent", enabled: true },
+          }),
+        },
+      ],
+      preference: "opus-low",
+      preferredHostId: "pro" as EnvironmentId,
+      policy: TEST_POLICY,
+      now: NOW,
+    });
+    expect(decision.ok).toBe(true);
+    if (decision.ok) {
+      expect(decision.host.label).toBe("VPS");
+      expect(decision.hydrateRepo).toBe(true);
+      expect(decision.reason).toContain("will hydrate repo");
     }
   });
 });

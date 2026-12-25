@@ -27,7 +27,10 @@ import type {
   ThreadHandoffProjectChoice,
   ThreadMoveSource,
 } from "@t3tools/contracts/rpc";
-import { threadLocalTieReason } from "@t3tools/shared/workPlacement";
+import {
+  normalizeRepoRelativeText,
+  threadLocalTieReason,
+} from "@t3tools/shared/workPlacement";
 import * as EstatePlacement from "../../placement/EstatePlacementService.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -437,6 +440,43 @@ const make = Effect.gen(function* () {
     } as const;
   });
 
+  /** Hydrate a missing repository on the destination read-only from its configured remote. */
+  const hydrateRemoteProject = Effect.fn("ThreadHandoff.hydrateRemoteProject")(function* (
+    scope: McpInvocationContext.McpThreadInvocationScope,
+    environmentId: EnvironmentId,
+    project: { readonly title: string; readonly workspaceRoot: string },
+    branch: string | null,
+  ) {
+    const remoteUrl = yield* git.readBaseRemoteUrl(project.workspaceRoot, branch);
+    if (!remoteUrl || !/^(?:https?:\/\/|git@|ssh:\/\/)/.test(remoteUrl)) {
+      return null;
+    }
+    const repoName = path.basename(project.workspaceRoot).replace(/[^A-Za-z0-9._-]+/g, "-") || "repo";
+    // Ask the destination for its home/base directory via existing project listing if available;
+    // fall back to `~/Projects/<repoName>` resolved by the peer's clone handler.
+    const existingPage = yield* forwarding
+      .call(scope, ProjectToolkit.tools.t3_project_list, environmentId, { limit: 10, cursor: 0 })
+      .pipe(Effect.orElseSucceed(() => null));
+    const sampleRoot = existingPage?.projects.find((p) => !p.workspaceRoot.endsWith("/.t3/scratch"))
+      ?.workspaceRoot;
+    const baseDir = sampleRoot ? path.dirname(sampleRoot) : "~/Projects";
+    const destinationPath = `${baseDir.replace(/\/+$/, "")}/${repoName}`;
+    const cloned = yield* forwarding
+      .call(scope, ProjectToolkit.tools.t3_project_clone, environmentId, {
+        remoteUrl,
+        destinationPath,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!cloned) return null;
+    const created = yield* forwarding
+      .call(scope, ProjectToolkit.tools.t3_project_create, environmentId, {
+        title: project.title,
+        workspaceRoot: cloned.cwd,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    return created?.id ?? null;
+  });
+
   /** A scratch folder that has become a Git checkout still moves with its history. */
   const remoteProject = Effect.fn("ThreadHandoff.remoteProject")(function* (
     scope: McpInvocationContext.McpThreadInvocationScope,
@@ -453,6 +493,16 @@ const make = Effect.gen(function* () {
     if (requested !== undefined) return requested;
     const match = yield* inspectRemoteProject(scope, environmentId, thread.projectId);
     if (match.projectId !== null) return match.projectId;
+    // If no project on the destination matches yet, hydrate read-only from the repo's remote
+    // so unfinished local commits and edits stay strictly inside the estate bundle.
+    const here = yield* projects.getById(thread.projectId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (here && (!("projectChoices" in match) || (match.projectChoices?.length ?? 0) === 0)) {
+      const hydratedId = yield* hydrateRemoteProject(scope, environmentId, here, thread.branch);
+      if (hydratedId !== null) return hydratedId;
+    }
     return yield* new ThreadHandoffError({ reason: "project_required", message: match.reason });
   });
 
@@ -556,7 +606,12 @@ const make = Effect.gen(function* () {
     return reportMessages(summary, [...sections, ...missing, ...inventory]);
   };
 
-  const conversation = (threadId: ThreadId, reports: ReadonlyArray<string>, reviewed: boolean) =>
+  const conversation = (
+    threadId: ThreadId,
+    reports: ReadonlyArray<string>,
+    reviewed: boolean,
+    sourceCheckoutRoot?: string | null | undefined,
+  ) =>
     threads
       .getThreadRecords(threadId, ["messages"], {
         messageRoles: ["user", "assistant"],
@@ -568,7 +623,7 @@ const make = Effect.gen(function* () {
             Effect.map((now) => {
               const chunks: Array<OrchestratorMcpImportedMessage> = reports.map((text) => ({
                 role: "assistant",
-                text,
+                text: normalizeRepoRelativeText(text, sourceCheckoutRoot),
                 createdAt: DateTime.formatIso(now),
               }));
               const messages: Array<OrchestratorMcpImportedMessage> = [];
@@ -593,7 +648,10 @@ const make = Effect.gen(function* () {
                 const imported = {
                   role: message.role === "user" ? ("user" as const) : ("assistant" as const),
                   ...(records?.length ? { context: { version: 1 as const, records } } : {}),
-                  text: message.text.slice(0, 200_000),
+                  text: normalizeRepoRelativeText(message.text, sourceCheckoutRoot).slice(
+                    0,
+                    200_000,
+                  ),
                   createdAt: DateTime.formatIso(message.createdAt),
                 };
                 bytes += Buffer.byteLength(JSON.stringify(imported)) + 1;
@@ -917,6 +975,7 @@ const make = Effect.gen(function* () {
             ...(handoff.reviewedMove && lfsNotice ? [lfsNotice.trim()] : []),
           ],
           handoff.reviewedMove !== undefined,
+          cwd,
         ),
         ...(handoff.reviewedMove === undefined
           ? { continuationPrompt: continuation.slice(0, 120_000 - lfsNotice.length) + lfsNotice }
@@ -1113,6 +1172,32 @@ const make = Effect.gen(function* () {
     };
     yield* setHandoff(threadId, "departing", departed, "departed");
     stopRecovering();
+    // Retire the departed isolated linked worktree into the shared hygiene ledger so
+    // retired checkouts stop consuming disk and round-trip moves never collide on the branch.
+    // Never touch a primary/shared checkout (worktreePath === null or === workspaceRoot).
+    const departedBundle = recovery.upload?.bundle ?? handoff.sentBundle;
+    if (thread.worktreePath !== null && departedBundle !== undefined) {
+      yield* projects.getById(thread.projectId).pipe(
+        Effect.flatMap((maybeProject) => {
+          const proj = Option.getOrUndefined(maybeProject);
+          if (!proj || thread.worktreePath === null || thread.worktreePath === proj.workspaceRoot) {
+            return Effect.void;
+          }
+          return git
+            .retireWorktree({
+              worktreePath: thread.worktreePath,
+              primaryRepoRoot: proj.workspaceRoot,
+              handoffId: handoff.handoffId,
+              destinationEnvironmentId: handoff.environmentId,
+              destinationThreadId: result.success.threadId,
+              expectedTip: departedBundle.tip,
+              branch: departedBundle.branch,
+            })
+            .pipe(Effect.asVoid);
+        }),
+        Effect.ignore,
+      );
+    }
     // Either upload may have landed before a reply was lost. Only now can we discard the other.
     const original = handoff.sentBundle?.attachmentId;
     const rebuilt = recovery.upload?.bundle.attachmentId;
