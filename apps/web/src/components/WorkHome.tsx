@@ -36,7 +36,11 @@ import { useLinkedEnvironments } from "../state/peerLinks";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
-import { fallbackCandidateRejectionReason } from "@t3tools/shared/usageLimits";
+import {
+  fallbackCandidateRejectionReason,
+  providerRouteLabel,
+  resolveDeepSeekRoute,
+} from "@t3tools/shared/usageLimits";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { canMoveThreadsAtom } from "../state/threadHandoff";
 import { WorkThreadMoveDialog } from "./WorkThreadMoveDialog";
@@ -157,6 +161,18 @@ export function WorkHome() {
         ) ?? selected)
       : selected;
   const selectedHost = selectedProject ? hosts.get(selectedProject.environmentId) : undefined;
+  const selectedProviders = selectedProject
+    ? (providersByEnvironment.get(selectedProject.environmentId) ?? [])
+    : [];
+  const route =
+    preference === "deepseek" && selectedProject && selectedHost?.serverConfig
+      ? resolveDeepSeekRoute(
+          selectedProviders,
+          selectedHost.serverConfig.settings,
+          selectedProject.id,
+          Date.parse(now),
+        )
+      : null;
 
   const shelf = useOlderSettledShelf({
     scopes: environments.map(({ environmentId }) => ({ environmentId, projectIds: null })),
@@ -256,7 +272,10 @@ export function WorkHome() {
             ),
           ) ?? selectedProject)
         : selectedProject;
-    const chosenSelection = (confirmed?.modelSelection ?? undefined) as ModelSelection | undefined;
+    const chosenSelection = (confirmed?.modelSelection ??
+      (targetProject.id === selectedProject.id ? route?.selection : undefined)) as
+      | ModelSelection
+      | undefined;
     const opened = await openDraft(
       scopeProjectRef(targetProject.environmentId, targetProject.id),
       chosenSelection ? { modelSelection: chosenSelection } : undefined,
@@ -472,6 +491,23 @@ export function WorkHome() {
                 )
               ) : selectedProject ? (
                 [hostLabel(selectedProject.environmentId), selectedProject.title].join(" / ")
+              ) : null}
+              {preference === "deepseek" ? (
+                route && selectedProject ? (
+                  <>
+                    {" / "}
+                    {[
+                      hostLabel(selectedProject.environmentId),
+                      providerRouteLabel(route.provider, route.model),
+                      route.model.name,
+                    ].join(" / ")}
+                  </>
+                ) : (
+                  <>
+                    {" "}
+                    <T>DeepSeek is unavailable for this project on the selected host.</T>
+                  </>
+                )
               ) : null}
             </p>
           </section>
