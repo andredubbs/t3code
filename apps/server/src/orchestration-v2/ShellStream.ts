@@ -57,6 +57,24 @@ export type ShellResumePlan =
   | ({ readonly kind: "changes" } & ShellChanges);
 
 /**
+ * When a reconnecting client still holds threads marked busy locally (as caught in
+ * Earshot Full Loop, where a cached "Working" row survived 78 minutes after completion),
+ * force a fresh snapshot unless every such thread is already covered by the replay changes.
+ */
+export function shellResumeCoversClientBusyThreads(
+  plan: ShellResumePlan,
+  clientBusyThreadIds: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!clientBusyThreadIds || clientBusyThreadIds.length === 0) return true;
+  if (plan.kind === "snapshot") return true;
+  if (plan.kind === "events") return false;
+  const covered = new Set<string>(
+    plan.changes.flatMap((change) => ("threadId" in change ? [String(change.threadId)] : [])),
+  );
+  return clientBusyThreadIds.every((id) => covered.has(id));
+}
+
+/**
  * Plans a shell resume from a cursor. The socket resume and the HTTP snapshot's `resumeFrom` ask
  * the same question, so a client the route tells to resume is not refused by the socket.
  */
@@ -68,13 +86,16 @@ export const planShellResume = Effect.fnUntraced(function* (
   afterSequence: number,
   headSequence: number,
   eventLogId?: string,
+  clientBusyThreadIds?: ReadonlyArray<string>,
 ) {
   if (!events.holdsCursor({ sequence: afterSequence, eventLogId })) {
     return { kind: "snapshot" } satisfies ShellResumePlan;
   }
-  // A cursor at the head missed nothing, even where pruning has passed the head.
+  // A cursor at the head missed nothing, unless the client still caches a row as busy.
   if (afterSequence === headSequence) {
-    return { kind: "events", throughSequence: headSequence } satisfies ShellResumePlan;
+    return clientBusyThreadIds && clientBusyThreadIds.length > 0
+      ? ({ kind: "snapshot" } satisfies ShellResumePlan)
+      : ({ kind: "events", throughSequence: headSequence } satisfies ShellResumePlan);
   }
   const replayGap = headSequence - afterSequence;
   if (replayGap < 0) return { kind: "snapshot" } satisfies ShellResumePlan;
@@ -83,7 +104,10 @@ export const planShellResume = Effect.fnUntraced(function* (
   if (replayGap <= SHELL_EVENT_BATCH_SIZE) {
     const changes = yield* events.shellChangesAfter(afterSequence);
     if (changes?.throughSequence === headSequence) {
-      return { kind: "changes", ...changes } satisfies ShellResumePlan;
+      const plan = { kind: "changes", ...changes } satisfies ShellResumePlan;
+      return shellResumeCoversClientBusyThreads(plan, clientBusyThreadIds)
+        ? plan
+        : ({ kind: "snapshot" } satisfies ShellResumePlan);
     }
   }
   if (replayGap <= SHELL_RESUME_MAX_GAP && afterSequence >= (yield* events.prunedThroughSequence)) {
@@ -104,9 +128,13 @@ export const planShellResume = Effect.fnUntraced(function* (
   // must hold the head read above: a commit it never recorded could be pruned before the tail
   // reads it from the database.
   const changes = yield* events.shellChangesAfter(afterSequence);
-  return changes === undefined || changes.throughSequence < headSequence
-    ? ({ kind: "snapshot" } satisfies ShellResumePlan)
-    : ({ kind: "changes", ...changes } satisfies ShellResumePlan);
+  if (changes === undefined || changes.throughSequence < headSequence) {
+    return { kind: "snapshot" } satisfies ShellResumePlan;
+  }
+  const plan = { kind: "changes", ...changes } satisfies ShellResumePlan;
+  return shellResumeCoversClientBusyThreads(plan, clientBusyThreadIds)
+    ? plan
+    : ({ kind: "snapshot" } satisfies ShellResumePlan);
 });
 
 /**

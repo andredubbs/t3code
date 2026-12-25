@@ -181,4 +181,31 @@ describe("planShellResume", () => {
       expect(yield* overBudget(1_004, 1_010)).toBe("snapshot");
     }),
   );
+
+  it.effect(
+    "forces a snapshot when a reconnecting client still caches a busy thread missing from changes",
+    () =>
+      Effect.gen(function* () {
+        const log = makeShellChangeLog();
+        log.record([
+          threadEvent(1, "thread:other", "run.updated"),
+          threadEvent(2, "thread:active", "run.updated"),
+        ]);
+        const store = {
+          prunedThroughSequence: Effect.succeed(0),
+          getReplayStats: () => Effect.succeed({ eventCount: 2, rawPayloadBytes: 200 }),
+          shellChangesAfter: (after: number) => Effect.sync(() => log.changesAfter(after)),
+          holdsCursor: () => true,
+        };
+        // Covered by changes -> keep incremental changes replay.
+        const covered = yield* planShellResume(store, 0, 2, undefined, ["thread:active"]);
+        expect(covered.kind).toBe("changes");
+        // Earshot Full Loop case: client caches thread:stale as busy, missed by changes -> snapshot.
+        const stale = yield* planShellResume(store, 0, 2, undefined, ["thread:stale"]);
+        expect(stale.kind).toBe("snapshot");
+        // Cursor at head with a cached busy thread -> snapshot so stale Working clears.
+        const atHead = yield* planShellResume(store, 2, 2, undefined, ["thread:stale"]);
+        expect(atHead.kind).toBe("snapshot");
+      }),
+  );
 });

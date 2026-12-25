@@ -218,6 +218,7 @@ export function evaluateStallWatchdogCandidate(
   }
 
   // 5. General run idle nudge (20m with no output; 90m when legitimately waiting on background work).
+  // Never nudge or interrupt a turn waiting on its own running tool or background/child work.
   if (stall?.runId === candidate.runId) {
     return null;
   }
