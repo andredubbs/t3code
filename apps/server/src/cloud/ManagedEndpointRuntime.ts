@@ -1108,7 +1108,7 @@ export const make = Effect.gen(function* () {
                 "run",
               ],
               {
-                detached: false,
+                detached: env.T3_KEEP_TUNNEL_ON_SWAP === "1",
                 forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER,
                 env: {
                   ...env,

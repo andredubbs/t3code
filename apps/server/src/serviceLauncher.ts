@@ -7,6 +7,11 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import {
+  checkpointWalPassiveBeforeStop,
+  createOuterFrontDoor,
+  type OuterFrontDoor,
+} from "./outerFrontDoor.ts";
 import * as NodeUtil from "node:util";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
@@ -1520,6 +1525,8 @@ export class Launcher {
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
   readonly #verifyTrial: (input: TrialHealthCheckInput) => Promise<TrialHealthResult>;
+  #frontDoor: OuterFrontDoor | undefined;
+  #frontDoorEpoch = 0;
 
   constructor(
     baseDir: string,
@@ -1571,6 +1578,21 @@ export class Launcher {
       try {
         // The launcher that held the lock may have moved the state since main read it.
         if (lock !== undefined) this.#state = await readServiceState(this.#statePath);
+        const frontDoorEnabled =
+          this.#environment.T3_OUTER_FRONT_DOOR === "1" ||
+          (await pathExists(NodePath.join(this.#baseDir, "runtime", "front-door", "enabled")));
+        if (frontDoorEnabled && !this.#stopRequested) {
+          const listenPort = Number(this.#environment.T3_FRONT_DOOR_PORT) || 3773;
+          const listenHost = this.#environment.T3_FRONT_DOOR_HOST?.trim() || "127.0.0.1";
+          this.#frontDoor = createOuterFrontDoor({
+            baseDir: this.#baseDir,
+            listenHost,
+            listenPort,
+            log: (line) => this.#log(line),
+          });
+          await this.#frontDoor.start();
+          this.#log(`[service-launcher] Outer front door listening on http://${listenHost}:${listenPort}\n`);
+        }
         // A stop that arrived before this point leaves nothing to start or recover.
         if (!this.#stopRequested) this.#enqueue(() => this.#recover());
         await this.#completion.promise;
@@ -1582,6 +1604,10 @@ export class Launcher {
         }
       }
     } finally {
+      if (this.#frontDoor !== undefined) {
+        await this.#frontDoor.stop().catch(() => undefined);
+        this.#frontDoor = undefined;
+      }
       this.#releaseServing();
       process.off("SIGTERM", onSigterm);
       process.off("SIGINT", onSigint);
@@ -1813,6 +1839,11 @@ export class Launcher {
       }
       try {
         await this.#startChild(this.#state.activeVersion, "active", update);
+    if (this.#frontDoor !== undefined) {
+      const workerPort = Number(this.#environment.T3_WORKER_PORT) || 3775;
+      this.#frontDoorEpoch += 1;
+      await this.#frontDoor.setPhase("active", `http://127.0.0.1:${workerPort}`, this.#frontDoorEpoch);
+    }
       } finally {
         if (update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
       }
@@ -1831,6 +1862,13 @@ export class Launcher {
 
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
+    await this.#frontDoor?.setPhase("trial");
+    if (pending.dbPath !== undefined) {
+      const ckpt = await checkpointWalPassiveBeforeStop(pending.dbPath);
+      if (ckpt.ok && ckpt.durationMs >= 0) {
+        this.#log(`[service-launcher] Pre-swap passive WAL checkpoint completed in ${ckpt.durationMs}ms (busy=${ckpt.busy}).\n`);
+      }
+    }
     try {
       await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
     } catch (error) {
@@ -1875,7 +1913,17 @@ export class Launcher {
     const appendStdout = this.#output === undefined && isRegularFile(1);
     const appendStderr = this.#output === undefined && isRegularFile(2);
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
-      env: { ...this.#environment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
+      env: {
+        ...this.#environment,
+        ...(this.#frontDoor === undefined
+          ? {}
+          : {
+              T3CODE_HOST: "127.0.0.1",
+              T3CODE_PORT: String(Number(this.#environment.T3_WORKER_PORT) || 3775),
+              T3_BEHIND_FRONT_DOOR: "1",
+            }),
+        [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context),
+      },
       stdio:
         this.#output === undefined
           ? ["inherit", appendStdout ? "pipe" : "inherit", appendStderr ? "pipe" : "inherit", "ipc"]
@@ -2092,6 +2140,11 @@ export class Launcher {
       await this.#returnToPrevious(pending, "rolled-back", health.reason, child);
       return;
     }
+    if (this.#frontDoor !== undefined) {
+      const workerPort = Number(this.#environment.T3_WORKER_PORT) || 3775;
+      this.#frontDoorEpoch += 1;
+      await this.#frontDoor.setPhase("active", `http://127.0.0.1:${workerPort}`, this.#frontDoorEpoch);
+    }
     try {
       await this.#discardDatabaseBackup(committed.id).catch(() => undefined);
     } finally {
@@ -2297,8 +2350,17 @@ export class Launcher {
     };
     await this.#selectState(next);
     await this.#retainDatabaseBackup(pending.id, reason);
+    await this.#frontDoor?.setPhase("swapping");
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
+      if (this.#frontDoor !== undefined) {
+        const workerPort = Number(this.#environment.T3_WORKER_PORT) || 3775;
+        this.#frontDoorEpoch += 1;
+        await this.#frontDoor.setPhase("active", `http://127.0.0.1:${workerPort}`, this.#frontDoorEpoch);
+      }
+    } catch (error) {
+      await this.#frontDoor?.setPhase("recovering");
+      throw error;
     } finally {
       await this.#repointServiceUnit(next.activeVersion);
       await clearDrainPause(this.#baseDir);

@@ -254,7 +254,6 @@ setInterval(() => {}, 1_000);
               }
             }
           },
-          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             spawnCount += 1;
             child.on("message", (message) => {
@@ -725,7 +724,6 @@ process.exit(0);
           writeLog: (line) => {
             if (line.includes("owns this T3 home")) refused.resolve();
           },
-          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             spawnCount += 1;
             child.once("message", () => owned.resolve());
@@ -811,7 +809,6 @@ process.exit(0);
             writeLog: (line) => {
               if (line.includes("owns this T3 home")) refused.resolve();
             },
-            verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
               child.on("message", (message) => {
                 if (message === "active") active.resolve();
@@ -1117,7 +1114,6 @@ setInterval(() => {}, 1_000);
           verifyTrial: async () => ({ ok: true }),
           backupSpaceProbe: { readFreeBytes: () => Promise.resolve(1024 ** 4) },
           readStartFreeBytes: () => Promise.resolve(1024 ** 4),
-          verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
             trial ??= child;
             child.on("message", (message) => {
@@ -1981,7 +1977,6 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
       const spawned: Array<string> = [];
       const launcher = new Launcher(root, pending, {
           verifyTrial: async () => ({ ok: true }),
-        verifyTrial: async () => ({ ok: true }),
           onChildSpawn: (child) => {
           spawned.push(child.spawnargs.join(" "));
         },
