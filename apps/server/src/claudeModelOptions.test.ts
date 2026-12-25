@@ -59,6 +59,19 @@ describe("compileClaudeModelSelection", () => {
     ).not.toHaveProperty("ultracode");
   });
 
+  it("says which effort the user picked and which is only the model's default", () => {
+    const compiled = (options: Parameters<typeof selection>[1]) =>
+      compileClaudeModelSelection(selection("claude-opus-5-6", options));
+    const filled = compiled([]);
+    expect(filled.settings).not.toHaveProperty("effortLevel");
+    const picked = compiled([{ id: "effort", value: filled.effort! }]);
+    expect(picked).toMatchObject({
+      effort: filled.effort,
+      settings: { effortLevel: filled.effort },
+    });
+    expect(compiled([{ id: "effort", value: "low" }]).settings.effortLevel).toBe("low");
+  });
+
   it("uses the model default SDK effort alongside prompt-injected effort", () => {
     expect(
       compileClaudeModelSelection(
