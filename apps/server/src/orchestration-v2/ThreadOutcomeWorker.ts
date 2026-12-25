@@ -437,9 +437,11 @@ export const makeSweep = Effect.gen(function* () {
     const superseded = yield* supersededBy(ThreadId.make(threadId), latest.endedAtMs).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
     );
+    // A live question dies with the turn that asked it: no answer can reach it, so the turn asks again.
     const [request] = yield* sql<{ readonly found: number }>`
       SELECT 1 AS found FROM orchestration_v2_projection_runtime_requests
-      WHERE thread_id = ${threadId} AND status = 'pending' LIMIT 1
+      WHERE thread_id = ${threadId} AND status = 'pending'
+        AND COALESCE(json_extract(payload_json, '$.responseCapability.type'), '') != 'live' LIMIT 1
     `;
     const [parent] = yield* sql<{ readonly found: number }>`
       SELECT 1 AS found FROM orchestration_v2_projection_subagents

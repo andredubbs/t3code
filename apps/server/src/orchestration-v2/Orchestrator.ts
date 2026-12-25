@@ -8963,6 +8963,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (source.status === "failed" ||
           source.status === "interrupted" ||
           source.status === "cancelled");
+      // No answer can reach a question once the turn that asked it has ended, so it asks again.
+      const deadQuestions = projection.runtimeRequests.filter(
+        (request) =>
+          outcomeContinuation &&
+          request.status === "pending" &&
+          request.responseCapability.type === "live",
+      );
       const automaticFallbackContinuation =
         source !== undefined && serverAuthored && (failure?.class === "usage_limit" || seatRefusal);
       if (
@@ -8997,12 +9004,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (yield* stopReachedRun(command, command.threadId, source.id))))) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && !deadQuestions.includes(request),
+        )
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: "This thread can no longer be resumed from that run.",
+        });
+      }
+      for (const request of deadQuestions) {
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "runtime-request.updated",
+          threadId: command.threadId,
+          nodeId: request.nodeId,
+          occurredAt: now,
+          payload: { ...request, status: "expired", resolvedAt: now },
         });
       }
     }

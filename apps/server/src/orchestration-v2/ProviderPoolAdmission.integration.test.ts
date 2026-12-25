@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import { it as effectIt } from "@effect/vitest";
 import { expect, it } from "vite-plus/test";
 
@@ -1494,6 +1495,7 @@ effectIt.live("sends one waiting turn first, then the rest in the order people n
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const board = yield* WaitReasonBoard;
       const queue = yield* ReleaseQueue;
+      const sql = yield* SqlClient.SqlClient;
       const sweep = yield* ThreadOutcomeWorker.makeSweep;
       const waiting = [
         { name: "automation", createdBy: "agent", source: "mcp" },
@@ -1530,6 +1532,13 @@ effectIt.live("sends one waiting turn first, then the rest in the order people n
         });
         yield* worker.drain();
       }
+      // 2026-12-25: a restart failed a turn that was asking something, and its dead question held it.
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runtime_requests
+          (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+        VALUES ('dead', 'thread:older', 'node', 'user_input', 'pending', '2026-12-25T03:29:39.915Z',
+          '{"id":"dead","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,"kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"gone"},"createdAt":"2026-12-25T03:29:39.915Z","resolvedAt":null}')
+      `;
       const refusedOnce = bridge.acquisitions.length;
       let minute = 3;
       const next = Effect.suspend(() => minutesFromNow(minute++)).pipe(
@@ -1566,6 +1575,8 @@ effectIt.live("sends one waiting turn first, then the rest in the order people n
         "thread:older",
         "thread:automation",
       ]);
+      const asked = yield* orchestrator.getThreadProjection(ThreadId.make("thread:older"));
+      expect(asked.runtimeRequests.map(({ status }) => status)).toEqual(["expired"]);
     }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(onlyAccount, runtime)));
   }),
 );
