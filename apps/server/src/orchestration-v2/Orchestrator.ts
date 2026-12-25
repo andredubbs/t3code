@@ -1985,6 +1985,7 @@ function rootProviderThreadsForProvider(
         providerThread.providerInstanceId === providerInstanceId &&
         providerThread.appThreadId === projection.thread.id &&
         providerThread.ownerNodeId === null &&
+        providerThread.status !== "error" &&
         !providerThreadPredatesBoundary(providerThread, boundary) &&
         !retiredByCompaction.has(providerThread.id) &&
         !startedByScheduledFreshRun(projection, providerThread),

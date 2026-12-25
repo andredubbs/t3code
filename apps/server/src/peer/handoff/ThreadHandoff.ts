@@ -21,11 +21,13 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { EnvironmentHandoffDrainResult } from "@t3tools/contracts/environmentHttp";
 import type {
   ThreadHandoffOption,
   ThreadHandoffProjectChoice,
   ThreadMoveSource,
 } from "@t3tools/contracts/rpc";
+import { threadLocalTieReason } from "@t3tools/shared/workPlacement";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -144,6 +146,11 @@ export class ThreadHandoff extends Context.Service<
     readonly start_: () => Effect.Effect<void, never, Scope.Scope>;
     /** Settles one thread's move now: what the follower does when its turn ends. */
     readonly settle: (threadId: ThreadId) => Effect.Effect<void>;
+    /**
+     * Moves eligible between-turn threads off this host before an update restart.
+     * Leaves mid-turn, pending-approval, subagent, terminal-bound, and local-file-tied threads put.
+     */
+    readonly drainEligible: () => Effect.Effect<EnvironmentHandoffDrainResult>;
   }
 >()("t3/peer/handoff/ThreadHandoff") {}
 
@@ -1753,7 +1760,91 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  return ThreadHandoff.of({ options, propose, start, cancel, adopt, start_, settle });
+  const drainEligible: ThreadHandoff["Service"]["drainEligible"] = Effect.fn(
+    "ThreadHandoff.drainEligible",
+  )(function* () {
+    const moved: Array<{ threadId: string; to?: string; reason?: string }> = [];
+    const tied: Array<{ threadId: string; to?: string; reason?: string }> = [];
+    const waiting: Array<{ threadId: string; to?: string; reason?: string }> = [];
+    const activeMidTurn: Array<{ threadId: string; to?: string; reason?: string }> = [];
+    const listed = yield* projections.listActiveThreads().pipe(Effect.orElseSucceed(() => []));
+    for (const entry of listed) {
+      const threadId = entry.id;
+      const records = yield* threads.getThreadRecords(threadId, ["runs"]).pipe(Effect.option);
+      if (Option.isNone(records)) continue;
+      const { thread, runs } = records.value;
+      if (thread.archivedAt !== null) continue;
+      if (
+        thread.handoff?.state === "pending" ||
+        thread.handoff?.state === "departing" ||
+        thread.handoff?.state === "departed"
+      ) {
+        continue;
+      }
+      const busy = runs.some((run) =>
+        ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some((status) => status === run.status),
+      );
+      if (busy) {
+        activeMidTurn.push({ threadId, reason: "current turn is still running" });
+        continue;
+      }
+      if (thread.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin)) {
+        tied.push({ threadId, reason: "thread arrived over a limited link" });
+        continue;
+      }
+      const hasPendingSubagent = yield* subagentsStillWork(threadId);
+      if (hasPendingSubagent) {
+        tied.push({ threadId, reason: "waiting on a running subagent" });
+        continue;
+      }
+      const inspected = yield* options(threadId, true).pipe(Effect.option);
+      if (Option.isNone(inspected)) {
+        waiting.push({ threadId, reason: "could not inspect move options" });
+        continue;
+      }
+      const tie = threadLocalTieReason({
+        sourceLabel: "this host",
+        isActiveTurn: false,
+        sourceInspection: inspected.value.source,
+      });
+      if (tie) {
+        tied.push({ threadId, reason: tie });
+        continue;
+      }
+      const peer = inspected.value.options.find(
+        (candidate) =>
+          candidate.reason === null &&
+          candidate.projectId !== null &&
+          candidate.projectSelectionRequired !== true,
+      );
+      if (!peer || !peer.projectId) {
+        waiting.push({ threadId, reason: "no reachable peer matches this checkout" });
+        continue;
+      }
+      const started = yield* start({
+        threadId,
+        environmentId: peer.environmentId,
+        projectId: peer.projectId,
+      }).pipe(Effect.result);
+      if (started._tag === "Success") {
+        moved.push({ threadId, to: peer.label });
+      } else {
+        waiting.push({ threadId, reason: started.failure.message });
+      }
+    }
+    return { moved, tied, waiting, activeMidTurn };
+  });
+
+  return ThreadHandoff.of({
+    options,
+    propose,
+    start,
+    cancel,
+    adopt,
+    start_,
+    settle,
+    drainEligible,
+  });
 });
 
 export const layer = Layer.effect(ThreadHandoff, make);

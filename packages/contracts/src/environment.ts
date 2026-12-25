@@ -213,6 +213,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       send it, so its absence there does not mean a move would be accepted. */
   threadHandoffBlocked: Schema.optionalKey(Schema.Boolean),
   reviewedThreadMove: Schema.optionalKey(Schema.Boolean),
+  /** Supports draining eligible between-turn threads before an update restart. */
+  threadUpdateDrain: Schema.optionalKey(Schema.Boolean),
   /** Server has the Thread groups beta and its `threadGroupsEnabled` setting. */
   threadGroups: Schema.optionalKey(Schema.Boolean),
   /** Server's `/mcp` narrows an OAuth client's modes from `T3-Mode-Limit`, so

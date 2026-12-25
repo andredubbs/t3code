@@ -35,6 +35,7 @@ import type { servicePreflightCommand } from "./cli/servicePreflight.ts";
 import type { speechWorkerCommand } from "./cli/speechWorker.ts";
 import type { sshHelperCommand } from "./cli/sshHelper.ts";
 import type { themeCommand } from "./cli/theme.ts";
+import type { handoffCommand } from "./cli/handoff.ts";
 import type { threadCommand } from "./cli/thread.ts";
 import type { traceCommand } from "./cli/trace.ts";
 import type { triageCommand } from "./cli/triage.ts";
@@ -131,6 +132,7 @@ type LoadedCliSubcommand =
   | typeof mcpCommand
   | typeof browserCommand
   | typeof projectCommand
+  | typeof handoffCommand
   | typeof threadCommand
   | typeof feedbackCommand
   | typeof usageCommand
@@ -229,6 +231,11 @@ function makeSubcommandEntries(
       name: "project",
       description: "Manage projects.",
       load: () => import("./cli/project.ts").then((m) => m.projectCommand),
+    },
+    {
+      name: "handoff",
+      description: "Manage thread handoffs between linked machines.",
+      load: () => import("./cli/handoff.ts").then((m) => m.handoffCommand),
     },
     {
       name: "thread",

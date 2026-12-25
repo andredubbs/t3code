@@ -742,7 +742,7 @@ function canRouteAutomatically(provider: ServerProvider): boolean {
   );
 }
 
-function fallbackCandidateRejectionReason(input: {
+export function fallbackCandidateRejectionReason(input: {
   readonly configuredInteractive?: boolean;
   readonly provider: ServerProvider | undefined;
   readonly model: string;
@@ -805,7 +805,7 @@ function fallbackCandidateRejectionReason(input: {
   return null;
 }
 
-function isUsableFallbackCandidate(input: {
+export function isUsableFallbackCandidate(input: {
   readonly configuredInteractive?: boolean;
   readonly provider: ServerProvider | undefined;
   readonly model: string;

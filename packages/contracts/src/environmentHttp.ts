@@ -1177,18 +1177,43 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
  * What a linking environment asks of this one over its link, outside `/mcp`. The handler accepts
  * only a peer link's own session, so no agent's tool list ever carries it.
  */
-class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink").add(
-  HttpApiEndpoint.post("clientPairing", "/api/peer-link/client-pairing", {
-    headers: OptionalBearerHeaders,
-    payload: PeerLinkClientPairingRequest,
-    success: PeerLinkClientPairingCredential,
-    error: [
-      EnvironmentHttpUnauthorizedError,
-      EnvironmentHttpForbiddenError,
-      EnvironmentHttpInternalServerError,
-    ],
-  }),
-) {}
+export const EnvironmentHandoffDrainItem = Schema.Struct({
+  threadId: TrimmedNonEmptyString,
+  to: Schema.optionalKey(TrimmedNonEmptyString),
+  reason: Schema.optionalKey(Schema.String),
+});
+export const EnvironmentHandoffDrainResult = Schema.Struct({
+  moved: Schema.Array(EnvironmentHandoffDrainItem),
+  tied: Schema.Array(EnvironmentHandoffDrainItem),
+  waiting: Schema.Array(EnvironmentHandoffDrainItem),
+  activeMidTurn: Schema.Array(EnvironmentHandoffDrainItem),
+});
+export type EnvironmentHandoffDrainResult = typeof EnvironmentHandoffDrainResult.Type;
+
+class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
+  .add(
+    HttpApiEndpoint.post("clientPairing", "/api/peer-link/client-pairing", {
+      headers: OptionalBearerHeaders,
+      payload: PeerLinkClientPairingRequest,
+      success: PeerLinkClientPairingCredential,
+      error: [
+        EnvironmentHttpUnauthorizedError,
+        EnvironmentHttpForbiddenError,
+        EnvironmentHttpInternalServerError,
+      ],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("drain", "/api/handoff/drain", {
+      headers: OptionalBearerHeaders,
+      success: EnvironmentHandoffDrainResult,
+      error: [
+        EnvironmentHttpUnauthorizedError,
+        EnvironmentHttpForbiddenError,
+        EnvironmentHttpInternalServerError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
 
 // Path tokens and optional body signatures authenticate webhooks; read raw bytes to verify signatures.
 const WebhookParams = Schema.Struct({

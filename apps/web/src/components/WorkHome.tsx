@@ -33,7 +33,17 @@ import { useLinkedEnvironments } from "../state/peerLinks";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
-import { providerRouteLabel, resolveDeepSeekRoute } from "@t3tools/shared/usageLimits";
+import {
+  fallbackCandidateRejectionReason,
+  providerRouteLabel,
+  resolveDeepSeekRoute,
+} from "@t3tools/shared/usageLimits";
+import {
+  isHeldProviderInstance,
+  pickWorkLaunchHost,
+  type WorkPlacementHost,
+  type WorkPlacementProject,
+} from "@t3tools/shared/workPlacement";
 import { canMoveThreadsAtom } from "../state/threadHandoff";
 import { WorkThreadMoveDialog } from "./WorkThreadMoveDialog";
 import { NoProjectsHero } from "./NoProjectsHero";
@@ -42,7 +52,8 @@ import { Button } from "./ui/button";
 import { SidebarInset } from "./ui/sidebar";
 
 const PAGE_SIZE = 30;
-const preferenceSchema = Schema.Literals(["default", "deepseek"]);
+const AUTO_HOST = "auto";
+const preferenceSchema = Schema.Literals(["default", "deepseek", "opus-low"]);
 
 function threadKey(thread: EnvironmentThreadShell) {
   return scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
@@ -67,6 +78,11 @@ export function WorkHome() {
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [projectKey, setProjectKey] = useLocalStorage("t3code:work-project:v1", "", Schema.String);
+  const [hostChoice, setHostChoice] = useLocalStorage(
+    "t3code:work-host:v1",
+    AUTO_HOST,
+    Schema.String,
+  );
   const [preference, setPreference] = useLocalStorage(
     "t3code:work-model:v1",
     "default",
@@ -94,18 +110,84 @@ export function WorkHome() {
     ) ??
     projectOptions.find((project) => project.environmentId === primaryId) ??
     projectOptions[0];
-  const selectedHost = selected ? hosts.get(selected.environmentId) : undefined;
-  const selectedProviders = selected
-    ? (providersByEnvironment.get(selected.environmentId) ?? [])
+  const placementHosts: WorkPlacementHost[] = environments.map((environment) => ({
+    environmentId: environment.environmentId,
+    label: environment.label,
+    connected: environment.connection.phase === "connected",
+    providers: providersByEnvironment.get(environment.environmentId) ?? [],
+    settings: environment.serverConfig?.settings,
+  }));
+  const placementProjects: WorkPlacementProject[] = projectOptions.map((project) => ({
+    environmentId: project.environmentId,
+    projectId: project.id,
+    title: project.title,
+    workspaceRoot: project.workspaceRoot,
+    repositoryIdentity: project.repositoryIdentity?.canonicalKey ?? null,
+    isScratch:
+      project.workspaceRoot === hosts.get(project.environmentId)?.serverConfig?.scratchWorkspaceRoot,
+    archived: project.archivedAt != null,
+  }));
+  const selectedPlacementProject = selected
+    ? placementProjects.find(
+        (entry) =>
+          entry.environmentId === selected.environmentId && entry.projectId === selected.id,
+      )
+    : undefined;
+  const launchDecision = selectedPlacementProject
+    ? pickWorkLaunchHost({
+        anchorProject: selectedPlacementProject,
+        projects: placementProjects,
+        hosts: placementHosts,
+        preference,
+        preferredHostId: hostChoice === AUTO_HOST ? primaryId : (hostChoice as EnvironmentId),
+        now: Date.parse(now),
+      })
+    : null;
+  const selectedHost =
+    hostChoice === AUTO_HOST
+      ? launchDecision?.ok
+        ? hosts.get(launchDecision.host.environmentId)
+        : undefined
+      : selected
+        ? hosts.get(hostChoice as EnvironmentId)
+        : undefined;
+  const selectedProject =
+    hostChoice === AUTO_HOST
+      ? launchDecision?.ok
+        ? byProject.get(
+            scopedProjectKey(
+              scopeProjectRef(
+                launchDecision.project.environmentId,
+                launchDecision.project.projectId,
+              ),
+            ),
+          )
+        : selected
+      : selected;
+  const selectedProviders = selectedProject
+    ? (providersByEnvironment.get(selectedProject.environmentId) ?? [])
     : [];
   const route =
-    preference === "deepseek" && selected && selectedHost?.serverConfig
-      ? resolveDeepSeekRoute(
-          selectedProviders,
-          selectedHost.serverConfig.settings,
-          selected.id,
-          Date.parse(now),
-        )
+    preference === "deepseek"
+      ? hostChoice === AUTO_HOST
+        ? launchDecision?.ok
+          ? {
+              selection: launchDecision.route.selection,
+              provider: launchDecision.route.provider,
+              model: {
+                name: launchDecision.route.modelName,
+                slug: launchDecision.route.selection.model,
+              },
+            }
+          : null
+        : selectedProject && selectedHost?.serverConfig
+          ? resolveDeepSeekRoute(
+              selectedProviders.filter((provider) => !isHeldProviderInstance(provider)),
+              selectedHost.serverConfig.settings,
+              selectedProject.id,
+              Date.parse(now),
+            )
+          : null
       : null;
 
   const shelf = useOlderSettledShelf({
@@ -174,16 +256,22 @@ export function WorkHome() {
 
   async function startDraft() {
     if (
-      !selected ||
+      !selectedProject ||
       selectedHost?.connection.phase !== "connected" ||
-      (preference === "deepseek" && route === null)
+      (preference === "deepseek" && route === null) ||
+      (hostChoice === AUTO_HOST && launchDecision?.ok !== true)
     )
       return;
     setLaunching(true);
     setError(null);
+    const chosenSelection =
+      route?.selection ??
+      (hostChoice === AUTO_HOST && launchDecision?.ok
+        ? launchDecision.route.selection
+        : undefined);
     const opened = await openDraft(
-      scopeProjectRef(selected.environmentId, selected.id),
-      route ? { modelSelection: route.selection } : undefined,
+      scopeProjectRef(selectedProject.environmentId, selectedProject.id),
+      chosenSelection ? { modelSelection: chosenSelection } : undefined,
     ).catch(() => null);
     setLaunching(false);
     if (opened === null) setError(gt`Could not open a draft. Try again.`);
@@ -194,6 +282,36 @@ export function WorkHome() {
       scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
     );
     return [hostLabel(thread.environmentId), project?.title].filter(Boolean).join(" / ");
+  }
+
+  function threadStatusNote(thread: EnvironmentThreadShell): string | null {
+    const host = hosts.get(thread.environmentId);
+    if (!host || host.connection.phase !== "connected") {
+      return gt`Waiting on ${{ host: hostLabel(thread.environmentId) }}: offline.`;
+    }
+    const providers = providersByEnvironment.get(thread.environmentId) ?? [];
+    const provider = providers.find(
+      (entry) => entry.instanceId === thread.modelSelection.instanceId,
+    );
+    if (!provider) return null;
+    if (isHeldProviderInstance(provider)) {
+      return gt`Held on ${{ host: hostLabel(thread.environmentId) }}: ${{ account: provider.displayName ?? provider.instanceId }} is paused.`;
+    }
+    const rejection = fallbackCandidateRejectionReason({
+      provider,
+      model: thread.modelSelection.model,
+      now: Date.parse(now),
+      settings: host.serverConfig?.settings,
+      projectId: thread.projectId,
+      configuredInteractive: true,
+    });
+    if (rejection === "quota_exhausted") {
+      return gt`Waiting on ${{ host: hostLabel(thread.environmentId) }}: ${{ account: provider.displayName ?? provider.instanceId }} is out of headroom.`;
+    }
+    if (rejection === "provider_unavailable") {
+      return gt`Waiting on ${{ host: hostLabel(thread.environmentId) }}: ${{ account: provider.displayName ?? provider.instanceId }} is unavailable.`;
+    }
+    return null;
   }
 
   function restoreButton(thread: EnvironmentThreadShell) {
@@ -317,15 +435,38 @@ export function WorkHome() {
                 </select>
               </label>
               <label className="flex min-w-32 flex-col gap-1 text-xs text-muted-foreground">
+                <T>Host</T>
+                <select
+                  className="rounded-md border bg-background px-2 py-2 text-sm text-foreground"
+                  value={hostChoice}
+                  onChange={(event) => setHostChoice(event.target.value)}
+                >
+                  <option value={AUTO_HOST}>{gt`Auto`}</option>
+                  {environments.map((host) => (
+                    <option key={host.environmentId} value={host.environmentId}>
+                      {host.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex min-w-32 flex-col gap-1 text-xs text-muted-foreground">
                 <T>Model</T>
                 <select
                   className="rounded-md border bg-background px-2 py-2 text-sm text-foreground"
                   value={preference}
-                  onChange={(event) =>
-                    setPreference(event.target.value === "deepseek" ? "deepseek" : "default")
-                  }
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setPreference(
+                      value === "deepseek"
+                        ? "deepseek"
+                        : value === "opus-low"
+                          ? "opus-low"
+                          : "default",
+                    );
+                  }}
                 >
                   <option value="default">{gt`Project default`}</option>
+                  <option value="opus-low">Opus (low)</option>
                   <option value="deepseek">DeepSeek</option>
                 </select>
               </label>
@@ -333,28 +474,33 @@ export function WorkHome() {
                 onClick={() => void startDraft()}
                 disabled={
                   launching ||
-                  !selected ||
+                  !selectedProject ||
                   selectedHost?.connection.phase !== "connected" ||
-                  (preference === "deepseek" && !route)
+                  (preference === "deepseek" && !route) ||
+                  (hostChoice === AUTO_HOST && launchDecision?.ok !== true)
                 }
               >
                 <PlusIcon className="size-4" />
                 <T>Open draft</T>
               </Button>
             </div>
-            {preference === "deepseek" ? (
-              <p role="status" className="mt-3 text-xs text-muted-foreground">
-                {route && selected ? (
+            <p role="status" className="mt-3 text-xs text-muted-foreground">
+              {hostChoice === AUTO_HOST && launchDecision ? (
+                launchDecision.reason
+              ) : preference === "deepseek" ? (
+                route && selectedProject ? (
                   [
-                    hostLabel(selected.environmentId),
-                    providerRouteLabel(route.provider, route.model),
+                    hostLabel(selectedProject.environmentId),
+                    providerRouteLabel(route.provider, route.model as never),
                     route.model.name,
                   ].join(" / ")
                 ) : (
                   <T>DeepSeek is unavailable for this project on the selected host.</T>
-                )}
-              </p>
-            ) : null}
+                )
+              ) : selectedProject ? (
+                [hostLabel(selectedProject.environmentId), selectedProject.title].join(" / ")
+              ) : null}
+            </p>
           </section>
           <section aria-label={gt`Threads`} className="min-w-0">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
@@ -410,6 +556,11 @@ export function WorkHome() {
                     <span className="block truncate text-xs text-muted-foreground">
                       {threadContext(thread)}
                     </span>
+                    {threadStatusNote(thread) ? (
+                      <span className="block truncate text-xs text-warning-foreground">
+                        {threadStatusNote(thread)}
+                      </span>
+                    ) : null}
                   </Link>
                   <MoveButton thread={thread} onMove={setMoving} />
                   {view === "settled" ? restoreButton(thread) : null}
