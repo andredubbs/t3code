@@ -1761,6 +1761,9 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const DRAIN_BUDGET_MS = 45_000;
+  const DRAIN_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
   const drainEligible: ThreadHandoff["Service"]["drainEligible"] = Effect.fn(
     "ThreadHandoff.drainEligible",
   )(function* () {
@@ -1770,6 +1773,8 @@ const make = Effect.gen(function* () {
     const activeMidTurn: Array<{ threadId: string; to?: string; reason?: string }> = [];
     const placementSvc = yield* Effect.serviceOption(EstatePlacement.EstatePlacementService);
     const runDrain = Effect.gen(function* () {
+      const nowMs = Date.now();
+      const deadlineMs = nowMs + DRAIN_BUDGET_MS;
       const peerSnapshotCache = new Map<
         EnvironmentId,
         Effect.Success<ReturnType<EstatePlacement.EstatePlacementService["Service"]["fetchPeerHostSnapshot"]>>
@@ -1783,7 +1788,23 @@ const make = Effect.gen(function* () {
       });
       const listed = yield* projections.listActiveThreads().pipe(Effect.orElseSucceed(() => []));
       for (const entry of listed) {
+        if (Date.now() >= deadlineMs) {
+          waiting.push({ threadId: "drain-budget", reason: "drain time budget reached" });
+          break;
+        }
+        // Skip settled or stale (>24h idle) unarchived threads before expensive per-thread probes.
+        if (entry.settledOverride === "settled" || entry.settledAt !== null) continue;
+        if (DateTime.toEpochMillis(entry.updatedAt) < nowMs - DRAIN_RECENT_WINDOW_MS) continue;
         const threadId = entry.id;
+        // Keep child, subagent, and swarm-worker threads attached to their host board.
+        if (
+          entry.delegatedFrom !== undefined ||
+          entry.lineage.parentThreadId !== null ||
+          entry.lineage.relationshipToParent !== null
+        ) {
+          tied.push({ threadId, reason: "child or swarm worker stays with its host" });
+          continue;
+        }
         const records = yield* threads.getThreadRecords(threadId, ["runs"]).pipe(Effect.option);
         if (Option.isNone(records)) continue;
         const { thread, runs } = records.value;
