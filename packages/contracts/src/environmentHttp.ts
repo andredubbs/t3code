@@ -1190,6 +1190,45 @@ export const EnvironmentHandoffDrainResult = Schema.Struct({
 });
 export type EnvironmentHandoffDrainResult = typeof EnvironmentHandoffDrainResult.Type;
 
+export const PlacementDecisionRequest = Schema.Struct({
+  kind: Schema.Literals(["launch", "move"]),
+  projectId: Schema.optionalKey(TrimmedNonEmptyString),
+  projectKind: Schema.optionalKey(Schema.Literals(["scratch", "project"])),
+  modelPreference: Schema.optionalKey(TrimmedNonEmptyString),
+  threadId: Schema.optionalKey(TrimmedNonEmptyString),
+  pinned: Schema.optionalKey(Schema.Boolean),
+  preferredEnvironmentId: Schema.optionalKey(TrimmedNonEmptyString),
+  modelSelection: Schema.optionalKey(Schema.Unknown),
+  sourceBlockedReason: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  sourceHostBlocked: Schema.optionalKey(Schema.Boolean),
+  requireExactAccount: Schema.optionalKey(Schema.Boolean),
+});
+export type PlacementDecisionRequest = typeof PlacementDecisionRequest.Type;
+
+export const PlacementConfirmRequest = Schema.Struct({
+  decisionId: TrimmedNonEmptyString,
+  request: Schema.optionalKey(PlacementDecisionRequest),
+});
+export type PlacementConfirmRequest = typeof PlacementConfirmRequest.Type;
+
+export const PlacementDecision = Schema.Struct({
+  decisionId: TrimmedNonEmptyString,
+  createdAt: TrimmedNonEmptyString,
+  expiresAt: TrimmedNonEmptyString,
+  source: Schema.Literals(["authority", "cache", "local"]),
+  stale: Schema.Boolean,
+  changed: Schema.optionalKey(Schema.Boolean),
+  action: Schema.Literals(["launch", "stay", "switch_seat", "move", "waiting", "tied"]),
+  environmentId: Schema.NullOr(TrimmedNonEmptyString),
+  hostLabel: Schema.NullOr(Schema.String),
+  projectId: Schema.NullOr(TrimmedNonEmptyString),
+  modelSelection: Schema.NullOr(Schema.Unknown),
+  startCleanSession: Schema.Boolean,
+  landingLine: Schema.String,
+  reason: Schema.NullOr(Schema.String),
+});
+export type PlacementDecision = typeof PlacementDecision.Type;
+
 class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
   .add(
     HttpApiEndpoint.post("clientPairing", "/api/peer-link/client-pairing", {
@@ -1207,6 +1246,30 @@ class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
     HttpApiEndpoint.post("drain", "/api/handoff/drain", {
       headers: OptionalBearerHeaders,
       success: EnvironmentHandoffDrainResult,
+      error: [
+        EnvironmentHttpUnauthorizedError,
+        EnvironmentHttpForbiddenError,
+        EnvironmentHttpInternalServerError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("placementDecide", "/api/placement/decide", {
+      headers: OptionalBearerHeaders,
+      payload: PlacementDecisionRequest,
+      success: PlacementDecision,
+      error: [
+        EnvironmentHttpUnauthorizedError,
+        EnvironmentHttpForbiddenError,
+        EnvironmentHttpInternalServerError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("placementConfirm", "/api/placement/confirm", {
+      headers: OptionalBearerHeaders,
+      payload: PlacementConfirmRequest,
+      success: PlacementDecision,
       error: [
         EnvironmentHttpUnauthorizedError,
         EnvironmentHttpForbiddenError,

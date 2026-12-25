@@ -1,4 +1,4 @@
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
   EnvironmentHttpForbiddenError,
   EnvironmentHttpInternalServerError,
@@ -13,6 +13,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as EstatePlacement from "../placement/EstatePlacementService.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
 import * as ThreadHandoff from "./handoff/ThreadHandoff.ts";
 
@@ -34,6 +35,7 @@ export const layer = HttpApiBuilder.group(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const issuer = yield* PeerClientPairing.PeerClientPairingIssuer;
     const handoff = yield* Effect.serviceOption(ThreadHandoff.ThreadHandoff);
+    const placement = yield* Effect.serviceOption(EstatePlacement.EstatePlacementService);
     return handlers
       .handle(
         "clientPairing",
@@ -119,6 +121,74 @@ export const layer = HttpApiBuilder.group(
             });
           }
           return yield* handoff.value.drainEligible();
+        }),
+      )
+      .handle(
+        "placementDecide",
+        Effect.fn("environment.peerLink.placementDecide")(function* (args) {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          yield* noStore;
+          const session = yield* auth.authenticateHttpRequest(request).pipe(
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+              Effect.fail(
+                new EnvironmentHttpUnauthorizedError({
+                  message: "Authentication required for placement decisions.",
+                }),
+              ),
+            ),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+              Effect.fail(
+                new EnvironmentHttpInternalServerError({
+                  message: "The session could not be checked.",
+                }),
+              ),
+            ),
+          );
+          if (!session.scopes.includes(AuthOrchestrationReadScope)) {
+            return yield* new EnvironmentHttpForbiddenError({
+              message: "Orchestration read scope is required for placement decisions.",
+            });
+          }
+          if (Option.isNone(placement)) {
+            return yield* new EnvironmentHttpInternalServerError({
+              message: "Placement service is unavailable on this server.",
+            });
+          }
+          return yield* placement.value.decide(args.payload);
+        }),
+      )
+      .handle(
+        "placementConfirm",
+        Effect.fn("environment.peerLink.placementConfirm")(function* (args) {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          yield* noStore;
+          const session = yield* auth.authenticateHttpRequest(request).pipe(
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+              Effect.fail(
+                new EnvironmentHttpUnauthorizedError({
+                  message: "Authentication required to confirm placement.",
+                }),
+              ),
+            ),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+              Effect.fail(
+                new EnvironmentHttpInternalServerError({
+                  message: "The session could not be checked.",
+                }),
+              ),
+            ),
+          );
+          if (!session.scopes.includes(AuthOrchestrationOperateScope)) {
+            return yield* new EnvironmentHttpForbiddenError({
+              message: "Orchestration operate scope is required to confirm placement.",
+            });
+          }
+          if (Option.isNone(placement)) {
+            return yield* new EnvironmentHttpInternalServerError({
+              message: "Placement service is unavailable on this server.",
+            });
+          }
+          return yield* placement.value.confirm(args.payload);
         }),
       );
   }),

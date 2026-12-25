@@ -14,7 +14,8 @@ import { Link } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { ArrowRightIcon, MonitorUpIcon, PlusIcon, RotateCcwIcon, SearchIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { PlacementDecision } from "@t3tools/contracts/environmentHttp";
 
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
@@ -33,17 +34,8 @@ import { useLinkedEnvironments } from "../state/peerLinks";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
-import {
-  fallbackCandidateRejectionReason,
-  providerRouteLabel,
-  resolveDeepSeekRoute,
-} from "@t3tools/shared/usageLimits";
-import {
-  isHeldProviderInstance,
-  pickWorkLaunchHost,
-  type WorkPlacementHost,
-  type WorkPlacementProject,
-} from "@t3tools/shared/workPlacement";
+import { fallbackCandidateRejectionReason } from "@t3tools/shared/usageLimits";
+import type { ModelSelection } from "@t3tools/contracts";
 import { canMoveThreadsAtom } from "../state/threadHandoff";
 import { WorkThreadMoveDialog } from "./WorkThreadMoveDialog";
 import { NoProjectsHero } from "./NoProjectsHero";
@@ -91,6 +83,7 @@ export function WorkHome() {
   const [launching, setLaunching] = useState(false);
   const [restoring, setRestoring] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [decision, setDecision] = useState<PlacementDecision | null>(null);
 
   const hosts = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
@@ -110,85 +103,51 @@ export function WorkHome() {
     ) ??
     projectOptions.find((project) => project.environmentId === primaryId) ??
     projectOptions[0];
-  const placementHosts: WorkPlacementHost[] = environments.map((environment) => ({
-    environmentId: environment.environmentId,
-    label: environment.label,
-    connected: environment.connection.phase === "connected",
-    providers: providersByEnvironment.get(environment.environmentId) ?? [],
-    settings: environment.serverConfig?.settings,
-  }));
-  const placementProjects: WorkPlacementProject[] = projectOptions.map((project) => ({
-    environmentId: project.environmentId,
-    projectId: project.id,
-    title: project.title,
-    workspaceRoot: project.workspaceRoot,
-    repositoryIdentity: project.repositoryIdentity?.canonicalKey ?? null,
-    isScratch:
-      project.workspaceRoot === hosts.get(project.environmentId)?.serverConfig?.scratchWorkspaceRoot,
-    archived: project.archivedAt != null,
-  }));
-  const selectedPlacementProject = selected
-    ? placementProjects.find(
-        (entry) =>
-          entry.environmentId === selected.environmentId && entry.projectId === selected.id,
-      )
-    : undefined;
-  const launchDecision = selectedPlacementProject
-    ? pickWorkLaunchHost({
-        anchorProject: selectedPlacementProject,
-        projects: placementProjects,
-        hosts: placementHosts,
-        preference,
-        preferredHostId: hostChoice === AUTO_HOST ? primaryId : (hostChoice as EnvironmentId),
-        now: Date.parse(now),
+
+  const placementRequest = {
+    kind: "launch" as const,
+    ...(selected ? { projectId: selected.id } : {}),
+    modelPreference: preference,
+    ...(hostChoice === AUTO_HOST
+      ? {}
+      : { preferredEnvironmentId: hostChoice }),
+  };
+  const requestKey = JSON.stringify(placementRequest);
+
+  // Ask the single server placement authority; Work never decides host/seat client-side.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/placement/decide", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(placementRequest),
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<PlacementDecision>) : null))
+      .then((next) => {
+        if (next) setDecision(next);
       })
-    : null;
-  const selectedHost =
-    hostChoice === AUTO_HOST
-      ? launchDecision?.ok
-        ? hosts.get(launchDecision.host.environmentId)
-        : undefined
-      : selected
-        ? hosts.get(hostChoice as EnvironmentId)
-        : undefined;
+      .catch(() => {
+        // Keep last good decision visible on a transient network blip.
+      });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestKey, now]);
+
   const selectedProject =
-    hostChoice === AUTO_HOST
-      ? launchDecision?.ok
-        ? byProject.get(
-            scopedProjectKey(
-              scopeProjectRef(
-                launchDecision.project.environmentId,
-                launchDecision.project.projectId,
-              ),
+    decision?.environmentId && decision?.projectId
+      ? (byProject.get(
+          scopedProjectKey(
+            scopeProjectRef(
+              decision.environmentId as EnvironmentId,
+              decision.projectId as typeof selected extends undefined
+                ? never
+                : NonNullable<typeof selected>["id"],
             ),
-          )
-        : selected
+          ),
+        ) ?? selected)
       : selected;
-  const selectedProviders = selectedProject
-    ? (providersByEnvironment.get(selectedProject.environmentId) ?? [])
-    : [];
-  const route =
-    preference === "deepseek"
-      ? hostChoice === AUTO_HOST
-        ? launchDecision?.ok
-          ? {
-              selection: launchDecision.route.selection,
-              provider: launchDecision.route.provider,
-              model: {
-                name: launchDecision.route.modelName,
-                slug: launchDecision.route.selection.model,
-              },
-            }
-          : null
-        : selectedProject && selectedHost?.serverConfig
-          ? resolveDeepSeekRoute(
-              selectedProviders.filter((provider) => !isHeldProviderInstance(provider)),
-              selectedHost.serverConfig.settings,
-              selectedProject.id,
-              Date.parse(now),
-            )
-          : null
-      : null;
+  const selectedHost = selectedProject ? hosts.get(selectedProject.environmentId) : undefined;
 
   const shelf = useOlderSettledShelf({
     scopes: environments.map(({ environmentId }) => ({ environmentId, projectIds: null })),
@@ -255,22 +214,37 @@ export function WorkHome() {
   }
 
   async function startDraft() {
-    if (
-      !selectedProject ||
-      selectedHost?.connection.phase !== "connected" ||
-      (preference === "deepseek" && route === null) ||
-      (hostChoice === AUTO_HOST && launchDecision?.ok !== true)
-    )
-      return;
+    if (!selectedProject) return;
     setLaunching(true);
     setError(null);
-    const chosenSelection =
-      route?.selection ??
-      (hostChoice === AUTO_HOST && launchDecision?.ok
-        ? launchDecision.route.selection
-        : undefined);
+    let confirmed = decision;
+    if (decision?.decisionId) {
+      const next = await fetch("/api/placement/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decisionId: decision.decisionId, request: placementRequest }),
+      })
+        .then((res) => (res.ok ? (res.json() as Promise<PlacementDecision>) : null))
+        .catch(() => null);
+      if (next) {
+        confirmed = next;
+        setDecision(next);
+      }
+    }
+    const targetProject =
+      confirmed?.environmentId && confirmed?.projectId
+        ? (byProject.get(
+            scopedProjectKey(
+              scopeProjectRef(
+                confirmed.environmentId as EnvironmentId,
+                confirmed.projectId as typeof selectedProject.id,
+              ),
+            ),
+          ) ?? selectedProject)
+        : selectedProject;
+    const chosenSelection = (confirmed?.modelSelection ?? undefined) as ModelSelection | undefined;
     const opened = await openDraft(
-      scopeProjectRef(selectedProject.environmentId, selectedProject.id),
+      scopeProjectRef(targetProject.environmentId, targetProject.id),
       chosenSelection ? { modelSelection: chosenSelection } : undefined,
     ).catch(() => null);
     setLaunching(false);
@@ -294,9 +268,6 @@ export function WorkHome() {
       (entry) => entry.instanceId === thread.modelSelection.instanceId,
     );
     if (!provider) return null;
-    if (isHeldProviderInstance(provider)) {
-      return gt`Held on ${{ host: hostLabel(thread.environmentId) }}: ${{ account: provider.displayName ?? provider.instanceId }} is paused.`;
-    }
     const rejection = fallbackCandidateRejectionReason({
       provider,
       model: thread.modelSelection.model,
@@ -472,30 +443,18 @@ export function WorkHome() {
               </label>
               <Button
                 onClick={() => void startDraft()}
-                disabled={
-                  launching ||
-                  !selectedProject ||
-                  selectedHost?.connection.phase !== "connected" ||
-                  (preference === "deepseek" && !route) ||
-                  (hostChoice === AUTO_HOST && launchDecision?.ok !== true)
-                }
+                disabled={launching || !selectedProject || selectedHost?.connection.phase !== "connected"}
               >
                 <PlusIcon className="size-4" />
                 <T>Open draft</T>
               </Button>
             </div>
             <p role="status" className="mt-3 text-xs text-muted-foreground">
-              {hostChoice === AUTO_HOST && launchDecision ? (
-                launchDecision.reason
-              ) : preference === "deepseek" ? (
-                route && selectedProject ? (
-                  [
-                    hostLabel(selectedProject.environmentId),
-                    providerRouteLabel(route.provider, route.model as never),
-                    route.model.name,
-                  ].join(" / ")
+              {decision ? (
+                decision.stale ? (
+                  `${decision.landingLine} (cached)`
                 ) : (
-                  <T>DeepSeek is unavailable for this project on the selected host.</T>
+                  decision.landingLine
                 )
               ) : selectedProject ? (
                 [hostLabel(selectedProject.environmentId), selectedProject.title].join(" / ")

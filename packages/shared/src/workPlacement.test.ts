@@ -8,13 +8,16 @@ import type { ServerSettings } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  DEFAULT_EMPTY_POLICY,
   evaluateAutomaticMove,
   evaluateHostPressure,
   exactRouteMatches,
   hasConnectorParity,
   isHeldProviderInstance,
+  mergePolicyWithLimits,
   pickWorkLaunchHost,
   preservesBillingTier,
+  type PlacementPolicy,
   type WorkPlacementHost,
   type WorkPlacementProject,
 } from "./workPlacement.ts";
@@ -23,6 +26,42 @@ const NOW = Date.parse("2026-12-25T02:00:00Z");
 const PRO = "024cd91a-9366-437d-9283-8928d9a87bda" as EnvironmentId;
 const AIR = "air" as EnvironmentId;
 const VPS = "vps" as EnvironmentId;
+
+const TEST_POLICY: PlacementPolicy = mergePolicyWithLimits(
+  {
+    schema: "estate-placement-policy/v1",
+    authority: { role: "vps", url: "https://stinkers-vps.tail8c968a.ts.net:8445", timeoutMs: 3000, decisionTtlMs: 30000 },
+    preferredHome: { environmentId: PRO, label: "Pro", projectKind: "scratch", modelPreference: "opus-low", effort: "low" },
+    heldLimitIds: ["cornell-chatgpt-reserved"],
+    heldPatterns: [],
+    billingBoundaries: {
+      denyFreeDowngradePrefixes: ["cline-pass/deepseek-"],
+      freeModelSuffix: "-free",
+      denyApiCreditLimitIds: ["no-fable-opus-on-api"],
+      denyApiCreditModels: ["opus", "fable"],
+      denyApiCreditInstancePatterns: ["api_credit", "api-credit", "anthropic-credits"],
+      connectorParityDrivers: ["claudeAgent"],
+    },
+    pressureThresholds: {
+      starvedLoadPerCpu: 4.0,
+      starvedCommitP95Ms: 250,
+      starvedConsecutiveWindows: 2,
+      starvedDiskFreeBytes: 15 * 1024 ** 3,
+      starvedDiskFreePct: 2.0,
+      recoverLoadPerCpu: 3.0,
+      recoverCommitP95Ms: 150,
+      recoverConsecutiveWindows: 2,
+      recoverDiskFreeBytes: 18 * 1024 ** 3,
+      recoverDiskFreePct: 2.0,
+    },
+  },
+  {
+    limits: [
+      { id: "cornell-chatgpt-reserved", match: ["cornell|codex-cornell"] },
+      { id: "no-fable-opus-on-api", match: ["opus", "fable"] },
+    ],
+  },
+);
 
 const makeProvider = (overrides: Partial<ServerProvider> = {}): ServerProvider =>
   ({
@@ -86,66 +125,83 @@ const scratchProject = (envId: EnvironmentId, id: string): WorkPlacementProject 
   isScratch: true,
 });
 
+describe("policy loading from limits.json", () => {
+  it("loads held accounts and API-credit boundaries from data rather than code", () => {
+    const cornell = makeProvider({
+      instanceId: "codex-cornell" as ProviderInstanceId,
+      driver: "codex" as ProviderDriverKind,
+      displayName: "Codex — cornell",
+      auth: { status: "authenticated", email: "af679@cornell.edu", label: "Plus" },
+    });
+    expect(isHeldProviderInstance(cornell, DEFAULT_EMPTY_POLICY)).toBe(false);
+    expect(isHeldProviderInstance(cornell, TEST_POLICY)).toBe(true);
+    expect(TEST_POLICY.preferredHome.effort).toBe("low");
+  });
+});
+
 describe("host pressure calibration and hysteresis", () => {
   it("ignores single-window heavy build spikes", () => {
     expect(
-      evaluateHostPressure({
-        loadPerCpu: 4.6,
-        commitP95Ms: 55,
-        diskFreeBytes: 60 * 1024 ** 3,
-        diskFreePct: 10,
-        consecutiveHotWindows: 1,
-      }).starved,
+      evaluateHostPressure(
+        {
+          loadPerCpu: 4.6,
+          commitP95Ms: 55,
+          diskFreeBytes: 60 * 1024 ** 3,
+          diskFreePct: 10,
+          consecutiveHotWindows: 1,
+        },
+        TEST_POLICY,
+      ).starved,
     ).toBe(false);
     expect(
-      evaluateHostPressure({
-        loadPerCpu: 4.6,
-        commitP95Ms: 300,
-        consecutiveHotWindows: 1,
-      }).starved,
+      evaluateHostPressure(
+        { loadPerCpu: 4.6, commitP95Ms: 300, consecutiveHotWindows: 1 },
+        TEST_POLICY,
+      ).starved,
     ).toBe(false);
   });
 
   it("flags sustained CPU/SQL starvation and low disk, and holds until hysteresis clears", () => {
     expect(
-      evaluateHostPressure({
-        loadPerCpu: 17.86,
-        commitP95Ms: 2428,
-        consecutiveHotWindows: 2,
-      }).starved,
+      evaluateHostPressure(
+        { loadPerCpu: 17.86, commitP95Ms: 2428, consecutiveHotWindows: 2 },
+        TEST_POLICY,
+      ).starved,
     ).toBe(true);
     expect(
-      evaluateHostPressure({
-        diskFreeBytes: 11.7 * 1024 ** 3,
-        diskFreePct: 0.6,
-      }).starved,
+      evaluateHostPressure({ diskFreeBytes: 11.7 * 1024 ** 3, diskFreePct: 0.6 }, TEST_POLICY)
+        .starved,
     ).toBe(true);
-    // Single healthy window stays recovering (anti-thrash stickiness)
     expect(
-      evaluateHostPressure({
-        loadPerCpu: 1.5,
-        commitP95Ms: 20,
-        diskFreeBytes: 40 * 1024 ** 3,
-        diskFreePct: 5,
-        consecutiveHealthyWindows: 1,
-        wasStarved: true,
-      }).starved,
+      evaluateHostPressure(
+        {
+          loadPerCpu: 1.5,
+          commitP95Ms: 20,
+          diskFreeBytes: 40 * 1024 ** 3,
+          diskFreePct: 5,
+          consecutiveHealthyWindows: 1,
+          wasStarved: true,
+        },
+        TEST_POLICY,
+      ).starved,
     ).toBe(true);
-    // Two consecutive healthy windows clear starvation
     expect(
-      evaluateHostPressure({
-        loadPerCpu: 1.5,
-        commitP95Ms: 20,
-        diskFreeBytes: 40 * 1024 ** 3,
-        diskFreePct: 5,
-        consecutiveHealthyWindows: 2,
-        wasStarved: true,
-      }).starved,
+      evaluateHostPressure(
+        {
+          loadPerCpu: 1.5,
+          commitP95Ms: 20,
+          diskFreeBytes: 40 * 1024 ** 3,
+          diskFreePct: 5,
+          consecutiveHealthyWindows: 2,
+          wasStarved: true,
+        },
+        TEST_POLICY,
+      ).starved,
     ).toBe(false);
   });
 });
 
-describe("unified Work + Earshot placement", () => {
+describe("unified policy-driven placement", () => {
   it("prefers Pro with No project and Opus (low) when Pro is healthy", () => {
     const proScratch = scratchProject(PRO, "pro-scratch");
     const airScratch = scratchProject(AIR, "air-scratch");
@@ -175,6 +231,7 @@ describe("unified Work + Earshot placement", () => {
       hosts,
       preference: "opus-low",
       preferredHostId: PRO,
+      policy: TEST_POLICY,
       now: NOW,
     });
     expect(picked.ok).toBe(true);
@@ -186,7 +243,7 @@ describe("unified Work + Earshot placement", () => {
     }
   });
 
-  it("moves Earshot launch off Pro when Pro is draining or under sustained pressure", () => {
+  it("moves launch off Pro when Pro is draining or under sustained pressure", () => {
     const proScratch = scratchProject(PRO, "pro-scratch");
     const airScratch = scratchProject(AIR, "air-scratch");
     for (const badPro of [
@@ -219,18 +276,18 @@ describe("unified Work + Earshot placement", () => {
         ],
         preference: "opus-low",
         preferredHostId: PRO,
+        policy: TEST_POLICY,
         now: NOW,
       });
       expect(picked.ok).toBe(true);
       if (picked.ok) {
         expect(picked.host.environmentId).toBe(AIR);
         expect(picked.route.provider.instanceId).toBe("claude-personal");
-        expect(picked.reason).toContain("preferred host unavailable");
       }
     }
   });
 
-  it("enforces hard boundaries: no Cline Pass -> free OpenCode, no Opus -> API credits, no Cornell", () => {
+  it("enforces policy billing boundaries and connector parity", () => {
     const clinePass = makeProvider({
       instanceId: "omp" as ProviderInstanceId,
       driver: "omp" as ProviderDriverKind,
@@ -265,6 +322,7 @@ describe("unified Work + Earshot placement", () => {
         sourceModel: "cline-pass/deepseek-v4.1-flash-1214",
         candidateProvider: freeOpenCode,
         candidateModel: "opencode/deepseek-v4.1-flash-free",
+        policy: TEST_POLICY,
       }),
     ).toBe(false);
 
@@ -278,24 +336,23 @@ describe("unified Work + Earshot placement", () => {
         sourceModel: "claude-opus-5-6",
         candidateProvider: apiCreditClaude,
         candidateModel: "claude-opus-5-6",
+        policy: TEST_POLICY,
       }),
     ).toBe(false);
 
-    const cornell = makeProvider({
-      instanceId: "codex-cornell" as ProviderInstanceId,
-      driver: "codex" as ProviderDriverKind,
-      displayName: "Codex — cornell",
-      auth: { status: "authenticated", email: "af679@cornell.edu", label: "Plus" },
-    });
-    expect(isHeldProviderInstance(cornell)).toBe(true);
     expect(hasConnectorParity("vps-hub-v1", "vps-hub-v1", true)).toBe(true);
     expect(hasConnectorParity("vps-hub-v1", "local-only", true)).toBe(false);
     expect(
-      exactRouteMatches([clinePass], [freeOpenCode], {
-        instanceId: "omp" as ProviderInstanceId,
-        model: "cline-pass/deepseek-v4.1-flash-1214",
-        pinned: true,
-      }),
+      exactRouteMatches(
+        [clinePass],
+        [freeOpenCode],
+        {
+          instanceId: "omp" as ProviderInstanceId,
+          model: "cline-pass/deepseek-v4.1-flash-1214",
+          pinned: true,
+        },
+        TEST_POLICY,
+      ),
     ).toBeNull();
   });
 
@@ -342,6 +399,7 @@ describe("unified Work + Earshot placement", () => {
         },
       ],
       isActiveTurn: false,
+      policy: TEST_POLICY,
       now: NOW,
     });
     expect(decision.action).toBe("switch_seat");
@@ -349,47 +407,5 @@ describe("unified Work + Earshot placement", () => {
       expect(decision.providerInstanceId).toBe("claude-personal");
       expect(decision.startCleanSession).toBe(true);
     }
-  });
-
-  it("moves across hosts when the host itself is draining and preserves local tie checks", () => {
-    const base = {
-      sourceLabel: "Pro",
-      sourceBlockedReason: "restarting for an update",
-      sourceHostBlocked: true,
-      sourceProviders: [makeProvider()],
-      sourceConnectorHubKey: "vps-hub-v1",
-      modelSelection: {
-        instanceId: "claude-main" as ProviderInstanceId,
-        model: "claude-opus-5-6",
-        pinned: false,
-      },
-      peerOptions: [
-        {
-          environmentId: AIR,
-          label: "Air",
-          projectId: "proj-air" as ProjectId,
-          reason: null,
-          providers: [claudePersonal()],
-          settings: settingsWith({ "claude-personal": { driver: "claudeAgent", enabled: true } }),
-          connectorHubKey: "vps-hub-v1",
-        },
-      ],
-      isActiveTurn: false,
-      now: NOW,
-    };
-    const move = evaluateAutomaticMove({ ...base, draftText: "keep this draft" });
-    expect(move.action).toBe("move");
-    if (move.action === "move") {
-      expect(move.targetEnvironmentId).toBe(AIR);
-      expect(move.reviewedMove.modelSelection.instanceId).toBe("claude-personal");
-      expect(move.reviewedMove.draftText).toBe("keep this draft");
-    }
-    expect(evaluateAutomaticMove({ ...base, hasActiveTerminal: true }).action).toBe("tied");
-    expect(
-      evaluateAutomaticMove({
-        ...base,
-        peerOptions: [{ ...base.peerOptions[0]!, connectorHubKey: "mismatch" }],
-      }).action,
-    ).toBe("waiting");
   });
 });

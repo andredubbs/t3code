@@ -36,6 +36,7 @@ import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
+import * as EstatePlacement from "../../../placement/EstatePlacementService.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -637,6 +638,9 @@ const launchesThread = McpToolAccess.startsThreads(
       // within the ceiling it was approved with.
       const projectDefaults = caller === undefined ? projectSettings : undefined;
       const pool = Option.getOrUndefined(yield* Effect.serviceOption(ProviderPoolLeaseService));
+      const placement = Option.getOrUndefined(
+        yield* Effect.serviceOption(EstatePlacement.EstatePlacementService),
+      );
       // `pinned: false` names a preference, not a choice: it starts on a live route when its own is
       // spent, and it may fall back later. Any other named model stays exactly as asked.
       const router = yield* TurnRouter;
@@ -647,11 +651,30 @@ const launchesThread = McpToolAccess.startsThreads(
       const routing =
         preferred === undefined ? projectDefaults : (projectSettings ?? projectDefaults);
       const bridgeBuckets = routing && pool ? yield* pool.getPoolStatus() : null;
+      const placedSelection =
+        preferred !== undefined && placement !== undefined
+          ? ((yield* placement
+              .decide({
+                kind: "launch",
+                projectId,
+                pinned: false,
+                ...(preferred.model && /deepseek/i.test(preferred.model)
+                  ? { modelPreference: "deepseek" }
+                  : preferred.model && /opus/i.test(preferred.model)
+                    ? { modelPreference: "opus-low" }
+                    : {}),
+              })
+              .pipe(Effect.orElseSucceed(() => null)))?.modelSelection as
+              | ModelSelection
+              | null
+              | undefined)
+          : undefined;
       const modelSelection =
         launchedModel ??
         (validatedModelSelection && preferred === undefined
           ? { ...validatedModelSelection, pinned: true }
           : undefined) ??
+        placedSelection ??
         // A child of a thread standing in on another model starts from the parent's own model.
         (preferred === undefined
           ? caller && (router.primaryOf?.(caller.id) ?? caller.modelSelection)

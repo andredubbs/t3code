@@ -28,6 +28,7 @@ import type {
   ThreadMoveSource,
 } from "@t3tools/contracts/rpc";
 import { threadLocalTieReason } from "@t3tools/shared/workPlacement";
+import * as EstatePlacement from "../../placement/EstatePlacementService.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -1767,6 +1768,7 @@ const make = Effect.gen(function* () {
     const tied: Array<{ threadId: string; to?: string; reason?: string }> = [];
     const waiting: Array<{ threadId: string; to?: string; reason?: string }> = [];
     const activeMidTurn: Array<{ threadId: string; to?: string; reason?: string }> = [];
+    const placementSvc = yield* Effect.serviceOption(EstatePlacement.EstatePlacementService);
     const listed = yield* projections.listActiveThreads().pipe(Effect.orElseSucceed(() => []));
     for (const entry of listed) {
       const threadId = entry.id;
@@ -1801,6 +1803,46 @@ const make = Effect.gen(function* () {
       if (Option.isNone(inspected)) {
         waiting.push({ threadId, reason: "could not inspect move options" });
         continue;
+      }
+      if (Option.isSome(placementSvc)) {
+        const decision = yield* placementSvc.value.evaluateMoveWithLivePool({
+          sourceLabel: "this host",
+          sourceBlockedReason: "restarting for an update",
+          sourceHostBlocked: true,
+          modelSelection: thread.modelSelection,
+          isActiveTurn: false,
+          sourceInspection: inspected.value.source,
+          peerOptions: inspected.value.options.map((candidate) => ({
+            environmentId: candidate.environmentId,
+            label: candidate.label,
+            projectId: candidate.projectId,
+            reason: candidate.reason,
+            projectSelectionRequired: candidate.projectSelectionRequired,
+            providers: [],
+          })),
+        });
+        if (decision.action === "tied") {
+          tied.push({ threadId, reason: decision.reason });
+          continue;
+        }
+        if (decision.action === "waiting" || decision.action === "stay") {
+          waiting.push({ threadId, reason: decision.reason });
+          continue;
+        }
+        if (decision.action === "move") {
+          const started = yield* start({
+            threadId,
+            environmentId: decision.targetEnvironmentId,
+            projectId: decision.targetProjectId,
+            reviewedMove: decision.reviewedMove,
+          }).pipe(Effect.result);
+          if (started._tag === "Success") {
+            moved.push({ threadId, to: decision.targetLabel });
+          } else {
+            waiting.push({ threadId, reason: started.failure.message });
+          }
+          continue;
+        }
       }
       const tie = threadLocalTieReason({
         sourceLabel: "this host",
