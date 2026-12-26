@@ -2053,12 +2053,15 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         assert.equal(applied.branch, "fix/login");
         assert.isTrue(yield* fileSystem.exists(path.join(root, "box-worktree", "pushed.ts")));
 
-        // An untracked file bigger than a handoff carries, and incompressible.
+        // Commit the incompressible fixture so the untracked-asset cutoff
+        // doesn't intercept it before the separate bundle-size limit.
         const random = yield* SecureRandom.SecureRandom;
         yield* fileSystem.writeFile(
           path.join(laptop, "big.bin"),
           yield* random.randomBytes(HandoffGit.MAX_HANDOFF_BUNDLE_BYTES + 1024).pipe(Effect.orDie),
         );
+        yield* sh(laptop, ["add", "--", "big.bin"]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "large tracked fixture"]);
         const tooLarge = yield* handoff
           .pack({ cwd: laptop, handoffId: "h5", outDir })
           .pipe(Effect.flip);
