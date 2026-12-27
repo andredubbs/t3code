@@ -16,6 +16,7 @@ import type { ServerSettings } from "@t3tools/contracts/settings";
 import {
   DEFAULT_EMPTY_POLICY,
   evaluateAutomaticMove,
+  evaluateHostPressure,
   type HostHealthSample,
   mergePolicyWithLimits,
   pickWorkLaunchHost,
@@ -101,7 +102,9 @@ function fileMtimeSync(path: string): number {
 /** Sample local host load and root disk free synchronously with zero new watcher or daemon. */
 export function sampleLocalHostHealth(): HostHealthSample {
   const ncpu = Math.max(1, NodeOs.cpus().length);
-  const loadPerCpu = (NodeOs.loadavg()[0] ?? 0) / ncpu;
+  const [load1, load5] = NodeOs.loadavg();
+  const loadPerCpu = load1 === undefined ? null : load1 / ncpu;
+  const load5PerCpu = load5 === undefined ? null : load5 / ncpu;
   let diskFreeBytes: number | null = null;
   let diskFreePct: number | null = null;
   try {
@@ -115,7 +118,7 @@ export function sampleLocalHostHealth(): HostHealthSample {
   } catch {
     // Platform without statfs keeps load-only signal.
   }
-  return { loadPerCpu, diskFreeBytes, diskFreePct };
+  return { loadPerCpu, load5PerCpu, diskFreeBytes, diskFreePct };
 }
 
 /** Keep only non-secret routing fields when sharing host snapshots over peer links. */
@@ -303,6 +306,13 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
     };
   });
 
+  let localWasStarved = false;
+  const sampleLocalPressure = (policy: PlacementPolicy): HostHealthSample => {
+    const health = { ...sampleLocalHostHealth(), wasStarved: localWasStarved };
+    localWasStarved = evaluateHostPressure(health, policy).starved;
+    return health;
+  };
+
   const hostSnapshot = (): Effect.Effect<PlacementHostSnapshot> =>
     Effect.gen(function* () {
       const { environmentId, label } = yield* readLocalIdentity;
@@ -321,13 +331,15 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
             Effect.orElseSucceed(() => []),
           )
         : [];
-      const health = sampleLocalHostHealth();
+      const health = sampleLocalPressure(yield* loadPolicy());
       return {
         environmentId,
         label,
         draining,
         health: {
           loadPerCpu: health.loadPerCpu ?? null,
+          load5PerCpu: health.load5PerCpu ?? null,
+          ...(health.wasStarved === undefined ? {} : { wasStarved: health.wasStarved }),
           diskFreeBytes: health.diskFreeBytes ?? null,
           diskFreePct: health.diskFreePct ?? null,
         },
@@ -711,7 +723,7 @@ export const makeEstatePlacementService = (options?: { readonly cachePath?: stri
         : undefined;
       return evaluateAutomaticMove({
         ...input,
-        sourceHealth: sampleLocalHostHealth(),
+        sourceHealth: sampleLocalPressure(policy),
         sourceProviders,
         sourceSettings,
         sourceBridgeBuckets: bridgeBuckets,

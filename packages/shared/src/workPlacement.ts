@@ -276,6 +276,7 @@ export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): P
 
 export interface HostHealthSample {
   readonly loadPerCpu?: number | null | undefined;
+  readonly load5PerCpu?: number | null | undefined;
   readonly commitP95Ms?: number | null | undefined;
   readonly diskFreeBytes?: number | null | undefined;
   readonly diskFreePct?: number | null | undefined;
@@ -307,6 +308,11 @@ export function evaluateHostPressure(
     health.loadPerCpu >= t.starvedLoadPerCpu &&
     health.commitP95Ms >= t.starvedCommitP95Ms;
   const hotStreak = health.consecutiveHotWindows ?? (cpuSqlHot ? 1 : 0);
+  const sustainedCpuHot =
+    health.loadPerCpu != null &&
+    health.load5PerCpu != null &&
+    Math.min(health.loadPerCpu, health.load5PerCpu) >= t.starvedLoadPerCpu &&
+    t.starvedConsecutiveWindows <= 2;
 
   if (diskBytesLow || diskPctLow) {
     const gib =
@@ -321,14 +327,19 @@ export function evaluateHostPressure(
       reason: `sustained CPU and database pressure (load/cpu ${health.loadPerCpu!.toFixed(1)}, commit p95 ${Math.round(health.commitP95Ms!)}ms)`,
     };
   }
+  if (sustainedCpuHot) {
+    return { starved: true, reason: "sustained CPU pressure over 1 and 5 minutes" };
+  }
   if (health.wasStarved) {
     const diskRecovered =
       (health.diskFreeBytes == null || health.diskFreeBytes >= t.recoverDiskFreeBytes) &&
       (health.diskFreePct == null || health.diskFreePct >= t.recoverDiskFreePct);
     const cpuRecovered =
-      (health.loadPerCpu == null || health.loadPerCpu < t.recoverLoadPerCpu) &&
+      health.loadPerCpu != null &&
+      health.loadPerCpu < t.recoverLoadPerCpu &&
+      (health.load5PerCpu == null || health.load5PerCpu < t.recoverLoadPerCpu) &&
       (health.commitP95Ms == null || health.commitP95Ms < t.recoverCommitP95Ms);
-    const healthyStreak = health.consecutiveHealthyWindows ?? 0;
+    const healthyStreak = health.consecutiveHealthyWindows ?? (health.load5PerCpu != null ? 2 : 0);
     if (diskRecovered && cpuRecovered && healthyStreak >= t.recoverConsecutiveWindows) {
       return { starved: false, reason: null };
     }

@@ -1235,6 +1235,8 @@ export const PlacementHostSnapshot = Schema.Struct({
   draining: Schema.Boolean,
   health: Schema.Struct({
     loadPerCpu: Schema.NullOr(Schema.Number),
+    load5PerCpu: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    wasStarved: Schema.optionalKey(Schema.Boolean),
     diskFreeBytes: Schema.NullOr(Schema.Number),
     diskFreePct: Schema.NullOr(Schema.Number),
   }),

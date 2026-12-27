@@ -143,6 +143,18 @@ describe("policy loading from limits.json", () => {
 });
 
 describe("host pressure calibration and hysteresis", () => {
+  it("routes around sustained CPU overload when no database sample is available", () => {
+    expect(evaluateHostPressure({ loadPerCpu: 5, load5PerCpu: 1 }, TEST_POLICY).starved).toBe(false);
+    expect(evaluateHostPressure({ loadPerCpu: 5, load5PerCpu: 4.5 }, TEST_POLICY).starved).toBe(true);
+    expect(
+      evaluateHostPressure({ loadPerCpu: 2, load5PerCpu: 3.5, wasStarved: true }, TEST_POLICY).starved,
+    ).toBe(true);
+    expect(
+      evaluateHostPressure({ loadPerCpu: 2, load5PerCpu: 2.5, wasStarved: true }, TEST_POLICY).starved,
+    ).toBe(false);
+    expect(evaluateHostPressure({ wasStarved: true }, TEST_POLICY).starved).toBe(true);
+  });
+
   it("ignores single-window heavy build spikes", () => {
     expect(
       evaluateHostPressure(
