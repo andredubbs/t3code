@@ -2,7 +2,7 @@ import {
   CommandId,
   MessageId,
   TurnItemId,
-  type EnvironmentId,
+  EnvironmentId,
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
@@ -20,6 +20,9 @@ import {
   type OrchestratorMcpThreadImportInput,
 } from "@t3tools/contracts/orchestratorMcp";
 import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
+import { ServerProvider } from "@t3tools/contracts/server";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import { matchCredential } from "@t3tools/shared/promptUpgradeGuard";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { EnvironmentHandoffDrainResult } from "@t3tools/contracts/environmentHttp";
 import type {
@@ -27,10 +30,7 @@ import type {
   ThreadHandoffProjectChoice,
   ThreadMoveSource,
 } from "@t3tools/contracts/rpc";
-import {
-  normalizeRepoRelativeText,
-  threadLocalTieReason,
-} from "@t3tools/shared/workPlacement";
+import { normalizeRepoRelativeText, threadLocalTieReason } from "@t3tools/shared/workPlacement";
 import * as EstatePlacement from "../../placement/EstatePlacementService.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -46,7 +46,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -56,7 +58,15 @@ import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
 import { OrchestratorToolkit } from "../../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
-import { TurnRouter } from "../../orchestration-v2/TurnRouter.ts";
+import { TurnRouter, type TurnRouterParts } from "../../orchestration-v2/TurnRouter.ts";
+import {
+  cloudAccount,
+  cloudRetryDelay,
+  makeCloudWake,
+  OVERFLOW_PROMPT_LIMIT,
+  overflowMustStayLocal,
+} from "../../placement/CloudOverflow.ts";
+import * as TerminalManager from "../../terminal/Manager.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { importedThreadId } from "../../orchestration-v2/ThreadImportService.ts";
@@ -262,10 +272,27 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const router = yield* TurnRouter;
+  const placement = Option.getOrUndefined(
+    yield* Effect.serviceOption(EstatePlacement.EstatePlacementService),
+  );
+  const terminals = Option.getOrUndefined(
+    yield* Effect.serviceOption(TerminalManager.TerminalManager),
+  );
   const links = yield* PeerLinks.PeerLinks;
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const httpClient = yield* HttpClient.HttpClient;
+  const wakeCloud = makeCloudWake((url) =>
+    HttpClient.withScope(httpClient)
+      .post(url)
+      .pipe(
+        Effect.map((response) => response.status >= 200 && response.status < 300),
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+        Effect.orElseSucceed(() => false),
+        Effect.scoped,
+      ),
+  );
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
@@ -451,14 +478,16 @@ const make = Effect.gen(function* () {
     if (!remoteUrl || !/^(?:https?:\/\/|git@|ssh:\/\/)/.test(remoteUrl)) {
       return null;
     }
-    const repoName = path.basename(project.workspaceRoot).replace(/[^A-Za-z0-9._-]+/g, "-") || "repo";
+    const repoName =
+      path.basename(project.workspaceRoot).replace(/[^A-Za-z0-9._-]+/g, "-") || "repo";
     // Ask the destination for its home/base directory via existing project listing if available;
     // fall back to `~/Projects/<repoName>` resolved by the peer's clone handler.
     const existingPage = yield* forwarding
       .call(scope, ProjectToolkit.tools.t3_project_list, environmentId, { limit: 10, cursor: 0 })
       .pipe(Effect.orElseSucceed(() => null));
-    const sampleRoot = existingPage?.projects.find((p) => !p.workspaceRoot.endsWith("/.t3/scratch"))
-      ?.workspaceRoot;
+    const sampleRoot = existingPage?.projects.find(
+      (p) => !p.workspaceRoot.endsWith("/.t3/scratch"),
+    )?.workspaceRoot;
     const baseDir = sampleRoot ? path.dirname(sampleRoot) : "~/Projects";
     const destinationPath = `${baseDir.replace(/\/+$/, "")}/${repoName}`;
     const cloned = yield* forwarding
@@ -611,6 +640,7 @@ const make = Effect.gen(function* () {
     reports: ReadonlyArray<string>,
     reviewed: boolean,
     sourceCheckoutRoot?: string | null | undefined,
+    excludedMessageId?: MessageId,
   ) =>
     threads
       .getThreadRecords(threadId, ["messages"], {
@@ -634,6 +664,7 @@ const make = Effect.gen(function* () {
               for (const message of records.messages.toReversed()) {
                 if (messages.length + chunks.length === 2_000) break;
                 if (
+                  message.id === excludedMessageId ||
                   message.streaming ||
                   message.notification !== undefined ||
                   message.delegatedCompletion !== undefined ||
@@ -797,12 +828,56 @@ const make = Effect.gen(function* () {
     };
   }
   const recovering = new Map<ThreadId, Recovery>();
+  const readOverflow = Effect.fn("ThreadHandoff.readOverflow")(function* (
+    threadId: ThreadId,
+    overflow: NonNullable<Departing["overflow"]>,
+  ) {
+    const { runs, messages } = yield* threads
+      .getThreadRecords(threadId, ["runs", "messages"], {
+        runIds: [overflow.runId],
+        messageRunIds: [overflow.runId],
+        messageRoles: ["user"],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadHandoffError({
+              reason: "failed",
+              message: "The queued cloud turn could not be read.",
+              cause,
+            }),
+        ),
+      );
+    const run = runs.find(
+      (candidate) => candidate.id === overflow.runId && candidate.status === "queued",
+    );
+    const message = messages.find((candidate) => candidate.id === run?.userMessageId);
+    if (
+      message === undefined ||
+      (message.creationSource !== "web" && message.creationSource !== "mobile")
+    ) {
+      return yield* new ThreadHandoffError({
+        reason: "refused",
+        message: "The queued cloud turn is unavailable.",
+      });
+    }
+    return {
+      commandId: overflow.commandId,
+      messageId: message.id,
+      repositoryIdentity: overflow.repositoryIdentity,
+      text: message.text,
+      creationSource: message.creationSource,
+    } satisfies NonNullable<OrchestratorMcpThreadImportInput["overflow"]>;
+  });
+
   /** The move itself, from `departing`: package, send, import, then mark departed. */
   const departOnce = Effect.fn("ThreadHandoff.depart")(function* (
     thread: OrchestrationV2AppThread,
     handoff: Departing,
   ) {
     const threadId = thread.id;
+    const overflow =
+      handoff.overflow === undefined ? undefined : yield* readOverflow(threadId, handoff.overflow);
     const previous = recovering.get(threadId);
     const recovery: Recovery =
       previous?.handoffId === handoff.handoffId ? previous : { handoffId: handoff.handoffId };
@@ -910,7 +985,8 @@ const make = Effect.gen(function* () {
                 handoffId: handoff.handoffId,
                 outDir: tempDir,
                 trackedFolders,
-                extras: requested,
+                extras: overflow === undefined ? requested : [],
+                requireClean: overflow !== undefined,
               })
               .pipe(
                 // A folder outside git is refused too: moving only the conversation leaves its files behind.
@@ -919,6 +995,16 @@ const make = Effect.gen(function* () {
                 ),
               );
       if (packed !== undefined) {
+        if (
+          overflow !== undefined &&
+          handoff.sentBundle !== undefined &&
+          packed.tip !== handoff.sentBundle.tip
+        ) {
+          return yield* new ThreadHandoffError({
+            reason: "refused",
+            message: "The source checkout changed while confirming its cloud turn.",
+          });
+        }
         if (replaceBundle) uncertain = true;
         const attachmentId = yield* upload(scope, handoff.environmentId, packed);
         const { branch, tip, snapshot, extras, lfs } = packed;
@@ -976,7 +1062,9 @@ const make = Effect.gen(function* () {
           ],
           handoff.reviewedMove !== undefined,
           cwd,
+          overflow?.messageId,
         ),
+        ...(overflow === undefined ? {} : { overflow }),
         ...(handoff.reviewedMove === undefined
           ? { continuationPrompt: continuation.slice(0, 120_000 - lfsNotice.length) + lfsNotice }
           : {
@@ -1025,6 +1113,7 @@ const make = Effect.gen(function* () {
       const importThere = sendImport.pipe(
         Effect.catchIf(
           (failure) =>
+            overflow === undefined &&
             handoff.confirmingImport === true &&
             failure.code === "invalid_request" &&
             !ALREADY_IMPORTED_REFUSAL.test(failure.message),
@@ -1152,7 +1241,7 @@ const make = Effect.gen(function* () {
       result = yield* attempt;
     }
     if (result._tag === "Failure") {
-      if (uncertain) return yield* result.failure;
+      if (uncertain || overflow !== undefined) return yield* result.failure;
       yield* failMove(threadId, "departing", {
         state: "failed",
         handoffId: handoff.handoffId,
@@ -1163,6 +1252,23 @@ const make = Effect.gen(function* () {
       stopRecovering();
       return yield* result.failure;
     }
+    if (
+      overflow !== undefined &&
+      (result.success.acceptedCommandId !== overflow.commandId ||
+        result.success.runId === null ||
+        result.success.projectId !== handoff.projectId ||
+        result.success.threadId !==
+          (yield* importedThreadId(crypto, {
+            environmentId: hereId,
+            threadId,
+            handoffId: handoff.handoffId,
+          })))
+    ) {
+      return yield* new ThreadHandoffError({
+        reason: "failed",
+        message: "The cloud has not acknowledged this command ID.",
+      });
+    }
     const departed: OrchestrationV2ThreadHandoff = {
       state: "departed",
       handoffId: handoff.handoffId,
@@ -1171,6 +1277,14 @@ const make = Effect.gen(function* () {
       threadId: result.success.threadId,
     };
     yield* setHandoff(threadId, "departing", departed, "departed");
+    if (overflow !== undefined) {
+      yield* Effect.logInfo("cloud-overflow.acknowledged", {
+        commandId: overflow.commandId,
+        environmentId: handoff.environmentId,
+        threadId: departed.threadId,
+        runId: result.success.runId,
+      });
+    }
     stopRecovering();
     // Retire the departed isolated linked worktree into the shared hygiene ledger so
     // retired checkouts stop consuming disk and round-trip moves never collide on the branch.
@@ -1213,6 +1327,289 @@ const make = Effect.gen(function* () {
     return departed;
   });
 
+  const overflowRetries = new Map<
+    ThreadId,
+    {
+      readonly handoffId: string;
+      readonly attempt: number;
+      readonly retryAt: number;
+      readonly inspected: boolean;
+    }
+  >();
+  const isServerProvider = Schema.is(ServerProvider);
+
+  const planOverflow: NonNullable<TurnRouterParts["planOverflow"]> = Effect.fn(
+    "ThreadHandoff.planOverflow",
+  )(
+    function* (command) {
+      if (placement === undefined || links.disabled !== undefined) return undefined;
+      const fromClient = command.creationSource === "web" || command.creationSource === "mobile";
+      const message = command.type === "thread.create" ? command.initialMessage : command;
+      if (
+        command.createdBy !== "user" ||
+        !fromClient ||
+        message === undefined ||
+        message.text.trim() === "" ||
+        message.text.length > OVERFLOW_PROMPT_LIMIT ||
+        isSlashCommand(message) ||
+        overflowMustStayLocal(message.text) ||
+        message.attachments.length > 0 ||
+        (message.context?.records.length ?? 0) > 0 ||
+        message.context?.guest !== undefined ||
+        message.scheduledTaskId !== undefined ||
+        message.senderThreadId !== undefined ||
+        message.linkedSender !== undefined ||
+        message.outputSchema !== undefined
+      )
+        return undefined;
+      if (command.type === "thread.create") {
+        if (
+          command.worktreePath != null ||
+          command.linkOrigin !== undefined ||
+          command.toolOverrides !== undefined ||
+          command.delegatedFrom !== undefined ||
+          command.importedNativeThread !== undefined ||
+          (command.initialMessage?.workspaceStrategy !== undefined &&
+            command.initialMessage.workspaceStrategy.type !== "root")
+        )
+          return undefined;
+      } else if (
+        command.dispatchMode.type === "steer_active" ||
+        command.dispatchMode.type === "restart_active" ||
+        (command.dispatchMode.type === "defer_start" &&
+          command.dispatchMode.workspaceStrategy?.type !== "root") ||
+        command.explicitQueue === true ||
+        command.freshContext === true ||
+        command.guestMessageId !== undefined ||
+        command.sourcePlanRef !== undefined ||
+        command.manualContinuationOfRunId !== undefined ||
+        command.restartContinuationOfRunId !== undefined ||
+        command.usageLimitContinuationOfRunId !== undefined
+      )
+        return undefined;
+
+      const { cloudOverflow } = yield* placement.loadPolicy();
+      if (
+        cloudOverflow?.environmentId == null ||
+        cloudOverflow.environmentId === hereId ||
+        cloudOverflow.repositories.length === 0 ||
+        !(yield* placement.localStarved())
+      )
+        return undefined;
+      const environmentId = EnvironmentId.make(cloudOverflow.environmentId);
+      const link = yield* links.get(environmentId).pipe(Effect.map(Option.getOrUndefined));
+      if (
+        link === undefined ||
+        link.access === "read-only" ||
+        DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)
+      )
+        return undefined;
+
+      const thread =
+        command.type === "thread.create" ? null : yield* threads.getThreadShell(command.threadId);
+      if (
+        command.type === "message.dispatch" &&
+        (thread === null ||
+          thread.activeRunId !== null ||
+          thread.worktreePath !== null ||
+          thread.linkOrigin !== undefined ||
+          thread.delegatedFrom !== undefined ||
+          thread.lineage.parentThreadId !== null ||
+          thread.handoff?.state === "departing" ||
+          thread.handoff?.state === "departed")
+      )
+        return undefined;
+      const projectId = command.type === "thread.create" ? command.projectId : thread?.projectId;
+      const mode = command.type === "thread.create" ? command.runtimeMode : thread?.runtimeMode;
+      const selection = command.modelSelection ?? thread?.modelSelection;
+      if (
+        projectId === undefined ||
+        selection === undefined ||
+        mode === undefined ||
+        runtimeModeRank(mode) > runtimeModeRank(link.access)
+      ) {
+        return undefined;
+      }
+      const project = yield* projects.getById(projectId).pipe(Effect.map(Option.getOrUndefined));
+      if (
+        project === undefined ||
+        project.archivedAt != null ||
+        (yield* managedFolders.isScratchProject(projectId))
+      ) {
+        return undefined;
+      }
+      const repository =
+        project.repositoryIdentity ?? (yield* repositoryIdentities.resolve(project.workspaceRoot));
+      if (repository === null || !cloudOverflow.repositories.includes(repository.canonicalKey)) {
+        return undefined;
+      }
+      const account = yield* placement.overflowAccount(selection);
+      if (account === null) return undefined;
+      return {
+        environmentId,
+        label: link.label,
+        repositoryIdentity: repository.canonicalKey,
+        account,
+        selection,
+      };
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+
+  const probeOverflow = Effect.fn("ThreadHandoff.probeOverflow")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const reply = yield* links
+      .resolve(environmentId)
+      .pipe(Effect.timeoutOption("6 seconds"), Effect.result);
+    if (reply._tag === "Failure" && reply.failure.reason !== "unreachable") {
+      return { state: "refused" } as const;
+    }
+    if (reply._tag === "Failure" || Option.isNone(reply.success)) {
+      const url = yield* placement?.cloudWakeUrl(environmentId) ?? Effect.succeed(null);
+      if (url !== null) yield* wakeCloud(environmentId, url);
+      return { state: "offline" } as const;
+    }
+    return { state: "online", link: reply.success.value } as const;
+  });
+
+  const prepareOverflow = Effect.fn("ThreadHandoff.prepareOverflow")(
+    function* (
+      thread: OrchestrationV2AppThread,
+      handoff: Departing & { readonly overflow: NonNullable<Departing["overflow"]> },
+      inspected: boolean,
+    ) {
+      const refuse = (lastError: string) =>
+        setHandoff(
+          thread.id,
+          "departing",
+          {
+            state: "failed",
+            handoffId: handoff.handoffId,
+            environmentId: handoff.environmentId,
+            label: handoff.label,
+            lastError,
+          },
+          "failed",
+        ).pipe(
+          Effect.tap(() =>
+            Effect.logInfo("cloud-overflow.released-locally", {
+              commandId: handoff.overflow.commandId,
+              reason: lastError,
+            }),
+          ),
+        );
+      const now = yield* Clock.currentTimeMillis;
+      const policy = yield* placement?.loadPolicy() ?? Effect.undefined;
+      const configured = policy?.cloudOverflow;
+      if (
+        placement === undefined ||
+        configured?.environmentId !== handoff.environmentId ||
+        !configured.repositories.includes(handoff.overflow.repositoryIdentity) ||
+        now >= handoff.overflow.deadline
+      ) {
+        yield* refuse(
+          "Cloud overflow ended before the turn was handed over. The turn will run here.",
+        );
+        return null;
+      }
+      const link = yield* links.get(handoff.environmentId).pipe(Effect.map(Option.getOrUndefined));
+      if (
+        link === undefined ||
+        link.access === "read-only" ||
+        DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now) ||
+        runtimeModeRank(thread.runtimeMode) > runtimeModeRank(link.access)
+      ) {
+        yield* refuse("The cloud link can no longer run this turn. The turn will run here.");
+        return null;
+      }
+      const checkCheckout = Effect.gen(function* () {
+        if (
+          thread.worktreePath !== null ||
+          thread.guestShare !== undefined ||
+          (thread.movedSubagentBranches?.length ?? 0) > 0 ||
+          thread.toolOverrides !== undefined ||
+          (yield* subagentsStillWork(thread.id)) ||
+          (terminals !== undefined &&
+            (yield* terminals.hasActiveSubprocess({ threadId: thread.id })))
+        )
+          return false;
+        const project = yield* projects
+          .getById(thread.projectId)
+          .pipe(Effect.map(Option.getOrUndefined));
+        if (project === undefined || project.archivedAt != null) return false;
+        const cwd = project.workspaceRoot;
+        const repository = yield* repositoryIdentities.resolve(cwd);
+        if (repository?.canonicalKey !== handoff.overflow.repositoryIdentity) return false;
+        const folders = yield* trackedFoldersForMove(thread, project, cwd);
+        if (folders.length > 0 || !(yield* git.canPack(cwd))) return false;
+        const inspection = yield* git.inspectSource(cwd, folders);
+        const { messages } = yield* threads.getThreadRecords(thread.id, ["messages"], {
+          messageRoles: ["user", "assistant"],
+          recentMessageLimit: 2_000,
+        });
+        return (
+          !messages.some(({ role, text }) =>
+            role === "user" ? overflowMustStayLocal(text) : matchCredential(text) !== null,
+          ) &&
+          !inspection.moreChangedPaths &&
+          !inspection.moreIgnoredPaths &&
+          inspection.changedPaths.length === 0 &&
+          (thread.branch === null || thread.branch === inspection.branch) &&
+          threadLocalTieReason({
+            isActiveTurn: false,
+            sourceLabel: "this host",
+            sourceInspection: { cwd, ...inspection },
+          }) === null
+        );
+      });
+      if (!inspected && !(yield* checkCheckout.pipe(Effect.orElseSucceed(() => false)))) {
+        yield* refuse("This checkout must stay on the source host. The turn will run here.");
+        return null;
+      }
+
+      const peer = yield* probeOverflow(handoff.environmentId);
+      if (peer.state === "refused") {
+        yield* refuse("The cloud link could not be used. The turn will run here.");
+        return null;
+      }
+      if (peer.state === "offline") return { inspected: true } as const;
+      const snapshot = yield* placement.fetchPeerHostSnapshot(handoff.environmentId, peer.link);
+      if (snapshot === null || snapshot.draining || snapshot.cloudOverflow?.available === false) {
+        return { inspected: true } as const;
+      }
+      const review = handoff.reviewedMove;
+      if (
+        snapshot.cloudOverflow?.available !== true ||
+        review === undefined ||
+        cloudAccount(snapshot.providers.filter(isServerProvider), review.modelSelection) !==
+          review.account
+      ) {
+        yield* refuse(
+          "The cloud cannot run the exact provider account for this turn. The turn will run here.",
+        );
+        return null;
+      }
+      const target = yield* inspectRemoteProject(
+        scopeFor(thread),
+        handoff.environmentId,
+        thread.projectId,
+      ).pipe(Effect.option);
+      if (Option.isNone(target)) return { inspected: true } as const;
+      if (
+        target.value.projectId === null ||
+        (inspected && !(yield* checkCheckout.pipe(Effect.orElseSucceed(() => false))))
+      ) {
+        yield* refuse(
+          "The matching checkout is unavailable for cloud overflow. The turn will run here.",
+        );
+        return null;
+      }
+      return { inspected: true, projectId: target.value.projectId } as const;
+    },
+    Effect.orElseSucceed(() => ({ inspected: false }) as const),
+  );
+
   // A turn ending mid-move, or the startup sweep, would otherwise pack and send a second time.
   const departing = new Set<string>();
   const depart = Effect.fn("ThreadHandoff.departCurrent")(function* (threadId: ThreadId) {
@@ -1229,14 +1626,48 @@ const make = Effect.gen(function* () {
     const handoff = thread.handoff;
     if (handoff?.state !== "departing") {
       recovering.delete(threadId);
+      overflowRetries.delete(threadId);
       return handoff;
     }
     const { handoffId } = handoff;
     if (departing.has(handoffId)) return undefined;
     departing.add(handoffId);
-    return yield* departOnce(thread, handoff).pipe(
-      Effect.ensuring(Effect.sync(() => departing.delete(handoffId))),
-    );
+    return yield* Effect.gen(function* () {
+      if (handoff.overflow === undefined) return yield* departOnce(thread, handoff);
+      const now = yield* Clock.currentTimeMillis;
+      const last = overflowRetries.get(threadId);
+      if (last?.handoffId === handoffId && now < last.retryAt) return;
+      const attempt = last?.handoffId === handoffId ? last.attempt + 1 : 0;
+      overflowRetries.set(threadId, {
+        handoffId,
+        attempt,
+        retryAt: now + cloudRetryDelay(attempt),
+        inspected: last?.inspected ?? false,
+      });
+      if (handoff.confirmingImport === true) {
+        const peer = yield* probeOverflow(handoff.environmentId);
+        if (peer.state !== "online") return;
+        const result = yield* departOnce(thread, handoff);
+        overflowRetries.delete(threadId);
+        return result;
+      }
+      const target = yield* prepareOverflow(
+        thread,
+        { ...handoff, overflow: handoff.overflow },
+        last?.inspected ?? false,
+      );
+      if (target === null) {
+        overflowRetries.delete(threadId);
+        return;
+      }
+      const current = overflowRetries.get(threadId);
+      if (current !== undefined)
+        overflowRetries.set(threadId, { ...current, inspected: target.inspected });
+      if (!("projectId" in target)) return;
+      const result = yield* departOnce(thread, { ...handoff, projectId: target.projectId });
+      overflowRetries.delete(threadId);
+      return result;
+    }).pipe(Effect.ensuring(Effect.sync(() => departing.delete(handoffId))));
   });
 
   /** Background subagents outlive their turn and still change the checkout a move would pack. */
@@ -1739,6 +2170,12 @@ const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       // Every ended turn settles its thread; read history only when a move is pending.
       const shell = yield* threads.getThreadRecords(threadId, []);
+      if (
+        shell.thread.handoff?.state !== "departing" ||
+        shell.thread.handoff.overflow === undefined
+      ) {
+        overflowRetries.delete(threadId);
+      }
       if (shell.thread.handoff === undefined) return;
       if (shell.thread.handoff.state === "pending") {
         const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
@@ -1792,6 +2229,7 @@ const make = Effect.gen(function* () {
   const start_: ThreadHandoff["Service"]["start_"] = () =>
     Effect.acquireRelease(
       Effect.sync(() => {
+        router.planOverflow = planOverflow;
         router.moveHost = (threadId, selection) =>
           moveToLiveSeat(threadId, selection).pipe(
             Effect.catchCause((cause) =>
@@ -1803,6 +2241,7 @@ const make = Effect.gen(function* () {
       }),
       () =>
         Effect.sync(() => {
+          router.planOverflow = undefined;
           router.moveHost = undefined;
         }),
     ).pipe(
@@ -1830,12 +2269,25 @@ const make = Effect.gen(function* () {
                       event.payload.status,
                     )) ||
                   // The sweep above skips archived threads, so their moves resume once unarchived.
-                  event.type === "thread.unarchived",
+                  event.type === "thread.unarchived" ||
+                  (event.type === "thread.metadata-updated" &&
+                    event.payload.handoff?.state === "departing" &&
+                    event.payload.handoff.overflow !== undefined &&
+                    event.payload.handoff.confirmingImport !== true),
               ),
               Stream.map((event) => event.threadId),
               Stream.merge(
                 Stream.tick("30 seconds").pipe(
-                  Stream.flatMap(() => Stream.fromIterable([...recovering.keys()])),
+                  Stream.flatMap(() =>
+                    Stream.fromIterable(
+                      [...recovering.keys()].filter((threadId) => !overflowRetries.has(threadId)),
+                    ),
+                  ),
+                ),
+              ),
+              Stream.merge(
+                Stream.tick("5 seconds").pipe(
+                  Stream.flatMap(() => Stream.fromIterable([...overflowRetries.keys()])),
                 ),
               ),
               // Each thread settles on its own fiber: one stalled move must not hold up the others.
@@ -1862,7 +2314,9 @@ const make = Effect.gen(function* () {
       const deadlineMs = nowMs + DRAIN_BUDGET_MS;
       const peerSnapshotCache = new Map<
         EnvironmentId,
-        Effect.Success<ReturnType<EstatePlacement.EstatePlacementService["Service"]["fetchPeerHostSnapshot"]>>
+        Effect.Success<
+          ReturnType<EstatePlacement.EstatePlacementService["Service"]["fetchPeerHostSnapshot"]>
+        >
       >();
       const getPeerSnapshot = Effect.fnUntraced(function* (envId: EnvironmentId) {
         if (Option.isNone(placementSvc)) return null;

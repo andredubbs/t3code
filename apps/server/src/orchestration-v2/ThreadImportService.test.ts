@@ -1,6 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import { type CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { threadMoveMessageId } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -179,4 +185,62 @@ it.effect("a continuation failure still confirms the imported thread", () =>
       assert.deepEqual(retried, { ...first, created: false });
     }).pipe(Effect.provide(layerFor(dispatched, true)));
   }),
+);
+
+it.effect(
+  "cloud admission replays the original command receipt only for the same linked send",
+  () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
+      yield* Effect.gen(function* () {
+        const imports = yield* ThreadImportService.ThreadImportService;
+        const { continuationPrompt: _continuation, ...historyOnly } = request;
+        const cloud = {
+          ...historyOnly,
+          overflow: {
+            commandId: CommandId.make("command:phone-original"),
+            messageId: MessageId.make("message:phone-original"),
+            text: "Use the exact phone message.",
+            repositoryIdentity: "github.com/acme/smoke",
+            creationSource: "mobile" as const,
+          },
+        };
+
+        const full = yield* imports
+          .importThread({
+            ...cloud,
+            validateOverflow: Effect.fail("cloud at capacity"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(full, "cloud at capacity");
+        assert.isNull(yield* imports.findOverflowReceipt(cloud));
+        assert.deepEqual(yield* Ref.get(dispatched), []);
+
+        const admitted = yield* imports.importThread(cloud);
+        assert.equal(admitted.acceptedCommandId, cloud.overflow.commandId);
+        assert.isNotNull(admitted.runId);
+
+        const replayed = yield* imports.importThread({
+          ...cloud,
+          validateOverflow: Effect.fail("cloud at capacity again"),
+        });
+        assert.deepEqual(replayed, { ...admitted, created: false });
+        assert.deepEqual(yield* Ref.get(dispatched), [cloud.overflow.commandId]);
+
+        const foreign = yield* imports
+          .findOverflowReceipt({
+            ...cloud,
+            linkOrigin: { ...request.linkOrigin, sessionId: "different-link" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(foreign._tag, "ThreadImportOtherLinkError");
+        const differentMessage = yield* imports
+          .findOverflowReceipt({
+            ...cloud,
+            overflow: { ...cloud.overflow, text: "Different message." },
+          })
+          .pipe(Effect.flip);
+        assert.equal(differentMessage._tag, "ThreadImportWriteError");
+      }).pipe(Effect.provide(layerFor(dispatched)));
+    }),
 );

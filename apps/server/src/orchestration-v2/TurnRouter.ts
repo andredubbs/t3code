@@ -4,6 +4,7 @@ import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2"
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
+import type { CloudOverflowRoute } from "../placement/CloudOverflow.ts";
 
 /** A command that starts a turn. A new thread carries its first message in the command that creates it. */
 export type TurnStart = Extract<
@@ -18,6 +19,9 @@ export const startsTurn = (command: { readonly type: string }): command is TurnS
 
 /** Joins sending, recovering and moving, whose layers cannot see each other. A missing part changes nothing. */
 export interface TurnRouterParts {
+  planOverflow?:
+    | ((command: TurnStart) => Effect.Effect<typeof CloudOverflowRoute.Service>)
+    | undefined;
   /** Puts a turn on a live seat before it starts, and a thread's first turn on the account to spend first. */
   beforeStart?: (<C extends TurnStart>(command: C) => Effect.Effect<C>) | undefined;
   /** The thread's own model while it stands in on another. */

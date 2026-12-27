@@ -99,6 +99,11 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import {
+  CloudOverflowAllowed,
+  CloudOverflowRoute,
+  KeepProviderAccount,
+} from "../placement/CloudOverflow.ts";
 import { startsTurn, TurnRouter } from "./TurnRouter.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -587,6 +592,7 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
+  readonly getCommandReceipt: CommandReceiptStore.CommandReceiptStoreV2Shape["getByCommandId"];
   /** Only accepted commands made a message and a run; dispatch replays a rejected one. */
   readonly hasAcceptedReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
   readonly waitForThread: (
@@ -966,11 +972,21 @@ const make = Effect.gen(function* () {
         );
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
-    const result = ensureCommandTranscripts(command).pipe(
-      Effect.andThen(onLiveSeat(command)),
-      Effect.tap(assertDispatchTargetEnabled),
-      Effect.flatMap((routed) => orchestrator.dispatch(routed)),
-    );
+    const result = Effect.gen(function* () {
+      yield* ensureCommandTranscripts(command);
+      const overflow =
+        startsTurn(command) && (yield* CloudOverflowAllowed) && router.planOverflow !== undefined
+          ? yield* router.planOverflow(command)
+          : undefined;
+      const routed =
+        overflow !== undefined || (yield* KeepProviderAccount)
+          ? command
+          : yield* onLiveSeat(command);
+      yield* assertDispatchTargetEnabled(routed);
+      return yield* orchestrator
+        .dispatch(routed)
+        .pipe(Effect.provideService(CloudOverflowRoute, overflow));
+    });
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;
     return result.pipe(
       Effect.map((response) => {
@@ -2692,6 +2708,7 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
+    getCommandReceipt: receipts.getByCommandId,
     hasAcceptedReceipt,
     waitForThread,
     closeAfterRun,

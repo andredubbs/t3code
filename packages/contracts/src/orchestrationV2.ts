@@ -229,6 +229,14 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
     reviewedMove: Schema.optionalKey(ReviewedThreadMove),
+    overflow: Schema.optionalKey(
+      Schema.Struct({
+        commandId: CommandId,
+        runId: RunId,
+        repositoryIdentity: TrimmedNonEmptyString,
+        deadline: Schema.Number,
+      }),
+    ),
     confirmingImport: Schema.optionalKey(Schema.Literal(true)),
     sentBundle: Schema.optionalKey(OrchestrationV2ThreadHandoffBundle),
     sentScratch: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
@@ -4523,7 +4531,9 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     taskIds: Schema.Array(Schema.String),
     /** What each job actually did, where the wait ledger established it. */
-    outcomes: Schema.optional(Schema.Record(Schema.String, Schema.Literals(["completed", "failed"]))),
+    outcomes: Schema.optional(
+      Schema.Record(Schema.String, Schema.Literals(["completed", "failed"])),
+    ),
   }),
   /**
    * Internal so no client can mark a request saved without the value being

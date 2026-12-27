@@ -128,26 +128,39 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.peerLink.placementHost")(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
           yield* noStore;
-          const session = yield* auth.authenticateHttpRequest(request).pipe(
-            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
-              Effect.fail(
-                new EnvironmentHttpUnauthorizedError({
-                  message: "Authentication required for placement host status.",
-                }),
+          const peer =
+            request.headers.origin === undefined &&
+            request.headers.authorization?.startsWith("Bearer ")
+              ? yield* auth.authenticateMcpClient(request).pipe(Effect.option)
+              : Option.none();
+          if (Option.isSome(peer)) {
+            if (!peer.value.peerLink || peer.value.access === "read-only") {
+              return yield* new EnvironmentHttpForbiddenError({
+                message: "A linked environment with orchestration access is required.",
+              });
+            }
+          } else {
+            const session = yield* auth.authenticateHttpRequest(request).pipe(
+              Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+                Effect.fail(
+                  new EnvironmentHttpUnauthorizedError({
+                    message: "Authentication required for placement host status.",
+                  }),
+                ),
               ),
-            ),
-            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
-              Effect.fail(
-                new EnvironmentHttpInternalServerError({
-                  message: "The session could not be checked.",
-                }),
+              Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+                Effect.fail(
+                  new EnvironmentHttpInternalServerError({
+                    message: "The session could not be checked.",
+                  }),
+                ),
               ),
-            ),
-          );
-          if (!session.scopes.includes(AuthOrchestrationReadScope)) {
-            return yield* new EnvironmentHttpForbiddenError({
-              message: "Orchestration read scope is required for placement host status.",
-            });
+            );
+            if (!session.scopes.includes(AuthOrchestrationReadScope)) {
+              return yield* new EnvironmentHttpForbiddenError({
+                message: "Orchestration read scope is required for placement host status.",
+              });
+            }
           }
           if (Option.isNone(placement)) {
             return yield* new EnvironmentHttpInternalServerError({

@@ -1255,6 +1255,7 @@ export const PlacementHostSnapshot = Schema.Struct({
   settings: Schema.NullOr(Schema.Unknown),
   bridgeBuckets: Schema.Array(Schema.Unknown),
   connectorHubKey: Schema.NullOr(Schema.String),
+  cloudOverflow: Schema.optionalKey(Schema.Struct({ available: Schema.Boolean })),
 });
 export type PlacementHostSnapshot = typeof PlacementHostSnapshot.Type;
 
@@ -1291,7 +1292,7 @@ class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
         EnvironmentHttpForbiddenError,
         EnvironmentHttpInternalServerError,
       ],
-    }).middleware(EnvironmentAuthenticatedAuth),
+    }),
   )
   .add(
     HttpApiEndpoint.post("placementDecide", "/api/placement/decide", {

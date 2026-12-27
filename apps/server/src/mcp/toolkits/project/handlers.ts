@@ -33,6 +33,7 @@ import { resolveTarget } from "../../../pullRequest/pullRequestTarget.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../../../project/RepositoryIdentityResolver.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
@@ -895,6 +896,37 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "capability_denied",
             message: "Only a linked environment moving a thread here can import one.",
           });
+        const imports = yield* ThreadImportService.ThreadImportService;
+        const overflow = input.overflow;
+        const placement = yield* Effect.serviceOption(EstatePlacement.EstatePlacementService);
+        const identity = yield* Effect.serviceOption(
+          RepositoryIdentityResolver.RepositoryIdentityResolver,
+        );
+        const unavailableOverflow = (message: string) =>
+          new OrchestratorMcpFailure({ code: "invalid_request", message });
+        const importFailure = (error: ThreadImportService.ThreadImportError) =>
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message });
+        if (overflow !== undefined) {
+          if (
+            input.projectId === undefined ||
+            input.bundle === undefined ||
+            input.scratch !== undefined ||
+            input.reviewedMove === undefined ||
+            input.continuationPrompt !== undefined ||
+            input.worktreePath !== undefined ||
+            input.subagentBranches?.length ||
+            input.runtimeMode !== runtimeMode ||
+            input.interactionMode !== interactionMode ||
+            linkOrigin === undefined
+          )
+            return yield* unavailableOverflow(
+              "Cloud overflow needs an exact linked checkout and execution modes.",
+            );
+          const receipt = yield* imports
+            .findOverflowReceipt({ ...input, linkOrigin })
+            .pipe(Effect.mapError(importFailure));
+          if (receipt !== null) return receipt;
+        }
         if (input.messages.some((message) => Option.isNone(DateTime.make(message.createdAt))))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -951,7 +983,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           modelSelection: input.modelSelection,
           supportedRuntimeModes: provider?.supportedRuntimeModes,
         });
-        const imports = yield* ThreadImportService.ThreadImportService;
         const bundle = input.bundle;
         const workspace =
           bundle === undefined
@@ -985,7 +1016,45 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   });
                 }
               });
-        return yield* imports
+        const validateOverflow = Effect.gen(function* () {
+          if (
+            overflow === undefined ||
+            review === undefined ||
+            Option.isNone(placement) ||
+            Option.isNone(identity) ||
+            offeredMode !== runtimeMode
+          )
+            return yield* unavailableOverflow("This environment cannot admit the cloud turn.");
+          const available = yield* placement.value.cloudAvailability();
+          if (available === undefined)
+            return yield* unavailableOverflow("Cloud overflow is disabled here.");
+          if (!available.available) {
+            return yield* new OrchestratorMcpFailure({
+              code: "cloud_at_capacity",
+              message: "The cloud worker has no room for another turn yet.",
+            });
+          }
+          const repository = yield* identity.value
+            .resolve(project.workspaceRoot)
+            .pipe(
+              Effect.mapError(() =>
+                unavailableOverflow("The cloud checkout identity could not be verified."),
+              ),
+            );
+          if (
+            project.archivedAt != null ||
+            repository?.canonicalKey !== overflow.repositoryIdentity ||
+            !(yield* placement.value.canRunOverflowAccount(
+              input.modelSelection,
+              review.account,
+              projectId,
+            ))
+          )
+            return yield* unavailableOverflow(
+              "The cloud checkout or exact provider account is unavailable.",
+            );
+        });
+        const importThread = imports
           .importThread({
             ...moved,
             ...(review === undefined
@@ -993,7 +1062,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               : {
                   modelSelection: { ...input.modelSelection, pinned: true },
                 }),
-            ...(validate === undefined ? {} : { validate }),
+            ...(overflow === undefined
+              ? validate === undefined
+                ? {}
+                : { validate }
+              : { validateOverflow }),
             projectId,
             ...(scope.threadGroups === true && group !== undefined ? { group } : {}),
             ...(worktreePath === undefined ? {} : { worktreePath }),
@@ -1003,18 +1076,28 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ...(workspace === undefined ? {} : { workspace }),
           })
           .pipe(
-            Effect.mapError(
-              (error) =>
-                new OrchestratorMcpFailure({
-                  // Only workspace preparation runs after the locked lookup found no imported thread.
-                  code:
-                    error._tag === "OrchestratorMcpFailure"
-                      ? "thread_not_found"
-                      : "orchestration_error",
-                  message: error.message,
-                }),
+            Effect.mapError((error) =>
+              error._tag === "OrchestratorMcpFailure"
+                ? error.code === "cloud_at_capacity"
+                  ? error
+                  : new OrchestratorMcpFailure({ code: "thread_not_found", message: error.message })
+                : importFailure(error),
             ),
           );
+        if (overflow === undefined) return yield* importThread;
+        if (Option.isNone(placement))
+          return yield* unavailableOverflow("Cloud overflow is disabled here.");
+        return yield* placement.value.withCloudAdmission(
+          Effect.gen(function* () {
+            // An acknowledgement lost after commit must be replayed even on a full worker.
+            const receipt = yield* imports
+              .findOverflowReceipt({ ...input, linkOrigin })
+              .pipe(Effect.mapError(importFailure));
+            if (receipt !== null) return receipt;
+            yield* validateOverflow;
+            return yield* importThread;
+          }),
+        );
       }),
     // A moved thread carries the link that moved it, like a launch.
     "stamped",

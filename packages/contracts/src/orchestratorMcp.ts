@@ -8,6 +8,7 @@ import { AuthMcpClientAccess } from "./auth.ts";
 import {
   ContextTransferId,
   EnvironmentId,
+  CommandId,
   GitRefName,
   IsoDateTime,
   MessageId,
@@ -926,6 +927,16 @@ export const OrchestratorMcpThreadImportInput = Schema.Struct({
       draftText: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120_000))),
     }),
   ),
+  /** The owner's queued send travels with its original id and the verified repository key. */
+  overflow: Schema.optionalKey(
+    Schema.Struct({
+      commandId: CommandId,
+      messageId: MessageId,
+      repositoryIdentity: TrimmedNonEmptyString,
+      text: Schema.String.check(Schema.isMaxLength(120_000)),
+      creationSource: Schema.Literals(["web", "mobile"]),
+    }),
+  ),
   /** Sent as the thread's first message here, so its agent picks up where it left off. */
   continuationPrompt: Schema.optional(OrchestratorMcpPrompt),
 });
@@ -950,6 +961,7 @@ export const OrchestratorMcpThreadImportResult = Schema.Struct({
   /** False when this import already happened; the thread is returned as it is. */
   created: Schema.Boolean,
   runId: Schema.NullOr(RunId),
+  acceptedCommandId: Schema.optionalKey(CommandId),
 });
 export type OrchestratorMcpThreadImportResult = typeof OrchestratorMcpThreadImportResult.Type;
 
@@ -1319,6 +1331,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
   {
     code: Schema.Literals([
       "capability_denied",
+      "cloud_at_capacity",
       "parent_not_active",
       "provider_unavailable",
       "model_unavailable",

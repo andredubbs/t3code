@@ -42,7 +42,10 @@ export function isRegenerableIgnoredPath(relPath: string): boolean {
 }
 
 /** Rewrite absolute checkout paths from a source host (e.g. macOS) to repo-relative paths. */
-export function normalizeRepoRelativeText(text: string, sourceRoot: string | null | undefined): string {
+export function normalizeRepoRelativeText(
+  text: string,
+  sourceRoot: string | null | undefined,
+): string {
   if (!sourceRoot || !text) return text;
   const trimmed = sourceRoot.replace(/\/+$/, "");
   if (trimmed === "" || trimmed === "/") return text;
@@ -98,6 +101,11 @@ export interface PlacementPolicy {
     readonly denyApiCreditInstancePatterns: ReadonlyArray<string>;
     readonly connectorParityDrivers: ReadonlyArray<string>;
   };
+  readonly cloudOverflow?: {
+    readonly environmentId: string | null;
+    readonly repositories: ReadonlyArray<string>;
+    readonly maxActiveTurns: number | null;
+  };
   readonly pressureThresholds: PlacementPressureThresholds;
 }
 
@@ -108,7 +116,13 @@ export interface PlacementPolicy {
  */
 export const DEFAULT_EMPTY_POLICY: PlacementPolicy = {
   schema: "estate-placement-policy/v1",
-  authority: { role: "local", environmentId: null, url: null, timeoutMs: 3000, decisionTtlMs: 30_000 },
+  authority: {
+    role: "local",
+    environmentId: null,
+    url: null,
+    timeoutMs: 3000,
+    decisionTtlMs: 30_000,
+  },
   preferredHome: {
     environmentId: null,
     label: "local",
@@ -153,7 +167,8 @@ function asNumber(value: unknown, fallback: number): number {
  * ~/.config/estate/limits.json so holds and preferences stay in one data record.
  */
 export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): PlacementPolicy {
-  const p = rawPolicy && typeof rawPolicy === "object" ? (rawPolicy as Record<string, unknown>) : {};
+  const p =
+    rawPolicy && typeof rawPolicy === "object" ? (rawPolicy as Record<string, unknown>) : {};
   const auth =
     p.authority && typeof p.authority === "object" ? (p.authority as Record<string, unknown>) : {};
   const home =
@@ -175,7 +190,9 @@ export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): P
   const denyApiCreditModels = [...asStringArray(bb.denyApiCreditModels)];
 
   const limitsList =
-    rawLimits && typeof rawLimits === "object" && Array.isArray((rawLimits as Record<string, unknown>).limits)
+    rawLimits &&
+    typeof rawLimits === "object" &&
+    Array.isArray((rawLimits as Record<string, unknown>).limits)
       ? ((rawLimits as Record<string, unknown>).limits as ReadonlyArray<unknown>)
       : [];
   for (const item of limitsList) {
@@ -204,7 +221,27 @@ export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): P
   const modelPreference: WorkModelPreference =
     rawPref === "deepseek" || rawPref === "opus-low" ? rawPref : "default";
 
+  const overflow =
+    p.cloudOverflow && typeof p.cloudOverflow === "object"
+      ? (p.cloudOverflow as Record<string, unknown>)
+      : null;
+  const maxActiveTurns = overflow?.maxActiveTurns;
   return {
+    ...(overflow === null
+      ? {}
+      : {
+          cloudOverflow: {
+            environmentId:
+              typeof overflow.environmentId === "string" ? overflow.environmentId : null,
+            repositories: asStringArray(overflow.repositories),
+            maxActiveTurns:
+              typeof maxActiveTurns === "number" &&
+              Number.isSafeInteger(maxActiveTurns) &&
+              maxActiveTurns > 0
+                ? maxActiveTurns
+                : null,
+          },
+        }),
     schema: typeof p.schema === "string" ? p.schema : DEFAULT_EMPTY_POLICY.schema,
     authority: {
       role: typeof auth.role === "string" ? auth.role : DEFAULT_EMPTY_POLICY.authority.role,
@@ -223,8 +260,7 @@ export function mergePolicyWithLimits(rawPolicy: unknown, rawLimits: unknown): P
     heldPatterns,
     billingBoundaries: {
       denyFreeDowngradePrefixes: asStringArray(bb.denyFreeDowngradePrefixes),
-      freeModelSuffix:
-        typeof bb.freeModelSuffix === "string" ? bb.freeModelSuffix : "-free",
+      freeModelSuffix: typeof bb.freeModelSuffix === "string" ? bb.freeModelSuffix : "-free",
       denyApiCreditModels,
       denyApiCreditInstancePatterns: asStringArray(bb.denyApiCreditInstancePatterns),
       connectorParityDrivers: asStringArray(bb.connectorParityDrivers),
@@ -475,7 +511,9 @@ function isPaidApiCreditSeat(
 ): boolean {
   const bucket = findMatchingBridgeBucket(bridgeBuckets, provider, model);
   if (bucket && isPaidBridgeBucket(bucket)) return true;
-  if (matchesAnyPattern(provider.instanceId, policy.billingBoundaries.denyApiCreditInstancePatterns)) {
+  if (
+    matchesAnyPattern(provider.instanceId, policy.billingBoundaries.denyApiCreditInstancePatterns)
+  ) {
     return true;
   }
   return false;
@@ -655,7 +693,9 @@ function routeForPreference(input: {
   readonly now: number;
 }): WorkLaunchRoute | null {
   const { preference, providers, settings, projectId, bridgeBuckets, policy, now } = input;
-  const eligibleProviders = providers.filter((provider) => !isHeldProviderInstance(provider, policy));
+  const eligibleProviders = providers.filter(
+    (provider) => !isHeldProviderInstance(provider, policy),
+  );
   if (preference === "opus-low") {
     return resolveOpusLowOnHost({
       providers: eligibleProviders,
@@ -842,7 +882,11 @@ export function findEligibleSiblingSeat(input: {
   readonly excludeInstanceId?: ProviderInstanceId | undefined;
   readonly policy?: PlacementPolicy | undefined;
   readonly now: number;
-}): { readonly provider: ServerProvider; readonly selection: ModelSelection; readonly label: string } | null {
+}): {
+  readonly provider: ServerProvider;
+  readonly selection: ModelSelection;
+  readonly label: string;
+} | null {
   const {
     sourceProvider,
     selection,

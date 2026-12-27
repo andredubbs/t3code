@@ -30,10 +30,14 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { vi } from "vite-plus/test";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { ATTACHMENT_UPLOAD_ROUTE_PREFIX } from "../../assets/AttachmentUpload.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
@@ -43,6 +47,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../../http.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
@@ -51,6 +56,8 @@ import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadMessageIntake from "../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import {
   type CapturedTurn,
@@ -59,6 +66,9 @@ import {
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { CloudOverflowAllowed } from "../../placement/CloudOverflow.ts";
+import * as EstatePlacement from "../../placement/EstatePlacementService.ts";
+import { sourceControlDefinitions } from "../../sourceControl/sourceControlDefinitions.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -223,6 +233,50 @@ const layerOrchestration = (
   );
 };
 
+interface OverflowFixture {
+  readonly policyPath: string;
+  readonly providers: Ref.Ref<ReadonlyArray<ServerProvider>>;
+  readonly holdTurn?: Effect.Effect<void>;
+  readonly sawFullWorker?: Deferred.Deferred<void>;
+  readonly lostReply?: Queue.Queue<void>;
+}
+
+const layerProviderCatalog = (providers: Ref.Ref<ReadonlyArray<ServerProvider>>) =>
+  Layer.effect(
+    ProviderRegistry.ProviderRegistry,
+    Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
+      ProviderRegistry.ProviderRegistry.of({ ...real, getProviders: Ref.get(providers) }),
+    ),
+  ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+
+const overflowPlacement = (fixture: OverflowFixture, starved: boolean) =>
+  Layer.effect(
+    EstatePlacement.EstatePlacementService,
+    EstatePlacement.makeEstatePlacementService({
+      policyPath: fixture.policyPath,
+      limitsPath: fixture.policyPath + ".limits",
+      sampleHealth: () => ({ loadPerCpu: starved ? 5 : 0, load5PerCpu: starved ? 5 : 0 }),
+    }).pipe(
+      Effect.map((placement) => {
+        const observeCapacity = (available: boolean | undefined) =>
+          available === false && fixture.sawFullWorker !== undefined
+            ? Deferred.succeed(fixture.sawFullWorker, undefined)
+            : Effect.void;
+        return EstatePlacement.EstatePlacementService.of({
+          ...placement,
+          hostSnapshot: () =>
+            placement
+              .hostSnapshot()
+              .pipe(Effect.tap((snapshot) => observeCapacity(snapshot.cloudOverflow?.available))),
+          cloudAvailability: () =>
+            placement
+              .cloudAvailability()
+              .pipe(Effect.tap((capacity) => observeCapacity(capacity?.available))),
+        });
+      }),
+    ),
+  ).pipe(Layer.provide(layerProviderCatalog(fixture.providers)));
+
 /** The box: its real tools on a real /mcp, with uploads, on its own repo. */
 const serveBox = (
   boxRepo: string,
@@ -231,11 +285,12 @@ const serveBox = (
   projects: ReadonlyArray<Project> = [projectAt("project:box", boxRepo)],
   descriptor = box,
   providers?: Ref.Ref<ReadonlyArray<ServerProvider>>,
+  overflow?: OverflowFixture,
 ) =>
   Effect.gen(function* () {
     const core = yield* Layer.mergeAll(
       ThreadImportService.layer.pipe(
-        Layer.provideMerge(layerOrchestration("box", boxRepo, captured)),
+        Layer.provideMerge(layerOrchestration("box", boxRepo, captured, overflow?.holdTurn)),
       ),
       VcsProcess.layer,
     ).pipe(
@@ -277,15 +332,14 @@ const serveBox = (
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
-    const catalog =
-      providers === undefined
+    const catalog = providers === undefined ? Layer.empty : layerProviderCatalog(providers);
+    const placement =
+      overflow === undefined
         ? Layer.empty
-        : Layer.effect(
-            ProviderRegistry.ProviderRegistry,
-            Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
-              ProviderRegistry.ProviderRegistry.of({ ...real, getProviders: Ref.get(providers) }),
-            ),
-          ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+        : overflowPlacement(overflow, false).pipe(
+            Layer.provide(layerCore),
+            Layer.provide(layerBoxEnv),
+          );
     const tools = Layer.mergeAll(
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
@@ -293,17 +347,19 @@ const serveBox = (
     ).pipe(
       Layer.provide(HandoffImport.layer.pipe(Layer.provide(HandoffGit.layer))),
       Layer.provide(catalog),
+      Layer.provide(placement),
       Layer.provide(layerBoxSupport),
       Layer.provide(layerCore),
       Layer.provide(layerUploads),
       Layer.provide(NodeCrypto.layer),
     );
     const served = yield* servePeer(descriptor, tools, ServerHttp.layerAttachmentUploadRoute).pipe(
-      Effect.provide(Layer.merge(layerCore, layerUploads)),
+      Effect.provide(Layer.mergeAll(layerCore, layerUploads, placement)),
     );
     return {
       ...served,
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
+      threads: Context.get(core, ThreadManagement.ThreadManagementService),
     };
   });
 
@@ -318,6 +374,7 @@ const makeLaptop = (
   taskFolder?: TaskFolder,
   // Runs after each settle reads a thread's turns, before it acts on them.
   afterSettleReadsTurns?: Effect.Effect<void>,
+  overflow?: OverflowFixture,
 ) =>
   Effect.gen(function* () {
     const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
@@ -354,11 +411,18 @@ const makeLaptop = (
                           ).pipe(
                             Effect.flatMap((count) =>
                               count > 0
-                                ? Effect.fail(
-                                    new OrchestratorMcpFailure({
-                                      code: "orchestration_error",
-                                      message: "The linked environment stopped answering.",
-                                    }),
+                                ? (overflow?.lostReply === undefined
+                                    ? Effect.void
+                                    : Queue.offer(overflow.lostReply, undefined)
+                                  ).pipe(
+                                    Effect.andThen(
+                                      Effect.fail(
+                                        new OrchestratorMcpFailure({
+                                          code: "orchestration_error",
+                                          message: "The linked environment stopped answering.",
+                                        }),
+                                      ),
+                                    ),
                                   )
                                 : Effect.void,
                             ),
@@ -428,7 +492,8 @@ const makeLaptop = (
       Layer.provideMerge(forwarding),
       Layer.provide(handoffGit),
       Layer.provide(layerTaskFolders),
-      Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+      Layer.provideMerge(McpToolkitSupport.layerMcpToolkitSupport),
+      Layer.provide(overflow === undefined ? Layer.empty : overflowPlacement(overflow, true)),
       Layer.provide(seedProjects(laptopProjects)),
       Layer.provide(
         Layer.succeed(ServerEnvironment.ServerEnvironment, {
@@ -450,9 +515,25 @@ const makeLaptop = (
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
       sink: Context.get(core, EventSink.EventSinkV2),
+      outbox: Context.get(core, EffectOutbox.EffectOutboxV2),
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
       threads: Context.get(core, ThreadManagement.ThreadManagementService),
       handoff: Context.get(here, ThreadHandoff.ThreadHandoff),
+      launch: (input: ThreadLaunchService.ThreadLaunchInput) =>
+        Context.get(here, ThreadLaunchService.ThreadLaunchService)
+          .launch(input)
+          .pipe(Effect.provideService(CloudOverflowAllowed, true)),
+      send: (command: Parameters<typeof ThreadMessageIntake.dispatchCommand>[0]) =>
+        ThreadMessageIntake.dispatchCommand(command, { managesProviders: true }).pipe(
+          Effect.provide(DocumentText.layer),
+          Effect.provide(core),
+          Effect.provide(here),
+          Effect.provide(NodeServices.layer),
+          Effect.provideService(CloudOverflowAllowed, true),
+        ),
+      restartHandoff: Layer.build(layerHere).pipe(
+        Effect.map((services) => Context.get(services, ThreadHandoff.ThreadHandoff)),
+      ),
     };
   });
 
@@ -461,7 +542,7 @@ const threadId = ThreadId.make("thread:laptop-login");
 /** The laptop's thread: one finished turn about the bug, on the laptop's checkout. */
 const createThread = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
-  laptopRepo: string,
+  laptopRepo: string | null,
   id = threadId,
 ) =>
   laptopEnv.orchestrator.dispatch({
@@ -2049,4 +2130,366 @@ it.live("an agent's accepted move that then fails does not read as accepted", ()
       ).toContain(lastError);
     }),
   ).pipe(Effect.provide(layerTestHost)),
+);
+
+const overflowProvider = (email: string): ServerProvider => ({
+  instanceId: modelSelection.instanceId,
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  status: "ready",
+  version: null,
+  auth: { status: "authenticated", email },
+  checkedAt: "2026-12-25T00:00:00Z",
+  models: [
+    { slug: modelSelection.model, name: modelSelection.model, isCustom: false, capabilities: null },
+  ],
+  slashCommands: [],
+  skills: [],
+});
+
+const overflowFixtures = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const repos = yield* makeRepos;
+  const repositoryIdentity = sourceControlDefinitions.repositoryKeyFromRemote(repos.forgeUrl);
+  const laptopPolicy = path.join(repos.root, "mac-placement.json");
+  const boxPolicy = path.join(repos.root, "cloud-placement.json");
+  const provider = overflowProvider("owner@example.com");
+  yield* fs.writeFileString(
+    laptopPolicy,
+    JSON.stringify({
+      cloudOverflow: { environmentId: box.environmentId, repositories: [repositoryIdentity] },
+      pressureThresholds: { starvedLoadPerCpu: 4, starvedConsecutiveWindows: 2 },
+    }),
+  );
+  yield* fs.writeFileString(boxPolicy, JSON.stringify({ cloudOverflow: { maxActiveTurns: 1 } }));
+  yield* fs.writeFileString(path.join(repos.root, "cloud-wake.url"), "https://wake.invalid/box");
+  return {
+    ...repos,
+    path,
+    repositoryIdentity,
+    local: {
+      policyPath: laptopPolicy,
+      providers: yield* Ref.make<ReadonlyArray<ServerProvider>>([provider]),
+    },
+    remote: {
+      policyPath: boxPolicy,
+      providers: yield* Ref.make<ReadonlyArray<ServerProvider>>([provider]),
+    },
+  };
+});
+
+const overflowSend = (threadId: ThreadId, text: string) => ({
+  type: "message.dispatch" as const,
+  commandId: CommandId.make(`command:overflow:${threadId}`),
+  threadId,
+  messageId: MessageId.make(`message:overflow:${threadId}`),
+  modelSelection,
+  dispatchMode: { type: "start_immediately" as const },
+  createdBy: "user" as const,
+  creationSource: "web" as const,
+  text,
+  attachments: [],
+});
+
+it.live(
+  "normal mobile launch and web send wait through one wake, then run on the exact cloud account",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* overflowFixtures;
+        const observedFull = yield* Deferred.make<void>();
+        const releaseWork = yield* Deferred.make<void>();
+        const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const macTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const remote = yield* serveBox(
+          fixture.boxRepo,
+          fixture.path.join(fixture.root, "state"),
+          cloudTurns,
+          undefined,
+          undefined,
+          fixture.remote.providers,
+          {
+            ...fixture.remote,
+            holdTurn: Deferred.await(releaseWork),
+            sawFullWorker: observedFull,
+          },
+        );
+        const local = yield* makeLaptop(
+          fixture.laptopRepo,
+          macTurns,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          fixture.local,
+        );
+        yield* linkTo(local.links, remote, "full-access");
+        const linked = yield* local.links.resolve(box.environmentId);
+        const statusRequest = HttpClientRequest.get(`${linked.url}/api/placement/host`);
+        const http = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer));
+        const status = yield* http.execute(
+          statusRequest.pipe(HttpClientRequest.bearerToken(linked.token)),
+        );
+        expect(status.status).toBe(200);
+        expect(yield* status.json).toMatchObject({ cloudOverflow: { available: true } });
+        expect((yield* http.execute(statusRequest)).status).toBe(401);
+
+        const wake = yield* Deferred.make<void>();
+        // The linked peer uses the real loopback transport. Intercept only the wake hook.
+        // oxlint-disable-next-line effecttsgo/global-fetch -- retain fetch for loopback in this stub
+        const fetch = globalThis.fetch;
+        const wakeCalls: Array<string | undefined> = [];
+        using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+          if (String(input) !== "https://wake.invalid/box") return fetch(input, init);
+          wakeCalls.push(init?.method);
+          Deferred.doneUnsafe(wake, Effect.void);
+          return Promise.resolve(new Response(null, { status: 202 }));
+        });
+        const existing = ThreadId.make("thread:overflow-existing");
+        yield* createThread(local, null, existing);
+        const priorText = "Record the history of this existing thread.";
+        const priorDone = yield* idle(local.orchestrator, existing).pipe(Effect.forkChild);
+        yield* local.send({
+          ...overflowSend(existing, priorText),
+          commandId: CommandId.make("command:overflow:prior"),
+          messageId: MessageId.make("message:overflow:prior"),
+        });
+        const prior = yield* Fiber.join(priorDone);
+        expect(prior.runs[0]?.status).toBe("completed");
+        yield* local.outbox.awaitSettled(`effect:checkpoint.capture:${prior.runs[0]!.id}`);
+        yield* Ref.set(macTurns, []);
+        yield* Ref.set(remote.asleep, true);
+        yield* local.handoff.start_();
+
+        const launched = ThreadId.make("thread:overflow-launch");
+        const launchId = CommandId.make("command:overflow:mobile-launch");
+        const launch = {
+          commandId: launchId,
+          threadId: launched,
+          projectId: ProjectId.make("project:laptop"),
+          title: "Cloud launch",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: "A normal phone launch.", attachments: [] },
+          createdBy: "user",
+          creationSource: "mobile",
+        } as const;
+        const send = overflowSend(existing, "A normal follow-up from web.");
+        const launchArrival = yield* until(
+          local.orchestrator,
+          launched,
+          ({ thread }) => thread.handoff?.state === "departed",
+        ).pipe(Effect.forkChild);
+        const sendArrival = yield* until(
+          local.orchestrator,
+          existing,
+          ({ thread }) => thread.handoff?.state === "departed",
+        ).pipe(Effect.forkChild);
+        const initial = yield* local.launch(launch);
+        yield* local.send(send);
+        expect(initial.projection.runs[0]?.status).toBe("queued");
+        expect(initial.projection.runtimeRequests).toEqual([]);
+        for (const id of [launched, existing]) {
+          const pending = yield* local.orchestrator.getThreadProjection(id);
+          expect(pending.runs.some((run) => run.status === "queued")).toBe(true);
+          expect(pending.thread.handoff?.state, id).toBe("departing");
+        }
+        expect((yield* local.launch(launch)).resumed).toBe(true);
+        expect((yield* local.send(send)).replayed).toBe(true);
+        expect(yield* Ref.get(macTurns)).toEqual([]);
+
+        yield* Deferred.await(wake);
+        yield* Ref.set(remote.asleep, false);
+        yield* Deferred.await(observedFull);
+        // The first admitted turn holds the worker's one slot; the other remains queued.
+        const pending = yield* Effect.forEach([launched, existing], (id) =>
+          local.orchestrator.getThreadProjection(id),
+        );
+        expect(pending.some((row) => row.runs.some((run) => run.status === "queued"))).toBe(true);
+        yield* Deferred.succeed(releaseWork, undefined);
+        const arrivals = yield* Effect.forEach([launchArrival, sendArrival], Fiber.join);
+        expect(wakeCalls).toEqual(["POST"]);
+        expect(yield* Ref.get(macTurns)).toEqual([]);
+        for (const commandId of [launch.commandId, send.commandId]) {
+          const receipt = yield* remote.threads.getCommandReceipt(commandId);
+          expect(Option.getOrUndefined(receipt)?.status).toBe("accepted");
+        }
+
+        const cloudReceipts = yield* Effect.forEach(arrivals, ({ thread }) => {
+          if (thread.handoff?.state !== "departed") return Effect.die("The turn did not move.");
+          return remote.orchestrator.getThreadProjection(thread.handoff.threadId);
+        });
+        expect(
+          cloudReceipts.map(({ runs }) => runs.map(({ providerInstanceId }) => providerInstanceId)),
+        ).toEqual([[modelSelection.instanceId], [modelSelection.instanceId]]);
+        expect(
+          cloudReceipts.map(({ messages }) =>
+            messages.filter((message) => message.role === "user").map((message) => message.text),
+          ),
+        ).toEqual([[launch.initialMessage.text], [priorText, send.text]]);
+        expect(cloudReceipts.every(({ runtimeRequests }) => runtimeRequests.length === 0)).toBe(
+          true,
+        );
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("an unacknowledged cloud send recovers from its durable fence without starting again", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* overflowFixtures;
+      const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const macTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const remote = yield* serveBox(
+        fixture.boxRepo,
+        fixture.path.join(fixture.root, "state"),
+        cloudTurns,
+        undefined,
+        undefined,
+        fixture.remote.providers,
+        fixture.remote,
+      );
+      const lost = yield* Ref.make(2);
+      const lostReply = yield* Queue.unbounded<void>();
+      const local = yield* makeLaptop(
+        fixture.laptopRepo,
+        macTurns,
+        undefined,
+        lost,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { ...fixture.local, lostReply },
+      );
+      yield* linkTo(local.links, remote, "full-access");
+      const id = ThreadId.make("thread:overflow-lost-ack");
+      yield* createThread(local, null, id);
+      const send = overflowSend(id, "Run exactly once through a lost response.");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* local.handoff.start_();
+          yield* local.send(send);
+          const pending = yield* local.orchestrator.getThreadProjection(id);
+          expect(pending.runs[0]?.status).toBe("queued");
+          yield* Queue.take(lostReply);
+          yield* Queue.take(lostReply);
+          const claiming = yield* local.orchestrator.getThreadProjection(id);
+          expect(claiming.thread.handoff).toMatchObject({
+            confirmingImport: true,
+            state: "departing",
+          });
+          expect(claiming.runs[0]?.status).toBe("queued");
+        }),
+      );
+      yield* Ref.set(remote.asleep, true);
+      const resumedWatcher = yield* local.restartHandoff;
+      // A fresh handoff service reads the same durable intent after losing its in-memory state.
+      const arrived = yield* until(
+        local.orchestrator,
+        id,
+        ({ thread }) => thread.handoff?.state === "departed",
+      ).pipe(Effect.forkChild);
+      yield* resumedWatcher.start_();
+      yield* Queue.take(remote.unanswered);
+      const pending = yield* local.orchestrator.getThreadProjection(id);
+      expect(pending.runs[0]?.status).toBe("queued");
+      expect(pending.thread.handoff).toMatchObject({ confirmingImport: true });
+      yield* Ref.set(remote.asleep, false);
+      const moved = yield* Fiber.join(arrived);
+      expect(moved.runs[0]?.status).toBe("cancelled");
+      if (moved.thread.handoff?.state !== "departed") return yield* Effect.die("No cloud thread.");
+      const remoteId = moved.thread.handoff.threadId;
+      const reads = yield* remote.orchestrator.getThreadProjection(remoteId);
+      expect(reads.runs).toHaveLength(1);
+      expect(reads.runs[0]?.userMessageId).toBe(send.messageId);
+      expect((yield* local.send(send)).replayed).toBe(true);
+      expect(yield* Ref.get(macTurns)).toEqual([]);
+      if (reads.runs.some(({ status }) => status !== "completed"))
+        yield* idle(remote.orchestrator, remoteId);
+      expect(
+        (yield* Ref.get(cloudTurns)).filter(({ text }) => text.includes(send.text)),
+      ).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "a worktree or a different cloud account keeps the normal send in its local workspace",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* overflowFixtures;
+        yield* Ref.set(fixture.remote.providers, [overflowProvider("different@example.com")]);
+        const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const macTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const remote = yield* serveBox(
+          fixture.boxRepo,
+          fixture.path.join(fixture.root, "state"),
+          cloudTurns,
+          undefined,
+          undefined,
+          fixture.remote.providers,
+          fixture.remote,
+        );
+        const local = yield* makeLaptop(
+          fixture.laptopRepo,
+          macTurns,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          fixture.local,
+        );
+        yield* linkTo(local.links, remote, "full-access");
+        yield* local.handoff.start_();
+        const worktreeThread = ThreadId.make("thread:overflow-bound-worktree");
+        const accountThread = ThreadId.make("thread:overflow-other-account");
+        const macThread = ThreadId.make("thread:overflow-mac-task");
+        yield* createThread(local, fixture.laptopRepo, worktreeThread);
+        yield* createThread(local, null, accountThread);
+        yield* createThread(local, null, macThread);
+        const worktreeDone = yield* idle(local.orchestrator, worktreeThread).pipe(Effect.forkChild);
+        const accountDone = yield* idle(local.orchestrator, accountThread).pipe(Effect.forkChild);
+        const macDone = yield* idle(local.orchestrator, macThread).pipe(Effect.forkChild);
+        yield* local.send(overflowSend(worktreeThread, "Use the bound worktree."));
+        yield* local.send(overflowSend(accountThread, "Keep the selected account."));
+        yield* local.send(overflowSend(macThread, "Run xcodebuild on this Mac."));
+        const worktree = yield* Fiber.join(worktreeDone);
+        const account = yield* Fiber.join(accountDone);
+        expect(worktree.thread.handoff).toBeUndefined();
+        expect(worktree.thread.worktreePath).toBe(fixture.laptopRepo);
+        expect(account.thread.handoff?.state).toBe("failed");
+        expect(account.runs[0]?.providerInstanceId).toBe(modelSelection.instanceId);
+        expect((yield* Fiber.join(macDone)).thread.handoff).toBeUndefined();
+        yield* Ref.set(fixture.remote.providers, yield* Ref.get(fixture.local.providers));
+        const privateThread = ThreadId.make("thread:overflow-local-history");
+        yield* createThread(local, null, privateThread);
+        const privateDone = yield* idle(local.orchestrator, privateThread).pipe(Effect.forkChild);
+        yield* local.send(overflowSend(privateThread, "Keep this thread local."));
+        const privatePrior = yield* Fiber.join(privateDone);
+        expect(privatePrior.thread.handoff).toBeUndefined();
+        yield* local.outbox.awaitSettled(`effect:checkpoint.capture:${privatePrior.runs[0]!.id}`);
+        const followUpDone = yield* until(local.orchestrator, privateThread, ({ runs }) =>
+          runs.some((run) => run.ordinal === 2 && run.status === "completed"),
+        ).pipe(Effect.forkChild);
+        yield* local.send({
+          ...overflowSend(privateThread, "Continue with the test."),
+          commandId: CommandId.make("command:overflow:local-followup"),
+          messageId: MessageId.make("message:overflow:local-followup"),
+        });
+        const followUp = yield* Fiber.join(followUpDone);
+        expect(followUp.thread.handoff?.state).toBe("failed");
+        expect(yield* Ref.get(cloudTurns)).toEqual([]);
+        expect(yield* Ref.get(macTurns)).toHaveLength(5);
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
 );

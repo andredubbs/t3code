@@ -207,6 +207,7 @@ export class HandoffGit extends Context.Service<
       readonly cwd: string;
       readonly handoffId: string;
       readonly outDir: string;
+      readonly requireClean?: boolean;
       readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
       /** A new subagent checkout, or a branch carried by a previous move. */
       readonly extras?: ReadonlyArray<Pick<HandoffExtra, "branch" | "cwd">>;
@@ -1301,9 +1302,9 @@ const make = Effect.gen(function* () {
             excludeUntracked.push(rel);
             continue;
           }
-          const info = yield* fileSystem.lstat(path.join(topLevel, rel)).pipe(
-            Effect.orElseSucceed(() => null),
-          );
+          const info = yield* fileSystem
+            .lstat(path.join(topLevel, rel))
+            .pipe(Effect.orElseSucceed(() => null));
           if (info && info.type === "File" && Number(info.size) > MAX_UNTRACKED_ASSET_BYTES) {
             return yield* new HandoffGitStepError({
               step: "add",
@@ -1506,13 +1507,19 @@ const make = Effect.gen(function* () {
     const gitDir = yield* outPath(topLevel, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     const packNoHooksEnv = yield* noHooksEnvFor(topLevel);
     const indexPath = path.join(gitDir, `t3-handoff-index-${input.handoffId}`);
-    const { snapshot, staged, indexTree, tree, tipTree } = yield* snapshotWorkingTree({
+    const { snapshot, staged, indexTree, tree, tipTree, uncommitted } = yield* snapshotWorkingTree({
       topLevel,
       tip,
       indexPath,
       message: `T3 Code handoff ${input.handoffId}`,
       env: packNoHooksEnv,
     });
+    if (input.requireClean === true && uncommitted) {
+      return yield* new HandoffGitStepError({
+        step: "snapshot",
+        detail: "The checkout changed before cloud overflow could package it.",
+      });
+    }
     // `origin` first: the peer most likely has it. The branch's own remote covers a clone without one.
     const baseRemote = yield* readFirstRemote(topLevel, [
       "origin",
@@ -2590,11 +2597,9 @@ const make = Effect.gen(function* () {
           // lands on the exact same branch name without collision.
           if (input.branch !== null) {
             const ref = `refs/heads/${input.branch}`;
-            const current = yield* git(
-              primaryRepoRoot,
-              ["rev-parse", "--verify", "--quiet", ref],
-              { allowNonZeroExit: true },
-            );
+            const current = yield* git(primaryRepoRoot, ["rev-parse", "--verify", "--quiet", ref], {
+              allowNonZeroExit: true,
+            });
             if (current.exitCode === 0 && current.stdout.trim() === input.expectedTip) {
               yield* git(
                 primaryRepoRoot,

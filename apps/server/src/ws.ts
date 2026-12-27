@@ -148,6 +148,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import { CloudOverflowAllowed } from "./placement/CloudOverflow.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -3407,6 +3408,10 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   ).pipe(
                     Effect.provide(intakeContext),
                     Effect.provideService(
+                      CloudOverflowAllowed,
+                      currentSession.scopes.includes(AuthSettingsWriteScope),
+                    ),
+                    Effect.provideService(
                       CanRememberProjectApproval,
                       currentSession.scopes.includes(AuthSettingsWriteScope),
                     ),
@@ -4007,7 +4012,13 @@ const layerWsRpc = (
                         createdBy: "user",
                         creationSource: input.creationSource ?? "web",
                       });
-                    }).pipe(Effect.provide(intakeContext)),
+                    }).pipe(
+                      Effect.provide(intakeContext),
+                      Effect.provideService(
+                        CloudOverflowAllowed,
+                        currentSession.scopes.includes(AuthSettingsWriteScope),
+                      ),
+                    ),
                   )
                   .pipe(
                     // A resumed launch is a retry of one already counted.

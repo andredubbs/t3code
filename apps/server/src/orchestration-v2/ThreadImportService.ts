@@ -23,8 +23,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { KeepProviderAccount } from "../placement/CloudOverflow.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ImportedHistory from "./importedHistory.ts";
@@ -84,6 +86,11 @@ export interface ImportedWorkspace {
 export class ThreadImportService extends Context.Service<
   ThreadImportService,
   {
+    readonly findOverflowReceipt: (
+      input: Pick<OrchestratorMcpThreadImportInput, "source" | "overflow" | "projectId"> & {
+        readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
+      },
+    ) => Effect.Effect<OrchestratorMcpThreadImportResult | null, ThreadImportError>;
     readonly importThread: <E = never>(
       input: OrchestratorMcpThreadImportInput & {
         readonly projectId: ProjectId;
@@ -92,6 +99,7 @@ export class ThreadImportService extends Context.Service<
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
         /** Validates the reviewed destination only before creation. Retries confirm an existing import. */
         readonly validate?: Effect.Effect<void, E>;
+        readonly validateOverflow?: Effect.Effect<void, E>;
         /** Prepares the thread's checkout, only when this import creates the thread. */
         readonly workspace?: (threadId: ThreadId) => Effect.Effect<ImportedWorkspace, E>;
       },
@@ -119,6 +127,49 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const crypto = yield* Digest.Digest;
   const imports = yield* KeyedLock.make<ThreadId>();
+
+  const findOverflowReceipt: ThreadImportService["Service"]["findOverflowReceipt"] = Effect.fn(
+    "ThreadImportService.findOverflowReceipt",
+  )(function* (input) {
+    if (input.overflow === undefined) return null;
+    const { commandId, messageId, text } = input.overflow;
+    const threadId = yield* importedThreadId(crypto, input.source);
+    const writeError = (cause: unknown) => new ThreadImportWriteError({ threadId, cause });
+    const receipt = yield* threads.getCommandReceipt(commandId).pipe(Effect.mapError(writeError));
+    if (Option.isNone(receipt)) return null;
+    if (
+      receipt.value.status !== "accepted" ||
+      receipt.value.commandType !== "message.dispatch" ||
+      receipt.value.threadId !== threadId
+    )
+      return yield* writeError("The overflow command ID belongs to another submission.");
+
+    const { thread, messages } = yield* threads
+      .getThreadRecords(threadId, ["messages"], {
+        messageIds: [messageId],
+      })
+      .pipe(Effect.mapError(writeError));
+    const message = messages.find((entry) => entry.id === messageId && entry.role === "user");
+    if (thread.projectId !== input.projectId) {
+      return yield* new ThreadImportProjectMismatchError({
+        threadId,
+        existingProjectId: thread.projectId,
+      });
+    }
+    if (thread.linkOrigin?.sessionId !== input.linkOrigin?.sessionId) {
+      return yield* new ThreadImportOtherLinkError({ threadId });
+    }
+    if (message?.runId == null || message.text !== text) {
+      return yield* writeError("The receipt does not contain this cloud turn.");
+    }
+    return {
+      threadId,
+      projectId: thread.projectId,
+      created: false,
+      runId: message.runId,
+      acceptedCommandId: commandId,
+    };
+  });
 
   const historyEvents = (
     threadId: ThreadId,
@@ -257,6 +308,37 @@ const make = Effect.gen(function* () {
         return landed === null;
       }),
     );
+    if (input.overflow !== undefined) {
+      const previous = yield* findOverflowReceipt(input);
+      if (previous !== null) return previous;
+      if (input.validateOverflow !== undefined) yield* input.validateOverflow;
+      const { commandId, messageId, text, creationSource } = input.overflow;
+      const writeError = (cause: unknown) => new ThreadImportWriteError({ threadId, cause });
+      yield* threads
+        .dispatch({
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          messageId,
+          text,
+          attachments: [],
+          modelSelection: { ...input.modelSelection, pinned: true },
+          dispatchMode: { type: "start_immediately" },
+          creationSource,
+          createdBy: "user",
+        })
+        .pipe(
+          Effect.provideService(KeepProviderAccount, true),
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: input.runtimeMode,
+            interactionMode: input.interactionMode,
+          }),
+          Effect.mapError(writeError),
+        );
+      const accepted = yield* findOverflowReceipt(input);
+      if (accepted === null) return yield* writeError("The cloud turn receipt could not be read.");
+      return { ...accepted, created };
+    }
     const runId = yield* startContinuation(threadId, input);
     return { threadId, projectId: input.projectId, created, runId };
   });
@@ -307,7 +389,7 @@ const make = Effect.gen(function* () {
             ),
           );
 
-  return ThreadImportService.of({ importThread });
+  return ThreadImportService.of({ importThread, findOverflowReceipt });
 });
 
 export const layer = Layer.effect(ThreadImportService, make);

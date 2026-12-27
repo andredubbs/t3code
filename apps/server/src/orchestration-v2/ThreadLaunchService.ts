@@ -80,6 +80,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import { CloudOverflowAllowed } from "../placement/CloudOverflow.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
@@ -1831,7 +1832,11 @@ const make = Effect.gen(function* () {
                 ? {}
                 : { initialMessage: { ...initialMessage, workspaceStrategy } }),
             });
+      const allowOverflow =
+        input.modelSelection.instanceId === request.modelSelection.instanceId &&
+        (yield* CloudOverflowAllowed);
       const claimed = yield* claimDispatch.pipe(
+        Effect.provideService(CloudOverflowAllowed, allowOverflow),
         Effect.mapError(
           mapError(
             input,
@@ -1891,6 +1896,7 @@ const make = Effect.gen(function* () {
                     interactionMode: input.interactionMode,
                   })
                 : (effect) => effect,
+              Effect.provideService(CloudOverflowAllowed, allowOverflow),
               Effect.mapError(mapError(input, "dispatch-message", threadId)),
             );
         }
