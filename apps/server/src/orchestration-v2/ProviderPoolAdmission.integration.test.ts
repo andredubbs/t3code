@@ -1353,7 +1353,7 @@ effectIt.live(
           fallbackInstanceId,
           fallbackInstanceId,
         ]);
-        // An agent that names an account gets that account.
+        // An explicit selection stays on its account for agents and users.
         const named = { ...modelSelection, instanceId: fallbackInstanceId, pinned: true };
         const create = (createdBy: "agent" | "user") =>
           router.beforeStart!<Extract<TurnStart, { type: "thread.create" }>>({
@@ -1376,7 +1376,7 @@ effectIt.live(
             creationSource: "web",
           });
         expect((yield* create("agent")).modelSelection).toBe(named);
-        expect((yield* create("user")).modelSelection).toMatchObject({ instanceId, pinned: true });
+        expect((yield* create("user")).modelSelection).toBe(named);
       }).pipe(Effect.scoped, Effect.provide(Layer.provideMerge(services, runtime)));
     }),
 );

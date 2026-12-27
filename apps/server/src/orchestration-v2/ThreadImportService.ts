@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -26,7 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { KeepProviderAccount } from "../placement/CloudOverflow.ts";
+import { CloudTurnAccount } from "../placement/CloudOverflow.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ImportedHistory from "./importedHistory.ts";
@@ -87,7 +88,10 @@ export class ThreadImportService extends Context.Service<
   ThreadImportService,
   {
     readonly findOverflowReceipt: (
-      input: Pick<OrchestratorMcpThreadImportInput, "source" | "overflow" | "projectId"> & {
+      input: Pick<
+        OrchestratorMcpThreadImportInput,
+        "source" | "overflow" | "projectId" | "modelSelection" | "reviewedMove"
+      > & {
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
       },
     ) => Effect.Effect<OrchestratorMcpThreadImportResult | null, ThreadImportError>;
@@ -162,6 +166,20 @@ const make = Effect.gen(function* () {
     if (message?.runId == null || message.text !== text) {
       return yield* writeError("The receipt does not contain this cloud turn.");
     }
+    const {
+      runs: [run],
+    } = yield* threads
+      .getThreadRecords(threadId, ["runs"], { runIds: [message.runId] })
+      .pipe(Effect.mapError(writeError));
+    if (
+      run === undefined ||
+      run.providerInstanceId !== input.modelSelection.instanceId ||
+      !modelSelectionsEqual(run.modelSelection, input.modelSelection) ||
+      (run.cloudOverflowAccount !== undefined &&
+        run.cloudOverflowAccount !== input.reviewedMove?.account)
+    ) {
+      return yield* writeError("The receipt belongs to a different cloud provider selection.");
+    }
     return {
       threadId,
       projectId: thread.projectId,
@@ -188,6 +206,13 @@ const make = Effect.gen(function* () {
     "ThreadImportService.importThread",
   )(function* (input) {
     const threadId = yield* importedThreadId(crypto, input.source);
+    const cloudAccount = input.overflow === undefined ? undefined : input.reviewedMove?.account;
+    if (input.overflow !== undefined && cloudAccount === undefined) {
+      return yield* new ThreadImportWriteError({
+        threadId,
+        cause: "The cloud provider account was not verified.",
+      });
+    }
     const created = yield* imports.withLock(
       threadId,
       Effect.gen(function* () {
@@ -328,7 +353,7 @@ const make = Effect.gen(function* () {
           createdBy: "user",
         })
         .pipe(
-          Effect.provideService(KeepProviderAccount, true),
+          Effect.provideService(CloudTurnAccount, cloudAccount),
           Effect.provideService(DispatchModeLimit, {
             runtimeMode: input.runtimeMode,
             interactionMode: input.interactionMode,

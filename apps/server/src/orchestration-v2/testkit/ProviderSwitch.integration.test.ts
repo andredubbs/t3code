@@ -678,7 +678,7 @@ describe("orchestration v2 provider switching", () => {
       );
     }),
   );
-  it.live("messages queued on a seat that hit its usage limit follow the usage-limit switch", () =>
+  it.live("queued messages follow a usage-limit switch only when they opted into routing", () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("limit-switch-moves-queued-messages");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -714,8 +714,7 @@ describe("orchestration v2 provider switching", () => {
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        // The web composer pins the model the user had selected when they sent.
-        const send = (key: string, queue: boolean) =>
+        const send = (key: string, queue: boolean, pinned = false) =>
           orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`limit-queue:${key}`),
@@ -725,7 +724,7 @@ describe("orchestration v2 provider switching", () => {
             creationSource: "web",
             text: `Request ${key}`,
             attachments: [],
-            modelSelection: CODEX_MODEL_SELECTION,
+            modelSelection: { ...CODEX_MODEL_SELECTION, pinned },
             dispatchMode: { type: queue ? "queue_after_active" : "start_immediately" },
           });
         const settled = (key: string) =>
@@ -763,6 +762,7 @@ describe("orchestration v2 provider switching", () => {
         yield* Deferred.await(started);
         yield* send("queued-a", true);
         yield* send("queued-b", true);
+        yield* send("queued-explicit", true, true);
         yield* Deferred.succeed(release, undefined);
         const limited = yield* settled("first");
         assert.equal(limited?.status, "failed");
@@ -793,6 +793,7 @@ describe("orchestration v2 provider switching", () => {
           [
             [CLAUDE_MODEL_SELECTION.instanceId, CLAUDE_MODEL_SELECTION],
             [CLAUDE_MODEL_SELECTION.instanceId, CLAUDE_MODEL_SELECTION],
+            [CODEX_MODEL_SELECTION.instanceId, { ...CODEX_MODEL_SELECTION, pinned: true }],
           ],
         );
 
@@ -803,16 +804,13 @@ describe("orchestration v2 provider switching", () => {
         assert.equal(queuedB?.status, "completed");
         assert.equal(queuedB?.providerInstanceId, CLAUDE_MODEL_SELECTION.instanceId);
         const turns = yield* Ref.get(capturedTurns);
-        assert.deepEqual(
-          turns.filter((turn) => turn.driver === CODEX_DRIVER).map((turn) => turn.text),
-          ["Request first"],
-        );
         const claudeText = turns
           .filter((turn) => turn.driver === CLAUDE_DRIVER)
           .map((turn) => turn.text)
           .join("\n");
         assert.include(claudeText, "Request queued-a");
         assert.include(claudeText, "Request queued-b");
+        assert.notInclude(claudeText, "Request queued-explicit");
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(

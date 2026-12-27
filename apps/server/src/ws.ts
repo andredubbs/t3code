@@ -148,7 +148,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
-import { CloudOverflowAllowed } from "./placement/CloudOverflow.ts";
+import { CloudOverflowAllowed, isCloudProviderUnverifiedError } from "./placement/CloudOverflow.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -4055,7 +4055,9 @@ const layerWsRpc = (
                         new OrchestrationV2ThreadLaunchError({
                           commandId: input.commandId,
                           projectId: input.projectId,
-                          message: "Failed to launch thread",
+                          message: isCloudProviderUnverifiedError(cause.cause)
+                            ? cause.cause.message
+                            : "Failed to launch thread",
                           cause,
                           ...(isOrchestratorThreadAlreadyExistsError(cause.cause)
                             ? { threadIdTaken: true as const }

@@ -38,6 +38,7 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as EstatePlacement from "../../../placement/EstatePlacementService.ts";
+import { CLOUD_PROVIDER_WAIT_MESSAGE } from "../../../placement/CloudOverflow.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -1043,16 +1044,20 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             );
           if (
             project.archivedAt != null ||
-            repository?.canonicalKey !== overflow.repositoryIdentity ||
+            repository?.canonicalKey !== overflow.repositoryIdentity
+          )
+            return yield* unavailableOverflow("The matching cloud checkout is unavailable.");
+          if (
             !(yield* placement.value.canRunOverflowAccount(
               input.modelSelection,
               review.account,
               projectId,
             ))
           )
-            return yield* unavailableOverflow(
-              "The cloud checkout or exact provider account is unavailable.",
-            );
+            return yield* new OrchestratorMcpFailure({
+              code: "provider_unavailable",
+              message: CLOUD_PROVIDER_WAIT_MESSAGE,
+            });
         });
         const importThread = imports
           .importThread({
@@ -1078,7 +1083,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           .pipe(
             Effect.mapError((error) =>
               error._tag === "OrchestratorMcpFailure"
-                ? error.code === "cloud_at_capacity"
+                ? error.code === "cloud_at_capacity" || error.code === "provider_unavailable"
                   ? error
                   : new OrchestratorMcpFailure({ code: "thread_not_found", message: error.message })
                 : importFailure(error),

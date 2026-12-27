@@ -1,4 +1,3 @@
-
 import {
   CommandId,
   RunId,
@@ -66,6 +65,7 @@ import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { cloudAccount } from "../placement/CloudOverflow.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeFindRemovedWorktree,
@@ -1258,6 +1258,46 @@ export const layer: Layer.Layer<
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
         });
+      }
+      const verifyCloudAccount =
+        run.cloudOverflowAccount === undefined
+          ? Effect.succeed(true)
+          : Option.isSome(providerRegistry)
+            ? providerRegistry.value.getProviders.pipe(
+                Effect.map(
+                  (providers) =>
+                    cloudAccount(providers, run.modelSelection) === run.cloudOverflowAccount,
+                ),
+              )
+            : Effect.succeed(false);
+      const accountUnavailable =
+        "The exact provider sign-in or model for this cloud turn could not be verified.";
+      if (
+        run.cloudOverflowAccount !== undefined &&
+        (providerThread.providerInstanceId !== run.modelSelection.instanceId ||
+          run.providerInstanceId !== run.modelSelection.instanceId ||
+          !(yield* verifyCloudAccount))
+      ) {
+        yield* writeBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "cloud-provider-unverified",
+          status: "failed",
+          now: yield* DateTime.now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          item: {
+            type: "error",
+            title: "Cloud provider could not be verified",
+            failure: makeProviderFailure({
+              class: "permission_error",
+              message: accountUnavailable,
+            }),
+          },
+        });
+        return;
       }
       if (
         activeSideChatHandoffs.length > 0 &&
@@ -2455,7 +2495,7 @@ export const layer: Layer.Layer<
               : [
                   ...items,
                   {
-                    id: `detached-tasks:${run.id}` as typeof items[number]["id"],
+                    id: `detached-tasks:${run.id}` as (typeof items)[number]["id"],
                     threadId: input.threadId,
                     runId: run.id,
                     ordinal: Number.MAX_SAFE_INTEGER,
@@ -2466,7 +2506,7 @@ export const layer: Layer.Layer<
                     output: detachedSummary,
                     exitCode: 0,
                     updatedAt: yield* DateTime.now,
-                  } as typeof items[number],
+                  } as (typeof items)[number],
                 ];
           const transferId = yield* idAllocator.allocate.contextTransfer({
             sourceThreadId: projection.thread.id,
@@ -3524,6 +3564,8 @@ export const layer: Layer.Layer<
                 runId: run.id,
                 threadId: run.threadId,
                 providerInstanceId: run.modelSelection.instanceId,
+                model: run.modelSelection.model,
+                requireVerifiedTarget: run.cloudOverflowAccount !== undefined,
                 lane,
                 // The session and its model have already been bound to this account.
                 explicitTarget: true,
@@ -3534,10 +3576,10 @@ export const layer: Layer.Layer<
       const withAttemptLease = <A>(
         dispatch: () => Effect.Effect<A, ProviderAdapter.ProviderAdapterError>,
       ) =>
-        acquireLease === undefined
+        acquireLease === undefined && run.cloudOverflowAccount === undefined
           ? Effect.suspend(dispatch)
           : Effect.gen(function* () {
-              const admission = yield* acquireLease;
+              const admission = yield* acquireLease ?? Effect.undefined;
               const startError = (cause: unknown) =>
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: session.driver,
@@ -3547,10 +3589,13 @@ export const layer: Layer.Layer<
                   cause,
                   refusedBeforePrompt: true,
                 });
-              if (admission.kind === "denied") {
+              if (admission?.kind === "denied") {
                 return yield* startError(new ProviderPoolDeniedError(admission));
               }
-              if (admission.kind !== "bypassed" || admission.reason !== "bridge_unconfigured") {
+              if (
+                admission !== undefined &&
+                (admission.kind !== "bypassed" || admission.reason !== "bridge_unconfigured")
+              ) {
                 const stillCurrent = yield* isCurrentAttemptInStatus("running").pipe(
                   Effect.mapError(startError),
                   Effect.onError(() => cancelAttemptLease),
@@ -3559,6 +3604,16 @@ export const layer: Layer.Layer<
                   yield* cancelAttemptLease;
                   return yield* startError("The attempt ended before provider dispatch.");
                 }
+              }
+              if (!(yield* verifyCloudAccount)) {
+                yield* cancelAttemptLease;
+                return yield* startError(
+                  new ProviderPoolDeniedError({
+                    reason: "cloud_provider_unverified",
+                    message: accountUnavailable,
+                    resetAt: null,
+                  }),
+                );
               }
               providerRejectedStart = false;
               return yield* Effect.suspend(dispatch).pipe(

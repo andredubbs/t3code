@@ -27,6 +27,7 @@ const PersistedAttemptLease = Schema.Struct({
   bucket: Schema.String,
   seatId: Schema.String,
   target: Schema.String,
+  model: Schema.optionalKey(Schema.String),
   runId: Schema.String,
   threadId: Schema.String,
   acquiredAt: Schema.String,
@@ -41,6 +42,7 @@ const BridgeLeaseTarget = Schema.Union([
   Schema.String,
   Schema.Struct({
     providerInstanceId: Schema.optional(Schema.String),
+    model: Schema.optional(Schema.String),
   }),
 ]);
 const decodeAcquisition = Schema.decodeUnknownOption(
@@ -297,6 +299,8 @@ type AcquireAttemptLease = {
   readonly parentThreadId?: string | undefined;
   readonly pinReason?: LeasePinReason | undefined;
   readonly providerInstanceId: string;
+  readonly model?: string;
+  readonly requireVerifiedTarget?: boolean;
   readonly lane: "interactive" | "batch";
   readonly explicitTarget: boolean;
   readonly role?: string;
@@ -320,6 +324,20 @@ type AttemptLeaseAdmission =
   | { readonly kind: "acquired"; readonly lease: PersistedAttemptLease }
   | DeniedAttemptLease
   | { readonly kind: "bypassed"; readonly reason: string };
+
+const exactTargetMismatch: DeniedAttemptLease = {
+  kind: "denied",
+  reason: "exact_target_mismatch",
+  message: "The provider pool returned a different account or model than the one selected.",
+  resetAt: null,
+};
+
+const unverifiedTarget: DeniedAttemptLease = {
+  kind: "denied",
+  reason: "pool_target_unverified",
+  message: "The cloud worker could not verify the selected account with its provider pool.",
+  resetAt: null,
+};
 
 export type ReleaseAttemptLease = {
   readonly attemptId: string;
@@ -419,7 +437,11 @@ const make = Effect.gen(function* () {
   const active = new Map<string, PersistedAttemptLease>();
   const pendingAcquisitions = new Map<
     string,
-    { result: Deferred.Deferred<AttemptLeaseAdmission>; stop: Deferred.Deferred<void> }
+    {
+      request: AcquireAttemptLease;
+      result: Deferred.Deferred<AttemptLeaseAdmission>;
+      stop: Deferred.Deferred<void>;
+    }
   >();
   const durable = new Map<string, PersistedAttemptLease>();
   const orphans = new Map<string, PersistedAttemptLease>();
@@ -706,6 +728,7 @@ const make = Effect.gen(function* () {
         parentThreadId: request.parentThreadId,
         pinReason: request.pinReason,
         exactTarget: request.explicitTarget ? request.providerInstanceId : undefined,
+        exactModel: request.explicitTarget ? request.model : undefined,
         lane: request.lane,
         role: request.role,
         surface: "t3",
@@ -791,12 +814,14 @@ const make = Effect.gen(function* () {
             : null,
         };
       }
-      // Compatibility fallback for an older bridge without a classification:
-      // only the explicit G8 exhausted gate with an explicit exhausted reason
-      // may produce quota_exhausted. Percentages, cooldowns and unknown reasons
-      // stay provider errors.
+      // An older bridge reports a spent window at G8 with an exhausted reason or a bare zero.
+      // A named cooldown or unverified reading takes precedence over its percentage.
       const isExplicitExhaustion = (entry: (typeof rejections)[number]) =>
-        entry.gate === "G8" && (entry.reason === "quota_exhausted" || entry.reason === "exhausted");
+        entry.gate === "G8" &&
+        (entry.reason === "quota_exhausted" ||
+          entry.reason === "exhausted" ||
+          (entry.reason === undefined &&
+            (entry.evidence?.remainingPct ?? entry.evidence?.remainingPercent) === 0));
       const quotaExhausted = rejections.some(isExplicitExhaustion);
       const exhaustion = rejections.find(isExplicitExhaustion);
       const exhaustionReset =
@@ -874,6 +899,7 @@ const make = Effect.gen(function* () {
       bucket,
       seatId,
       target,
+      ...(request.model === undefined ? {} : { model: request.model }),
       runId: request.runId,
       threadId: request.threadId,
       acquiredAt: isoTime(result.lease.acquiredAt, nowMs),
@@ -887,16 +913,22 @@ const make = Effect.gen(function* () {
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     );
-    const mismatch = request.explicitTarget && lease.target !== request.providerInstanceId;
+    const mismatch =
+      request.explicitTarget &&
+      (lease.target !== request.providerInstanceId ||
+        [result.target, result.lease.target].some((route) =>
+          typeof route === "string"
+            ? route !== request.providerInstanceId
+            : (route?.providerInstanceId !== undefined &&
+                route.providerInstanceId !== request.providerInstanceId) ||
+              (request.model !== undefined &&
+                route?.model !== undefined &&
+                route.model !== request.model),
+        ));
     if (!saved || mismatch) {
       yield* release(lease, { attemptId: request.attemptId, outcome: "cancelled" });
       return mismatch
-        ? {
-            kind: "denied",
-            reason: "exact_target_mismatch",
-            message: "The provider pool returned a different account than the one selected.",
-            resetAt: null,
-          }
+        ? exactTargetMismatch
         : { kind: "bypassed", reason: "lease_state_unavailable" };
     }
     active.set(lease.attemptId, lease);
@@ -973,17 +1005,38 @@ const make = Effect.gen(function* () {
   const acquireAttemptLease = Effect.fn("ProviderPoolLeaseService.acquireAttemptLease")(function* (
     request: AcquireAttemptLease,
   ) {
+    const verify = (admission: AttemptLeaseAdmission) =>
+      request.requireVerifiedTarget &&
+      admission.kind === "bypassed" &&
+      admission.reason !== "bridge_unconfigured"
+        ? unverifiedTarget
+        : admission;
     const held = active.get(request.attemptId);
-    if (held !== undefined) return { kind: "acquired", lease: held } as const;
+    if (held !== undefined) {
+      return request.explicitTarget &&
+        (held.target !== request.providerInstanceId || held.model !== request.model)
+        ? exactTargetMismatch
+        : ({ kind: "acquired", lease: held } as const);
+    }
     const pending = pendingAcquisitions.get(request.attemptId);
-    if (pending !== undefined) return yield* Deferred.await(pending.result);
+    if (pending !== undefined) {
+      if (
+        request.explicitTarget &&
+        (pending.request.providerInstanceId !== request.providerInstanceId ||
+          pending.request.model !== request.model ||
+          !pending.request.explicitTarget)
+      )
+        return exactTargetMismatch;
+      return verify(yield* Deferred.await(pending.result));
+    }
 
     const acquisition = Deferred.makeUnsafe<AttemptLeaseAdmission>();
     const stop = Deferred.makeUnsafe<void>();
-    pendingAcquisitions.set(request.attemptId, { result: acquisition, stop });
+    pendingAcquisitions.set(request.attemptId, { request, result: acquisition, stop });
     return yield* acquireWithBackoff(request, stop).pipe(
       Effect.onExit((exit) => Deferred.done(acquisition, exit)),
       Effect.ensuring(Effect.sync(() => pendingAcquisitions.delete(request.attemptId))),
+      Effect.map(verify),
     );
   }, Effect.uninterruptible);
 

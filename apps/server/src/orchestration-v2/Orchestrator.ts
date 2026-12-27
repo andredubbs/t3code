@@ -140,7 +140,12 @@ import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
-import { CLOUD_WAIT_MS, CloudOverflowRoute } from "../placement/CloudOverflow.ts";
+import {
+  CLOUD_WAIT_MS,
+  CloudOverflowRoute,
+  CloudProviderUnverifiedError,
+  CloudTurnAccount,
+} from "../placement/CloudOverflow.ts";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
@@ -508,6 +513,7 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
 }
 
 export const OrchestratorV2Error = Schema.Union([
+  CloudProviderUnverifiedError,
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
@@ -1367,7 +1373,7 @@ function queuedRunModelSelection(
   run: OrchestrationV2Run,
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  return followsCurrentConversation(message)
+  return run.cloudOverflowAccount === undefined && followsCurrentConversation(message)
     ? projection.thread.modelSelection
     : run.modelSelection;
 }
@@ -9542,11 +9548,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.restartContinuationOfRunId ??
       command.usageLimitContinuationOfRunId ??
       command.manualContinuationOfRunId;
-    const outputSchema =
-      command.outputSchema ??
-      (continuedRunId === undefined
+    const continuedRun =
+      continuedRunId === undefined
         ? undefined
-        : projection.runs.find((run) => run.id === continuedRunId)?.outputSchema);
+        : projection.runs.find((run) => run.id === continuedRunId);
+    if (
+      continuedRun?.modelSelection.pinned === true &&
+      command.createdBy === "agent" &&
+      command.creationSource === "server"
+    ) {
+      if (
+        command.modelSelection !== undefined &&
+        !modelSelectionsEqual(continuedRun.modelSelection, command.modelSelection)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Automatic recovery must keep the exact provider and model of the original turn.",
+        });
+      }
+      modelSelection = continuedRun.modelSelection;
+    }
+    const outputSchema = command.outputSchema ?? continuedRun?.outputSchema;
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -9968,12 +9991,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const shouldQueue =
       startsOrQueuesRun && (queueBehindRun !== undefined || overflow !== undefined);
     if (overflow !== undefined) modelSelection = { ...modelSelection, pinned: true };
+    const cloudOverflowAccount =
+      overflow?.account ??
+      (yield* CloudTurnAccount) ??
+      (continuedRun !== undefined &&
+      modelSelectionsEqual(continuedRun.modelSelection, modelSelection)
+        ? continuedRun.cloudOverflowAccount
+        : undefined);
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
     const incomingMessage = { ...command, delegatedCompletion };
     // A message that names no model runs on the thread's pick when it starts, not a copy from now.
     const followsThreadSelection =
+      cloudOverflowAccount === undefined &&
       command.modelSelection === undefined &&
       (command.scheduledTaskId !== undefined ||
         (shouldQueue &&
@@ -9981,6 +10012,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           !isBufferedProviderNotification(incomingMessage)));
     if (
       shouldQueue &&
+      cloudOverflowAccount === undefined &&
       // A steer whose run ended keeps the thread's selection, as it did before it queued.
       queueBehindRun !== steerFollowUpSource &&
       steerWhenReadyRunId === undefined &&
@@ -10026,7 +10058,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // Only the usage-limit worker continues a run onto another seat from the server. Messages
-    // still queued on the spent seat move with it, or they hit the limit and switch back.
+    // that opted into routing can follow; a queued explicit selection belongs to its own prompt.
     const limitSwitchedFrom =
       command.createdBy === "agent" &&
       command.creationSource === "server" &&
@@ -10045,6 +10077,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         if (
           queued.status !== "queued" ||
+          queued.modelSelection.pinned !== false ||
+          queued.cloudOverflowAccount !== undefined ||
           queued.modelSelection.instanceId !== limitSwitchedFrom ||
           queuedMessage === undefined ||
           followsCurrentConversation(queuedMessage) ||
@@ -10254,6 +10288,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(cloudOverflowAccount === undefined ? {} : { cloudOverflowAccount }),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
         rootNodeId,
@@ -10766,6 +10801,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(cloudOverflowAccount === undefined ? {} : { cloudOverflowAccount }),
         providerThreadId,
         userMessageId: command.messageId,
         rootNodeId,
@@ -11651,6 +11687,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ordinal,
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
+      ...(cloudOverflowAccount === undefined ? {} : { cloudOverflowAccount }),
       providerThreadId: providerThread.id,
       userMessageId: command.messageId,
       rootNodeId,
@@ -12814,6 +12851,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
       const now = yield* DateTime.now;
+      if (
+        next === "failed" &&
+        pending !== undefined &&
+        pending.cloudOverflowAccount === undefined &&
+        thread.handoff?.state === "departing" &&
+        thread.handoff.reviewedMove !== undefined
+      ) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: thread.id,
+          runId: pending.id,
+          providerInstanceId: pending.providerInstanceId,
+          occurredAt: now,
+          payload: { ...pending, cloudOverflowAccount: thread.handoff.reviewedMove.account },
+        });
+      }
       if (command.acceptRequestId !== undefined) {
         const handoff = command.handoff;
         if (handoff?.state !== "pending" && handoff?.state !== "departing") {
@@ -15375,7 +15431,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "A guest's message cannot be edited. Cancel it instead.",
       });
     }
-    const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    const modelSelection =
+      command.modelSelection === undefined
+        ? queuedRunModelSelection(projection, queuedRun)
+        : { ...command.modelSelection, pinned: true };
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },

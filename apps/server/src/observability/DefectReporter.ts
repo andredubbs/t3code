@@ -14,17 +14,19 @@ const reportDefect = (defect: unknown) =>
       Option.match({
         onNone: () => Effect.void,
         onSome: (analytics) =>
-          analytics.recordError({
-            runtime: "server",
-            source: "defect",
-            errorTag:
-              Predicate.hasProperty(defect, "_tag") && typeof defect._tag === "string"
-                ? defect._tag
-                : defect instanceof Error
-                  ? defect.name
-                  : typeof defect,
-            appFrames: extractAppStackFrames(defect),
-          }),
+          analytics
+            .recordError({
+              runtime: "server",
+              source: "defect",
+              errorTag:
+                Predicate.hasProperty(defect, "_tag") && typeof defect._tag === "string"
+                  ? defect._tag
+                  : defect instanceof Error
+                    ? defect.name
+                    : typeof defect,
+              appFrames: extractAppStackFrames(defect),
+            })
+            .pipe(Effect.asVoid),
       }),
     ),
   );

@@ -16,6 +16,7 @@ import {
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -48,6 +49,7 @@ import * as ServerHttp from "../../http.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
@@ -55,6 +57,7 @@ import { TurnRouter } from "../../orchestration-v2/TurnRouter.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "../../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../orchestration-v2/ThreadMessageIntake.ts";
@@ -199,7 +202,8 @@ const layerOrchestration = (
   name: string,
   workspace: string,
   captured: Ref.Ref<ReadonlyArray<CapturedTurn>>,
-  holdTurn?: Effect.Effect<void>,
+  holdTurn?: Parameters<typeof makeCapturingCodexAdapter>[1]["holdTurn"],
+  runEffectWorker = true,
 ) => {
   const layerDatabase = SqlitePersistence.layerMemory;
   const layerStores = Layer.mergeAll(
@@ -223,7 +227,7 @@ const layerOrchestration = (
         ...(holdTurn === undefined ? {} : { holdTurn }),
       }),
     ),
-    { databaseLayer: layerDatabase },
+    { databaseLayer: layerDatabase, runEffectWorker },
   );
   return ThreadManagement.layer.pipe(
     Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
@@ -236,8 +240,10 @@ const layerOrchestration = (
 interface OverflowFixture {
   readonly policyPath: string;
   readonly providers: Ref.Ref<ReadonlyArray<ServerProvider>>;
-  readonly holdTurn?: Effect.Effect<void>;
+  readonly holdTurn?: Parameters<typeof makeCapturingCodexAdapter>[1]["holdTurn"];
   readonly sawFullWorker?: Deferred.Deferred<void>;
+  readonly runEffectWorker?: boolean;
+  readonly beforeAdmission?: Effect.Effect<void>;
   readonly lostReply?: Queue.Queue<void>;
 }
 
@@ -269,9 +275,10 @@ const overflowPlacement = (fixture: OverflowFixture, starved: boolean) =>
               .hostSnapshot()
               .pipe(Effect.tap((snapshot) => observeCapacity(snapshot.cloudOverflow?.available))),
           cloudAvailability: () =>
-            placement
-              .cloudAvailability()
-              .pipe(Effect.tap((capacity) => observeCapacity(capacity?.available))),
+            placement.cloudAvailability().pipe(
+              Effect.tap((capacity) => observeCapacity(capacity?.available)),
+              Effect.tap(() => fixture.beforeAdmission ?? Effect.void),
+            ),
         });
       }),
     ),
@@ -288,12 +295,22 @@ const serveBox = (
   overflow?: OverflowFixture,
 ) =>
   Effect.gen(function* () {
+    const catalog = providers === undefined ? Layer.empty : layerProviderCatalog(providers);
     const core = yield* Layer.mergeAll(
       ThreadImportService.layer.pipe(
-        Layer.provideMerge(layerOrchestration("box", boxRepo, captured, overflow?.holdTurn)),
+        Layer.provideMerge(
+          layerOrchestration(
+            "box",
+            boxRepo,
+            captured,
+            overflow?.holdTurn,
+            overflow?.runEffectWorker,
+          ),
+        ),
       ),
       VcsProcess.layer,
     ).pipe(
+      Layer.provide(catalog),
       Layer.provide(NodeCrypto.layer),
       // Not merged out: uploads are signed, stored and read with the served peer's own.
       Layer.provide(
@@ -332,7 +349,6 @@ const serveBox = (
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
-    const catalog = providers === undefined ? Layer.empty : layerProviderCatalog(providers);
     const placement =
       overflow === undefined
         ? Layer.empty
@@ -360,6 +376,10 @@ const serveBox = (
       ...served,
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
       threads: Context.get(core, ThreadManagement.ThreadManagementService),
+      worker: Context.get(core, EffectWorker.OrchestrationEffectWorkerV2),
+      recover: Context.get(core, ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(
+        "startup",
+      ),
     };
   });
 
@@ -380,6 +400,9 @@ const makeLaptop = (
     const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
     const path = yield* Path.Path;
     const core = yield* layerOrchestration("laptop", laptopRepo, captured, holdTurn).pipe(
+      Layer.provide(
+        overflow === undefined ? Layer.empty : layerProviderCatalog(overflow.providers),
+      ),
       Layer.provideMerge(
         ServerSecretStore.layer.pipe(
           Layer.provideMerge(
@@ -2201,6 +2224,7 @@ it.live(
         const fixture = yield* overflowFixtures;
         const observedFull = yield* Deferred.make<void>();
         const releaseWork = yield* Deferred.make<void>();
+        const nativeSelections = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
         const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const macTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const remote = yield* serveBox(
@@ -2212,7 +2236,10 @@ it.live(
           fixture.remote.providers,
           {
             ...fixture.remote,
-            holdTurn: Deferred.await(releaseWork),
+            holdTurn: (turn) =>
+              Ref.update(nativeSelections, (seen) => [...seen, turn.modelSelection]).pipe(
+                Effect.andThen(Deferred.await(releaseWork)),
+              ),
             sawFullWorker: observedFull,
           },
         );
@@ -2264,6 +2291,24 @@ it.live(
         yield* Ref.set(macTurns, []);
         yield* Ref.set(remote.asleep, true);
         yield* local.handoff.start_();
+        const router = yield* TurnRouter;
+        const priorRouter = router.beforeStart;
+        const detour = vi.fn();
+        router.beforeStart = (command) => {
+          detour();
+          return Effect.succeed({
+            ...command,
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("vibe"),
+              model: "another-model",
+            },
+          });
+        };
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            router.beforeStart = priorRouter;
+          }),
+        );
 
         const launched = ThreadId.make("thread:overflow-launch");
         const launchId = CommandId.make("command:overflow:mobile-launch");
@@ -2297,8 +2342,19 @@ it.live(
         expect(initial.projection.runtimeRequests).toEqual([]);
         for (const id of [launched, existing]) {
           const pending = yield* local.orchestrator.getThreadProjection(id);
-          expect(pending.runs.some((run) => run.status === "queued")).toBe(true);
+          expect(pending.runs.filter((run) => run.status === "queued")).toMatchObject([
+            { providerInstanceId: modelSelection.instanceId, modelSelection },
+          ]);
           expect(pending.thread.handoff?.state, id).toBe("departing");
+          const repin = yield* local.orchestrator
+            .dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`command:overflow:repin:${id}`),
+              threadId: id,
+              modelSelection: { ...modelSelection, model: "replacement-model", pinned: true },
+            })
+            .pipe(Effect.flip);
+          expect(repin._tag).toBe("OrchestratorThreadMovedError");
         }
         expect((yield* local.launch(launch)).resumed).toBe(true);
         expect((yield* local.send(send)).replayed).toBe(true);
@@ -2323,11 +2379,18 @@ it.live(
 
         const cloudReceipts = yield* Effect.forEach(arrivals, ({ thread }) => {
           if (thread.handoff?.state !== "departed") return Effect.die("The turn did not move.");
-          return remote.orchestrator.getThreadProjection(thread.handoff.threadId);
+          return until(
+            remote.orchestrator,
+            thread.handoff.threadId,
+            ({ runs }) => runs[0]?.status === "completed",
+          );
         });
         expect(
           cloudReceipts.map(({ runs }) => runs.map(({ providerInstanceId }) => providerInstanceId)),
         ).toEqual([[modelSelection.instanceId], [modelSelection.instanceId]]);
+        expect(yield* Ref.get(nativeSelections)).toMatchObject([modelSelection, modelSelection]);
+        expect(yield* Ref.get(cloudTurns)).toHaveLength(2);
+        expect(detour).not.toHaveBeenCalled();
         expect(
           cloudReceipts.map(({ messages }) =>
             messages.filter((message) => message.role === "user").map((message) => message.text),
@@ -2353,7 +2416,7 @@ it.live("an unacknowledged cloud send recovers from its durable fence without st
         undefined,
         undefined,
         fixture.remote.providers,
-        fixture.remote,
+        { ...fixture.remote, runEffectWorker: false },
       );
       const lost = yield* Ref.make(2);
       const lostReply = yield* Queue.unbounded<void>();
@@ -2401,6 +2464,7 @@ it.live("an unacknowledged cloud send recovers from its durable fence without st
       const pending = yield* local.orchestrator.getThreadProjection(id);
       expect(pending.runs[0]?.status).toBe("queued");
       expect(pending.thread.handoff).toMatchObject({ confirmingImport: true });
+      yield* remote.recover;
       yield* Ref.set(remote.asleep, false);
       const moved = yield* Fiber.join(arrived);
       expect(moved.runs[0]?.status).toBe("cancelled");
@@ -2409,13 +2473,164 @@ it.live("an unacknowledged cloud send recovers from its durable fence without st
       const reads = yield* remote.orchestrator.getThreadProjection(remoteId);
       expect(reads.runs).toHaveLength(1);
       expect(reads.runs[0]?.userMessageId).toBe(send.messageId);
+      expect(reads.runs[0]?.modelSelection).toMatchObject(modelSelection);
+      expect(reads.runs[0]?.status).toBe("starting");
       expect((yield* local.send(send)).replayed).toBe(true);
       expect(yield* Ref.get(macTurns)).toEqual([]);
-      if (reads.runs.some(({ status }) => status !== "completed"))
-        yield* idle(remote.orchestrator, remoteId);
+      yield* remote.worker.drain();
+      yield* idle(remote.orchestrator, remoteId);
+      yield* remote.worker.drain();
       expect(
         (yield* Ref.get(cloudTurns)).filter(({ text }) => text.includes(send.text)),
       ).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("holds the exact queued turn when auth can no longer be verified on either host", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* overflowFixtures;
+      const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const localTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const remote = yield* serveBox(
+        fixture.boxRepo,
+        fixture.path.join(fixture.root, "state"),
+        cloudTurns,
+        undefined,
+        undefined,
+        fixture.remote.providers,
+        fixture.remote,
+      );
+      const local = yield* makeLaptop(
+        fixture.laptopRepo,
+        localTurns,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        fixture.local,
+      );
+      yield* linkTo(local.links, remote, "full-access");
+      const id = ThreadId.make("thread:overflow-unverified");
+      yield* createThread(local, null, id);
+      const send = overflowSend(id, "Keep the selected provider if it is verified.");
+      yield* Ref.set(remote.asleep, true);
+      yield* local.handoff.start_();
+      yield* local.send(send);
+      yield* Queue.take(remote.unanswered);
+      const lostSignIn: ServerProvider = {
+        ...overflowProvider("owner@example.com"),
+        auth: { status: "unknown", email: "owner@example.com" },
+      };
+      yield* Ref.set(fixture.local.providers, [lostSignIn]);
+      yield* Ref.set(fixture.remote.providers, [lostSignIn]);
+      yield* Ref.set(remote.asleep, false);
+      const refused = yield* until(
+        local.orchestrator,
+        id,
+        ({ runs }) => runs[0]?.status === "failed",
+      );
+      expect(refused.thread.handoff?.state).toBe("failed");
+      expect(refused.runs[0]?.modelSelection).toMatchObject(modelSelection);
+      expect(refused.turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          failure: expect.objectContaining({ class: "permission_error" }),
+        }),
+      );
+      expect(refused.runtimeRequests).toEqual([]);
+      expect(Option.isNone(yield* remote.threads.getCommandReceipt(send.commandId))).toBe(true);
+      expect((yield* local.send(send)).replayed).toBe(true);
+
+      const rejected = yield* local
+        .send({
+          ...send,
+          commandId: CommandId.make("command:overflow:still-unverified"),
+          messageId: MessageId.make("message:overflow:still-unverified"),
+        })
+        .pipe(Effect.flip);
+      expect(rejected.message).toContain("verified sign-in");
+      expect(yield* Ref.get(cloudTurns)).toEqual([]);
+      expect(yield* Ref.get(localTurns)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("keeps the cloud ownership fence when verification fails after the placement check", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* overflowFixtures;
+      const cloudTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const localTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const changeSignIn = yield* Ref.make(true);
+      const verified = overflowProvider("owner@example.com");
+      const remote = yield* serveBox(
+        fixture.boxRepo,
+        fixture.path.join(fixture.root, "state"),
+        cloudTurns,
+        undefined,
+        undefined,
+        fixture.remote.providers,
+        {
+          ...fixture.remote,
+          beforeAdmission: Ref.getAndSet(changeSignIn, false).pipe(
+            Effect.flatMap((first) =>
+              first
+                ? Ref.set(fixture.remote.providers, [{ ...verified, auth: { status: "unknown" } }])
+                : Effect.void,
+            ),
+          ),
+        },
+      );
+      const local = yield* makeLaptop(
+        fixture.laptopRepo,
+        localTurns,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        fixture.local,
+      );
+      yield* linkTo(local.links, remote, "full-access");
+      yield* local.handoff.start_();
+      const id = ThreadId.make("thread:overflow-auth-race");
+      yield* createThread(local, null, id);
+      const send = overflowSend(id, "Send once when the cloud sign-in can be verified.");
+      yield* local.send(send);
+      const held = yield* until(
+        local.orchestrator,
+        id,
+        ({ thread }) =>
+          thread.handoff?.state === "departing" && thread.handoff.lastError !== undefined,
+      );
+      expect(held.thread.handoff).toMatchObject({
+        confirmingImport: true,
+        lastError: expect.stringContaining("verified"),
+      });
+      expect(held.runs).toMatchObject([{ status: "queued", modelSelection }]);
+      expect(held.runtimeRequests).toEqual([]);
+      expect(Option.isNone(yield* remote.threads.getCommandReceipt(send.commandId))).toBe(true);
+      expect(yield* Ref.get(localTurns)).toEqual([]);
+      expect(yield* Ref.get(cloudTurns)).toEqual([]);
+
+      yield* Ref.set(fixture.remote.providers, [verified]);
+      const moved = yield* until(
+        local.orchestrator,
+        id,
+        ({ thread }) => thread.handoff?.state === "departed",
+      );
+      if (moved.thread.handoff?.state !== "departed") return yield* Effect.die("No cloud thread.");
+      const arrival = yield* idle(remote.orchestrator, moved.thread.handoff.threadId);
+      expect(arrival.runs).toMatchObject([
+        { status: "completed", modelSelection, userMessageId: send.messageId },
+      ]);
+      expect(yield* Ref.get(cloudTurns)).toHaveLength(1);
+      expect(yield* Ref.get(localTurns)).toEqual([]);
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );

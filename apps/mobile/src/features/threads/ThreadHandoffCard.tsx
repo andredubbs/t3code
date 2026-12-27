@@ -178,9 +178,7 @@ export function ThreadHandoffCard({ thread }: { readonly thread: EnvironmentThre
       ? gt`Sending a message keeps it here instead.`
       : handoff.state === "departed"
         ? gt`This copy is read-only.`
-        : handoff.state === "failed"
-          ? handoff.lastError
-          : null;
+        : (handoff.lastError ?? null);
 
   return (
     <View className="mx-3 mb-2 gap-2 rounded-xl border border-border-subtle bg-screen p-3">

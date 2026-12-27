@@ -26,6 +26,7 @@ function dispatchWasNotAccepted(
   error: Orchestrator.OrchestratorV2Error | ThreadManagement.ThreadManagementError,
 ) {
   switch (error._tag) {
+    case "CloudProviderUnverifiedError":
     case "OrchestratorCommandRejectedError":
     case "OrchestratorThreadAlreadyExistsError":
     case "OrchestratorProjectionError":
@@ -264,10 +265,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
       }
     }
   }
-  if (
-    command.type === "message.dispatch" &&
-    (yield* threads.hasReceipt(command.commandId))
-  ) {
+  if (command.type === "message.dispatch" && (yield* threads.hasReceipt(command.commandId))) {
     return yield* threads.dispatch(command);
   }
   const claim = yield* AttachmentClaims.claimPendingAttachments({

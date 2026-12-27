@@ -554,7 +554,9 @@ export function literalFileLinkLabel(
       label += child.value;
       continue;
     }
-    if (child.type !== "inlineMath" && !(child.type === "element" && child.tagName === "svg")) {
+    // Consumers without the math parser's mdast augmentation still receive inline math nodes.
+    const kind: string = child.type;
+    if (kind !== "inlineMath" && !(child.type === "element" && child.tagName === "svg")) {
       return null;
     }
     const start = child.position?.start.offset;

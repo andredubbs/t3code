@@ -188,14 +188,14 @@ it.effect(
           return { ...command, modelSelection: { instanceId: expiring, model: "gpt-5.4" } };
         });
       yield* Effect.addFinalizer(() => Effect.sync(() => void (router.beforeStart = undefined)));
-      const create = (id: string, withMessage: boolean) =>
+      const create = (id: string, withMessage: boolean, pinned = false) =>
         threads.dispatch({
           type: "thread.create",
           commandId: CommandId.make(`command:start-on:${id}`),
           threadId: ThreadId.make(`thread:start-on:${id}`),
           projectId: ProjectId.make("project:start-on"),
           title: "Start on",
-          modelSelection: { instanceId: picked, model: "gpt-5.4" },
+          modelSelection: { instanceId: picked, model: "gpt-5.4", pinned },
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -222,6 +222,13 @@ it.effect(
       yield* create("empty", false); // placed when its first message comes
       const empty = yield* orchestrator.getThreadProjection(ThreadId.make("thread:start-on:empty"));
       expect(empty.thread.modelSelection.instanceId).toBe(picked);
+      yield* create("explicit", true, true);
+      const explicit = yield* orchestrator.getThreadProjection(
+        ThreadId.make("thread:start-on:explicit"),
+      );
+      expect(explicit.runs).toMatchObject([
+        { modelSelection: { instanceId: picked, model: "gpt-5.4", pinned: true } },
+      ]);
       expect(asked).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(layer));
   },

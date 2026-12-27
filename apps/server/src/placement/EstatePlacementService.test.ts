@@ -18,7 +18,14 @@ import {
 } from "./EstatePlacementService.ts";
 
 const makeTestLayer = (cachePath: string) =>
-  Layer.effect(EstatePlacementService, makeEstatePlacementService({ cachePath }));
+  Layer.effect(
+    EstatePlacementService,
+    makeEstatePlacementService({
+      cachePath,
+      policyPath: NodePath.join(NodePath.dirname(cachePath), "policy.json"),
+      limitsPath: NodePath.join(NodePath.dirname(cachePath), "limits.json"),
+    }),
+  );
 
 const mockSettings = Layer.succeed(
   ServerSettingsService.ServerSettingsService,
@@ -81,6 +88,12 @@ describe("EstatePlacementService", () => {
     const tmpDir = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "t3-placement-test-"));
     const cachePath = NodePath.join(tmpDir, "last-good.json");
     try {
+      NodeFs.writeFileSync(
+        NodePath.join(tmpDir, "policy.json"),
+        JSON.stringify({
+          authority: { role: "vps", environmentId: "cf5fc6c4-d041-4457-93eb-81085af40d05" },
+        }),
+      );
       const remoteDecision = {
         decisionId: "vps-dec-1",
         createdAt: "2026-12-25T03:30:00Z",

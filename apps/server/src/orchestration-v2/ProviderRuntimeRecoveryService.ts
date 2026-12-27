@@ -480,32 +480,55 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
-      const resendCandidates = continueAfterRestart
-        ? unstartedRuns.filter((run) => {
-            if (retryableMessageIds.has(run.userMessageId)) {
-              // Only the first send, before even a speculative start that recovery rewound.
-              return (
-                run.ordinal === 1 &&
-                stored.runs.length === 1 &&
-                stored.runs[0]?.status === "starting" &&
-                stored.runs[0].startedAt === null &&
-                run.queueHeld !== true &&
-                pendingRequests.length === 0
-              );
-            }
-            // Nobody reviews a delegated, agent-sent, scheduled or workflow prompt. Of the system's,
-            // only one a workflow step claims below is sent again.
-            return queuedMessages.some(
-              (message) =>
-                message.id === run.userMessageId &&
-                message.notification === undefined &&
-                message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined ||
-                  message.creationSource === "mcp" ||
-                  systemMessageIds.has(message.id)),
-            );
-          })
-        : [];
+      const unclaimedCloudRuns = new Set<RunId>();
+      for (const run of unstartedRuns) {
+        if (run.cloudOverflowAccount === undefined) continue;
+        const [starts] = yield* sql<{ readonly pending: number; readonly claimed: number }>`
+          SELECT COUNT(*) FILTER (WHERE status = 'pending' AND attempt_count = 0) AS pending,
+                 COUNT(*) FILTER (WHERE attempt_count > 0) AS claimed
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${run.threadId} AND effect_type = 'provider-turn.start'
+            AND json_extract(payload_json, '$.runId') = ${run.id}
+        `.pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "reconcile",
+                threadId: run.threadId,
+                cause,
+              }),
+          ),
+        );
+        if (starts?.pending === 1 && starts.claimed === 0) unclaimedCloudRuns.add(run.id);
+      }
+      const resendCandidates = unstartedRuns.filter((run) => {
+        // A claimed start may already have reached the provider. Only an unclaimed start
+        // can use cloud admission as durable consent to send after an unplanned restart.
+        if (unclaimedCloudRuns.has(run.id)) return true;
+        if (!continueAfterRestart) return false;
+        if (retryableMessageIds.has(run.userMessageId)) {
+          // Only the first send, before even a speculative start that recovery rewound.
+          return (
+            run.ordinal === 1 &&
+            stored.runs.length === 1 &&
+            stored.runs[0]?.status === "starting" &&
+            stored.runs[0].startedAt === null &&
+            run.queueHeld !== true &&
+            pendingRequests.length === 0
+          );
+        }
+        // Nobody reviews a delegated, agent-sent, scheduled or workflow prompt. Of the system's,
+        // only one a workflow step claims below is sent again.
+        return queuedMessages.some(
+          (message) =>
+            message.id === run.userMessageId &&
+            message.notification === undefined &&
+            message.delegatedCompletion === undefined &&
+            (message.scheduledTaskId !== undefined ||
+              message.creationSource === "mcp" ||
+              systemMessageIds.has(message.id)),
+        );
+      });
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of resendCandidates) {
@@ -539,6 +562,7 @@ export const make = Effect.gen(function* () {
         if (
           trigger === "startup" &&
           retryableMessageIds.has(run.userMessageId) &&
+          !unclaimedCloudRuns.has(run.id) &&
           !earlierResends.some(
             (effect) =>
               effect.status === "pending" &&
@@ -674,6 +698,13 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const handoff = projection.thread.handoff;
+        if (
+          run.status === "queued" &&
+          handoff?.state === "departing" &&
+          handoff.overflow?.runId === run.id
+        )
+          continue;
         // A planned handover takes seconds, so what was queued stays queued.
         if (plannedHandoff && retryableRuns.length === 0) continue;
         events.push({

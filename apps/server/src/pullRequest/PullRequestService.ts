@@ -2628,13 +2628,17 @@ const make = Effect.gen(function* () {
   });
   const previewUncached: PullRequestService["Service"]["preview"] = (input) =>
     requireProject(input).pipe(
-      Effect.flatMap((project) =>
-        (project.api.getChangeRequestPreview ?? project.api.getChangeRequest)({
+      Effect.flatMap((project) => {
+        const lookup: Effect.Effect<
+          Omit<PullRequestPreview, "projectId" | "repository">,
+          PullRequestProviderError
+        > = (project.api.getChangeRequestPreview ?? project.api.getChangeRequest)({
           cwd: project.project.workspaceRoot,
           repository: project.repository,
           host: project.host,
           number: input.number,
-        }).pipe(
+        });
+        return lookup.pipe(
           Effect.mapError(toPullRequestError("preview")),
           Effect.map((value) =>
             previewFields({
@@ -2643,8 +2647,8 @@ const make = Effect.gen(function* () {
               repository: project.repository,
             }),
           ),
-        ),
-      ),
+        );
+      }),
     );
 
   const activityUncached: PullRequestService["Service"]["activity"] = (input, mode) =>

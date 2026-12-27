@@ -456,7 +456,7 @@ export const makeSweep = Effect.gen(function* () {
       pinnedAt: body.pinnedAt ?? null,
       thread: {
         id: ThreadId.make(threadId),
-        selection: body.modelSelection,
+        selection: latest.selection?.pinned === true ? latest.selection : body.modelSelection,
         // A recovery the user switched off is theirs to resume.
         dismissed: dismissed || (recovery !== null && recovery.autoResume !== true),
         filedAway: settled,
@@ -590,7 +590,7 @@ export const makeSweep = Effect.gen(function* () {
             },
             pickAccount: (excluded, failures) => {
               const current = thread.selection;
-              if (preferences.autoFallbackLimitedThreads !== true) {
+              if (current.pinned === true || preferences.autoFallbackLimitedThreads !== true) {
                 return excluded.has(current.instanceId) ? null : current;
               }
               const tier = threadTierCeiling(thread.id);
@@ -657,6 +657,7 @@ export const makeSweep = Effect.gen(function* () {
 
         // The account is what failed: another machine may hold the same model on a working one.
         if (
+          thread.selection.pinned !== true &&
           latest.selection !== null &&
           latest.selection.instanceId === thread.selection.instanceId &&
           failureKind(latest.failure) !== "other" &&
@@ -794,10 +795,10 @@ export const makeSweep = Effect.gen(function* () {
       if (strainedSinceMs !== null) {
         // A build spikes the load for a minute or two. A move is for a machine that stays full.
         const moveAtMs = strainedSinceMs + HOST_MOVE_AFTER_MS;
-        if (nowMs >= moveAtMs) {
+        if (nowMs >= moveAtMs && thread.selection.pinned !== true) {
           const { selection } = thread;
           yield* offerHost(router, scope, { threadId: thread.id, runId: latest.id, selection });
-        } else {
+        } else if (nowMs < moveAtMs) {
           wakeAtMs = Math.min(wakeAtMs, moveAtMs);
         }
         reason = HOST_LINE;

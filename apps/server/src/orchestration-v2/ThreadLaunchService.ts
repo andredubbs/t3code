@@ -1834,6 +1834,7 @@ const make = Effect.gen(function* () {
             });
       const allowOverflow =
         input.modelSelection.instanceId === request.modelSelection.instanceId &&
+        input.modelSelection.model === request.modelSelection.model &&
         (yield* CloudOverflowAllowed);
       const claimed = yield* claimDispatch.pipe(
         Effect.provideService(CloudOverflowAllowed, allowOverflow),

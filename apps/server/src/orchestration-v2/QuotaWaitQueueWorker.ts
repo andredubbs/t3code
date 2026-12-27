@@ -1,6 +1,9 @@
 import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Command, OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
+} from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -357,10 +360,14 @@ const makeSweep = Effect.gen(function* () {
       // The thread's selection is the choice; the failed run may have been on a route. A route
       // the queue itself applied never counts.
       const chosen =
-        earlier !== undefined &&
-        earlier.attempts.some((attempt) => sameModelSelection(attempt.route, thread.selection))
-          ? earlier.chosen
-          : (thread.selection ?? run.selection);
+        run.selection.pinned === true
+          ? run.selection
+          : earlier !== undefined &&
+              earlier.attempts.some((attempt) =>
+                sameModelSelection(attempt.route, thread.selection),
+              )
+            ? earlier.chosen
+            : (thread.selection ?? run.selection);
       const seatKey = seatOf(run.selection);
       const resetMs = run.failure?.resetAt ? Date.parse(run.failure.resetAt) : Number.NaN;
       setGate(
@@ -420,6 +427,7 @@ const makeSweep = Effect.gen(function* () {
       const routes = intent.attempts.map((attempt) => attempt.route);
       if (
         thread?.selection &&
+        intent.chosen.pinned !== true &&
         !sameModelSelection(thread.selection, intent.chosen) &&
         !routes.some((route) => sameModelSelection(route, thread.selection))
       ) {
@@ -546,11 +554,16 @@ const makeSweep = Effect.gen(function* () {
           settings: preferences,
           now: nowMs,
           bridgeBuckets,
-        }).map((route) => ({
-          selection: route.selection,
-          seatKey: quotaSeatKey(route.selection, route.bucketId),
-          headroomPercent: route.headroomPercent,
-        })),
+        })
+          .filter(
+            (route) =>
+              intent.chosen.pinned !== true || sameModelSelection(route.selection, intent.chosen),
+          )
+          .map((route) => ({
+            selection: route.selection,
+            seatKey: quotaSeatKey(route.selection, route.bucketId),
+            headroomPercent: route.headroomPercent,
+          })),
     });
     if (toJson(allocation.gates) !== toJson(state.gates)) {
       state = { ...state, gates: allocation.gates };
@@ -636,6 +649,12 @@ const makeSweep = Effect.gen(function* () {
         ).pipe(Effect.orElseSucceed(() => []));
         const source = rows.map(observedRun).find((run) => run.id === intent.sourceRunId);
         if (source === undefined) return null;
+        if (
+          source.selection?.pinned === true &&
+          !sameModelSelection(source.selection, last.route)
+        ) {
+          return null;
+        }
         const notification = {
           source: { kind: "system" as const },
           outcome: "updated" as const,

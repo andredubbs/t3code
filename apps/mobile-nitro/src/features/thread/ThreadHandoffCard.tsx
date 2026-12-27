@@ -206,9 +206,7 @@ function ThreadHandoffCardContent(props: { readonly thread: EnvironmentThreadShe
       ? m(msg("Sending a message keeps it here instead."))
       : handoff.state === "departed"
         ? m(msg("This copy is read-only."))
-        : handoff.state === "failed"
-          ? handoff.lastError
-          : null;
+        : (handoff.lastError ?? null);
 
   return (
     <View

@@ -23,9 +23,7 @@ const request = {
 const exhausted = () =>
   Response.json(
     {
-      rejectedAlternatives: [
-        { gate: "G8", reason: "quota_exhausted", evidence: { remainingPct: 0 } },
-      ],
+      rejectedAlternatives: [{ gate: "G8", evidence: { remainingPct: 0 } }],
     },
     { status: 503 },
   );
@@ -107,6 +105,78 @@ it.effect("retries the same attempt past a stale zero window without duplicate l
       }),
   );
 });
+
+it.effect("releases a substituted account or model and binds retries to the selected pair", () => {
+  const model = "opencode-go/deepseek-v4-flash";
+  const chosen = { ...request, model, requireVerifiedTarget: true };
+  const acquires: Array<Record<string, unknown>> = [];
+  const releases: Array<Record<string, unknown>> = [];
+  return withPool(
+    (url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (String(url).endsWith("/release")) {
+        releases.push(body);
+        return new Response(null, { status: 204 });
+      }
+      acquires.push(body);
+      const target = {
+        providerInstanceId: body.attemptId === "attempt:wrong-account" ? "vibe" : "seat",
+        model: body.attemptId === "attempt:wrong-model" ? "another-model" : model,
+      };
+      return Response.json({
+        bucket: "bucket",
+        seatId: "seat",
+        target,
+        lease: { id: body.attemptId },
+      });
+    },
+    (pool) =>
+      Effect.gen(function* () {
+        for (const attemptId of ["attempt:wrong-account", "attempt:wrong-model"]) {
+          const result = yield* pool.acquireAttemptLease({ ...chosen, attemptId });
+          assert.include(result, { kind: "denied", reason: "exact_target_mismatch" });
+        }
+        const admitted = yield* pool.acquireAttemptLease(chosen);
+        assert.strictEqual(admitted.kind, "acquired");
+        assert.deepStrictEqual(yield* pool.acquireAttemptLease(chosen), admitted);
+        assert.include(yield* pool.acquireAttemptLease({ ...chosen, model: "different-model" }), {
+          kind: "denied",
+          reason: "exact_target_mismatch",
+        });
+        assert.deepStrictEqual(
+          acquires.map(({ exactTarget, exactModel }) => [exactTarget, exactModel]),
+          [
+            ["seat", model],
+            ["seat", model],
+            ["seat", model],
+          ],
+        );
+        assert.deepStrictEqual(
+          releases.map(({ leaseId, outcome }) => [leaseId, outcome]),
+          [
+            ["attempt:wrong-account", "cancelled"],
+            ["attempt:wrong-model", "cancelled"],
+          ],
+        );
+      }),
+  );
+});
+
+it.effect("holds cloud turns when the configured pool cannot verify the target", () =>
+  withPool(
+    () => new Response(null, { status: 401 }),
+    (pool) =>
+      Effect.gen(function* () {
+        assert.include(
+          yield* pool.acquireAttemptLease({ ...request, requireVerifiedTarget: true }),
+          {
+            kind: "denied",
+            reason: "pool_target_unverified",
+          },
+        );
+      }),
+  ),
+);
 
 it.effect(
   "sends why a lease is pinned and the thread that started it; unknown stays absent",

@@ -257,7 +257,7 @@ export function limitFallbackReturnDecision(input: {
     (record.fallbackSelection.options?.length ?? 0) === 0
       ? isSameSeatSelection(thread.modelSelection, record.fallbackSelection)
       : sameModelSelection(thread.modelSelection, record.fallbackSelection);
-  if (!standingIn) {
+  if (!standingIn || thread.modelSelection.pinned === true) {
     return { action: "drop" };
   }
   // A filed thread keeps its home for when it is opened again.
@@ -423,6 +423,8 @@ export function limitFallbackDecision(input: {
       thread.poolRefused !== true) ||
     !thread.latestRunId ||
     !thread.modelSelection ||
+    thread.modelSelection.pinned === true ||
+    input.runs?.find((run) => run.id === thread.latestRunId)?.modelSelection?.pinned === true ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null
@@ -430,7 +432,9 @@ export function limitFallbackDecision(input: {
     return { command: null, trace: null };
   }
   // Never route around a user-initiated global fleet pause.
-  if (input.bridgeBuckets?.some((b) => b.blockers?.some((blk) => blk.summary === "global_paused"))) {
+  if (
+    input.bridgeBuckets?.some((b) => b.blockers?.some((blk) => blk.summary === "global_paused"))
+  ) {
     return { command: null, trace: null };
   }
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
@@ -774,8 +778,7 @@ const makeSweep = Effect.gen(function* () {
       preferences.autoFallbackLimitedThreads !== true ||
       pool === undefined ||
       providerRegistry === undefined ||
-      // An agent that names an account means that account: seat checks and sign-in proofs depend on it.
-      (createdBy !== "user" && selection.pinned === true)
+      selection.pinned === true
     ) {
       return selection;
     }
@@ -819,7 +822,8 @@ const makeSweep = Effect.gen(function* () {
     }
     const projectId = command.type === "thread.create" ? command.projectId : thread?.projectId;
     const selected = command.modelSelection ?? thread?.modelSelection;
-    if (projectId === undefined || selected === undefined) return command;
+    if (projectId === undefined || selected === undefined || selected.pinned === true)
+      return command;
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const providers = providerRegistry === undefined ? [] : yield* providerRegistry.getProviders;
     const bridgeBuckets = (pool === undefined ? null : yield* pool.getPoolStatus()) ?? undefined;
@@ -828,7 +832,7 @@ const makeSweep = Effect.gen(function* () {
     const standingIn =
       record !== undefined &&
       isSameSeatSelection(selected, record.fallbackSelection) &&
-      (selected.pinned === true) === (record.fallbackSelection.pinned === true);
+      record.fallbackSelection.pinned !== true;
     if (standingIn) {
       const back = limitFallbackReturnDecision({
         record,

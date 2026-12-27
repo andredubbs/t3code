@@ -22,6 +22,7 @@ import {
 import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
 import { ServerProvider } from "@t3tools/contracts/server";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { matchCredential } from "@t3tools/shared/promptUpgradeGuard";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { EnvironmentHandoffDrainResult } from "@t3tools/contracts/environmentHttp";
@@ -62,6 +63,8 @@ import { TurnRouter, type TurnRouterParts } from "../../orchestration-v2/TurnRou
 import {
   cloudAccount,
   cloudRetryDelay,
+  CLOUD_PROVIDER_WAIT_MESSAGE,
+  CloudProviderUnverifiedError,
   makeCloudWake,
   OVERFLOW_PROMPT_LIMIT,
   overflowMustStayLocal,
@@ -831,6 +834,7 @@ const make = Effect.gen(function* () {
   const readOverflow = Effect.fn("ThreadHandoff.readOverflow")(function* (
     threadId: ThreadId,
     overflow: NonNullable<Departing["overflow"]>,
+    review: ReviewedThreadMove | undefined,
   ) {
     const { runs, messages } = yield* threads
       .getThreadRecords(threadId, ["runs", "messages"], {
@@ -853,12 +857,17 @@ const make = Effect.gen(function* () {
     );
     const message = messages.find((candidate) => candidate.id === run?.userMessageId);
     if (
+      run === undefined ||
+      review === undefined ||
+      run.providerInstanceId !== review.modelSelection.instanceId ||
+      !modelSelectionsEqual(run.modelSelection, review.modelSelection) ||
+      (run.cloudOverflowAccount !== undefined && run.cloudOverflowAccount !== review.account) ||
       message === undefined ||
       (message.creationSource !== "web" && message.creationSource !== "mobile")
     ) {
       return yield* new ThreadHandoffError({
         reason: "refused",
-        message: "The queued cloud turn is unavailable.",
+        message: "The queued cloud turn or its exact provider selection is unavailable.",
       });
     }
     return {
@@ -877,7 +886,9 @@ const make = Effect.gen(function* () {
   ) {
     const threadId = thread.id;
     const overflow =
-      handoff.overflow === undefined ? undefined : yield* readOverflow(threadId, handoff.overflow);
+      handoff.overflow === undefined
+        ? undefined
+        : yield* readOverflow(threadId, handoff.overflow, handoff.reviewedMove);
     const previous = recovering.get(threadId);
     const recovery: Recovery =
       previous?.handoffId === handoff.handoffId ? previous : { handoffId: handoff.handoffId };
@@ -1208,6 +1219,24 @@ const make = Effect.gen(function* () {
         reply = yield* Effect.result(importThere);
       }
       if (reply._tag === "Success") return reply.success;
+      if (overflow !== undefined && reply.failure.code === "provider_unavailable") {
+        // The import may already be in flight. Keep the fence while reporting why it cannot finish.
+        const current = yield* threads
+          .getThreadShell(threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (
+          current?.handoff?.state === "departing" &&
+          current.handoff.handoffId === handoff.handoffId &&
+          current.handoff.lastError !== CLOUD_PROVIDER_WAIT_MESSAGE
+        ) {
+          yield* setHandoff(
+            threadId,
+            "departing",
+            { ...current.handoff, lastError: CLOUD_PROVIDER_WAIT_MESSAGE },
+            "cloud-provider-unavailable",
+          );
+        }
+      }
       if (
         bundle !== undefined &&
         (reply.failure.code === "thread_not_found" || reply.failure.code === "invalid_request") &&
@@ -1444,7 +1473,9 @@ const make = Effect.gen(function* () {
         return undefined;
       }
       const account = yield* placement.overflowAccount(selection);
-      if (account === null) return undefined;
+      if (account === null) {
+        return yield* new CloudProviderUnverifiedError();
+      }
       return {
         environmentId,
         label: link.label,
@@ -1453,7 +1484,10 @@ const make = Effect.gen(function* () {
         selection,
       };
     },
-    Effect.orElseSucceed(() => undefined),
+    Effect.catchIf(
+      (error) => error._tag !== "CloudProviderUnverifiedError",
+      () => Effect.undefined,
+    ),
   );
 
   const probeOverflow = Effect.fn("ThreadHandoff.probeOverflow")(function* (

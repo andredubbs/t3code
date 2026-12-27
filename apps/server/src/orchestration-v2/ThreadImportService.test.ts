@@ -197,6 +197,7 @@ it.effect(
         const { continuationPrompt: _continuation, ...historyOnly } = request;
         const cloud = {
           ...historyOnly,
+          reviewedMove: { account: "verified-account" },
           overflow: {
             commandId: CommandId.make("command:phone-original"),
             messageId: MessageId.make("message:phone-original"),
@@ -241,6 +242,13 @@ it.effect(
           })
           .pipe(Effect.flip);
         assert.equal(differentMessage._tag, "ThreadImportWriteError");
+        const differentSelection = yield* imports
+          .findOverflowReceipt({
+            ...cloud,
+            modelSelection: { ...modelSelection, model: "gpt-5.3" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(differentSelection._tag, "ThreadImportWriteError");
       }).pipe(Effect.provide(layerFor(dispatched)));
     }),
 );

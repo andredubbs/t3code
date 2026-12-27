@@ -102,7 +102,7 @@ import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import {
   CloudOverflowAllowed,
   CloudOverflowRoute,
-  KeepProviderAccount,
+  CloudTurnAccount,
 } from "../placement/CloudOverflow.ts";
 import { startsTurn, TurnRouter } from "./TurnRouter.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -974,14 +974,31 @@ const make = Effect.gen(function* () {
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = Effect.gen(function* () {
       yield* ensureCommandTranscripts(command);
+      const allowOverflow = yield* CloudOverflowAllowed;
+      const cloudAccount = yield* CloudTurnAccount;
+      const requested =
+        (command.type === "thread.create" || command.type === "message.dispatch") &&
+        command.modelSelection !== undefined &&
+        (allowOverflow || command.modelSelection.pinned !== false)
+          ? { ...command, modelSelection: { ...command.modelSelection, pinned: true } }
+          : command;
       const overflow =
-        startsTurn(command) && (yield* CloudOverflowAllowed) && router.planOverflow !== undefined
-          ? yield* router.planOverflow(command)
+        startsTurn(requested) &&
+        allowOverflow &&
+        router.planOverflow !== undefined &&
+        Option.isNone(
+          yield* receipts
+            .getByCommandId(requested.commandId)
+            .pipe(Effect.orElseSucceed(Option.none)),
+        )
+          ? yield* router.planOverflow(requested)
           : undefined;
       const routed =
-        overflow !== undefined || (yield* KeepProviderAccount)
-          ? command
-          : yield* onLiveSeat(command);
+        overflow !== undefined ||
+        cloudAccount !== undefined ||
+        (startsTurn(requested) && requested.modelSelection?.pinned === true)
+          ? requested
+          : yield* onLiveSeat(requested);
       yield* assertDispatchTargetEnabled(routed);
       return yield* orchestrator
         .dispatch(routed)

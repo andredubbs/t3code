@@ -7,6 +7,17 @@ import { reviewedMoveModel } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export class CloudProviderUnverifiedError extends Schema.TaggedError<CloudProviderUnverifiedError>()(
+  "CloudProviderUnverifiedError",
+  {},
+) {
+  override get message(): string {
+    return "Cloud overflow requires a verified sign-in and the exact selected model on this host.";
+  }
+}
+export const isCloudProviderUnverifiedError = Schema.is(CloudProviderUnverifiedError);
 
 export const CloudOverflowAllowed = Context.Reference<boolean>(
   "t3/placement/CloudOverflowAllowed",
@@ -26,12 +37,15 @@ export const CloudOverflowRoute = Context.Reference<
   | undefined
 >("t3/placement/CloudOverflowRoute", { defaultValue: () => undefined });
 
-export const KeepProviderAccount = Context.Reference<boolean>("t3/placement/KeepProviderAccount", {
-  defaultValue: () => false,
-});
+export const CloudTurnAccount = Context.Reference<string | undefined>(
+  "t3/placement/CloudTurnAccount",
+  { defaultValue: () => undefined },
+);
 
 export const CLOUD_WAIT_MS = 10 * 60_000;
 export const OVERFLOW_PROMPT_LIMIT = 120_000;
+export const CLOUD_PROVIDER_WAIT_MESSAGE =
+  "The cloud worker is waiting for the exact provider account and model to be verified.";
 
 const macWork =
   /\b(?:xcode(?:build)?|xcrun|simctl|testflight|osascript|applescript|iOS simulator|mac(?:OS)?[- ]only|(?:this|my|the) Mac(?:Book)?)\b/i;
