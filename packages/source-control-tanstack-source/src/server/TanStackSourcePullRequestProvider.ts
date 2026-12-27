@@ -8,6 +8,7 @@ import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUt
 import {
   PullRequestProviderError,
   tailLogLines,
+  type ProviderChangeRequest,
   type ProviderChangeRequestDetail,
   type ProviderCheckLog,
   type ProviderCheckRerun,
@@ -332,7 +333,13 @@ export const make = Effect.gen(function* () {
     return { checks: Json.toChecks({ runs, jobs, required }), merge };
   });
 
-  const toSummary = (pull: Json.SourcePullDetail, input: ProviderRepositoryRef) => ({
+  const toSummary = (
+    pull: Json.SourcePullDetail,
+    input: ProviderRepositoryRef,
+  ): ProviderChangeRequest &
+    Pick<ProviderChangeRequestDetail, "autoMergeEnabled" | "autoMergeMethod"> & {
+      readonly headSha?: string;
+    } => ({
     ...Json.toChangeRequest(pull, input),
     ...(pull.headSha === null ? {} : { headSha: pull.headSha }),
     mergedAt: pull.mergedAt === null ? null : Json.iso(pull.mergedAt),

@@ -101,6 +101,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Context from "effect/Context";
 import * as Ws from "./ws.ts";
+import { WaitReasonBoard } from "./orchestration-v2/WaitReasonBoard.ts";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMessage from "effect/rpc/RpcMessage";
@@ -1236,7 +1237,11 @@ it.effect(
         ),
       );
       assert.deepEqual(oversizeEvicted, [{ kind: "snapshot-required" }]);
-    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+    }).pipe(
+      Effect.scoped,
+      provideServiceOverride(WaitReasonBoard, { changes: Stream.empty }),
+      Effect.provide(ReplayTestLayer),
+    ),
 );
 
 // Shell updates batch through `Stream.groupedWithin`, whose window needs real time to close.
