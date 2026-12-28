@@ -1,5 +1,18 @@
-import { describe, expect, it } from "vite-plus/test";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { rememberDraftProject, takeDraftProject } from "../draftProject";
+import {
+  filingLabel,
+  filingSearch,
+  projectSuggestions,
+  projectTag,
+  assignmentChanges,
+  assignedProject,
+  packagePath,
+  indexPortfolio,
+  searchPortfolio,
+} from "../portfolioPicker";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
@@ -135,6 +148,48 @@ describe("buildThreadActionItems", () => {
     ]);
     expect(labels("up")).toEqual(["Actions", "Threads"]);
     expect(labels("pnpm up")).toEqual(["Threads"]);
+  });
+
+  it("labels a thread by its latest run, not only its last message", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-03-04T00:01:00.000Z"));
+    try {
+      const [item] = buildThreadActionItems({
+        threads: [
+          makeThread({
+            latestUserMessageAt: "2026-03-01T00:00:00.000Z",
+            latestRun: {
+              runId: RunId.make("run-1"),
+              status: "completed",
+              requestedAt: "2026-03-01T00:00:00.000Z",
+              startedAt: "2026-03-01T00:00:00.000Z",
+              completedAt: "2026-03-04T00:00:00.000Z",
+              assistantMessageId: null,
+            },
+          }),
+        ],
+        projectByKey: new Map(),
+        icon: null,
+        runThread: async () => undefined,
+      });
+
+      expect(item?.timestamp).toBe("1m ago");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a thread's search subject across builds", () => {
+    const threads = [makeThread({ title: "Upgrade to pnpm 12" })];
+    const build = () =>
+      buildThreadActionItems({
+        threads,
+        projectByKey: new Map(),
+        icon: null,
+        runThread: async () => undefined,
+      })[0]?.threadSearch;
+
+    expect(build()).toBe(build());
   });
 
   it("hides subagent threads and delegated tasks but keeps forks", () => {
@@ -370,5 +425,158 @@ describe("command palette search return", () => {
     state = reduceCommandPaletteSearchState(state, { type: "back" });
     expect(state.query).toBe(">new thread");
     expect(state.views).toHaveLength(0);
+  });
+});
+
+describe("New thread portfolio", () => {
+  const row = {
+    id: "project:orchard",
+    title: "Orchard",
+    target: "orchard",
+    kind: "project",
+    area: "Agriculture",
+    domain: "Home",
+    status: "active",
+    destination: "",
+    aliases: ["Apple trees"],
+    purpose: "Track bloom dates",
+    related: [],
+  };
+  const index = indexPortfolio(
+    JSON.stringify({
+      rows: [
+        { ...row, id: "project:archive", title: "Old orchard", status: "archived" },
+        {
+          ...row,
+          id: "project:notes",
+          title: "Orchard notes",
+          aliases: ["Apple trees", "Orchard"],
+        },
+        row,
+      ],
+    }),
+  );
+  it("finds active identities ahead of overlapping titles, aliases and descriptions", () => {
+    for (const [term, rank] of [
+      ["orchard", 0],
+      ["apple-trees", 1],
+      ["project:orchard", 0],
+    ] as const) {
+      expect(searchPortfolio(index, term)[0]).toMatchObject({ row, rank });
+    }
+    expect(searchPortfolio(index, "project:archive")[0]).toMatchObject({
+      row: { id: "project:archive", status: "archived" },
+      rank: 0,
+    });
+    expect(searchPortfolio(index, "bloom agriculture")[0]?.row.id).toBe(row.id);
+    expect(searchPortfolio(index, "archived agriculture").map((match) => match.row.id)).toEqual([
+      "project:archive",
+    ]);
+    expect(searchPortfolio(index, "").map((match) => match.row.id)).toEqual([
+      row.id,
+      "project:notes",
+      "project:archive",
+    ]);
+  });
+
+  it("finds task requests through titles, aliases and purpose without weak substring matches", () => {
+    const fertilizerPractice = {
+      ...row,
+      id: "project:fertilizer-practice",
+      title: "Fertilizer Practice",
+      purpose: "Work through a nutrient calculation",
+      aliases: [],
+    };
+    const taskIndex = indexPortfolio(
+      JSON.stringify({
+        rows: [
+          {
+            ...fertilizerPractice,
+            id: "project:retired",
+            title: "Early Fertilizer Practice",
+            status: "archived",
+          },
+          fertilizerPractice,
+          {
+            ...row,
+            id: "project:trips",
+            title: "Trail Planner",
+            aliases: ["Camping Gear"],
+            purpose: "Track equipment",
+          },
+          {
+            ...row,
+            id: "project:field-notes",
+            title: "Field Notes",
+            aliases: ["Camping Gearboxes"],
+            purpose: "Review fertilizer practices and farm gearboxes",
+          },
+        ],
+      }),
+    );
+
+    const practice = searchPortfolio(taskIndex, "I want to practice fertilizer calculations");
+    expect(practice.map((match) => match.row.id)).toEqual([
+      fertilizerPractice.id,
+      "project:retired",
+    ]);
+    expect(practice[0]?.rank).toBeGreaterThanOrEqual(2);
+    expect(
+      searchPortfolio(taskIndex, "help me find camping gear").map((match) => match.row.id),
+    ).toEqual(["project:trips"]);
+    expect(searchPortfolio(taskIndex, "fertilizer gear")).toEqual([]);
+    expect(searchPortfolio(taskIndex, "camping gearb")[0]?.row.id).toBe("project:field-notes");
+  });
+
+  it("uses a single linked repo as a scratch hint, indexes multiple repos and gives explicit filing priority", () => {
+    const a = { host: "github.com", repository: "andredubbs/example" };
+    const b = { host: "github.com", repository: "andredubbs/second" };
+    const scratch = { pullRequests: [a, a] };
+    expect(filingLabel(scratch, true)).toBe("↗ example");
+    expect(filingLabel(scratch, false)).toBeUndefined();
+    expect(filingLabel({ pullRequests: [a, b] }, true)).toBeUndefined();
+    expect(filingLabel({ pullRequests: [{ ...a, host: "unrelated" }] }, true)).toBeUndefined();
+    expect(filingSearch({ pullRequests: [a, b] })).toBe("example second");
+    expect(filingLabel({ ...scratch, source: { tags: [projectTag(row)] } }, true)).toBe("Orchard");
+  });
+
+  it("keeps project filing reversible without altering other tags or treating old sources as packages", () => {
+    const pkg = {
+      ...row,
+      title: "Orchard",
+      kind: "Package",
+      target: "estate",
+      id: "urn:estate:package:python/orchard",
+      destination: "estate/packages/python/orchard",
+    };
+    const tag = projectTag(pkg);
+    expect(packagePath({ ...pkg, destination: "estate/packages/../client" })).toBe("");
+    expect(packagePath({ ...pkg, id: row.id })).toBe("");
+    expect(packagePath(pkg)).toBe("packages/python/orchard");
+    expect(projectTag({ ...row, title: "X".repeat(100) }).length).toBeLessThanOrEqual(64);
+    expect(assignedProject(["foreign", tag])).toBe("Estate / Orchard");
+    expect(assignmentChanges(["foreign", tag], tag)).toEqual([]);
+    expect(assignmentChanges(["foreign", tag], projectTag(row))).toEqual([
+      { tag: projectTag(row), tagged: true },
+      { tag, tagged: false },
+    ]);
+    expect(assignmentChanges(["foreign", tag], null)).toEqual([{ tag, tagged: false }]);
+    expect(
+      projectSuggestions(index, "Prune Orchard trees", ["project:archive"]).map((e) => e.row.id),
+    ).toEqual([row.id]);
+    // Only a previously saved legacy draft can still have an explicit pending assignment.
+    const legacy =
+      'Project "Orchard" · urn:estate:package:python/orchard\npackages/python/orchard\n\n';
+    rememberDraftProject("env", "draft", pkg);
+    expect(takeDraftProject("other", "draft", legacy)).toBeNull();
+    expect(takeDraftProject("env", "draft", legacy)).toBe(tag);
+    expect(takeDraftProject("env", "draft", legacy)).toBeNull();
+    rememberDraftProject("env", "existing", pkg);
+    expect(takeDraftProject("env", "existing", "Existing instructions")).toBeNull();
+  });
+
+  it("keeps malformed records out of the picker and free text out of the composer", () => {
+    expect(indexPortfolio('{"rows":[')).toEqual([]);
+    expect(indexPortfolio(JSON.stringify({ rows: [{ ...row, id: "bad id" }] }))).toEqual([]);
   });
 });

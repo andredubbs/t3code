@@ -4,13 +4,11 @@ import {
   useComposerDraftModelState,
 } from "../../composerDraftStore";
 import { draftModelSelectionApplies } from "../../lib/chatThreadActions";
-import {
-  type ModelSelection,
-  type ProjectId,
-  ProviderDriverKind,
-  type ScopedThreadRef,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   NO_PROVIDER_MODEL_SELECTION,
   providerInstanceEntriesFor,
@@ -58,7 +56,18 @@ export function useComposerProviderModel(
     settings,
     activeProjectId,
   );
+  const chosenDraft =
+    draftModelSelectionApplies(draftModelState, threadStarted) && draftModelState.activeProvider
+      ? draftModelState.modelSelectionByProvider[draftModelState.activeProvider]
+      : undefined;
+  const pinnedSelection =
+    chosenDraft && (draftModelState.modelSelectionExplicit || chosenDraft.pinned)
+      ? chosenDraft
+      : threadModelSelection?.pinned === true
+        ? threadModelSelection
+        : null;
   const selection = resolveComposerProviderSelection({
+    exactInstanceId: pinnedSelection?.instanceId,
     entries: providerInstanceEntries,
     candidateInstanceIds: [
       draftModelSelectionApplies(draftModelState, threadStarted)
@@ -87,7 +96,7 @@ export function useComposerProviderModel(
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;
   const composerProviderState = getComposerProviderState({
     provider: selectedProvider,
-    model: modelState.selectedModel,
+    model: pinnedSelection?.model ?? modelState.selectedModel,
     models: selectedProviderModels,
     promptInjectionState,
     modelOptions: modelState.modelOptions?.[selectedInstanceId],
@@ -99,7 +108,8 @@ export function useComposerProviderModel(
     selectedProvider,
     selectedProviderModels,
     composerModelOptions: modelState.modelOptions,
-    selectedModel: modelState.selectedModel,
+    selectedModel: pinnedSelection?.model ?? modelState.selectedModel,
+    modelPinned: pinnedSelection !== null,
     composerProviderState,
   };
 }

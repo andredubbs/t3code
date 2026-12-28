@@ -1,90 +1,188 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
   RunId,
   ThreadId,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2DomainEvent,
-  type ServerProvider,
-} from "@t3tools/contracts";
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
-import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
-  autoFallbackReturnRecord,
+  makeRun,
+  makeThread,
+  runEvent,
+  threadCreatedEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { ProviderPoolLeaseService } from "./ProviderPoolAdmission.ts";
+import { makeReleaseQueue, ReleaseQueue } from "./ReleaseQueue.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
+import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import {
   limitFallbackCommand,
   limitFallbackReturnDecision,
-  limitRecoveryCommand,
+  autoFallbackReturnRecord,
   MAX_AUTO_FALLBACK_HOPS,
   MIN_AUTO_FALLBACK_RETURN_MS,
 } from "./UsageLimitRecoveryWorker.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
-    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
     const startMs = Date.parse("2026-07-01T09:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    const startAt = DateTime.makeUnsafe(startMs);
     const queries = yield* Queue.unbounded<number>();
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-    const layer = UsageLimitRecoveryWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getLimitRecoveryCandidates: () =>
-              Clock.currentTimeMillis.pipe(
-                Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - startMs)),
-                Effect.as([]),
-              ),
-            // One armed thread resets at 60s.
-            getLimitRecoveryWakeAt: (now) =>
-              Effect.succeed(
-                DateTime.toEpochMillis(now) < startMs + 60_000 ? startMs + 60_000 : null,
-              ),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({}),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed({
-              autoResumeLimitedThreads: true,
-              snoozeLimitedThreads: false,
-            } as never),
-            streamChanges: Stream.never,
-          }),
-        ),
-      ),
+    const settings = {
+      autoResumeLimitedThreads: true,
+      snoozeLimitedThreads: false,
+    };
+
+    const databaseLayer = SqlitePersistence.layerMemory;
+    const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+      { name: "usage-limit-recovery-worker" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      { databaseLayer, runEffectWorker: false, settings },
     );
+    const observedProjectionStore = Layer.effect(
+      ProjectionStore.ProjectionStoreV2,
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        return ProjectionStore.ProjectionStoreV2.of({
+          ...store,
+          getLimitRecoveryCandidates: (now) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - startMs)),
+              Effect.andThen(store.getLimitRecoveryCandidates(now)),
+            ),
+        });
+      }),
+    ).pipe(Layer.provide(baseRuntime));
+
+    const workerDeps = Layer.mergeAll(
+      baseRuntime,
+      observedProjectionStore,
+      Scheduler.layer,
+      ServerSettings.layerTest(settings),
+    );
+
+    const threadId = ThreadId.make("thread:limit-recovery-idle-sweep");
+    const armedRunId = RunId.make("run:limit-recovery-armed");
+    const failedRunId = RunId.make("run:limit-recovery-failed");
+
     yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      // Seed one armed thread whose resetAt is 60s ahead so SQLite reports a 60s wake time.
+      const thread = makeThread(threadId, startAt, {
+        limitRecovery: {
+          runId: armedRunId,
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000)),
+          autoResume: true,
+        },
+      });
+      yield* sink.write({
+        events: [
+          threadCreatedEvent("event:limit-sweep:thread", thread, startAt),
+          runEvent(
+            "event:limit-sweep:armed-run",
+            "run.created",
+            makeRun(threadId, armedRunId, startAt, {
+              status: "completed",
+              completedAt: startAt,
+            }),
+            startAt,
+          ),
+        ],
+      });
+
+      yield* Layer.build(UsageLimitRecoveryWorker.layer);
+
       assert.equal(yield* Queue.take(queries), 0);
       // Eleven idle ticks before the recorded wake time, then the wake tick itself.
       yield* TestClock.adjust("60 seconds");
       assert.equal(yield* Queue.take(queries), 60_000);
-      yield* Queue.offer(events, {
-        type: "turn-item.updated",
-        payload: { type: "assistant_message" },
-      } as never);
+
+      const streamingEvent: OrchestrationV2DomainEvent = turnItemUpdatedEvent(
+        "event:limit-sweep:assistant-delta",
+        {
+          id: TurnItemId.make("item:limit-sweep:assistant"),
+          threadId,
+          runId: armedRunId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "running",
+          title: null,
+          startedAt: DateTime.makeUnsafe(startMs + 60_000),
+          completedAt: null,
+          updatedAt: DateTime.makeUnsafe(startMs + 60_000),
+          type: "assistant_message",
+          messageId: MessageId.make("message:limit-sweep:assistant"),
+          text: "working",
+          streaming: true,
+        },
+        DateTime.makeUnsafe(startMs + 60_000),
+      );
+      yield* sink.write({ events: [streamingEvent] });
       yield* TestClock.adjust("30 seconds");
-      yield* Queue.offer(events, { type: "run.updated", payload: { status: "failed" } } as never);
+
+      const failedAt = DateTime.makeUnsafe(startMs + 90_000);
+      yield* sink.write({
+        events: [
+          runEvent(
+            "event:limit-sweep:failed-run",
+            "run.updated",
+            makeRun(threadId, failedRunId, failedAt, {
+              ordinal: 2,
+              status: "failed",
+              completedAt: failedAt,
+            }),
+            failedAt,
+          ),
+        ],
+      });
       yield* TestClock.adjust("5 seconds");
-      // A streaming item at 90s does not wake it; the failed run does on the 95s tick.
+      // A streaming item does not wake the worker; the failed run does on the 95s tick.
       assert.equal(yield* Queue.take(queries), 95_000);
-    }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(workerDeps));
   }),
 );
 
@@ -95,6 +193,7 @@ const failedThread = (failedAgoMs: number, resetAgoMs: number) => {
   const failedAt = DateTime.makeUnsafe(nowMs - failedAgoMs);
   const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
     id: ThreadId.make("thread:limited"),
+    providerInstanceId: ProviderInstanceId.make("claudeAgent"),
     status: "failed",
     lastErrorClass: "usage_limit",
     usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - resetAgoMs)),
@@ -122,6 +221,247 @@ describe("limitRecoveryCommand arming", () => {
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
   });
+
+  it.effect.each([
+    { cancel: "after its limit", cancelStatus: "failed", resumed: false },
+    { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
+    { cancel: "never", cancelStatus: null, resumed: true },
+  ] as const)(
+    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed",
+    ({ cancel, cancelStatus, resumed }) =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const modelSelection = { instanceId, model: "claude-test" };
+        const cwd = yield* checkpointWorkspace("task-cancel-usage-limit");
+        let limitInFlight: Effect.Effect<void> = Effect.void;
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId,
+          driver,
+          model: modelSelection.model,
+          cwd,
+          capabilities: ClaudeProviderCapabilities,
+          turns,
+          onInterrupt: () => Effect.suspend(() => limitInFlight),
+        });
+        const sweeps = new Map<string, Effect.Effect<void>>();
+        const base = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-task-cancel-usage-limit-",
+          name: "task-cancel-usage-limit",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          settings: { autoResumeLimitedThreads: true },
+          environmentDescriptor: descriptorOf(
+            EnvironmentId.make("environment:task-cancel-limit"),
+            "Task Cancel Limit",
+          ),
+        });
+        const layerTest = Layer.merge(
+          OrchestratorMcpService.layer,
+          UsageLimitRecoveryWorker.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    const context = yield* Effect.context<R>();
+                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                  }),
+              }),
+            ),
+          ),
+        ).pipe(Layer.provideMerge(base));
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const parentThreadId = ThreadId.make("thread:task-cancel-limit-parent");
+          // Read the cursor before forking: `streamDomainEvents` reads it only once the fiber
+          // runs, so an event committed in between would be missed and the join would hang.
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            eventSink
+              .latestSequence()
+              .pipe(
+                Effect.flatMap((afterSequence) =>
+                  orchestrator
+                    .streamDomainEventsFrom(afterSequence)
+                    .pipe(
+                      Stream.filter(predicate),
+                      Stream.take(1),
+                      Stream.runDrain,
+                      Effect.forkScoped,
+                    ),
+                ),
+              );
+          const turnRunning = () =>
+            watch(
+              (event) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-parent"),
+            threadId: parentThreadId,
+            projectId: ProjectId.make("project:task-cancel-limit"),
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-parent"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:start-parent"),
+            text: "Delegate a review",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(parentRunning);
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          const childRunning = yield* turnRunning();
+          const delegation = {
+            type: "delegated_task.request",
+            commandId: CommandId.make("delegate"),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Review the change",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          } as const;
+          yield* orchestrator.dispatch(delegation);
+          yield* worker.drain();
+          yield* Fiber.join(childRunning);
+          const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+          const childThreadId = task.childThreadId!;
+          const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+          const childTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+            .providerTurns[0]!;
+          const sweep = Effect.andThen(
+            Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
+            worker.drain(),
+          );
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("environment:task-cancel-limit"),
+            requestNamespace: "provider-session:task-cancel-limit",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "provider-session:task-cancel-limit",
+              providerInstanceId: instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+          const cancelTask = Effect.gen(function* () {
+            const result = yield* service.cancelTask(scope, {
+              taskId: task.id,
+              clientRequestId: "cancel-task",
+            });
+            yield* worker.drain();
+            return result.status;
+          });
+          const now = yield* DateTime.now;
+          const childFailed = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === child.turn.runId &&
+              event.payload.status === "failed",
+          );
+          const hitLimit = Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...childTurn, status: "failed", completedAt: now },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: childTurn.providerThreadId,
+                providerTurnId: childTurn.id,
+                runOrdinal: child.turn.runOrdinal,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: {
+                  class: "usage_limit",
+                  message: "Claude usage limit reached.",
+                  code: null,
+                  retryable: null,
+                  resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+                },
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(child.events, event),
+            { discard: true },
+          );
+          let cancelled: string | null = null;
+          if (cancel === "as its limit lands") {
+            limitInFlight = hitLimit;
+            cancelled = yield* cancelTask;
+          } else {
+            yield* hitLimit;
+          }
+          yield* Fiber.join(childFailed);
+          yield* worker.drain();
+          yield* sweep;
+          if (cancel === "after its limit") cancelled = yield* cancelTask;
+          if (cancel === "never") {
+            const sibling = { ...delegation, commandId: CommandId.make("waiting-sibling") };
+            yield* orchestrator.dispatch(sibling);
+            const siblings = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents;
+            const parked = yield* Deferred.make<void>();
+            const start = yield* worker
+              .runOnce({
+                launchSlot: { capacity: 1, release: Deferred.succeed(parked, undefined) },
+              })
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(parked);
+            yield* TestClock.adjust("59 seconds");
+            yield* orchestrator.dispatch(sibling);
+            assert.deepEqual(
+              (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.map(
+                (item) => item.id,
+              ),
+              siblings.map((item) => item.id),
+            );
+            assert.lengthOf(turns, 2);
+            yield* service.cancelTask(scope, {
+              taskId: siblings.find((item) => item.id !== task.id)!.id,
+              clientRequestId: "cancel-waiting",
+            });
+            yield* Fiber.join(start);
+            yield* TestClock.adjust("1 second");
+            assert.lengthOf(turns, 2);
+          }
+          assert.equal(cancelled, cancelStatus);
+          if (cancel !== "never") yield* TestClock.adjust("1 minute");
+          yield* sweep;
+          const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
+          assert.deepEqual(
+            childAfter.messages.flatMap((message) =>
+              message.role === "user" ? [message.text] : [],
+            ),
+            resumed ? ["Review the change", "Continue where you left off."] : ["Review the change"],
+          );
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
 });
 
 function makeProvider(
@@ -142,7 +482,15 @@ function makeProvider(
     checkedAt: "2026-10-19T11:55:00.000Z",
     models:
       driver === "antigravity"
-        ? [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null }]
+        ? [
+            { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+            {
+              slug: "gemini-4-hydrogen",
+              name: "Gemini 4 Hydrogen",
+              isCustom: false,
+              capabilities: null,
+            },
+          ]
         : [{ slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
     slashCommands: [],
     skills: [],
@@ -233,6 +581,121 @@ describe("limitFallbackCommand automatic failover", () => {
     }
   });
 
+  // 2026-12-20 17:11Z: 18 threads whose Claude seat was limited moved to antigravity-icloud, whose live
+  // session no longer offered Helium. The refusal is not a usage limit, so the chain stopped after
+  // one hop although antigravity-stunkcandy still served the model.
+  describe("a fallback seat that refuses the model", () => {
+    const run1 = RunId.make("run:1");
+    const run2 = RunId.make("run:2");
+    const refused = (instance: string): ProjectionStore.ProjectionLimitRecoveryCandidate => ({
+      ...failedThread(30_000, -48 * HOUR_MS),
+      latestRunId: run2,
+      lastErrorClass: "provider_error",
+      usageLimitResetAt: null,
+      seatUnavailable: true,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make(instance),
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+    });
+    const chain = [
+      { id: run1, providerInstanceId: ProviderInstanceId.make("antigravity") },
+      {
+        id: run2,
+        providerInstanceId: ProviderInstanceId.make("antigravity-icloud"),
+        manualContinuationOfRunId: run1,
+      },
+    ];
+
+    it("continues on the healthy seat that serves the same model and names why", () => {
+      const cmd = limitFallbackCommand({
+        thread: refused("antigravity-icloud"),
+        nowMs,
+        providers,
+        settings,
+        runs: chain,
+      });
+      assert.equal(cmd?.type, "message.dispatch");
+      if (cmd?.type === "message.dispatch") {
+        assert.equal(cmd.manualContinuationOfRunId, run2);
+        assert.deepEqual(cmd.modelSelection, {
+          instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+          model: "gemini-4-neon",
+          options: [{ id: "thought_level", value: "high" }],
+        });
+        assert.include(cmd.notification?.summary ?? "", "could not serve gemini-4-neon");
+      }
+    });
+
+    it("never goes back to a seat that already failed in the chain", () => {
+      const thread = {
+        ...refused("antigravity-stunkcandy"),
+        latestRunId: RunId.make("run:3"),
+      };
+      const cmd = limitFallbackCommand({
+        thread,
+        nowMs,
+        providers: [agStunkcandy, agIcloud],
+        settings,
+        runs: [
+          ...chain,
+          {
+            id: RunId.make("run:3"),
+            providerInstanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+            manualContinuationOfRunId: run2,
+          },
+        ],
+      });
+      assert.isNull(cmd);
+    });
+
+    it("leaves a refusal alone when the router did not put the thread on that seat", () => {
+      const onlyHop = [
+        { id: run2, providerInstanceId: ProviderInstanceId.make("antigravity-icloud") },
+      ];
+      assert.isNull(
+        limitFallbackCommand({
+          thread: refused("antigravity-icloud"),
+          nowMs,
+          providers,
+          settings,
+          runs: onlyHop,
+        }),
+      );
+    });
+
+    it("is not a candidate unless the candidate query marked the seat unavailable", () => {
+      const thread = { ...refused("antigravity-icloud") } as {
+        -readonly [
+          K in keyof ProjectionStore.ProjectionLimitRecoveryCandidate
+        ]: ProjectionStore.ProjectionLimitRecoveryCandidate[K];
+      };
+      delete thread.seatUnavailable;
+      assert.isNull(limitFallbackCommand({ thread, nowMs, providers, settings, runs: chain }));
+    });
+
+    it("keeps the hop cap", () => {
+      const hops = [1, 2, 3, 4, 5].map((n) => RunId.make(`run:h${n}`));
+      const longChain = hops.map((id, index) => ({
+        id,
+        providerInstanceId: ProviderInstanceId.make(
+          index % 2 === 0 ? "antigravity" : "antigravity-icloud",
+        ),
+        ...(index === 0 ? {} : { manualContinuationOfRunId: hops[index - 1]! }),
+      }));
+      assert.isNull(
+        limitFallbackCommand({
+          thread: { ...refused("antigravity-icloud"), latestRunId: hops[4]! },
+          nowMs,
+          providers,
+          settings,
+          runs: longChain,
+        }),
+      );
+    });
+  });
+
   it("does not ambush stale failures older than 15 minutes or already-armed runs", () => {
     const stale: ProjectionStore.ProjectionLimitRecoveryCandidate = {
       ...failedThread(20 * 60 * 1000, -48 * HOUR_MS),
@@ -275,8 +738,10 @@ describe("limitFallbackCommand automatic failover", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
               getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
@@ -358,8 +823,10 @@ describe("limitFallbackCommand automatic failover", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               // Production keeps only live runs and the latest one here.
               getRuntimeRecoveryProjection: () =>
                 Effect.succeed({ runs: [runs.get(run2)] } as never),
@@ -448,7 +915,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
     autoFallbackLimitedThreads: true,
     // The configured chain leads with another provider, and its order wins when that provider is open.
     fallbackModelSelections: [
-      { instanceId: antigravity.instanceId, model: "gemini-4-neon" },
+      { instanceId: antigravity.instanceId, model: "gemini-4-hydrogen" },
       { instanceId: opencode.instanceId, model: "opencode/deepseek-v4.1-flash-free" },
     ],
   };
@@ -527,8 +994,10 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         Layer.provide(
           Layer.mergeAll(
             Scheduler.layer,
+            Layer.sync(ReleaseQueue, makeReleaseQueue),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryCandidates: () =>
+                Effect.succeed([{ ...candidate, latestRunModel: candidate.modelSelection!.model }]),
               getRuntimeRecoveryProjection: () => Effect.succeed({ runs: [] } as never),
               getRun: () => Effect.undefined,
               getLimitRecoveryWakeAt: () => Effect.succeed(null),
@@ -556,7 +1025,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
         if (cmd.type === "message.dispatch") {
           assert.deepEqual(cmd.modelSelection, {
             instanceId: opencode.instanceId,
-            model: "opencode-go/iceman-contributor-free",
+            model: "opencode-go/beam-contributor",
           });
           assert.equal(cmd.manualContinuationOfRunId, candidate.latestRunId);
         }
@@ -598,7 +1067,8 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
       });
     }
   });
-  it("still walks the configured chain in order after a Zen cap while another provider is open", () => {
+  // 2026-12-20: a free thread never steps up to a paid subscription; it stays on free models.
+  it("keeps a Zen-capped free thread on free models instead of climbing the paid chain", () => {
     const cmd = limitFallbackCommand({
       thread: zenFailure(RunId.make("run:limited"), "opencode/deepseek-v4.1-flash-free"),
       nowMs,
@@ -608,7 +1078,7 @@ describe("limitFallbackCommand after an OpenCode Zen free cap", () => {
     });
     assert.equal(cmd?.type, "message.dispatch");
     if (cmd?.type === "message.dispatch") {
-      assert.equal(cmd.modelSelection?.instanceId, antigravity.instanceId);
+      assert.equal(cmd.modelSelection?.instanceId, opencode.instanceId);
     }
   });
 });
@@ -633,12 +1103,11 @@ describe("auto-fallback primary model return", () => {
   };
   const makeTestProvider = (
     instanceId: string,
-    driver: ProviderDriverKind,
+    driver: string,
     modelSlug: string,
     remainingPct: number,
   ): ServerProvider => ({
-    provider: driver,
-    driver,
+    driver: ProviderDriverKind.make(driver),
     instanceId: ProviderInstanceId.make(instanceId),
     displayName: instanceId,
     enabled: true,
@@ -667,14 +1136,23 @@ describe("auto-fallback primary model return", () => {
     ...DEFAULT_SERVER_SETTINGS,
     autoFallbackLimitedThreads: true,
     providerInstances: {
-      [originSelection.instanceId]: { driver: "antigravity" as const, enabled: true, config: {} },
-      [fallbackSelection.instanceId]: { driver: "claudeAgent" as const, enabled: true, config: {} },
+      [originSelection.instanceId]: {
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        config: {},
+      },
+      [fallbackSelection.instanceId]: {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        config: {},
+      },
     },
   };
   const makeProjection = (overrides?: {
     modelSelection?: typeof fallbackSelection | typeof originSelection;
     runStatus?: "completed" | "running";
     archivedAt?: DateTime.Utc | null;
+    settledOverride?: "settled";
   }) =>
     ({
       thread: {
@@ -683,7 +1161,7 @@ describe("auto-fallback primary model return", () => {
         providerInstanceId: (overrides?.modelSelection ?? fallbackSelection).instanceId,
         modelSelection: overrides?.modelSelection ?? fallbackSelection,
         archivedAt: overrides?.archivedAt ?? null,
-        settledOverride: null,
+        settledOverride: overrides?.settledOverride ?? null,
       },
       runs: [
         {
@@ -712,6 +1190,48 @@ describe("auto-fallback primary model return", () => {
         originSelection,
       );
     }
+  });
+
+  it("returns an unmetered origin only after its key, sign-in or setup changed", () => {
+    const { usageLimits: _none, ...unmetered } = makeTestProvider(
+      originSelection.instanceId,
+      "antigravity",
+      originSelection.model,
+      100,
+    );
+    const decide = (originRepaired: boolean, projection = makeProjection()) =>
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [unmetered],
+        settings,
+        originRepaired,
+      }).action;
+    assert.equal(decide(false), "keep");
+    assert.equal(decide(true), "restore");
+    // Filing a thread away does not make the stand-in its home.
+    assert.equal(decide(true, makeProjection({ settledOverride: "settled" })), "keep");
+  });
+
+  // 2026-12-19: the user lowered the fallback's effort; the return switched the thread anyway.
+  it("keeps an effort the user chose on the fallback model", () => {
+    const decision = limitFallbackReturnDecision({
+      record,
+      projection: makeProjection({
+        modelSelection: {
+          ...fallbackSelection,
+          options: [{ id: "effort", value: "medium" }],
+        } as never,
+      }),
+      nowMs,
+      providers: [
+        makeTestProvider("antigravity-stunkcandy", "antigravity", "gemini-4-neon", 24),
+        makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-5-5", 65),
+      ],
+      settings,
+    });
+    assert.equal(decision.action, "drop");
   });
 
   it("keeps waiting while thread has an active run or primary headroom is below 5%", () => {
@@ -804,9 +1324,9 @@ describe("auto-fallback primary model return", () => {
 describe("limitFallbackCommand incident: each target once, in fallbackModelSelections order", () => {
   const chainSettings = [
     ["muse-api", "muse-ember-1.1"],
-    ["antigravity-stunkcandy", "gemini-4-neon"],
-    ["antigravity-icloud", "gemini-4-neon"],
-    ["antigravity", "gemini-4-neon"],
+    ["antigravity-stunkcandy", "gemini-4-hydrogen"],
+    ["antigravity-icloud", "gemini-4-hydrogen"],
+    ["antigravity", "gemini-4-hydrogen"],
     ["antigravity-stunkcandy", "gemini-4-carbon"],
     ["codex-cornell", "gpt-6.2-sol"],
     ["codex-gmail", "gpt-6.2-sol"],
@@ -916,9 +1436,9 @@ describe("limitFallbackCommand incident: each target once, in fallbackModelSelec
       attempts.map((attempt) => `${attempt.instanceId}/${attempt.model}`),
       [
         "muse-api/muse-ember-1.1",
-        "antigravity-stunkcandy/gemini-4-neon",
-        "antigravity-icloud/gemini-4-neon",
-        "antigravity/gemini-4-neon",
+        "antigravity-stunkcandy/gemini-4-hydrogen",
+        "antigravity-icloud/gemini-4-hydrogen",
+        "antigravity/gemini-4-hydrogen",
       ],
     );
     assert.equal(new Set(attempts.map((a) => a.instanceId)).size, attempts.length);
@@ -1105,6 +1625,110 @@ describe("auto-fallback return holds until the origin's named reset", () => {
         settings,
       }).action,
       "restore",
+    );
+  });
+
+  it("restores before originResetAtMs when the origin window genuinely rolls over early to a later reset", () => {
+    const nowMs = Date.parse("2026-12-14T16:35:00.000Z");
+    const oldResetMs = Date.parse("2026-12-20T01:40:20.000Z");
+    const newResetIso = "2026-12-21T16:23:36.000Z";
+    const originSelection = {
+      instanceId: ProviderInstanceId.make("codex-gmail"),
+      model: "gpt-6.3-astra",
+    };
+    const fallbackSelection = {
+      instanceId: ProviderInstanceId.make("antigravity-stunkcandy"),
+      model: "gemini-4-neon",
+    };
+    const codexResetEarly: ServerProvider = {
+      instanceId: originSelection.instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex — gmail",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      models: [
+        { slug: originSelection.model, name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 0,
+            resetsAt: newResetIso,
+          },
+        ],
+      },
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoFallbackLimitedThreads: true,
+      providerInstances: {
+        [codexResetEarly.instanceId]: { driver: codexResetEarly.driver, enabled: true, config: {} },
+      },
+    };
+    const projection = {
+      thread: {
+        id: ThreadId.make("thread:codex-early-reset"),
+        projectId: "proj:1",
+        providerInstanceId: fallbackSelection.instanceId,
+        modelSelection: fallbackSelection,
+        archivedAt: null,
+        settledOverride: null,
+      },
+      runs: [{ id: RunId.make("run:1"), status: "completed" }],
+    } as never;
+    const record = {
+      threadId: ThreadId.make("thread:codex-early-reset"),
+      projectId: null,
+      originSelection,
+      fallbackSelection,
+      switchedAtMs: nowMs - 10 * MIN_AUTO_FALLBACK_RETURN_MS,
+      originResetAtMs: oldResetMs,
+    };
+    assert.equal(
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [codexResetEarly],
+        settings,
+      }).action,
+      "restore",
+    );
+    // Still holds if the rolled-over window is already heavily used (> 5% used)
+    const heavilyUsedCodex: ServerProvider = {
+      ...codexResetEarly,
+      usageLimits: {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 40,
+            resetsAt: newResetIso,
+          },
+        ],
+      },
+    };
+    assert.equal(
+      limitFallbackReturnDecision({
+        record,
+        projection,
+        nowMs,
+        providers: [heavilyUsedCodex],
+        settings,
+      }).action,
+      "keep",
     );
   });
 });

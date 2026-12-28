@@ -1,3 +1,4 @@
+import { CompareThreadLayouts } from "./CompareThreadLayouts";
 import {
   DndContext,
   type DragMoveEvent,
@@ -33,7 +34,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useAtomValue } from "@effect/atom-react";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import * as Schema from "effect/Schema";
 
@@ -59,6 +60,7 @@ import {
 } from "@t3tools/client-runtime/thread-row-preview-threads";
 
 import { cn } from "~/lib/utils";
+import { localSidebarRowLayoutSetAt } from "../../hooks/useDefaultTheme";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
@@ -108,7 +110,10 @@ import { SettingResetButton, SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 function saveLayout(layout: SidebarRowLayout) {
-  updateClientSettings({ sidebarRowLayout: storedSidebarRowLayout(layout) });
+  updateClientSettings({
+    sidebarRowLayout: storedSidebarRowLayout(layout),
+    sidebarRowLayoutSetAt: localSidebarRowLayoutSetAt(),
+  });
 }
 
 function useItemLabel() {
@@ -161,6 +166,7 @@ export function SidebarRowLayoutRow() {
             </DialogHeader>
             <DialogPanel>
               <SidebarRowLayoutEditor sensorRef={sensorRef} />
+              <CompareThreadLayouts />
             </DialogPanel>
             <DialogFooter variant="bare">
               <Button
@@ -218,6 +224,7 @@ function SidebarRowLayoutEditor({
   const sensors = useSensors(
     useSensor(SidebarPointerSensor, {
       distance: 4,
+      touchNone: true,
       onAttach: (sensor) => {
         sensorRef.current = sensor;
       },
@@ -717,6 +724,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
   });
   // With several machines, some sample threads run on a second one.
   const showsEnvironments = several ?? spansEnvironments;
+  const remote = environments.find((entry) => entry.environmentId !== environmentId);
   const { layout } = props;
   const localLabel =
     environments.find((environment) => environment.environmentId === environmentId)?.label ?? null;
@@ -793,15 +801,18 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 dropVerb={null}
                 dragOverPinned={false}
                 sweepAction={null}
-                snoozeWakeLabelText={null}
+                snoozedUntil={null}
                 wokeAt={sample.wokeAt}
                 isActive={sample.thread.id === selectedId}
                 isRouteThread={false}
                 readOpensPullRequestsInRightPanel={() => false}
                 jumpLabel={null}
+                previewEnvironmentId={
+                  showsEnvironments && sample.remote ? remote?.environmentId : undefined
+                }
                 environmentLabel={
                   showsEnvironments && sample.remote
-                    ? gt({ context: "sample computer name" })`Studio Mac`
+                    ? (remote?.label ?? gt({ context: "sample computer name" })`Studio Mac`)
                     : localLabel
                 }
                 environmentMachine={

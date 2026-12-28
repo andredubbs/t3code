@@ -41,7 +41,7 @@ const KNOWN_KIND_PATTERN = new RegExp(`^(?!(?:${COMPOSER_CONTEXT_KINDS.join("|")
 export const COMPOSER_CONTEXT_LABEL_MAX_CHARS = 200;
 export const COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS = 64_000;
 const COMPOSER_CONTEXT_ELEMENT_HTML_MAX_CHARS = 8_000;
-const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
+export const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
 export const COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS = 16_000;
 export const COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS = 32_000;
 export const COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS = 8_000;
@@ -49,6 +49,8 @@ export const COMPOSER_CONTEXT_PAGE_URL_MAX_CHARS = 2_048;
 export const COMPOSER_CONTEXT_PAGE_TITLE_MAX_CHARS = 2_048;
 export const COMPOSER_CONTEXT_SHORT_STRING_MAX_CHARS = 2_048;
 export const COMPOSER_CONTEXT_TAG_NAME_MAX_CHARS = 255;
+export const COMPOSER_CONTEXT_PREVIEW_ELEMENTS_MAX = 50;
+export const COMPOSER_CONTEXT_PREVIEW_STYLE_CHANGES_MAX = 200;
 
 export const ComposerContextId = TrimmedNonEmptyString.check(
   Schema.isMaxLength(CONTEXT_ID_MAX_CHARS),
@@ -165,9 +167,17 @@ export const PreviewAnnotationContextRecord = Schema.Struct({
   pageTitle: PageTitle,
   comment: BoundedString(COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS),
   targetSummary: ShortString,
-  styleChanges: Schema.Array(ShortString).check(Schema.isMaxLength(200)),
-  elements: Schema.optionalKey(Schema.Array(ElementContextDetails).check(Schema.isMaxLength(50))),
-  elementIds: Schema.optionalKey(Schema.Array(ShortString).check(Schema.isMaxLength(50))),
+  styleChanges: Schema.Array(ShortString).check(
+    Schema.isMaxLength(COMPOSER_CONTEXT_PREVIEW_STYLE_CHANGES_MAX),
+  ),
+  elements: Schema.optionalKey(
+    Schema.Array(ElementContextDetails).check(
+      Schema.isMaxLength(COMPOSER_CONTEXT_PREVIEW_ELEMENTS_MAX),
+    ),
+  ),
+  elementIds: Schema.optionalKey(
+    Schema.Array(ShortString).check(Schema.isMaxLength(COMPOSER_CONTEXT_PREVIEW_ELEMENTS_MAX)),
+  ),
   regionCount: Schema.optionalKey(NonNegativeInt),
   strokeCount: Schema.optionalKey(NonNegativeInt),
   styleChangeDetails: Schema.optionalKey(
@@ -179,7 +189,7 @@ export const PreviewAnnotationContextRecord = Schema.Struct({
         previousValue: BoundedString(COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS),
         value: BoundedString(COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS),
       }),
-    ).check(Schema.isMaxLength(200)),
+    ).check(Schema.isMaxLength(COMPOSER_CONTEXT_PREVIEW_STYLE_CHANGES_MAX)),
   ),
   screenshotContextId: Schema.optionalKey(ComposerContextId),
 });
@@ -188,7 +198,7 @@ export type PreviewAnnotationContextRecord = typeof PreviewAnnotationContextReco
 export const ReviewCommentContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("review-comment"),
-  sectionId: Schema.NonEmptyString.check(Schema.isMaxLength(255)),
+  sectionId: Schema.NonEmptyString.check(Schema.isMaxLength(4_096)),
   sectionTitle: ShortString,
   filePath: Schema.NonEmptyString.check(Schema.isMaxLength(2_048)),
   startIndex: NonNegativeInt,
@@ -317,10 +327,18 @@ export const GuestMessageAttribution = Schema.Struct({
 });
 export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 
+/**
+ * The message was, or contains, a next message T3 Code suggested and the person sent. `typed` is
+ * what the person added to it, empty when they sent the suggestion as it was. Set by the server.
+ */
+export const SuggestionOrigin = Schema.Struct({ typed: Schema.String });
+export type SuggestionOrigin = typeof SuggestionOrigin.Type;
+
 /** Structured context riding on a user message. Undecodable records are dropped, not fatal. */
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  suggestion: Schema.optional(SuggestionOrigin),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests use POSIX path joining to match the Linux startup boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- tests use POSIX path joining to match the Linux startup boundary.
 import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 
@@ -70,7 +70,26 @@ describe("DesktopEarlyElectronStartup", () => {
           ...brokenHyprland,
           readHyprctlVersionJson: hyprctlVersion(version),
         }),
-        "WaylandWpColorManagerV1",
+        "FontDataServiceLinux,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
+      );
+    });
+
+    it("disables the font data service and WebAssembly trap handler on every Linux session, keeping the user's list", () => {
+      const session = { ...brokenHyprland, env: {}, ozonePlatform: "x11" };
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch(session),
+        "FontDataServiceLinux,WebAssemblyTrapHandler",
+      );
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch({ ...session, disableFeatures: "Foo" }),
+        "Foo,FontDataServiceLinux,WebAssemblyTrapHandler",
+      );
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch({
+          ...session,
+          enableFeatures: "FontDataServiceLinux,WebAssemblyTrapHandler",
+        }),
+        null,
       );
     });
   });

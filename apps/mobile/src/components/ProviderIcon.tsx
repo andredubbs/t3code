@@ -5,14 +5,14 @@ import {
   normalizeProviderAccentColor,
   providerAccentForegroundColor,
   providerInstanceInitials,
+  providerInstanceTabMetrics,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import { useId, useState } from "react";
 
 export { providerInstanceNameLabel } from "@t3tools/client-runtime/state/thread-provider-instance";
-import { resolveOfficialAcpRegistryIconUrl } from "@t3tools/contracts";
+import { resolveOfficialAcpRegistryIconUrl } from "@t3tools/contracts/acpRegistry";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { AppText as Text } from "./ui/AppText";
-import { cn } from "../lib/cn";
 import {
   elevenLabsIcon,
   getProviderClient,
@@ -109,7 +109,7 @@ export function ProviderIcon(props: ProviderIconProps) {
   const packageIcon =
     props.provider === "openrouter"
       ? openRouterIcon
-      : props.provider === "xai"
+      : props.provider === "xai" || props.provider === "grok"
         ? xaiIcon
         : props.provider === "elevenlabs"
           ? elevenLabsIcon
@@ -154,6 +154,19 @@ export function ProviderIcon(props: ProviderIconProps) {
     );
   }
 
+  if (props.provider !== "codex") {
+    return (
+      <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+        <Path
+          stroke={mono}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          d="M12 2.5 21.5 8v8L12 21.5 2.5 16V8L12 2.5Z M2.5 8l9.5 5.5L21.5 8 M12 13.5v8"
+        />
+      </Svg>
+    );
+  }
+
   return (
     <Svg width={size} height={size} viewBox="100 100 411 411" fill="none">
       <Path
@@ -173,53 +186,73 @@ export function ProviderInstanceIcon(props: {
   readonly displayName: string;
   readonly accentColor?: string;
   readonly showBadge?: boolean;
+  readonly badgeText?: string;
   readonly surfaceColor?: string;
+  /** "corner" keeps the logo centered in a fixed slot; the tab then hangs outside it. */
+  readonly badgePlacement?: "inline" | "corner";
   readonly surfaceClassName?: string;
 }) {
+  const { themeAppearance } = useAppearancePreferences();
+  const isDarkMode = themeAppearance === "dark";
+  const size = props.size ?? 16;
   const accentColor = normalizeProviderAccentColor(props.accentColor);
+  const tab = providerInstanceTabMetrics(size);
+  const corner = props.badgePlacement === "corner";
+  const badge = props.showBadge ? (
+    <View
+      className={props.surfaceColor ? undefined : (props.surfaceClassName ?? "border-screen")}
+      style={{
+        height: tab.height + tab.ring * 2,
+        ...(corner
+          ? { width: tab.cornerWidth + tab.ring * 2 }
+          : { paddingHorizontal: tab.paddingHorizontal }),
+        borderRadius: tab.borderRadius + tab.ring,
+        borderWidth: tab.ring,
+        ...(props.surfaceColor ? { borderColor: props.surfaceColor } : {}),
+        backgroundColor: accentColor ?? (isDarkMode ? "#454545" : "#e4e4e7"),
+        alignItems: "center",
+        justifyContent: "center",
+        ...(corner ? {} : { marginLeft: -tab.overlap, marginBottom: -tab.drop }),
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: tab.fontSize,
+          fontWeight: "700",
+          lineHeight: tab.height,
+          letterSpacing: 0.3,
+          color: accentColor
+            ? providerAccentForegroundColor(accentColor)
+            : isDarkMode
+              ? "#ffffff"
+              : "#171717",
+        }}
+      >
+        {props.badgeText ?? providerInstanceInitials(props.displayName)}
+      </Text>
+    </View>
+  ) : null;
   return (
-    <View style={{ position: "relative" }}>
-      <View style={{ opacity: 0.6 }}>
-        <ProviderIcon iconUrl={props.iconUrl} provider={props.provider} size={props.size} />
-      </View>
-      {props.showBadge ? (
-        // An absolute badge alone is capped at icon width and clips initials.
+    <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
+      <ProviderIcon iconUrl={props.iconUrl} provider={props.provider} size={size} />
+      {corner && badge ? (
+        // An absolute view is capped at the logo width, so a wider anchor holds the tab.
         <View
           pointerEvents="none"
-          style={{ position: "absolute", right: -3, bottom: -3, width: 32, alignItems: "flex-end" }}
+          style={{
+            position: "absolute",
+            left: size - tab.overlap,
+            bottom: -tab.drop,
+            width: 40,
+            alignItems: "flex-start",
+          }}
         >
-          <View
-            className={cn(
-              !accentColor && "bg-card",
-              !props.surfaceColor && (props.surfaceClassName ?? "border-screen"),
-            )}
-            style={{
-              height: 12,
-              minWidth: 12,
-              paddingHorizontal: 2,
-              borderRadius: 999,
-              borderWidth: 1,
-              ...(props.surfaceColor ? { borderColor: props.surfaceColor } : {}),
-              // An undefined inline key still overrides the className color when styles merge.
-              ...(accentColor ? { backgroundColor: accentColor } : {}),
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Text
-              className={accentColor ? undefined : "text-foreground-muted"}
-              style={{
-                fontSize: 7,
-                fontWeight: "600",
-                lineHeight: 9,
-                ...(accentColor ? { color: providerAccentForegroundColor(accentColor) } : {}),
-              }}
-            >
-              {providerInstanceInitials(props.displayName)}
-            </Text>
-          </View>
+          {badge}
         </View>
-      ) : null}
+      ) : (
+        badge
+      )}
     </View>
   );
 }

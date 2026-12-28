@@ -1,8 +1,13 @@
-import { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  buildPhysicalToLogicalProjectKeyMap,
   buildSidebarProjectPickerEntries,
   buildSidebarProjectSnapshots,
+  filterSidebarProjectScopeKeysByEnvironment,
+  localThreadProject,
+  resolveSidebarProjectScope,
 } from "./sidebarProjectGrouping";
 import type { Project } from "./types";
 
@@ -40,6 +45,100 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 }
 
 describe("environment grouping", () => {
+  it("reuses a grouping index only for the same project snapshot and grouping inputs", () => {
+    const projects = [
+      makeProject({ repositoryIdentity }),
+      makeProject({ repositoryIdentity, environmentId: remoteEnvironmentId }),
+    ];
+    const input = { projects, settings: defaultGroupingSettings, primaryEnvironmentId };
+    const initial = buildPhysicalToLogicalProjectKeyMap(input);
+    expect(new Set(initial.values()).size).toBe(1);
+    expect(buildPhysicalToLogicalProjectKeyMap({ ...input, settings: { ...input.settings } })).toBe(
+      initial,
+    );
+    const split = buildPhysicalToLogicalProjectKeyMap({
+      ...input,
+      settings: { ...input.settings, sidebarProjectGroupingMode: "separate" },
+    });
+    expect(new Set(split.values()).size).toBe(2);
+    expect(
+      buildPhysicalToLogicalProjectKeyMap({ ...input, projects: projects.slice(0, 1) }).size,
+    ).toBe(1);
+    const current = buildPhysicalToLogicalProjectKeyMap(input);
+    const differentOptions = {
+      ...input,
+      settings: { ...input.settings, sidebarProjectGroupingOverrides: {} },
+    };
+    const changed = buildPhysicalToLogicalProjectKeyMap(differentOptions);
+    expect(changed).not.toBe(current);
+    expect(
+      buildPhysicalToLogicalProjectKeyMap({ ...differentOptions, primaryEnvironmentId: null }),
+    ).not.toBe(changed);
+  });
+
+  it("keeps the project when switching hosts through an empty selection", () => {
+    const input = {
+      projects: [
+        makeProject({ repositoryIdentity }),
+        makeProject({ environmentId: remoteEnvironmentId, repositoryIdentity }),
+      ],
+      settings: defaultGroupingSettings,
+      primaryEnvironmentId,
+      resolveEnvironmentLabel: () => null,
+    };
+    const environmentIds = [primaryEnvironmentId, remoteEnvironmentId];
+    const groups = buildSidebarProjectSnapshots({
+      ...input,
+      excludedEnvironmentIds: new Set([remoteEnvironmentId]),
+    });
+    const keys = [groups[0]!.projectKey];
+    const change = { groups, keys, environmentIds, settings: defaultGroupingSettings };
+    expect(
+      filterSidebarProjectScopeKeysByEnvironment({
+        ...change,
+        excludedEnvironmentIds: new Set([primaryEnvironmentId]),
+      }),
+    ).toEqual([]);
+    const empty = new Set(environmentIds);
+    const saved = filterSidebarProjectScopeKeysByEnvironment({
+      ...change,
+      excludedEnvironmentIds: empty,
+    });
+    expect(saved).toEqual(keys);
+    const hidden = buildSidebarProjectSnapshots({ ...input, excludedEnvironmentIds: empty });
+    const remoteOnly = new Set([primaryEnvironmentId]);
+    const restored = filterSidebarProjectScopeKeysByEnvironment({
+      ...change,
+      groups: hidden,
+      keys: saved,
+      excludedEnvironmentIds: remoteOnly,
+    });
+    const scope = resolveSidebarProjectScope({
+      groups: buildSidebarProjectSnapshots({ ...input, excludedEnvironmentIds: remoteOnly }),
+      keys: restored,
+    });
+    expect(scope.projectScopeKeys).toEqual(keys);
+    expect(scope.scopedProjectKeys).toEqual(new Set(["env-remote:project-1"]));
+  });
+
+  it("resolves remote scratch context locally or asks for a target during reconnect", () => {
+    const local = makeProject({ isScratch: true });
+    const remote = makeProject({ environmentId: remoteEnvironmentId, isScratch: true });
+    const ref = { environmentId: remoteEnvironmentId, projectId: remote.id };
+    const resolve = (projects: Project[], id: EnvironmentId | null) =>
+      localThreadProject(projects, ref, id, defaultGroupingSettings);
+    expect(resolve([remote, local], primaryEnvironmentId)).toEqual({
+      environmentId: primaryEnvironmentId,
+      projectId: local.id,
+    });
+    expect(resolve([remote, local], null)).toBeNull();
+    expect(resolve([remote], primaryEnvironmentId)).toBeNull();
+    expect(resolve([remote, makeProject()], primaryEnvironmentId)).toBeNull();
+    expect(
+      resolve([remote, { ...local, archivedAt: "2026-01-02T00:00:00Z" }], primaryEnvironmentId),
+    ).toBeNull();
+  });
+
   it("dedupes stale project rows before logical grouping", () => {
     const staleWithoutRepositoryIdentity = makeProject({
       id: ProjectId.make("project-stale"),
@@ -149,6 +248,31 @@ describe("environment grouping", () => {
       resolveEnvironmentLabel: () => null,
     });
 
+    const viewed = { environmentId: remoteEnvironmentId, projectId: currentRemote.id };
+    const desktop = buildSidebarProjectPickerEntries({
+      groups,
+      preferredProjectRef: viewed,
+      localEnvironmentId: primaryEnvironmentId,
+    });
+    expect(desktop[0]?.targetProject.id).toBe(currentPrimary.id);
+    expect(
+      desktop.find((e) => e.group.projectKey === destinationRepositoryIdentity.canonicalKey)
+        ?.targetProject.id,
+    ).toBe(destinationPrimary.id);
+    expect(
+      localThreadProject(
+        [currentRemote, currentPrimary],
+        viewed,
+        primaryEnvironmentId,
+        defaultGroupingSettings,
+      )?.projectId,
+    ).toBe(currentPrimary.id);
+    expect(
+      localThreadProject([currentRemote, currentPrimary], viewed, primaryEnvironmentId, {
+        ...defaultGroupingSettings,
+        sidebarProjectGroupingMode: "separate",
+      }),
+    ).toBeNull();
     const entries = buildSidebarProjectPickerEntries({
       groups,
       preferredProjectRef: {

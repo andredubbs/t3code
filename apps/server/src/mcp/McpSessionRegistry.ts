@@ -1,4 +1,10 @@
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+/* oxlint-disable effecttsgo/node-builtin-import -- tokens are saved synchronously so a restart right after cannot lose one */
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -6,11 +12,12 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SynchronizedRef from "effect/SynchronizedRef";
-import { HttpServer } from "effect/http";
+import * as HttpServer from "effect/http/HttpServer";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as HeldProcesses from "../process/heldProcesses.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -73,6 +80,35 @@ export interface McpSessionRegistryOptions {
  */
 const DEFAULT_LIVENESS_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
+const writeCredentials = (file: string, records: ReadonlyMap<string, CredentialRecord>) => {
+  const body = [...records.values()].map((record) => ({
+    ...record,
+    scope: { ...record.scope, capabilities: [...record.scope.capabilities] },
+  }));
+  NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(`${file}.new`, JSON.stringify(body), { mode: 0o600 });
+  NodeFS.renameSync(`${file}.new`, file);
+};
+
+// The idle clock restarts at `now`: the stored monotonic reading belonged to the previous process.
+const readCredentials = (file: string, now: AliveMark): ReadonlyMap<string, CredentialRecord> => {
+  try {
+    const body = JSON.parse(NodeFS.readFileSync(file, "utf8")) as Array<any>;
+    return new Map(
+      body.map((record) => [
+        record.tokenHash,
+        {
+          ...record,
+          lastAlive: now,
+          scope: { ...record.scope, capabilities: new Set(record.scope.capabilities) },
+        } as CredentialRecord,
+      ]),
+    );
+  } catch {
+    return new Map();
+  }
+};
+
 const bytesToHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -82,6 +118,11 @@ const tokenFromBytes = (bytes: Uint8Array): string => Buffer.from(bytes).toStrin
 // and wall time that passes while the host sleeps still counts.
 const idleMs = (since: AliveMark, now: AliveMark): number =>
   Math.max(now.wallMs - since.wallMs, now.monotonicMs - since.monotonicMs);
+
+const latestAliveMark = (previous: AliveMark, next: AliveMark): AliveMark => ({
+  wallMs: next.wallMs,
+  monotonicMs: Math.max(previous.monotonicMs, next.monotonicMs),
+});
 
 const getHttpMcpEndpointHost = (address: NetAddress.IpAddress): string =>
   NetAddress.isUnspecified(address)
@@ -96,7 +137,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
-  const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
+  const held = yield* HeldProcesses.HeldProcesses;
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
     ? Effect.sync(() => {
@@ -109,10 +150,64 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           Effect.map((nanos) => Number(nanos / 1_000_000n)),
         ),
       });
+  // A held provider process keeps the token it was started with, so the next server must honour it.
+  const store = held && NodePath.join(held.directory, "tool-tokens.json");
+  const state = yield* SynchronizedRef.make<RegistryState>({
+    records: store ? readCredentials(store, yield* currentAliveMark) : new Map(),
+  });
+  const keep = SynchronizedRef.get(state).pipe(
+    Effect.flatMap(({ records }) =>
+      Effect.sync(() => {
+        // Sessions close while handing over; those are not revocations.
+        if (store && !held.handingOff()) writeCredentials(store, records);
+      }),
+    ),
+  );
   const livenessWindowMs = options.livenessWindowMs ?? DEFAULT_LIVENESS_WINDOW_MS;
   const endpoint = NetAddress.isInetAddress(httpServer.address)
     ? `http://${getHttpMcpEndpointHost(httpServer.address.address)}:${httpServer.address.port}/mcp`
     : "http://127.0.0.1/mcp";
+
+  const isLoopbackReachable = (urlString: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      try {
+        const parsed = new URL(urlString);
+        const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+        const socket = NodeNet.createConnection({ host: parsed.hostname, port });
+        const finish = (ok: boolean) => {
+          socket.removeAllListeners();
+          socket.destroy();
+          resolve(ok);
+        };
+        socket.setTimeout(250, () => finish(false));
+        socket.once("connect", () => finish(true));
+        socket.once("error", () => finish(false));
+      } catch {
+        resolve(false);
+      }
+    });
+
+  // Held agents outlive this server, so they reach its tools by way of the keeper.
+  let cachedRelay = held
+    ? yield* Effect.promise(() => held.relay(endpoint).catch(() => undefined))
+    : undefined;
+  if (held && cachedRelay === undefined) {
+    yield* Effect.logWarning("No tool relay; held agents will lose tools across a restart");
+  }
+  const resolveLiveEndpoint = Effect.fn("McpSessionRegistry.resolveLiveEndpoint")(function* () {
+    if (!held) return endpoint;
+    if (cachedRelay !== undefined && (yield* Effect.promise(() => isLoopbackReachable(cachedRelay!)))) {
+      return cachedRelay;
+    }
+    const refreshed = yield* Effect.promise(() => held.relay(endpoint).catch(() => undefined));
+    if (refreshed !== undefined && (yield* Effect.promise(() => isLoopbackReachable(refreshed)))) {
+      cachedRelay = refreshed;
+      return refreshed;
+    }
+    cachedRelay = undefined;
+    yield* Effect.logWarning("Keeper tool relay unreachable; using direct MCP endpoint", { endpoint });
+    return endpoint;
+  });
 
   const hashToken = (token: string) =>
     digest
@@ -150,13 +245,15 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
         return { records: next };
       });
+      const liveEndpoint = yield* resolveLiveEndpoint();
+      yield* keep;
       return {
         config: {
           environmentId,
           threadId: scope.thread.threadId,
           providerSessionId,
           providerInstanceId: scope.thread.providerInstanceId,
-          endpoint,
+          endpoint: liveEndpoint,
           authorizationHeader: `Bearer ${rawToken}`,
           browserToolsAvailable: scope.capabilities.has("preview"),
           capabilities: scope.capabilities,
@@ -170,40 +267,48 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   })(function* (rawToken) {
     if (rawToken.length === 0) return undefined;
     const tokenHash = yield* hashToken(rawToken);
-    const alive = yield* currentAliveMark;
-    return yield* SynchronizedRef.modify(state, ({ records }) => {
-      const record = records.get(tokenHash);
-      if (!record || record.expired) return [undefined, { records }] as const;
-      if (idleMs(record.lastAlive, alive) > livenessWindowMs) {
+    return yield* SynchronizedRef.modifyEffect(state, ({ records }) =>
+      Effect.gen(function* () {
+        const record = records.get(tokenHash);
+        if (!record || record.expired) return [undefined, { records }] as const;
+        const alive = yield* currentAliveMark;
+        if (idleMs(record.lastAlive, alive) > livenessWindowMs) {
+          const next = new Map(records);
+          next.set(tokenHash, { ...record, expired: true });
+          return [undefined, { records: next }] as const;
+        }
         const next = new Map(records);
-        next.set(tokenHash, { ...record, expired: true });
-        return [undefined, { records: next }] as const;
-      }
-      const next = new Map(records);
-      next.set(tokenHash, { ...record, lastAlive: alive });
-      return [record.scope, { records: next }] as const;
-    });
+        next.set(tokenHash, { ...record, lastAlive: latestAliveMark(record.lastAlive, alive) });
+        return [record.scope, { records: next }] as const;
+      }),
+    );
   });
 
   const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
     function* (threadId) {
-      const alive = yield* currentAliveMark;
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const next = new Map(records);
-        for (const [tokenHash, record] of records) {
-          if (record.scope.thread.threadId === threadId) {
-            next.set(tokenHash, { ...record, lastAlive: alive, expired: false });
+      yield* SynchronizedRef.updateEffect(state, ({ records }) =>
+        Effect.gen(function* () {
+          const alive = yield* currentAliveMark;
+          const next = new Map(records);
+          for (const [tokenHash, record] of records) {
+            if (record.scope.thread.threadId === threadId) {
+              next.set(tokenHash, {
+                ...record,
+                lastAlive: latestAliveMark(record.lastAlive, alive),
+                expired: false,
+              });
+            }
           }
-        }
-        return { records: next };
-      });
+          return { records: next };
+        }),
+      );
     },
   );
 
   const revokeWhere = (predicate: (record: CredentialRecord) => boolean) =>
     SynchronizedRef.update(state, ({ records }) => ({
       records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
-    }));
+    })).pipe(Effect.andThen(keep));
 
   return McpSessionRegistry.of({
     issue,

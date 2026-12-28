@@ -41,6 +41,24 @@ it.effect.each(["t3code", "T3 Code (Alpha)"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("gives a packaged app its own profile only when one is named", () =>
+  Effect.gen(function* () {
+    const packaged = {
+      appDataDirectory: "/Users/someone/Library/Application Support",
+      isDevelopment: false,
+      platform: "darwin",
+    } as const;
+    assert.equal(
+      yield* resolveUserDataPath({ ...packaged, userDataDirectoryOverride: "/profiles/next" }),
+      "/profiles/next",
+    );
+    assert.equal(
+      yield* resolveUserDataPath(packaged),
+      "/Users/someone/Library/Application Support/t3code-v2",
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const gpuCacheDirectories = [
   "GPUCache",
   "GrShaderCache",

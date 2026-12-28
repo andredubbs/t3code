@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -29,11 +29,6 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   ]);
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
-
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
 
 // Its own file: the app's shell subscription outlives a test, and it must list this thread.
 it("a model picked for an existing thread reaches the server before any message is sent", async () => {
@@ -71,7 +66,7 @@ it("a model picked for an existing thread reaches the server before any message 
     expect(modelSets()).toEqual([
       expect.objectContaining({
         threadId: thread.id,
-        modelSelection: { instanceId: "codex", model: "gpt-5.5" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.5", pinned: true },
       }),
     ]),
   );
@@ -84,7 +79,10 @@ it("a model picked for an existing thread reaches the server before any message 
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await vi.waitFor(() =>
     expect(modelSets().at(-1)).toEqual(
-      expect.objectContaining({ threadId: aliasThread.id, modelSelection: stored }),
+      expect.objectContaining({
+        threadId: aliasThread.id,
+        modelSelection: { ...stored, pinned: true },
+      }),
     ),
   );
 });

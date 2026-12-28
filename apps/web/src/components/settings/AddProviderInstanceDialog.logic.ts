@@ -52,29 +52,13 @@ export function updateProviderIdentityDraft(
   };
 }
 
-export function isConfiguredAcpRegistryAgent(
-  instances: Readonly<Record<string, { readonly driver: string; readonly config?: unknown }>>,
-  agentId: string,
-): boolean {
-  return Object.values(instances).some((instance) => {
-    if (
-      instance.driver !== "acpRegistry" ||
-      !instance.config ||
-      typeof instance.config !== "object"
-    ) {
-      return false;
-    }
-    const config = instance.config as Record<string, unknown>;
-    return config.source !== "local" && config.agentId === agentId;
-  });
-}
-
 export function resolveWizardNavigation(
   currentStep: number,
   requestedStep: number,
   stepCount: number,
   validation: {
     readonly instanceIdError: string | null;
+    readonly identityError?: string | null;
     readonly identityStep?: number;
     readonly prerequisite?: {
       readonly step: number;
@@ -97,6 +81,14 @@ export function resolveWizardNavigation(
 
   const movesForwardPastIdentity = currentStep <= identityStep && targetStep > identityStep;
 
+  if (movesForwardPastIdentity && validation.identityError) {
+    return {
+      kind: "blocked",
+      step: Math.min(identityStep, lastStep),
+      error: validation.identityError,
+    };
+  }
+
   if (movesForwardPastIdentity && validation.instanceIdError !== null) {
     return {
       kind: "blocked",
@@ -113,11 +105,13 @@ export function resolveAcpRegistryWizardNavigation(
   requestedStep: number,
   validation: {
     readonly instanceIdError: string | null;
+    readonly identityError?: string | null;
     readonly selectionError: string | null;
   },
 ): WizardNavigation {
   return resolveWizardNavigation(currentStep, requestedStep, ACP_REGISTRY_WIZARD_STEPS.length, {
     instanceIdError: validation.instanceIdError,
+    ...(validation.identityError === undefined ? {} : { identityError: validation.identityError }),
     identityStep: ACP_REGISTRY_IDENTITY_STEP,
     prerequisite: { step: 0, error: validation.selectionError },
   });

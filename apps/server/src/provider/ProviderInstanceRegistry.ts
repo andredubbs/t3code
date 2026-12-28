@@ -1,18 +1,20 @@
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
-  PROVIDER_DISPLAY_NAMES,
-  providerInstanceConfigEnabledFlag,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderInstanceEnvironment,
   type ProviderDriverKind,
   type ResolvedProviderInstanceEnvironment,
-  type SecretReference,
+} from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { providerInstanceConfigEnabledFlag } from "@t3tools/contracts/settings";
+import {
   secretReferencesInSettings,
-  type ServerProvider,
-  type SettingsSecretSlot,
   withSettingsSecrets,
-} from "@t3tools/contracts";
+  type SettingsSecretSlot,
+} from "@t3tools/contracts/settingsSecretValue";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -32,6 +34,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { ProviderAdapterOpenSessionError } from "@t3tools/provider-core/server/ProviderAdapter";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -52,11 +55,41 @@ interface InstanceSecrets {
   readonly config: ReadonlyArray<SettingsSecretSlot & { readonly value: string }>;
 }
 
+function makeTurnActivity() {
+  const busy = new Set<object>();
+  let waiting: Deferred.Deferred<void> | undefined;
+  let closing = false;
+  return {
+    setSessionBusy(session: object, active: boolean) {
+      if (active) {
+        if (closing) return false;
+        busy.add(session);
+      } else if (busy.delete(session) && busy.size === 0 && waiting) {
+        const ready = waiting;
+        waiting = undefined;
+        Deferred.doneUnsafe(ready, Effect.void);
+      }
+      return true;
+    },
+    defer() {
+      if (busy.size === 0) return undefined;
+      if (waiting) return { ready: undefined };
+      waiting = Deferred.makeUnsafe<void>();
+      return { ready: Deferred.await(waiting) };
+    },
+    close() {
+      closing = true;
+    },
+  };
+}
+
 interface LiveEntry {
+  readonly activity: ReturnType<typeof makeTurnActivity>;
   readonly instance: ProviderInstance;
   readonly scope: Scope.Closeable;
   readonly entry: ProviderInstanceConfig;
   readonly secrets: InstanceSecrets;
+  readonly drain: (onClosed: () => void) => Effect.Effect<boolean>;
   readonly setPresentation: (entry: ProviderInstanceConfig) => void;
 }
 
@@ -83,8 +116,24 @@ const withoutPresentation = ({
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(withoutPresentation(a), withoutPresentation(b));
 
+// Only a catalog edit can leave an old provider alive. Never delay a credential,
+// permission, executable, environment, disable or removal change.
+function catalogOnly(a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean {
+  const omitModels = (config: unknown) => {
+    // The first custom model turns an implicit default instance into an explicit config.
+    if (config == null) return {};
+    if (typeof config !== "object" || Array.isArray(config)) return config;
+    const { customModels: _models, ...rest } = config as Record<string, unknown>;
+    return rest;
+  };
+  return (
+    a.usageAccess === b.usageAccess &&
+    runtimeEqual({ ...a, config: omitModels(a.config) }, { ...b, config: omitModels(b.config) })
+  );
+}
+
 // Drivers stamp the presentation they were created with into every snapshot, so a renamed
-// instance kept live restamps what it reports.
+// instance kept live restamps what it reports. Clients learn `investigatesCheckout` here too.
 const withLivePresentation = (
   instance: ProviderInstance,
   created: ProviderInstanceConfig,
@@ -92,7 +141,10 @@ const withLivePresentation = (
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
-    const next: { -readonly [K in keyof S]: S[K] } = { ...snapshot };
+    const next: { -readonly [K in keyof S]: S[K] } = {
+      ...snapshot,
+      investigatesCheckout: instance.investigatesCheckout === true,
+    };
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];
       if (value === created[key]) continue;
@@ -274,6 +326,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       readonly kind: "unavailable";
       readonly snapshot: ServerProvider;
       readonly secretsUnreadable?: true;
+      readonly secrets?: InstanceSecrets;
     },
   never,
   R | SecretResolver.SecretResolver
@@ -403,6 +456,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
     return {
       kind: "unavailable" as const,
+      secrets,
       snapshot: yield* buildUnavailableProviderSnapshot({
         driverKind: entry.driver,
         instanceId,
@@ -418,10 +472,46 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   const retired = yield* Deferred.make<void>();
   yield* Scope.addFinalizer(childScope, Deferred.done(retired, Exit.void));
   const created = createResult.success;
+  const superseded = yield* Deferred.make<void>();
+  let sessions = 0;
+  let onDrained: (() => void) | undefined;
+  const lease = Effect.acquireRelease(
+    Effect.sync(() => {
+      if (onDrained) return false;
+      sessions++;
+      return true;
+    }),
+    (acquired) =>
+      Effect.suspend(() => {
+        if (!acquired) return Effect.void;
+        sessions--;
+        if (sessions !== 0 || !onDrained) return Effect.void;
+        onDrained();
+        return Scope.close(childScope, Exit.void);
+      }),
+  );
+  const activity = makeTurnActivity();
   const { instance, setPresentation } = withLivePresentation(
     {
       ...created,
-      orchestrationAdapter: { ...created.orchestrationAdapter, retired: Deferred.await(retired) },
+      orchestrationAdapter: {
+        ...created.orchestrationAdapter,
+        setSessionBusy: activity.setSessionBusy,
+        retired: Deferred.await(retired),
+        superseded: Deferred.await(superseded),
+        openSession: Effect.fn("ProviderInstanceRegistry.openSession")(function* (
+          input: Parameters<typeof created.orchestrationAdapter.openSession>[0],
+        ) {
+          if (!(yield* lease) || (yield* Deferred.isDone(retired))) {
+            return yield* new ProviderAdapterOpenSessionError({
+              driver: entry.driver,
+              providerSessionId: input.providerSessionId,
+              cause: "Provider configuration changed before session start.",
+            });
+          }
+          return yield* created.orchestrationAdapter.openSession(input);
+        }),
+      },
     },
     entry,
     driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
@@ -432,12 +522,25 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   };
   return {
     kind: "live" as const,
-    live: { instance, scope: childScope, entry, secrets, setPresentation: setLiveEntry },
+    live: {
+      activity,
+      instance,
+      scope: childScope,
+      entry,
+      secrets,
+      setPresentation: setLiveEntry,
+      drain: (onClosed) =>
+        Effect.suspend(() => {
+          onDrained = onClosed;
+          return Deferred.succeed(superseded, undefined).pipe(Effect.as(sessions !== 0));
+        }),
+    },
   };
 });
 
 const makeReconcile = <R>(input: {
   readonly state: RegistryState;
+  readonly retryLatest: Effect.Effect<void>;
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
   readonly parentScope: Scope.Scope;
@@ -448,6 +551,7 @@ const makeReconcile = <R>(input: {
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
   const { state, driversById, blockedReason, parentScope } = input;
+  const draining = new Set<LiveEntry>();
   return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
@@ -458,11 +562,24 @@ const makeReconcile = <R>(input: {
         nextRaw.map(([raw]) => ProviderInstanceId.make(raw)),
       );
 
-      // Close changed/removed scopes before replacements to preserve one live scope per id.
+      // A failed replacement has no current entry. Compare each lease against its own config.
+      for (const live of draining) {
+        const id = live.instance.instanceId;
+        const next = configMap[id];
+        if (next && !rebuild.has(id) && catalogOnly(live.entry, next)) continue;
+        draining.delete(live);
+        yield* Scope.close(live.scope, Exit.void);
+      }
+
+      // New sessions see the replacement while open sessions finish on the old catalog.
+      const pending = new Set<ProviderInstanceId>();
+      const waits: Array<{ scope: Scope.Scope; ready: Effect.Effect<void> }> = [];
       const removedIds: Array<ProviderInstanceId> = [];
       const replacedIds = new Set<ProviderInstanceId>();
+      const catalogChanges = new Map<ProviderInstanceId, LiveEntry>();
       for (const [instanceId, live] of previousEntries) {
         if (!nextKeys.has(instanceId)) {
+          live.activity.close();
           removedIds.push(instanceId);
           continue;
         }
@@ -471,10 +588,46 @@ const makeReconcile = <R>(input: {
           rebuild.has(instanceId) ||
           (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry))
         ) {
+          // A busy turn defers ordinary settings edits. Only a catalog edit can
+          // keep the old adapter around after the replacement is published.
+          const catalogChange =
+            nextEntry !== undefined &&
+            !rebuild.has(instanceId) &&
+            catalogOnly(live.entry, nextEntry);
+          if (
+            nextEntry &&
+            !rebuild.has(instanceId) &&
+            nextEntry.driver === live.entry.driver &&
+            nextEntry.usageAccess === live.entry.usageAccess &&
+            Equal.equals(nextEntry.environment, live.entry.environment) &&
+            resolveEntryEnabled(nextEntry, nextEntry.config) &&
+            Equal.equals(
+              secretReferencesOf(driversById, live.entry),
+              secretReferencesOf(driversById, nextEntry),
+            )
+          ) {
+            const drain = live.activity.defer();
+            if (drain) {
+              pending.add(instanceId);
+              if (drain.ready) waits.push({ scope: live.scope, ready: drain.ready });
+              continue;
+            }
+          }
+          live.activity.close();
           replacedIds.add(instanceId);
+          if (catalogChange) {
+            catalogChanges.set(instanceId, live);
+          }
         }
       }
-      const retiredIds = [...removedIds, ...replacedIds];
+      for (const { scope, ready } of waits) {
+        yield* ready.pipe(
+          Effect.andThen(Effect.forkIn(input.retryLatest, parentScope)),
+          Effect.forkIn(scope),
+        );
+      }
+      // Keep the published catalog available until its replacement is ready.
+      const retiredIds = [...removedIds, ...replacedIds].filter((id) => !catalogChanges.has(id));
       if (retiredIds.length > 0) {
         const remaining = new Map(previousEntries);
         for (const id of retiredIds) remaining.delete(id);
@@ -514,6 +667,7 @@ const makeReconcile = <R>(input: {
       const builtEntries = new Map<ProviderInstanceId, LiveEntry>();
       const builtUnavailable = new Map<ProviderInstanceId, ServerProvider>();
       const builtSecretsUnreadable = new Map<ProviderInstanceId, ProviderInstanceConfig>();
+      const failedSecrets = new Map<ProviderInstanceId, InstanceSecrets>();
       let orderChanged = false;
       let presentationChanged = false;
       const previousOrder = [...previousEntries.keys()];
@@ -525,7 +679,7 @@ const makeReconcile = <R>(input: {
 
         const existing = previousEntries.get(instanceId);
         if (existing !== undefined && !replacedIds.has(instanceId)) {
-          if (entryEqual(existing.entry, entry)) {
+          if (pending.has(instanceId) || entryEqual(existing.entry, entry)) {
             builtEntries.set(instanceId, existing);
           } else {
             existing.setPresentation(entry);
@@ -564,6 +718,7 @@ const makeReconcile = <R>(input: {
         } else {
           builtUnavailable.set(instanceId, result.snapshot);
           if (result.secretsUnreadable) builtSecretsUnreadable.set(instanceId, entry);
+          if (result.secrets) failedSecrets.set(instanceId, result.secrets);
         }
       }
 
@@ -592,7 +747,24 @@ const makeReconcile = <R>(input: {
         }) ||
         [...previousUnavailable].some(([id]) => !builtUnavailable.has(id));
 
-      yield* Ref.set(state.entries, builtEntries);
+      yield* Effect.gen(function* () {
+        yield* Ref.set(state.entries, builtEntries);
+        // Stop admission on every old adapter before waiting for any driver's finalizers.
+        const closing: Array<Scope.Closeable> = [];
+        for (const live of catalogChanges.values()) {
+          if (yield* live.drain(() => draining.delete(live))) draining.add(live);
+          else closing.push(live.scope);
+        }
+        // A secret can rotate behind the same reference even if driver creation fails.
+        for (const live of draining) {
+          const id = live.instance.instanceId;
+          const secrets = builtEntries.get(id)?.secrets ?? failedSecrets.get(id);
+          if (!secrets || Equal.equals(live.secrets, secrets)) continue;
+          draining.delete(live);
+          closing.push(live.scope);
+        }
+        for (const scope of closing) yield* Scope.close(scope, Exit.void);
+      }).pipe(Effect.uninterruptible);
       yield* Ref.set(state.unavailable, builtUnavailable);
       yield* Ref.set(state.secretsUnreadable, builtSecretsUnreadable);
 
@@ -638,7 +810,16 @@ export const makeProviderInstanceRegistry = Effect.fn(
   yield* Effect.addFinalizer(() => PubSub.shutdown(changes));
 
   const state: RegistryState = { entries, unavailable, secretsUnreadable, changes };
+  const retryLatest: Effect.Effect<void> = Effect.suspend(() =>
+    semaphore.withPermits(1)(
+      Ref.get(configMapRef).pipe(
+        Effect.flatMap((latest) => reconcileWithR(latest)),
+        Effect.provideContext(driverContext),
+      ),
+    ),
+  );
   const reconcileWithR = makeReconcile({
+    retryLatest,
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
@@ -802,6 +983,19 @@ export const makeProviderInstanceRegistry = Effect.fn(
 
   return { registry, mutator };
 });
+
+export const layerEmpty: Layer.Layer<ProviderInstanceRegistry> = Layer.effect(
+  ProviderInstanceRegistry,
+  Effect.map(PubSub.unbounded<void>(), (changes) =>
+    ProviderInstanceRegistry.of({
+      getInstance: Effect.fn("ProviderInstanceRegistry.getInstance")(() => Effect.undefined),
+      listInstances: Effect.succeed([]),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.fromPubSub(changes),
+      subscribeChanges: PubSub.subscribe(changes),
+    }),
+  ),
+);
 
 export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;

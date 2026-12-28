@@ -1,4 +1,4 @@
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
@@ -17,13 +17,24 @@ import {
   type ClaudeModelCatalog,
 } from "./provider/ClaudeModelCatalog.ts";
 
+// The efforts Claude Code's `effortLevel` setting accepts.
+const CLAUDE_SETTINGS_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 const CLAUDE_CODE_MODEL_ALIASES = new Set(["opus", "sonnet", "haiku", "fable"]);
 
 export interface CompiledClaudeModelSelection {
   readonly apiModelId: string;
   readonly effort: string | undefined;
   readonly promptEffort: string | undefined;
-  readonly settings: Readonly<Record<string, boolean>>;
+  readonly settings: {
+    readonly alwaysThinkingEnabled?: boolean;
+    readonly fastMode?: boolean;
+    readonly ultracode?: boolean;
+    /**
+     * The effort, only when the user picked one. `effort` also carries the model's default, and a
+     * `claude` launcher with its own default must be able to tell the two apart.
+     */
+    readonly effortLevel?: string;
+  };
   /** The alias of a custom model named like one, which Claude Code would otherwise expand. */
   readonly pinnedAlias: string | undefined;
   readonly queryIdentity: string;
@@ -56,6 +67,9 @@ export function compileClaudeModelSelection(
     ...(typeof thinking === "boolean" ? { alwaysThinkingEnabled: thinking } : {}),
     ...(typeof fastMode === "boolean" ? { fastMode } : {}),
     ...(typeof ultracode === "boolean" ? { ultracode } : {}),
+    ...(rawEffort !== undefined && effort === rawEffort && CLAUDE_SETTINGS_EFFORTS.has(effort)
+      ? { effortLevel: effort }
+      : {}),
   };
   const apiModelId = resolveClaudeCatalogApiModelId(catalog, selection);
   const promptEffort = resolvePromptInjectedEffort(capabilities, rawEffort) ?? undefined;

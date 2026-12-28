@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
-import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
@@ -100,6 +101,16 @@ function Card({
     </StrictMode>
   );
 }
+
+it("stays closed inline by default until opened for the thread", async () => {
+  using fixture = setup();
+  await using _screen = await render(<Card threadRef={threadB} inline fixture={fixture} />);
+  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+  act(() => useRightPanelStore.getState().toggleThreadPanel(threadB, "inline"));
+  await expect.element(page.getByText("Details for thread-b")).toBeVisible();
+  act(() => useRightPanelStore.getState().toggleThreadPanel(threadB, "inline"));
+  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+});
 
 it("reopens after a normal close", async () => {
   using fixture = setup();

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
+// oxlint-disable effecttsgo/node-builtin-import -- The service launcher starts before the CLI runtime.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
@@ -75,6 +75,10 @@ if (
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
   if (launcher !== undefined && launcherOptions !== undefined) {
     await launcher.runServiceLauncherCli(launcherOptions);
+  } else if (process.argv[2] === "__desktop-bridge" || process.argv[2] === "__desktop-owner") {
+    const continuity = await import("./desktopContinuity.ts");
+    if (process.argv[2] === "__desktop-bridge") await continuity.bridge();
+    else await continuity.own();
   } else if (process.argv[2] === "__process-launcher") {
     // Single executables host the launcher here; other builds run it with `node -e`.
     const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");

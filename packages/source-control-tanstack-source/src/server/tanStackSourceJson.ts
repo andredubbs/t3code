@@ -1,12 +1,12 @@
-import {
-  type PullRequestActor,
-  type PullRequestCheck,
-  type PullRequestChecksState,
-  type PullRequestComment,
-  type PullRequestReviewCommentDraft,
-  type PullRequestReviewThread,
-  type PullRequestState,
-} from "@t3tools/contracts";
+import type {
+  PullRequestActor,
+  PullRequestCheck,
+  PullRequestChecksState,
+  PullRequestComment,
+  PullRequestReviewCommentDraft,
+  PullRequestReviewThread,
+  PullRequestState,
+} from "@t3tools/contracts/pullRequest";
 import { sortChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
 import type {
   ProviderChangeRequest,
@@ -253,7 +253,9 @@ export const headBranchName = (head: string) =>
   head.replace(/^refs\/heads\//u, "").replace(/^[^/:]+:/u, "");
 
 /** Absent when Source names no visibility, so a reader tells unknown from public. */
-const visibilityOf = (pull: Pick<SourcePull, "visibility">) =>
+const visibilityOf = (
+  pull: Pick<SourcePull, "visibility">,
+): Pick<ProviderChangeRequest, "visibility"> =>
   pull.visibility === "private" || pull.visibility === "public"
     ? { visibility: pull.visibility }
     : {};

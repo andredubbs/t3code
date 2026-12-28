@@ -8,17 +8,18 @@ import {
   NodeId,
   EventId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ThreadId,
   TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -27,8 +28,10 @@ import { restoreSubagentBodies } from "@t3tools/shared/orchestrationV2DedupedBod
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
   compactHistoryPageForWire,
+  capProjectionCheckpointFilesForWire,
   compactThreadStreamItemForWire,
   makeLiveBodyDeduper,
+  projectMessageForWire,
   projectTurnItemForWire,
   projectTurnItemForDetail,
   projectDomainEventForWire,
@@ -159,12 +162,13 @@ describe("orchestration V2 wire projection", () => {
       truncated: true,
     });
 
+    // The cut falls inside the flag's second surrogate pair.
     const boundary = projectTurnItemForWire({
       ...base,
-      input: { text: "a".repeat(149) + "😀" + "b".repeat(17_000) },
+      input: { text: "a".repeat(147) + "🇺🇸" + "b".repeat(17_000) },
     });
     expect(boundary.type === "dynamic_tool" ? boundary.input : null).toEqual({
-      summary: '{"text":"' + "a".repeat(149) + "…",
+      summary: '{"text":"' + "a".repeat(147) + "…",
       truncated: true,
     });
   });
@@ -249,15 +253,65 @@ describe("orchestration V2 wire projection", () => {
     ).toBeLessThan(270_000);
   });
 
+  it("never hands an MCP app a truncated string in place of its large tool result", () => {
+    const t3McpApp = {
+      attachmentId: "app-html",
+      server: "repro",
+      tool: "tasks",
+      resourceUri: "ui://repro/tasks",
+    };
+    const task = { id: "t1", title: "Buy milk" };
+    const result = {
+      content: [{ type: "text", text: `${JSON.stringify([task])}${" ".repeat(300_000)}` }],
+      structuredContent: { tasks: [task] },
+      _meta: { tasks: [task] },
+    };
+    const detail = projectTurnItemForDetail({
+      ...base,
+      type: "dynamic_tool" as const,
+      toolName: "repro.tasks",
+      input: {},
+      output: { t3McpApp, result },
+    });
+    const output = detail.type === "dynamic_tool" ? detail.output : undefined;
+
+    expect(output).toMatchObject({ t3McpApp });
+    expect(typeof (output as { result?: unknown } | undefined)?.result).toBe("object");
+    expect(output).toMatchObject({
+      result: { structuredContent: result.structuredContent, _meta: result._meta },
+    });
+    const projected = (output as { result: { content: ReadonlyArray<{ text: string }> } }).result;
+    expect(Buffer.byteLength(JSON.stringify(projected), "utf8")).toBeLessThanOrEqual(262_144);
+
+    // JSON escaping grows this text sixfold; it must still be cut, not dropped.
+    const escaped = projectTurnItemForDetail({
+      ...base,
+      type: "dynamic_tool" as const,
+      toolName: "repro.tasks",
+      input: {},
+      output: {
+        t3McpApp,
+        result: { ...result, content: [{ type: "text", text: "\u0001".repeat(200_000) }] },
+      },
+    });
+    const escapedResult = (
+      escaped as { output: { result: { content: ReadonlyArray<{ text: string }> } } }
+    ).output.result;
+    expect(escapedResult.content[0]?.text).toMatch(/output truncated for transport$/);
+    expect(Buffer.byteLength(JSON.stringify(escapedResult), "utf8")).toBeLessThanOrEqual(262_144);
+  });
+
   it("keeps failure evidence without retaining command output", () => {
     const item = {
       ...base,
       type: "command_execution" as const,
       input: "cat missing-file",
       output: "cat: missing-file: No such file or directory",
+      savedOutputPath: "/logs/output.txt",
     };
     const projected = projectTurnItemForWire(item);
     expect(projected).not.toHaveProperty("output");
+    expect(projected).not.toHaveProperty("savedOutputPath");
     expect(projected).toMatchObject({ outputIndicatesFailure: true });
     expect(projectTurnItemForWire(projected)).toEqual(projected);
     expect(projectTurnItemForWire({ ...item, output: "", exitCode: 2 })).toMatchObject({
@@ -591,6 +645,22 @@ describe("compactItemBodies wire projection", () => {
     expect(decodeTurnItem(compacted)).toEqual(compacted);
     expect(projectTurnItemForWire(compacted, { compactItemBodies: true })).toBe(compacted);
 
+    for (const [prefixLength, cluster] of [
+      [197, "🇺🇸"],
+      [196, "👩‍💻"],
+      [198, "e\u0301"],
+      [198, "\u1000\u102b"],
+    ] as const) {
+      const graphemeCompacted = projectTurnItemForWire(
+        makeReasoning(`${"a".repeat(prefixLength)}${cluster}${"b".repeat(80)}`),
+        { compactItemBodies: true },
+      );
+      expect(graphemeCompacted).toMatchObject({
+        text: `${"a".repeat(prefixLength)}…`,
+        textOmitted: true,
+      });
+    }
+
     const streaming = makeReasoning(emojiBoundary, { status: "running", streaming: true });
     expect(projectTurnItemForWire(streaming, { compactItemBodies: true })).toBe(streaming);
 
@@ -663,6 +733,17 @@ describe("compactItemBodies wire projection", () => {
     expect(detail).toMatchObject({ prompt: settled.prompt, result: settled.result });
     expect("promptOmitted" in detail).toBe(false);
     expect("resultOmitted" in detail).toBe(false);
+  });
+
+  it("keeps the text after a long Markdown link in a settled subagent result preview", () => {
+    const result = `See [the report](https://example.com/${"a".repeat(400)}) for the cache eviction fix.`;
+    const compacted = projectTurnItemForWire(makeSubagentItem({ result }), {
+      compactItemBodies: true,
+    });
+    expect(compacted).toMatchObject({
+      result: "See the report for the cache eviction fix.",
+      resultOmitted: true,
+    });
   });
 
   it("preserves failed subagent error results in full across records, items, history, and live streams", () => {
@@ -744,6 +825,28 @@ describe("compactItemBodies wire projection", () => {
         streamedRecord.event.type === "subagent.updated" &&
         streamedRecord.event.payload.resultOmitted,
     ).toBeUndefined();
+  });
+
+  it("still caps a visible checkpoint with no corresponding local record", () => {
+    const original = makeCheckpointItem();
+    const item = {
+      ...original,
+      files: Array.from({ length: 205 }, (_, index) => ({
+        path: "src/" + index,
+        additions: 1,
+        deletions: 0,
+      })),
+    };
+    const projection = {
+      checkpoints: [],
+      turnItems: [],
+      visibleTurnItems: [{ item }],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const capped = capProjectionCheckpointFilesForWire(projection);
+    expect(capped.visibleTurnItems[0]?.item).toMatchObject({
+      filesTotal: { count: 205, additions: 205, deletions: 0 },
+    });
+    expect(item.files).toHaveLength(205);
   });
 
   it("empties checkpoint turn item files with exact totals while leaving projection.checkpoints untouched", () => {
@@ -886,5 +989,149 @@ describe("compactItemBodies wire projection", () => {
     const clientItem = restoreSubagentBodies(third.event.payload, clientSettled);
     expect(clientItem.result).toBe(clientSettled.result);
     expect(clientItem.resultOmitted).toBe(true);
+  });
+
+  it("strips trailing next-prompt blocks from assistant messages across wire projections, details, and live events", () => {
+    const answer = "The release is green and verified.";
+    const withBlock = `${answer}\n\n\`\`\`next-prompt\nAdd an end-to-end check so future builds catch this automatically.\n\`\`\``;
+    const partialStream = `${answer}\n\n\`\`\`next-pr`;
+    const normalCode = `${answer}\n\n\`\`\`nix\n{ pkgs }: pkgs.hello\n\`\`\``;
+
+    const assistantMessage = {
+      id: MessageId.make("msg-assistant-1"),
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      role: "assistant" as const,
+      text: withBlock,
+      attachments: [],
+      streaming: false,
+      createdBy: "agent" as const,
+      creationSource: "provider" as const,
+      createdAt: at,
+      updatedAt: at,
+    };
+    const userMessage = {
+      ...assistantMessage,
+      id: MessageId.make("msg-user-1"),
+      role: "user" as const,
+    };
+    const normalAssistantMessage = {
+      ...assistantMessage,
+      id: MessageId.make("msg-assistant-2"),
+      text: normalCode,
+    };
+
+    expect(projectMessageForWire(assistantMessage).text).toBe(answer);
+    expect(projectMessageForWire(userMessage)).toBe(userMessage);
+    expect(projectMessageForWire(normalAssistantMessage)).toBe(normalAssistantMessage);
+
+    const assistantItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("item-assistant-1"),
+      type: "assistant_message",
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: "Assistant reply",
+      messageId: assistantMessage.id,
+      text: withBlock,
+      streaming: false,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    };
+    const streamingItem: OrchestrationV2TurnItem = {
+      ...assistantItem,
+      id: TurnItemId.make("item-assistant-stream"),
+      status: "running",
+      text: partialStream,
+      streaming: true,
+      completedAt: null,
+    };
+
+    const projectedItem = projectTurnItemForWire(assistantItem);
+    expect(projectedItem.type === "assistant_message" && projectedItem.text).toBe(answer);
+    const detailItem = projectTurnItemForDetail(assistantItem);
+    expect(detailItem.type === "assistant_message" && detailItem.text).toBe(answer);
+    const projectedStreaming = projectTurnItemForWire(streamingItem);
+    expect(projectedStreaming.type === "assistant_message" && projectedStreaming.text).toBe(answer);
+
+    const msgEvent: OrchestrationV2DomainEvent = {
+      id: EventId.make("evt-msg-1"),
+      type: "message.updated",
+      threadId: base.threadId,
+      occurredAt: at,
+      payload: assistantMessage,
+    };
+    const itemEvent: OrchestrationV2DomainEvent = {
+      id: EventId.make("evt-item-1"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: at,
+      payload: assistantItem,
+    };
+    const projectedMsgEvent = projectDomainEventForWire(msgEvent);
+    const projectedItemEvent = projectDomainEventForWire(itemEvent);
+    expect(projectedMsgEvent.type === "message.updated" && projectedMsgEvent.payload.text).toBe(
+      answer,
+    );
+    expect(
+      projectedItemEvent.type === "turn-item.updated" &&
+        projectedItemEvent.payload.type === "assistant_message" &&
+        projectedItemEvent.payload.text,
+    ).toBe(answer);
+
+    // Live body deduplication still recognizes matching message and turn-item text after stripping.
+    const dedupe = makeLiveBodyDeduper();
+    dedupe({ kind: "event", sequence: 1, event: projectedMsgEvent });
+    const dedupedItem = dedupe({ kind: "event", sequence: 2, event: projectedItemEvent });
+    expect(
+      dedupedItem.kind === "event" &&
+        dedupedItem.event.type === "turn-item.updated" &&
+        dedupedItem.event.payload.type === "assistant_message" &&
+        dedupedItem.event.payload.textOmitted,
+    ).toBe(true);
+
+    // Projection snapshots strip both messages and turnItems while preserving unmodified input.
+    const projection = {
+      thread: {
+        id: base.threadId,
+        projectId: ProjectId.make("project-1"),
+        title: "Test",
+        createdAt: at,
+        updatedAt: at,
+      },
+      messages: [userMessage, assistantMessage],
+      turnItems: [assistantItem],
+      visibleTurnItems: [
+        {
+          position: 1,
+          visibility: "conversation",
+          sourceThreadId: base.threadId,
+          sourceItemId: assistantItem.id,
+          item: assistantItem,
+        },
+      ],
+      checkpoints: [],
+      contextHandoffs: [],
+      subagents: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const projectedSnapshot = projectThreadProjectionForWire(projection);
+    expect(projectedSnapshot.messages[0]?.text).toBe(withBlock);
+    expect(projectedSnapshot.messages[1]?.text).toBe(answer);
+    expect(
+      projectedSnapshot.turnItems[0]?.type === "assistant_message" &&
+        projectedSnapshot.turnItems[0].text,
+    ).toBe(answer);
+    expect(
+      projectedSnapshot.visibleTurnItems[0]?.item.type === "assistant_message" &&
+        projectedSnapshot.visibleTurnItems[0].item.text,
+    ).toBe(answer);
   });
 });

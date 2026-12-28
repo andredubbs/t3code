@@ -6,6 +6,26 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("keeps the native Antigravity request boundary parseable by Stop hooks", () => {
+    const text = buildRuntimeInstructions({ harness: "Antigravity", pullRequestLinking: false });
+    assert.isTrue(text.startsWith("<runtime_info>"));
+    assert.isTrue(text.endsWith("</runtime_info>"));
+  });
+
+  it("does not inject a next-prompt block or task-completion instructions", () => {
+    for (const pullRequestLinking of [true, false]) {
+      const text = buildRuntimeInstructions({
+        harness: "ACP",
+        pullRequestLinking,
+        agentFeedback: "off",
+      });
+      assert.notInclude(text, "next-prompt");
+      assert.notInclude(text, "task_completion");
+      assert.notInclude(text, "TASK_COMPLETION");
+      assert.equal(text.includes(PULL_REQUEST_LINKING_INSTRUCTIONS), pullRequestLinking);
+    }
+  });
+
   it("lists a multi-folder thread's folders and leaves single-folder text unchanged", () => {
     const base = { runtimeMode: "full-access", interactionMode: "default" } as const;
     const single = buildRuntimeInstructions({ harness: "Codex" });

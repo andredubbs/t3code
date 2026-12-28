@@ -19,6 +19,8 @@ export const ServerProviderUsageWindow = Schema.Struct({
   providerIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   resetsAt: Schema.optional(IsoDateTime),
+  /** The account keeps working past this limit, at extra cost. */
+  overageAllowed: Schema.optional(Schema.Boolean),
   windowDurationMins: Schema.optional(NonNegativeInt),
 });
 export type ServerProviderUsageWindow = typeof ServerProviderUsageWindow.Type;
@@ -86,10 +88,25 @@ export const UsageLimitSourceAccount = Schema.Struct({
 });
 export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
 
+export const HttpQuotaWindowStatus = Schema.Literals([
+  "live",
+  "observed",
+  "estimated",
+  "stale",
+  "unreachable",
+  "unknown",
+]);
+export type HttpQuotaWindowStatus = typeof HttpQuotaWindowStatus.Type;
+
+export const HttpQuotaWindowBasis = Schema.Literals(["remaining", "used", "balance", "status"]);
+export type HttpQuotaWindowBasis = typeof HttpQuotaWindowBasis.Type;
+
 export const HttpQuotaAccount = Schema.Struct({
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   providerInstanceId: Schema.optional(ProviderInstanceId),
+  status: Schema.optional(HttpQuotaWindowStatus),
+  reason: Schema.optional(TrimmedNonEmptyString),
   windows: Schema.Array(
     Schema.Struct({
       id: ServerProviderUsageWindow.fields.id,
@@ -97,13 +114,54 @@ export const HttpQuotaAccount = Schema.Struct({
       label: ServerProviderUsageWindow.fields.label,
       usedPercent: ServerProviderUsageWindow.fields.usedPercent,
       resetsAt: ServerProviderUsageWindow.fields.resetsAt,
+      status: Schema.optional(HttpQuotaWindowStatus),
+      reason: Schema.optional(TrimmedNonEmptyString),
+      window: Schema.optional(TrimmedNonEmptyString),
+      unit: Schema.optional(TrimmedNonEmptyString),
+      basis: Schema.optional(HttpQuotaWindowBasis),
+      valueText: Schema.optional(TrimmedNonEmptyString),
+      hasPercent: Schema.optional(Schema.Boolean),
+      lastRefreshedAt: Schema.optional(IsoDateTime),
+      sourceName: Schema.optional(TrimmedNonEmptyString),
+      accountLabel: Schema.optional(TrimmedNonEmptyString),
     }),
   ),
 });
 
+export const HttpPoolModelUsage = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  tokens: NonNegativeInt,
+  costUsd: Schema.Number,
+  messages: NonNegativeInt,
+  sharePercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  scope: Schema.optional(TrimmedNonEmptyString),
+});
+export type HttpPoolModelUsage = typeof HttpPoolModelUsage.Type;
+
+export const HttpPoolModelBreakdown = Schema.Struct({
+  driver: TrimmedNonEmptyString,
+  window: TrimmedNonEmptyString,
+  sourceName: TrimmedNonEmptyString,
+  lastRefreshedAt: Schema.optional(IsoDateTime),
+  totalTokens: NonNegativeInt,
+  totalCostUsd: Schema.Number,
+  models: Schema.Array(HttpPoolModelUsage),
+  note: Schema.optional(TrimmedNonEmptyString),
+});
+export type HttpPoolModelBreakdown = typeof HttpPoolModelBreakdown.Type;
+
+export const HttpInactiveAuditInfo = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  count: NonNegativeInt,
+  generatedAt: Schema.optional(IsoDateTime),
+});
+export type HttpInactiveAuditInfo = typeof HttpInactiveAuditInfo.Type;
+
 export const HttpQuotaResponse = Schema.Struct({
   version: Schema.Literal(1),
   accounts: Schema.Array(HttpQuotaAccount),
+  poolModelBreakdown: Schema.optional(ForwardCompatibleArray(HttpPoolModelBreakdown)),
+  inactiveAudit: Schema.optional(HttpInactiveAuditInfo),
 });
 
 export const UsageLimitSourceSnapshot = Schema.Struct({
@@ -117,6 +175,8 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   checkedAt: IsoDateTime,
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
+  poolModelBreakdown: Schema.optional(ForwardCompatibleArray(HttpPoolModelBreakdown)),
+  inactiveAudit: Schema.optional(HttpInactiveAuditInfo),
   /** Hub provider names of enabled accounts that T3 Code cannot read. */
   unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   error: Schema.optional(TrimmedNonEmptyString),

@@ -9,13 +9,16 @@ import { useGT } from "gt-react";
 import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
 
 import { cn } from "~/lib/utils";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
+import type { ThreadDetailsAttentionBadge } from "./threadDetailsAttention";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
 import { Toggle } from "../ui/toggle";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { preloadThreadTerminalDrawer } from "../PersistentThreadTerminals";
 
 /** Matches the right inset of `ThreadPanelHeaderControl`. */
 const THREAD_PANEL_HEADER_INSET_PX = 12;
@@ -28,6 +31,7 @@ export interface PanelLayoutControlsProps {
   terminalOpen: boolean;
   terminalShortcutLabel: string | null;
   threadPanelOpen: boolean;
+  threadPanelAttention?: ThreadDetailsAttentionBadge | null;
   threadPanelPresentation: ThreadPanelPresentation;
   threadPanelPopoverHandle?: ReturnType<typeof PopoverCreateHandle>;
   threadPanelShortcutLabel: string | null;
@@ -48,6 +52,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   terminalOpen,
   terminalShortcutLabel,
   threadPanelOpen,
+  threadPanelAttention = null,
   threadPanelPresentation,
   threadPanelPopoverHandle,
   threadPanelShortcutLabel,
@@ -60,27 +65,46 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   onToggleRightPanel,
 }: PanelLayoutControlsProps) {
   const gt = useGT();
+  const ownerDocument = useOwnerWindow().document;
   const closeFromPanelByPointer = useRef(false);
+  const visibleThreadPanelAttention = !threadPanelOpen ? threadPanelAttention : null;
+  const threadPanelBaseTooltip = threadPanelShortcutLabel
+    ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
+    : gt`Toggle thread details`;
+  const threadPanelTooltipLabel = visibleThreadPanelAttention
+    ? `${threadPanelBaseTooltip} — ${visibleThreadPanelAttention.summary}`
+    : threadPanelBaseTooltip;
+  const threadPanelAriaLabel = visibleThreadPanelAttention
+    ? gt`Toggle thread details panel (${{ summary: visibleThreadPanelAttention.summary }})`
+    : gt`Toggle thread details panel`;
   const threadPanelToggle = (
     <Toggle
       className="relative shrink-0 [-webkit-app-region:no-drag]"
       pressed={threadPanelOpen}
       onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
-      aria-label={gt`Toggle thread details panel`}
+      aria-label={threadPanelAriaLabel}
       variant="ghost"
       size="sm"
     >
       <SquareMenuIcon className="size-4" />
+      {visibleThreadPanelAttention ? (
+        <span
+          aria-hidden
+          data-thread-details-attention={visibleThreadPanelAttention.severity}
+          className={cn(
+            "pointer-events-none absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-background",
+            visibleThreadPanelAttention.severity === "error"
+              ? "bg-destructive"
+              : "bg-amber-500 dark:bg-amber-400",
+          )}
+        />
+      ) : null}
     </Toggle>
   );
   const threadPanelControl = (
     <SharedTooltipTrigger
       render={<span className="flex shrink-0" data-thread-panel-toggle />}
-      label={
-        threadPanelShortcutLabel
-          ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
-          : gt`Toggle thread details`
-      }
+      label={threadPanelTooltipLabel}
       side="bottom"
     >
       {threadPanelPresentation === "popover" ? (
@@ -112,6 +136,8 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
           <Toggle
             className="shrink-0 [-webkit-app-region:no-drag]"
             pressed={terminalOpen}
+            onPointerEnter={terminalAvailable ? preloadThreadTerminalDrawer : undefined}
+            onFocus={terminalAvailable ? preloadThreadTerminalDrawer : undefined}
             onPressedChange={onToggleTerminal}
             aria-label={gt`Toggle terminal drawer`}
             variant="ghost"
@@ -141,14 +167,16 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
               // The press moves focus onto this button, so read where it was first.
               closeFromPanelByPointer.current =
                 rightPanelOpen &&
-                document.activeElement?.closest('[data-workspace-area="panel"]') != null;
+                ownerDocument.activeElement?.closest('[data-workspace-area="panel"]') != null;
             }}
             onPressedChange={(_pressed, { event }) => {
-              const isPointerClick = event instanceof MouseEvent && event.detail > 0;
+              // Not `instanceof MouseEvent`: a click in a thread pop-out is that window's event.
+              const isPointerClick =
+                "detail" in event && typeof event.detail === "number" && event.detail > 0;
               const shouldFocusChat = isPointerClick && closeFromPanelByPointer.current;
               closeFromPanelByPointer.current = false;
               onToggleRightPanel();
-              if (shouldFocusChat) requestWorkspaceContentFocus();
+              if (shouldFocusChat) requestWorkspaceContentFocus(ownerDocument);
             }}
             aria-label={gt`Toggle right panel`}
             data-right-panel-toggle

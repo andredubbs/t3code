@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { compileClaudeModelSelection } from "./claudeModelOptions.ts";
 
@@ -56,6 +57,19 @@ describe("compileClaudeModelSelection", () => {
       compileClaudeModelSelection(selection("claude-opus-5-5", [{ id: "effort", value: "high" }]))
         .settings,
     ).not.toHaveProperty("ultracode");
+  });
+
+  it("says which effort the user picked and which is only the model's default", () => {
+    const compiled = (options: Parameters<typeof selection>[1]) =>
+      compileClaudeModelSelection(selection("claude-opus-5-6", options));
+    const filled = compiled([]);
+    expect(filled.settings).not.toHaveProperty("effortLevel");
+    const picked = compiled([{ id: "effort", value: filled.effort! }]);
+    expect(picked).toMatchObject({
+      effort: filled.effort,
+      settings: { effortLevel: filled.effort },
+    });
+    expect(compiled([{ id: "effort", value: "low" }]).settings.effortLevel).toBe("low");
   });
 
   it("uses the model default SDK effort alongside prompt-injected effort", () => {

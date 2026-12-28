@@ -45,6 +45,20 @@ side lists and revokes it in Sharing & access like any other session, and owns i
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.
 
+## Cloud overflow
+
+A sending server can nominate one linked environment for automatic overflow in
+`~/.config/estate/placement-policy.json`. Set `cloudOverflow.environmentId` to the linked worker's
+ID and `cloudOverflow.repositories` to the canonical repository keys verified to run there.
+On the worker, set `cloudOverflow.maxActiveTurns` to its concurrent-turn capacity. The sending
+server can POST to a private HTTPS hook stored in `cloud-wake.<environmentId>.url` or
+`cloud-wake.url` in the same directory.
+
+The original command and its queued turn commit together with a handoff fence. A worker at
+capacity leaves that turn queued on the source. After an import request could have reached
+the worker, the source retries that same command on that same worker until its receipt can be
+read. Releasing the turn locally at that point could run it on both environments.
+
 ## Hosted web is a client
 
 The hosted web app stores its connection catalog in the browser and connects directly to each

@@ -1,0 +1,740 @@
+import { activeResearch, primeResearch, researchFor } from "./research.mjs";
+import { compareConnection, primeCapabilities } from "./connection.mjs";
+import { canned } from "./observations.mjs";
+// The desktop and phone must agree on which run a proposal belongs to and
+// whether it is usable. Bundle the product selectors, never a copy of the rules.
+import { blocksCloudSuggestions, buildSuggestionPayload, opportunityContext } from "../../../packages/shared/src/assignmentSelection.ts";
+import { completedAnswers, generatorInstructions, hasPrivateText, hasSecretText, humanText, stop } from "../../../packages/shared/src/strategicBrief.ts";
+import { isUsableNextPrompt, splitNextPrompt } from "../../../packages/shared/src/nextPromptBlock.ts";
+import { selectUpgradeHistory } from "../../web/src/components/chat/upgradeAssignment.ts";
+import { evaluateClientGuard, matchCloudBan, matchCredential } from "./client-guard.mjs";
+import { evaluateSuggestionQuality } from "../../../packages/shared/src/suggestionQualityGate.ts";
+import { checkSuggestion } from "../../../packages/shared/src/suggestionContract.js";
+import { loadOpportunity, persistBrief } from "../../server/src/orchestration-v2/PhoneSuggestions.ts";
+import { keepLocal, writeBrief, writeUpgrade, NOTHING, WRITER } from "./estate-writer.mjs";
+import { isCorrection } from "./outcome.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync, watch } from "node:fs";
+import { join } from "node:path";
+import { classifyProviderFamily, normalizeModelRoute, offerKeyDigest, recordOfferMeta } from "./evaluator.mjs";
+
+export { activeResearch, researchFor, canned };
+export function primeDiscovery() {
+  const stopResearch = primeResearch();
+  const stopCapabilities = primeCapabilities();
+  return () => { stopResearch(); stopCapabilities(); };
+}
+
+function enabled(root) {
+  try {
+    const settings = JSON.parse(readFileSync(join(root, "settings.json"), "utf8"));
+    return settings.promptSuggestionsEnabled !== false && !!settings.textGenerationModelSelection?.model;
+  } catch { return false; }
+}
+
+// A conversation started by an agent can become an ordinary conversation
+// once a person replies. Require direct human input on that turn. Leave
+// unattended workers, native children and cross-thread messages out.
+const humanConversation = `(
+  json_extract(t.payload_json,'$.createdBy')='user'
+  OR (json_extract(t.payload_json,'$.createdBy')='agent'
+    AND json_extract(t.payload_json,'$.creationSource')='mcp'
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+      WHERE m.thread_id=t.thread_id AND m.role='user'
+      AND json_extract(m.payload_json,'$.runId')=r.run_id
+      AND json_extract(m.payload_json,'$.createdBy')='user'
+      AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
+      AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
+      AND json_extract(m.payload_json,'$.senderThreadId') IS NULL
+      AND json_extract(m.payload_json,'$.workflowScript') IS NULL
+      AND NOT coalesce(json_extract(m.payload_json,'$.notification'),0)))
+)`;
+
+function readRun(db, threadId, visible = false) {
+  const row = db.prepare(`SELECT r.payload_json FROM orchestration_v2_projection_runs r
+    JOIN orchestration_v2_projection_threads t ON r.thread_id=t.thread_id
+    WHERE t.thread_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
+    AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+    AND ${visible ? "1" : humanConversation}
+    AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
+    ORDER BY r.ordinal DESC LIMIT 1`).get(threadId, new Date().toISOString());
+  if (row) return JSON.parse(row.payload_json);
+}
+
+export function previewInput(draft, messages) {
+  // Match PromptUpgradeButton's history and privacy check. Only already
+  // submitted messages and a validated, generated suggestion are eligible.
+  const human = messages.filter(m => !m.streaming && !m.notification && !m.scheduledTaskId &&
+    !m.senderThreadId && !m.linkedSender && !m.workflowScript && !m.idleCompaction &&
+    !m.delegatedCompletion && (m.role === "assistant" || m.createdBy === "user"));
+  const history = selectUpgradeHistory(draft, human, { anchorLatest: true });
+  const latestUserText = human.findLast(m => m.role === "user")?.text ?? "";
+  if (evaluateClientGuard({ draft, history, latestUserText }) || hasSecretText(JSON.stringify(history))) return;
+  return { draft, history };
+}
+
+// Join the actual submission back to a proposal in the SAME thread, even
+// after desktop restarts or Tab acceptance on a different device. Silence,
+// edits, an unrelated next topic and background activity are not wins.
+export function feedbackFor(messages, priorSuggestions) {
+  const turns = messages.filter(m => m.role === "user" && m.createdBy === "user" &&
+    ["web", "mobile"].includes(m.creationSource) && !m.notification && !m.scheduledTaskId &&
+    !m.linkedSender && !m.senderThreadId && !m.workflowScript && !m.idleCompaction && !m.delegatedCompletion);
+  const rows = [];
+  for (let i = 1; i < turns.length; i++) {
+    const prompt = turns[i-1].text?.trim();
+    const next = turns[i].text?.trim();
+    if (!prompt || !next || !priorSuggestions.includes(prompt) || !turns[i].createdAt) continue;
+    const corrected = !priorSuggestions.includes(next) && isCorrection(next);
+    if (corrected || (next !== prompt && priorSuggestions.includes(next)) || /^(?:yes|great|perfect|nice|that worked|much better|continue|keep going|let['’]s continue)\b/i.test(next)) {
+      rows.push({ prompt, corrected, at: turns[i].createdAt });
+    }
+  }
+  return rows;
+}
+
+// The quote body is assistant speech. Keep only the user's same-thread feedback
+// in its own small budget so short follow-ups cannot displace it.
+export function quotedFeedback(past, threadId) {
+  const comments = [];
+  let remaining = 1200;
+  for (const m of past) {
+    if (m.threadId !== threadId || m.role !== "user" || m.createdBy !== "user" ||
+        m.senderThreadId || m.notification || m.scheduledTaskId || m.linkedSender ||
+        m.workflowScript || m.idleCompaction || m.delegatedCompletion) continue;
+    const text = humanText(m.text, threadId);
+    if (blocksCloudSuggestions(text) || matchCloudBan(text) || matchCredential(text) ||
+        hasSecretText(text)) return null;
+    if (stop.test(text) || /\b(?:start over|new topic|forget that|different project|scratch that)\b/i.test(text)) {
+      comments.length = 0;
+      continue;
+    }
+    if (!text || !m.text.includes("t3-citation:") || hasPrivateText(text) ||
+        generatorInstructions.test(text) || /:\/\/|(?:^|\s)[~\/]|[<>]|\b(?:approve|authorize|permission|consent)\b/i.test(text)) continue;
+    comments.push(text);
+  }
+  const chosen = [];
+  for (const text of new Set(comments.reverse())) {
+    if (text.length > remaining || text.length > 600) continue;
+    chosen.unshift(text);
+    remaining -= text.length;
+    if (chosen.length === 6) break;
+  }
+  return chosen;
+}
+
+function hasSubstantiveAnswer(run, messages) {
+  const ans = messages.findLast(
+    (m) => m.runId === run.id && m.role === "assistant" && !m.streaming && m.text?.trim(),
+  );
+  if (!ans) return false;
+  const trimmed = ans.text.trim();
+  // Ignore trivial no-op acknowledgments on agent/background/PR wakeups (e.g. "Standing by.")
+  const ask = messages.findLast((m) => m.role === "user" && m.id === run.userMessageId);
+  if (ask && ask.createdBy === "agent" && trimmed.length < 60 && /^(?:standing by|noted|acknowledged|ok|got it|no action needed)[.! ]*$/i.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveTargetRun(latestRun, runs, messages) {
+  if (!latestRun || latestRun.delegatedTaskId) return null;
+  if (latestRun.status === "completed" && hasSubstantiveAnswer(latestRun, messages)) return latestRun;
+  if (latestRun.status === "failed" && opportunityContext(latestRun, messages, runs)) return latestRun;
+  if (!latestRun.freshContext) {
+    return (
+      runs.findLast(
+        (r) =>
+          r.threadId === latestRun.threadId &&
+          r.status === "completed" &&
+          !r.delegatedTaskId &&
+          r.ordinal < latestRun.ordinal &&
+          hasSubstantiveAnswer(r, messages),
+      ) ?? null
+    );
+  }
+  return null;
+}
+
+export async function prepare(db, root, threadId, runId, request, onReady, onStored, learn, refresh = false, qualifies = () => true, visible = false, write = writeBrief) {
+  const latestRun = readRun(db, threadId, visible);
+  if (
+    !enabled(root) ||
+    latestRun?.id !== runId ||
+    (latestRun.status !== "completed" && latestRun.status !== "failed") ||
+    latestRun.delegatedTaskId
+  )
+    return "stale";
+  const parse = row => JSON.parse(row.payload_json);
+  const runs = db.prepare(`SELECT payload_json FROM orchestration_v2_projection_runs
+    WHERE thread_id=? ORDER BY ordinal DESC LIMIT 128`).all(threadId).reverse().map(parse);
+  const projected = db.prepare(`SELECT payload_json FROM orchestration_v2_projection_messages
+    WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 384`)
+    .all(threadId).reverse().map(parse);
+  // Match the server's completed-turn view. Progress is not a separate answer.
+  const messages = completedAnswers(projected);
+  const run = resolveTargetRun(latestRun, runs, messages);
+  if (!run) return "skip";
+  const targetRunId = run.id;
+  const ask = messages.findLast(m => m.role === "user" && m.id === run.userMessageId);
+  const finalAnswer = messages.findLast(m => m.runId === targetRunId && m.role === "assistant" && !m.streaming);
+  if (!finalAnswer || !ask || ask.scheduledTaskId || ask.workflowScript || ask.idleCompaction) return "skip";
+  // Only threads the person has typed in: nobody reads a worker's composer.
+  const said = messages.filter(m => m.role === "user" && m.createdBy === "user" && !m.notification &&
+    !m.senderThreadId && !m.scheduledTaskId);
+  if (!said.length || stop.test(said.at(-1).text)) return "skip";
+  if (said.some(m => keepLocal(m.text))) return "private";
+  const stored = await loadOpportunity(root, run);
+  const current = () => readRun(db, threadId, visible)?.id === runId && enabled(root);
+  const deliver = text => {
+    onStored?.({ runKey: `${threadId}:${run.id}:${run.ordinal}` }, text, () => true, true);
+    const preview = onReady && previewInput(text, projected);
+    if (preview) onReady(preview, current);
+  };
+  if (stored.writer === WRITER && !refresh) {
+    deliver(stored.current);
+    return "ready";
+  }
+  // A wake-up or background result is not a new ask: keep the message for a few
+  // hours instead of paying to write it again.
+  const asked = said.at(-1).id;
+  const last = stored.last;
+  if (!refresh && last?.asked === asked && Date.now() - last.at < CARRY_MS) {
+    await persistBrief(root, run, last.text, last.backend ?? WRITER, asked, last.at);
+    deliver(last.text);
+    return "ready";
+  }
+  const written = await write(db, root, threadId, { priorSuggestions: stored.priorSuggestions });
+  if (!written) return "abstained";
+  if (written.text === NOTHING) return "skip";
+  // A new turn while writing makes this one stale.
+  if (!current()) return "stale";
+  await persistBrief(root, run, written.text, written.backend, asked);
+  deliver(written.text);
+  return "prepared";
+}
+
+// A changed option history or directory version need not cost another
+// model call. Only reuse a server-validated answer to this exact turn.
+export async function lookupOffer(db, root, payload) {
+  const threadId = payload.threadId ?? payload.runKey.split(":")[0];
+  const run = readRun(db, threadId);
+  if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return;
+  let saved;
+  await prepare(db, root, threadId, run.id, async () => ({ text: "", options: [] }),
+    undefined, (input, text) => {
+      if (input.runKey === payload.runKey && input.goal === payload.goal &&
+          input.result === payload.result && input.advisory === payload.advisory &&
+          text.length <= (payload.legacyComposerChars ?? Infinity)) saved = text;
+    });
+  return saved;
+}
+
+// Opening a thread can be the first time a pre-watcher run gets a
+// suggestion. Give the server the same checked proposal on the next visit.
+export async function rememberOffer(db, root, payload, entry, onReady) {
+  const threadId = payload.threadId ?? payload.runKey.split(":")[0];
+  const run = readRun(db, threadId);
+  if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return "stale";
+  return prepare(db, root, threadId, run.id, async input =>
+    input.runKey === payload.runKey && input.goal === payload.goal && input.result === payload.result &&
+    !input.reconnectToTurn ? entry : { text: "", options: [] }, onReady);
+}
+
+// Open only on the first foreground request. Reuse the existing run-bound
+// server cache without watching the DB, scanning threads or starting work.
+const writing = new Set();
+const CARRY_MS = 4 * 3600_000;
+
+export function openOpportunityCache(root, { write } = {}) {
+  const db = new DatabaseSync(join(root, "statev2.sqlite"), { readOnly: true });
+  return {
+    close: () => db.close(),
+    isCurrent(payload) {
+      return enabled(root) && this.isCurrentRun(payload);
+    },
+    isCurrentRun(payload) {
+      const threadId = payload.threadId ?? payload.runKey.split(":")[0];
+      const run = readRun(db, threadId, payload.byRun === true);
+      return (
+        (run?.status === "completed" || run?.status === "failed") &&
+        !run.delegatedTaskId &&
+        payload.runKey === threadId + ":" + run.id + ":" + run.ordinal
+      );
+    },
+    // The Upgrade button names its run by id, the composer by the full key.
+    identify(threadId, runKey) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
+      const run = readRun(db, threadId, true);
+      const full = run && `${threadId}:${run.id}:${run.ordinal}`;
+      return run && (!runKey || runKey === run.id || runKey === full)
+        ? { threadId, runKey: full, byRun: true } : null;
+    },
+    // Thin-client contract: resolve the visible preview and an empty Upgrade
+    // click from the same saved offer, so preview == insert.
+    async resolveStoredOffer(threadId, runKey) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return null;
+      const latestRun = readRun(db, threadId, true);
+      if (
+        !latestRun ||
+        (latestRun.status !== "completed" && latestRun.status !== "failed") ||
+        latestRun.delegatedTaskId
+      )
+        return null;
+      if (runKey && runKey !== `${threadId}:${latestRun.id}:${latestRun.ordinal}`) return null;
+      const parse = (row) => JSON.parse(row.payload_json);
+      const runs = db
+        .prepare(
+          `SELECT payload_json FROM orchestration_v2_projection_runs
+           WHERE thread_id=? ORDER BY ordinal DESC LIMIT 128`,
+        )
+        .all(threadId)
+        .reverse()
+        .map(parse);
+      const projected = db
+        .prepare(
+          `SELECT payload_json FROM orchestration_v2_projection_messages
+           WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 384`,
+        )
+        .all(threadId)
+        .reverse()
+        .map(parse);
+      const messages = completedAnswers(projected);
+      const run = resolveTargetRun(latestRun, runs, messages);
+      if (!run) return null;
+      const latestUser = messages.findLast((m) => m.role === "user" && m.createdBy === "user");
+      if (latestUser && stop.test(latestUser.text)) return { kind: "refuse", reason: "restricted" };
+      const stored = await loadOpportunity(root, run);
+      return stored.writer === WRITER && stored.current
+        ? { kind: "stored", text: stored.current, agentWritten: true }
+        : null;
+    },
+    // The Upgrade button: the same writer, given the draft.
+    upgrade(threadId, draft, history, options) {
+      return writeUpgrade(db, root, typeof threadId === "string" ? threadId : null, draft, history, options);
+    },
+    // Enrich a typed-draft Upgrade request using the full unclipped thread in SQLite.
+    enrichUpgradeHistory(threadId, draft, clientHistory) {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 256) return clientHistory;
+      try {
+        const projected = db
+          .prepare(
+            `SELECT payload_json FROM orchestration_v2_projection_messages
+             WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 256`,
+          )
+          .all(threadId)
+          .reverse()
+          .map((row) => JSON.parse(row.payload_json));
+        const messages = completedAnswers(projected);
+        const human = messages.filter(
+          (m) =>
+            !m.streaming &&
+            !m.notification &&
+            !m.scheduledTaskId &&
+            !m.senderThreadId &&
+            !m.linkedSender &&
+            !m.workflowScript &&
+            !m.idleCompaction &&
+            !m.delegatedCompletion &&
+            (m.role === "assistant" || m.createdBy === "user"),
+        );
+        if (!human.length) return clientHistory;
+        const selected = selectUpgradeHistory(draft, human, { anchorLatest: true });
+        if (!selected.length) return clientHistory;
+        const raw = JSON.stringify(selected);
+        if (matchCloudBan(raw) || matchCredential(raw) || hasSecretText(raw)) return clientHistory;
+        const selectedChars = selected.reduce((n, m) => n + m.text.length, 0);
+        const clientChars = Array.isArray(clientHistory)
+          ? clientHistory.reduce((n, m) => n + (typeof m?.text === "string" ? m.text.length : 0), 0)
+          : 0;
+        return selectedChars <= 3500 && selectedChars > clientChars ? selected : clientHistory;
+      } catch {
+        return clientHistory;
+      }
+    },
+    // Resolve the exact run here. The client supplies neither history nor draft text.
+    async brief(payload, request, qualifies, isCurrent = () => this.isCurrent(payload)) {
+      payload = { ...payload, byRun: true };
+      if (!isCurrent()) return { state: "stale", text: "" };
+      const { threadId } = payload;
+      const run = readRun(db, threadId, payload.byRun === true);
+      if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal)
+        return { state: "stale", text: "" };
+      const stored = await loadOpportunity(root, run);
+      if (stored.writer === WRITER && stored.current) {
+        return { state: "ready", text: stored.current, agentWritten: true };
+      }
+      if (!writing.has(payload.runKey)) {
+        writing.add(payload.runKey);
+        void prepare(db, root, threadId, run.id, request, undefined, undefined, undefined, false, qualifies, true, write)
+          .catch(() => {})
+          .finally(() => writing.delete(payload.runKey));
+      }
+      return { state: "pending", text: "", pending: true };
+    },
+    async localPayload(payload) {
+      const threadId = payload.threadId ?? payload.runKey.split(":")[0];
+      const run = readRun(db, threadId);
+      if (!run || payload.runKey !== threadId + ":" + run.id + ":" + run.ordinal) return null;
+      let local = null;
+      const match = (input) => {
+        if (
+          input.goal === payload.goal &&
+          input.result === payload.result &&
+          input.advisory === payload.advisory &&
+          JSON.stringify(input.threadArc) === JSON.stringify(payload.threadArc)
+        )
+          local = input;
+      };
+      await prepare(
+        db,
+        root,
+        threadId,
+        run.id,
+        async (input) => {
+          match(input);
+          return { text: "", options: [] };
+        },
+        undefined,
+        match,
+      );
+      return local;
+    },
+    lookup: (payload) => lookupOffer(db, root, payload),
+    remember: (payload, entry) => rememberOffer(db, root, payload, entry),
+  };
+}
+
+// Read only the latest run per human thread. Keep all open conversations
+// covered, including older ones and completions missed while the helper was
+// down. Recently settled threads are also frequently reopened.
+export function recentCompletions(db, since = "") {
+  return db.prepare(`SELECT r.thread_id,r.run_id,r.completed_at,
+      json_extract(t.payload_json,'$.settledAt') AS settled
+    FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_runs r
+    ON r.thread_id=t.thread_id AND r.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs
+      WHERE thread_id=t.thread_id)
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND r.status='completed' AND ${humanConversation}
+      AND (r.completed_at>=? OR json_extract(t.payload_json,'$.settledAt') IS NULL)
+      AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'')<=?
+    ORDER BY settled IS NOT NULL, r.completed_at DESC`).all(since, new Date().toISOString());
+}
+
+export function observeCompletions(root, request, report, onReady, canBackfill = () => false, learn) {
+  const file = "statev2.sqlite";
+  const db = new DatabaseSync(join(root, file), {readOnly: true});
+  const active = db.prepare(`SELECT thread_id,run_id FROM orchestration_v2_projection_runs
+    WHERE status IN ('queued','preparing','starting','running','waiting')`);
+  let previous = new Map();
+  const queue = new Map();
+  const recovery = new Map();
+  let recentOpen = new Set();
+  const older = new Map();
+  let olderBusy = false;
+  const running = new Set();
+  const attempted = new Map();
+  let timer, stopped = false;
+
+  // Leave two of the four /suggest slots available for interactive requests.
+  // Older work never fills both lanes or retries a whole queue during an outage.
+  let resumeOlder = 0;
+  function drain() {
+    while (!stopped && running.size < 2 && (queue.size || recovery.size || (older.size && !olderBusy && Date.now() >= resumeOlder && canBackfill()))) {
+      const live = queue.size > 0;
+      const jobs = live ? queue : recovery.size ? recovery : older;
+      const backfill = jobs === older;
+      const [threadId, runId] = jobs.entries().next().value;
+      jobs.delete(threadId);
+      if (running.has(runId)) continue;
+      running.add(runId);
+      if (backfill) olderBusy = true;
+      const fetch = backfill ? payload => request(payload, false, true) : request;
+      void prepare(db, root, threadId, runId, fetch, live || recentOpen.has(runId) ? onReady : undefined, undefined, learn, true)
+        .catch(() => "deferred")
+        .then(outcome => {
+          if (backfill && outcome === "deferred") resumeOlder = Date.now() + 60_000;
+          const attempts = (attempted.get(runId)?.count ?? 0) + 1;
+          // Projection and transport failures can clear without a new turn.
+          // Limit repeated abstentions. Never poll the model for ready results.
+          const retry = outcome === "deferred" ||
+            (attempts < 2 && ["skip", "abstained"].includes(outcome)) ||
+            (outcome === "abstained" && !backfill && attempts < 4);
+          const after = retry ? Date.now() + Math.min(900_000, 30_000 * 2 ** Math.min(attempts, 5)) : Infinity;
+          const ready = outcome === "prepared" || outcome === "ready";
+          attempted.set(runId, { count: ready ? 0 : attempts, after, ready, at: Date.now() });
+          if (outcome === "prepared" || outcome === "deferred" || outcome === "abstained") report(outcome);
+        })
+        .finally(() => {
+          running.delete(runId);
+          if (backfill) olderBusy = false;
+          setImmediate(drain);
+        });
+    }
+  }
+
+  function reconcile() {
+    if (stopped) return;
+    try {
+      if (!enabled(root)) { queue.clear(); recovery.clear(); older.clear(); attempted.clear(); return; }
+      const now = Date.now();
+      const rows = recentCompletions(db);
+      // Earlier desktops may never signal suggestion_visible. Cover the
+      // newest open offers during active use without warming the archive.
+      recentOpen = new Set(rows.filter(row => !row.settled).slice(0, 4).map(row => row.run_id));
+      const since = new Date(now - 86400_000).toISOString();
+      const current = new Set(rows.map(row => row.run_id));
+      for (const key of attempted.keys()) if (!current.has(key)) attempted.delete(key);
+      recovery.clear();
+      older.clear();
+      for (const row of rows) {
+        const last = attempted.get(row.run_id);
+        // An older connected server may replace the saved answer when a
+        // thread opens. Recheck open records without regenerating fresh ones.
+        const recheck = !row.settled && last?.ready && now - last.at >= 60_000;
+        if (running.has(row.run_id) || queue.has(row.thread_id) ||
+            (!recheck && (last?.after ?? 0) > now)) continue;
+        const lane = row.settled && row.completed_at < since ? older : recovery;
+        lane.set(row.thread_id, row.run_id);
+      }
+      drain();
+    } catch { report("recovery_failed"); }
+  }
+  function refresh() {
+    timer = undefined;
+    try {
+      const now = new Map(active.all().map(row => [row.run_id, row.thread_id]));
+      for (const [runId, threadId] of previous) {
+        if (now.has(runId)) continue;
+        const latest = readRun(db, threadId);
+        if (latest?.id !== runId || latest.status !== "completed") continue;
+        recovery.delete(threadId);
+        older.delete(threadId);
+        queue.set(threadId, runId);
+      }
+      previous = now;
+      drain();
+    } catch { report("read_failed"); }
+  }
+  const watcher = watch(root, (_, name) => {
+    if (!timer && (name === file + "-wal" || name === file)) timer = setTimeout(refresh, 350);
+  });
+  watcher.on("error", () => report("watch_failed"));
+  refresh();
+  reconcile();
+  const sweep = setInterval(reconcile, 15_000);
+  sweep.unref();
+  return {
+    lookup: payload => lookupOffer(db, root, payload),
+    remember: (payload, entry) => rememberOffer(db, root, payload, entry, (input, current) => onReady?.(input, current, true)),
+    stop() {
+      stopped = true;
+      watcher.close();
+      clearTimeout(timer);
+      clearInterval(sweep);
+      queue.clear();
+      recovery.clear();
+      older.clear();
+      db.close();
+    },
+  };
+}
+
+// Lightweight live-completions observer for the warm resident daemon.
+// Populates ~/.t3/userdata/composer-opportunities/<sha256(threadId)> within
+// seconds of every completed human turn (plus up to 16 recent open threads from
+// the last 48h on startup — zero archive backfill, strictly 1 job at a time,
+// yielding immediately to interactive /upgrade or /suggest requests).
+export function observeLiveCompletions(
+  root,
+  request,
+  report = () => {},
+  qualifies = () => true,
+  canRun = () => true,
+  { maxStartupOpen = 40, recentWindowMs = 48 * 3600_000, settleMs = 90_000, write } = {},
+) {
+  const file = "statev2.sqlite";
+  const db = new DatabaseSync(join(root, file), { readOnly: true });
+  const active = db.prepare(`SELECT thread_id,run_id FROM orchestration_v2_projection_runs
+    WHERE status IN ('queued','preparing','starting','running','waiting')`);
+  let previous = new Map();
+  const liveQueue = new Map();
+  const recentQueue = new Map();
+  const running = new Set();
+  const attempted = new Map();
+  let timer;
+  let yieldTimer;
+  let stopped = false;
+
+  // Cover all open non-delegated human AND human-facing mcp:launch threads (including
+  // failed runs that can recover from their prior completed run) so clicking any open
+  // sidebar thread hits an already-persisted offer instead of waiting or seeing blank.
+  function recentOpenForObserver(since) {
+    return db
+      .prepare(
+        `SELECT r.thread_id, r.run_id, r.completed_at,
+            json_extract(t.payload_json,'$.createdBy') AS created_by
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_runs r
+            ON r.thread_id = t.thread_id
+           AND r.ordinal = (SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id)
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND json_extract(t.payload_json,'$.settledAt') IS NULL
+            AND coalesce(json_extract(t.payload_json,'$.snoozedUntil'),'') <= ?
+            AND r.status IN ('completed','failed')
+            AND json_extract(r.payload_json,'$.delegatedTaskId') IS NULL
+            AND t.thread_id NOT LIKE 'thread:delegated-task:%'
+            AND (
+              json_extract(t.payload_json,'$.createdBy') = 'user'
+              OR (json_extract(t.payload_json,'$.createdBy') = 'agent'
+                  AND json_extract(t.payload_json,'$.creationSource') = 'mcp')
+            )
+            AND coalesce(r.completed_at, json_extract(r.payload_json,'$.requestedAt')) >= ?
+          ORDER BY coalesce(r.completed_at, json_extract(r.payload_json,'$.requestedAt')) DESC
+          LIMIT ?`,
+      )
+      .all(new Date().toISOString(), since, maxStartupOpen);
+  }
+
+  function scheduleDrain(ms = 1000) {
+    if (stopped || yieldTimer) return;
+    yieldTimer = setTimeout(() => {
+      yieldTimer = undefined;
+      drain();
+    }, ms);
+    yieldTimer.unref?.();
+  }
+
+  function drain() {
+    if (stopped || running.size >= 2) return;
+    if (!liveQueue.size && !recentQueue.size) return;
+    if (!enabled(root)) {
+      liveQueue.clear();
+      recentQueue.clear();
+      return;
+    }
+    if (!canRun()) {
+      scheduleDrain(1000);
+      return;
+    }
+    // A turn that is followed at once by another is not worth writing for.
+    const ready = [...liveQueue].find(([, job]) => (job.notBefore ?? 0) <= Date.now());
+    if (!ready && !recentQueue.size) {
+      scheduleDrain(5000);
+      return;
+    }
+    const jobs = ready ? liveQueue : recentQueue;
+    const [threadId, entry] = ready ?? jobs.entries().next().value;
+    jobs.delete(threadId);
+    const runId = typeof entry === "string" ? entry : entry.runId;
+    const allowReport = typeof entry === "object" && entry.allowReport === true;
+    if (running.has(runId)) {
+      setImmediate(drain);
+      return;
+    }
+    running.add(runId);
+    void prepare(db, root, threadId, runId, request, undefined, undefined, undefined, false, qualifies, allowReport, write)
+      .catch(() => "deferred")
+      .then((outcome) => {
+        const attempts = (attempted.get(runId)?.count ?? 0) + 1;
+        const ready = outcome === "prepared" || outcome === "ready";
+        const retry = outcome === "deferred" || (outcome === "abstained" && attempts < 2);
+        const after = ready
+          ? Infinity
+          : retry
+            ? Date.now() + Math.min(300_000, 30_000 * 2 ** Math.min(attempts, 4))
+            : Infinity;
+        attempted.set(runId, { count: ready ? 0 : attempts, after, ready, at: Date.now() });
+        if (outcome === "prepared" || outcome === "deferred" || outcome === "abstained") {
+          report(outcome, threadId, runId);
+        }
+      })
+      .finally(() => {
+        running.delete(runId);
+        if (!stopped) setImmediate(drain);
+      });
+  }
+
+  function reconcile() {
+    if (stopped) return;
+    try {
+      if (!enabled(root)) {
+        liveQueue.clear();
+        recentQueue.clear();
+        attempted.clear();
+        return;
+      }
+      const now = Date.now();
+      const since = new Date(now - recentWindowMs).toISOString();
+      const rows = recentOpenForObserver(since);
+      const current = new Set(rows.map((row) => row.run_id));
+      for (const key of attempted.keys()) {
+        if (!current.has(key) && !running.has(key) && attempted.size > 128) attempted.delete(key);
+      }
+      recentQueue.clear();
+      for (const row of rows) {
+        const last = attempted.get(row.run_id);
+        if (running.has(row.run_id) || liveQueue.has(row.thread_id) || (last?.after ?? 0) > now) {
+          continue;
+        }
+        recentQueue.set(row.thread_id, {
+          runId: row.run_id,
+          allowReport: row.created_by === "agent",
+        });
+      }
+      drain();
+    } catch {
+      report("recovery_failed");
+    }
+  }
+
+  function refresh() {
+    timer = undefined;
+    if (stopped) return;
+    try {
+      const now = new Map(active.all().map((row) => [row.run_id, row.thread_id]));
+      for (const [runId, threadId] of previous) {
+        if (now.has(runId)) continue;
+        if (threadId.startsWith("thread:delegated-task:")) continue;
+        const latest = readRun(db, threadId, true);
+        if (latest?.id !== runId || (latest.status !== "completed" && latest.status !== "failed") || latest.delegatedTaskId) continue;
+        const isHuman = Boolean(readRun(db, threadId, false));
+        recentQueue.delete(threadId);
+        liveQueue.set(threadId, { runId, allowReport: !isHuman, notBefore: Date.now() + settleMs });
+      }
+      previous = now;
+      drain();
+    } catch {
+      report("read_failed");
+    }
+  }
+
+  let watcher;
+  try {
+    watcher = watch(root, (_, name) => {
+      if (!stopped && !timer && (name === file + "-wal" || name === file)) {
+        timer = setTimeout(refresh, 350);
+      }
+    });
+    watcher.on("error", () => report("watch_failed"));
+  } catch {
+    report("watch_failed");
+  }
+  refresh();
+  reconcile();
+  const sweep = setInterval(reconcile, 15_000);
+  sweep.unref?.();
+  return {
+    stop() {
+      stopped = true;
+      watcher?.close();
+      clearTimeout(timer);
+      clearTimeout(yieldTimer);
+      clearInterval(sweep);
+      liveQueue.clear();
+      recentQueue.clear();
+      db.close();
+    },
+  };
+}

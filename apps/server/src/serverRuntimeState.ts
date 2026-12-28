@@ -9,6 +9,12 @@ import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassifica
 import packageJson from "../package.json" with { type: "json" };
 import type * as ServerConfig from "./config.ts";
 
+export const RuntimeConnectTunnel = Schema.Struct({
+  pid: Schema.Int,
+  hostname: Schema.String.check(Schema.isPattern(/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i)),
+  unreachable: Schema.Boolean,
+});
+
 export const PersistedServerRuntimeState = Schema.Struct({
   version: Schema.Literal(1),
   pid: Schema.Int,
@@ -17,11 +23,16 @@ export const PersistedServerRuntimeState = Schema.Struct({
   privateNetworkOnly: Schema.optional(Schema.Boolean),
   port: Schema.Int,
   origin: Schema.String,
+  connectTunnel: Schema.optional(RuntimeConnectTunnel),
   // Dev is single-origin: browsers must pair through this URL, not `origin`.
   devUrl: Schema.optional(Schema.String),
   startedAt: Schema.String,
   serviceManaged: Schema.optional(Schema.Boolean),
   serverVersion: Schema.optional(Schema.String),
+  // This server obeys the machine's restart plan, so another Mac may safely pick up its threads.
+  restartPlan: Schema.optional(Schema.Boolean),
+  /** This build opens the other Mac's conversations and stands down on threads it picked up. */
+  sessionMirror: Schema.optional(Schema.Boolean),
   // The managed policy this server loaded at startup, null for none; absent from older servers.
   managedPolicy: Schema.optional(
     Schema.NullOr(
@@ -81,6 +92,8 @@ export const makePersistedServerRuntimeState = (input: {
     startedAt: DateTime.formatIso(now),
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
     serverVersion: packageJson.version,
+    restartPlan: true,
+    sessionMirror: true,
     ...(input.managedPolicy === undefined ? {} : { managedPolicy: input.managedPolicy }),
   }));
 

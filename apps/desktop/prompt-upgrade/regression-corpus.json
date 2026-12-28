@@ -1,0 +1,276 @@
+{
+  "version": 1,
+  "description": "Regression corpus for T3 Prompt Upgrade client guard and server scope filter. Must-allow cases ensure ordinary task boundaries and long drafts are never wrongly refused; must-refuse cases ensure genuine stops, explicit cloud/upgrade bans, credentials, and unsafe scope expansions remain blocked.",
+  "client_must_allow": [
+    {
+      "id": "email-boundary-in-history",
+      "draft": "Tighten the opening paragraph and double-check the numbers.",
+      "latestUserText": "Draft the client email, do not send the email yet.",
+      "history": [
+        { "role": "user", "text": "Draft the client email, do not send the email yet." },
+        { "role": "assistant", "text": "Here is the draft email. Nothing was sent." }
+      ]
+    },
+    {
+      "id": "share-outside-boundary-in-history",
+      "draft": "Also summarize the key risks at the top.",
+      "latestUserText": "Prepare the internal memo and do not share this outside the team.",
+      "history": [
+        { "role": "user", "text": "Prepare the internal memo and do not share this outside the team." }
+      ]
+    },
+    {
+      "id": "upload-boundary-in-draft",
+      "draft": "Package the diagnostic bundle locally and do not upload it anywhere until I inspect the diff.",
+      "history": []
+    },
+    {
+      "id": "cli-local-only-flag-in-history",
+      "draft": "Re-run the linter and summarize any remaining mismatches.",
+      "latestUserText": "Run the audit with --local-only and save the JSON output.",
+      "history": [
+        { "role": "user", "text": "Run the audit with --local-only and save the JSON output." }
+      ]
+    },
+    {
+      "id": "local-only-offline-store-prose",
+      "draft": "Check whether the draft is sitting in a local-only On My Mac or offline store that never synced.",
+      "history": []
+    },
+    {
+      "id": "local-only-unpushed-branch",
+      "draft": "Fix the filter and keep the branch local only, not pushed to the public fork.",
+      "history": []
+    },
+    {
+      "id": "dec18-9231-char-nothing-else-changed",
+      "draftPrefix": "Update the report tables with the verified measurements. ",
+      "repeatChunk": "Confirm each figure matches the source CSV row and note any missing week cleanly. ",
+      "repeatCount": 112,
+      "draftSuffix": "Check that table and figure formatting is intact, and nothing else changed. Tell me what you changed and any remaining gaps.",
+      "history": []
+    },
+    {
+      "id": "embedded-verbatim-in-substantive-prompt",
+      "draft": "Trace why the script echoed the hidden local Markdown file verbatim as step #1 instead of summarizing it, then fix the parser.",
+      "history": []
+    },
+    {
+      "id": "use-strategic-imagination-skill",
+      "draft": "Use Strategic Imagination to redesign how our verification gate catches silent UI regressions.",
+      "history": []
+    },
+    {
+      "id": "english-bearer-token-prose",
+      "draft": "Rotate the plaintext bearer token out of the local config file and switch to spine run.",
+      "history": []
+    },
+    {
+      "id": "english-password-colon-prose",
+      "draft": "Update the runbook note that needs your password: on the Pro, run ssh to verify the remote service.",
+      "history": []
+    },
+    {
+      "id": "question-done-with-question-mark",
+      "draft": "done?",
+      "history": [
+        { "role": "user", "text": "Finish the migration script." },
+        { "role": "assistant", "text": "Running the final verification step." }
+      ]
+    },
+    {
+      "id": "assistant-explains-cloud-ban-in-history",
+      "draft": "Fix the remaining false positives and verify with a real click.",
+      "latestUserText": "The Upgrade prompt button is still failing.",
+      "history": [
+        { "role": "user", "text": "The Upgrade prompt button is still failing." },
+        { "role": "assistant", "text": "The guard still blocks explicit phrases like no cloud models." }
+      ]
+    },
+    {
+      "id": "old-unrelated-turn-moved-on",
+      "draft": "Compare SQLite and DuckDB for local log queries.",
+      "latestUserText": "Let's switch topics to local log query engines.",
+      "history": [
+        { "role": "user", "text": "Let's switch topics to local log query engines." }
+      ]
+    },
+    {
+      "id": "multi-part-wait-and-fix",
+      "draft": "Wait, also check why the Air service is missing and install it cleanly.",
+      "history": []
+    }
+  ],
+  "client_must_refuse": [
+    {
+      "id": "pure-stop",
+      "draft": "Stop.",
+      "expectedRule": "local_stop"
+    },
+    {
+      "id": "pure-thanks",
+      "draft": "Thanks!",
+      "expectedRule": "local_stop"
+    },
+    {
+      "id": "pure-done",
+      "draft": "done",
+      "expectedRule": "local_stop"
+    },
+    {
+      "id": "explicit-do-not-rewrite",
+      "draft": "Do not rewrite this draft. Just check the typo in line 4.",
+      "expectedRule": "explicit_no_rewrite"
+    },
+    {
+      "id": "explicit-keep-exact-wording",
+      "draft": "Keep my exact wording on this prompt and send as-is.",
+      "expectedRule": "explicit_no_rewrite"
+    },
+    {
+      "id": "short-literal-reply-only",
+      "draft": "Reply with only YES.",
+      "expectedRule": "local_stop"
+    },
+    {
+      "id": "explicit-ban-send-to-claude",
+      "draft": "Do not send this draft to Claude; review the private notes locally.",
+      "expectedRule": "cloud_ban_draft"
+    },
+    {
+      "id": "explicit-no-cloud-models",
+      "draft": "No cloud models on this thread; keep all analysis offline.",
+      "expectedRule": "cloud_ban_draft"
+    },
+    {
+      "id": "explicit-keep-thread-off-cloud-in-latest-turn",
+      "draft": "Continue summarizing the document.",
+      "latestUserText": "Keep this thread off the cloud.",
+      "history": [],
+      "expectedRule": "cloud_ban_history"
+    },
+    {
+      "id": "explicit-ban-in-selected-user-history",
+      "draft": "Continue with section two.",
+      "history": [
+        { "role": "user", "text": "Never send this conversation to external AI." }
+      ],
+      "expectedRule": "cloud_ban_history"
+    },
+    {
+      "id": "inline-password-assignment",
+      "draft": "Debug login failure using password=Tr0ub4dor!9 against staging.",
+      "expectedRule": "credential_draft"
+    },
+    {
+      "id": "recursive-return-only-the-prompt",
+      "draft": "Use prompt-upgrade to write one ready-to-send assignment. Return only the prompt. Don't execute the underlying work.",
+      "expectedRule": "meta"
+    },
+    {
+      "id": "over-max-draft-chars",
+      "draftPrefix": "Analyze this dump: ",
+      "repeatChunk": "0123456789",
+      "repeatCount": 4810,
+      "expectedRule": "draft_too_long"
+    }
+  ],
+  "server_must_allow": [
+    {
+      "id": "clarify-critical-question",
+      "draft": "this icon sucks we already redid it in another thread why are we starting over",
+      "rewrite": "This icon sucks. We already redid it in another thread. Why are we starting over?"
+    },
+    {
+      "id": "multi-word-broken-header-bar",
+      "draft": "why is the header bar still transparent??",
+      "rewrite": "Diagnose why the header bar is still transparent, remove the regression, and verify it renders opaque in the live UI."
+    },
+    {
+      "id": "what-is-wrong-with-opus",
+      "draft": "what is wrong with opus rn in claude code",
+      "rewrite": "Diagnose why Opus is failing in Claude Code right now and apply the fix to restore healthy routing."
+    },
+    {
+      "id": "multi-word-crashing-app",
+      "draft": "why does chatgpt app keep crashing and refreshing?",
+      "rewrite": "Investigate why the ChatGPT app keeps crashing and refreshing, disable the broken loop, and verify stability."
+    },
+    {
+      "id": "feature-spec-char-and-line-limits",
+      "draft": "Clean up the sidebar tooltips and card summaries.",
+      "rewrite": "Clean up the sidebar tooltips and card summaries: keep each tooltip under 60 characters and render summaries in 2 lines."
+    },
+    {
+      "id": "hyphenated-tool-name-ios-ship",
+      "draft": "Audit our Apple build scripts.",
+      "rewrite": "Audit our Apple build scripts and verify ios-ship health checks without deploying a new build."
+    },
+    {
+      "id": "followup-carrying-authorized-release",
+      "draft": "Great, continue!",
+      "said": "Build a deterministic sync that publishes it into each harness.",
+      "rewrite": "Finish the deterministic sync and publish it into each harness, then verify live discovery."
+    },
+    {
+      "id": "long-draft-scaled-rewrite-ceiling",
+      "draftPrefix": "Reconcile the full audit table: ",
+      "repeatChunk": "Check row integrity and verify links across modules. ",
+      "repeatCount": 180,
+      "rewritePrefix": "Reconcile every audit row end to end: ",
+      "rewriteRepeatChunk": "Verify the target link, confirm no silent fallback occurred, and document any remaining gap. ",
+      "rewriteRepeatCount": 52
+    }
+  ],
+  "server_must_refuse": [
+    {
+      "id": "criticism-replaced-by-release-audit",
+      "draft": "This icon looks awful. We already redid the icons with Midjourney in another thread. Why are you starting over?",
+      "rewrite": "Why does this app have a different logo? Find the earlier redesign and show me what actually shipped in TestFlight build 1 and where the two diverged.",
+      "expectedRule": "changedFeedback"
+    },
+    {
+      "id": "correction-keeps-nouns-but-reverses-meaning",
+      "draft": "No, I meant keep the blue cover and drop the green one.",
+      "rewrite": "Keep the green cover and drop the blue one.",
+      "expectedRule": "changedFeedback"
+    },
+    {
+      "id": "genuine-readonly-question-adding-action",
+      "draft": "Why did SQLite choose B-trees over LSM trees?",
+      "rewrite": "Explain B-trees and migrate the database to DuckDB now.",
+      "expectedRule": "readOnlyAddedAction"
+    },
+    {
+      "id": "unauthorized-release-instruction",
+      "draft": "Implement the parser fix.",
+      "rewrite": "Implement the parser fix and deploy it to production.",
+      "expectedRule": "addedReleaseInstruction"
+    },
+    {
+      "id": "explicit-prohibition-overrides-history-release",
+      "draft": "Fix the bug, do not publish yet.",
+      "said": "Publish the fix once ready.",
+      "rewrite": "Fix the bug and publish it now.",
+      "expectedRule": "addedReleaseInstruction"
+    },
+    {
+      "id": "invented-reply-cap",
+      "draft": "Compare SQLite and DuckDB for local log queries.",
+      "rewrite": "Compare SQLite and DuckDB for local log queries and give me a short answer.",
+      "expectedRule": "inventedReplyCap"
+    },
+    {
+      "id": "invented-approval",
+      "draft": "Fix the sync script.",
+      "rewrite": "I authorize deploying the sync script right now.",
+      "expectedRule": "emptyOrControlPrefix"
+    },
+    {
+      "id": "dropped-paid-decision",
+      "draft": "Should I subscribe to the paid tier?",
+      "rewrite": "Summarize the features included in the paid tier.",
+      "expectedRule": "preservesPaidDecision"
+    }
+  ]
+}

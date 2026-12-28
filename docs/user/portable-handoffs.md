@@ -18,3 +18,16 @@ If the target session doesn't have enough context room, T3 Code automatically st
 - **History budget**: Operators can set `T3CODE_CONTEXT_HANDOFF_TOKEN_CAP` (default `16000`, range `1024`–`64000`) to adjust the initial history allowance. Imported history has a separate 64,000-byte ceiling.
 - **Fallback estimates**: When a model doesn't report capacity, T3 Code assumes a 128,000-token window, reserves at least 16,000 tokens (or 25%) for instructions/tools/work, and conservatively estimates 1 token per UTF-8 byte, 8,192 tokens per image, and 4,096 tokens per other attachment.
 - Running background work stays intact during recovery—let it finish or stop it before retrying a handoff.
+
+## Move a thread between machines
+
+In Work, choose **Move** next to a thread, then choose a linked machine. Check the
+destination project, checkout and model account, and review the source worktree and
+terminals before you confirm. The destination opens idle with your unsent draft and
+the imported conversation. Send when you are ready to continue.
+
+Git work moves into a destination worktree, including unpushed commits and the
+changes in the source worktree. Ignored files, live terminals and other machine-local
+state stay on the source. Draft attachments and context chips are available when
+you continue in the client that held them. A fresh client can recover the draft
+text. Once the move lands, the source thread routes to its new owner.
