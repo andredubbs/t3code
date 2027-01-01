@@ -103,8 +103,18 @@ function outsideCode(markdown: string, tidy: (prose: string) => string): string 
     .join("");
 }
 
+// A DOM break and an adjacent newline each occupy a line in preformatted text.
+function preformattedText(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (node.nodeType !== Node.ELEMENT_NODE) return "";
+  const element = node as Element;
+  if (element.tagName === "BR") return "\n";
+  if (!element.querySelector("br")) return element.textContent ?? "";
+  return Array.from(element.childNodes, preformattedText).join("");
+}
+
 function serializeCodeBlock(pre: Element): string {
-  return verbatimBlock((pre.textContent ?? "").replace(/\n$/, ""));
+  return verbatimBlock(preformattedText(pre).replace(/\n$/, ""));
 }
 
 function serializeTableCell(cell: Element): string {
@@ -600,7 +610,7 @@ function tidyMarkdown(markdown: string): string {
 
 export function serializeRenderedMarkdownFragment(container: Node): string {
   const codeBlock = soleCodeBlock(container);
-  if (codeBlock) return (codeBlock.textContent ?? "").replace(/\n$/, "");
+  if (codeBlock) return preformattedText(codeBlock).replace(/\n$/, "");
   return tidyMarkdown(serializeChildren(container));
 }
 
@@ -1183,7 +1193,7 @@ export function chatMarkdownClipboardPayload(
     }
     // A range inside one code element clones only its text, which would otherwise be escaped as prose.
     if (ancestorElement?.closest("pre, code")) {
-      const text = range.toString();
+      const text = ancestorElement.closest("pre") ? preformattedText(container) : range.toString();
       if (text) {
         texts.push(text);
         htmls.push(sanitizedHtmlFrom(container));

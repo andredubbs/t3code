@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vite-plus/test";
-import { restorePastedMarkdownLinks } from "./markdown-clipboard";
+import { chatMarkdownClipboardPayload, restorePastedMarkdownLinks } from "./markdown-clipboard";
+
+it("keeps <br> line breaks in a partial selection inside preformatted code", () => {
+  const pre = document.createElement("pre");
+  pre.innerHTML = "<code><span>npm install  <br></span><b>\tnpm test\n</b></code>";
+  document.body.append(pre);
+  try {
+    const selection = window.getSelection()!;
+    const first = pre.querySelector("span")!.firstChild!;
+    const last = pre.querySelector("b")!.firstChild!;
+    selection.setBaseAndExtent(first, 4, last, 4);
+    expect(chatMarkdownClipboardPayload(selection)?.text).toBe("install  \n\tnpm");
+  } finally {
+    pre.remove();
+  }
+});
 
 describe("restoring pasted Markdown links", () => {
   it.each([
