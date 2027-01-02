@@ -105,5 +105,10 @@ describe("composer rich text markdown", () => {
     expect(parseInlineMarkdown("`**not bold**`")).toEqual([
       { text: "**not bold**", marks: ["code"] },
     ]);
+    const command = "``find . -name '*x*'``";
+    expect(parseInlineMarkdown(command + " then `ls`", false)).toEqual([
+      { text: command + " then ", marks: [] },
+      { text: "ls", marks: ["code"] },
+    ]);
   });
 });
